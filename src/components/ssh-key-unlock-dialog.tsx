@@ -42,8 +42,8 @@ function UnlockForm({
           }}
         >
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <KeyRound className="size-5" />
+            <DialogTitle className="flex items-center gap-2 pr-8">
+              <KeyRound className="size-5 shrink-0" />
               {t('openSsh.unlock.title')}
             </DialogTitle>
             <DialogDescription>{t('openSsh.unlock.description')}</DialogDescription>
@@ -88,9 +88,9 @@ function UnlockForm({
             <Button type="button" variant="outline" onClick={() => finish(null)}>
               {t('common.cancel')}
             </Button>
-            <Button type="button" variant="secondary" onClick={() => finish({ skip: true })}>
+            {!request.info.managed_key_id && <Button type="button" variant="secondary" onClick={() => finish({ skip: true })}>
               {t('openSsh.unlock.skip')}
-            </Button>
+            </Button>}
             <Button type="submit">{t('openSsh.unlock.submit')}</Button>
           </DialogFooter>
         </form>

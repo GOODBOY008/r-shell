@@ -152,6 +152,7 @@ function preserveHopSecrets(next: SshJumpHost[], previous: SshJumpHost[] = []): 
       ...hop,
       ...(old?.password !== undefined ? { password: old.password } : {}),
       ...(old?.passphrase !== undefined ? { passphrase: old.passphrase } : {}),
+      ...(old?.managedKeyId && { managedKeyId: old.managedKeyId }),
       ...(old?.privateKeyPath !== undefined ? { privateKeyPath: old.privateKeyPath } : {}),
     };
   });

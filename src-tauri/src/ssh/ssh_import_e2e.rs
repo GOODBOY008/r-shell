@@ -350,6 +350,8 @@ async fn remembered_passphrase_reconnects_with_the_same_key_file_contents() {
         endpoint: challenge.endpoint.clone(),
         key_path: challenge.key_path.clone(),
         key_digest: Some(challenge.key_digest.clone()),
+        managed_key_id: None,
+        attempt_id: None,
         passphrase: Some("wrong".into()),
         remember: true,
         skip: false,
@@ -555,4 +557,98 @@ async fn rsa_agent_keeps_legacy_algorithm_fallback() {
         options.identity_files = Some(files);
         connect(&cfg).await.unwrap().disconnect().await.unwrap();
     }
+}
+
+/// All authentication after import uses restored vault records. The target
+/// deliberately omits its saved passphrase to exercise the interactive retry;
+/// both bastions and the standalone SFTP connection also use managed IDs.
+#[tokio::test]
+#[ignore = "requires disposable Docker OpenSSH fixtures"]
+async fn managed_keys_restore_and_authenticate_ssh_and_standalone_sftp_via_two_hops() {
+    use crate::managed_keys::{ManagedAuth, Vault};
+    let dir = tempfile::tempdir().unwrap();
+    let origin = Vault::for_test(dir.path().join("a/vault.enc"), [11; 32]);
+    let destination = Vault::for_test(dir.path().join("b/vault.enc"), [22; 32]);
+    let import = |name, phrase: Option<&str>| {
+        origin
+            .import(
+                std::fs::read_to_string(key(name)).unwrap(),
+                name.into(),
+                phrase.map(String::from),
+                false,
+                true,
+                None,
+            )
+            .unwrap()
+            .id
+    };
+    let target_id = import("target-locked", Some("fixture-passphrase"));
+    let first_id = import("jumpone", None);
+    let second_id = import("jumptwo", None);
+    destination
+        .restore_missing(
+            "restore",
+            origin.snapshot(false).unwrap().keys.into_values().collect(),
+        )
+        .unwrap();
+    let managed = |id: &str, endpoint: &str, phrase: Option<&str>| {
+        let reply = phrase.map(|p| AuthReply {
+            endpoint: endpoint.into(),
+            managed_key_id: Some(id.into()),
+            attempt_id: Some("managed-attempt".into()),
+            key_path: id.into(),
+            key_digest: Some(id.into()),
+            passphrase: Some(p.into()),
+            ..Default::default()
+        });
+        AuthMethod::ManagedKey {
+            id: id.into(),
+            revision: destination.revision_for_key(id).unwrap(),
+            runtime: Some(ManagedAuth::new(
+                destination.clone(),
+                "managed-attempt".into(),
+                endpoint.into(),
+                reply,
+                None,
+            )),
+        }
+    };
+    let mut cfg = config(2);
+    let second = cfg.tunnel.as_mut().unwrap();
+    second.auth_method = managed(&second_id, "jump 2", None);
+    second.via.as_mut().unwrap().auth_method = managed(&first_id, "jump 1", None);
+    cfg.auth_method = managed(&target_id, "target", None);
+    let error = connect(&cfg).await.err().unwrap();
+    let prompt = error.downcast_ref::<AuthRequired>().unwrap();
+    assert_eq!(prompt.managed_key_id.as_deref(), Some(target_id.as_str()));
+    assert_eq!(prompt.endpoint, "target");
+    cfg.auth_method = managed(&target_id, "target", Some("fixture-passphrase"));
+    let mut client = connect(&cfg).await.unwrap();
+    assert_eq!(
+        client.execute_command("whoami").await.unwrap().trim(),
+        "target"
+    );
+    client.disconnect().await.unwrap();
+    let manager = crate::ConnectionManager::new();
+    manager
+        .create_sftp_connection("managed-files".into(), sftp_config(&cfg))
+        .await
+        .unwrap();
+    let file = "/home/target/managed-key-sftp.txt";
+    assert!(
+        crate::remote_editor::write_file(&manager, "managed-files", file, b"managed")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        crate::remote_editor::read_file(&manager, "managed-files", file)
+            .await
+            .unwrap()
+            .unwrap(),
+        b"managed"
+    );
+    manager
+        .close_sftp_connection("managed-files")
+        .await
+        .unwrap();
 }

@@ -64,6 +64,8 @@ pub fn binding(records: &Records, owner: &str) -> Value {
         "jumpHosts",
         "profileId",
         "ftpsEnabled",
+        "managedKeyId",
+        "tunnelManagedKeyId",
     ];
     fn route(value: &Value) -> Value {
         let mut out = serde_json::Map::new();
@@ -100,7 +102,8 @@ fn hop_binding(value: &Value) -> Value {
                     fields
                         .iter()
                         .filter(|(key, _)| {
-                            ["host", "port", "username", "authMethod"].contains(&key.as_str())
+                            ["host", "port", "username", "authMethod", "managedKeyId"]
+                                .contains(&key.as_str())
                         })
                         .map(|(key, value)| (key.clone(), value.clone()))
                         .collect(),
@@ -126,9 +129,10 @@ pub fn binding_matches(records: &Records, owner: &str, previous: &Value) -> bool
 }
 
 pub fn validate(snapshot: &Snapshot) -> Result<(), String> {
-    if snapshot.version != 1 {
+    if !matches!(snapshot.version, 1 | 2) {
         return Err("SYNC_VERSION".into());
     }
+    super::managed::validate_records(snapshot)?;
     if snapshot.vault_id.is_empty()
         || snapshot.vault_id.len() > 128
         || snapshot.records.len() > 50_000
@@ -154,6 +158,7 @@ pub fn validate(snapshot: &Snapshot) -> Result<(), String> {
             ]
             .iter()
             .any(|p| key.starts_with(p) && key.len() > p.len())
+                && super::managed::id_of(key).is_none()
         {
             return Err("SYNC_INVALID_DATA".into());
         }
@@ -365,7 +370,11 @@ pub fn merge(
             None => {
                 // Secrets never leave Rust in conflict previews.
                 let preview = |v: Option<&Value>| {
-                    if secret_key(&key) {
+                    if let Some(id) = super::managed::id_of(&key) {
+                        v.map(
+                            |item| json!({"id":id,"name":item.get("name").and_then(Value::as_str)}),
+                        )
+                    } else if secret_key(&key) {
                         v.map(|_| json!({"saved": true}))
                     } else {
                         v.cloned()

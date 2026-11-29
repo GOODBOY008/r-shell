@@ -1,5 +1,6 @@
 /** Options shared by saved connections, the editor and SSH/SFTP requests. */
 export interface SshIdentityOptions {
+  managedKeyId?: string;
   identityFiles?: string[];
   identityAgent?: string;
   identitiesOnly?: boolean;
@@ -32,6 +33,7 @@ export interface SshConfigSource {
 }
 
 export interface SshExtendedOptions extends SshIdentityOptions {
+  tunnelManagedKeyId?: string;
   syncKeyRequirements?: import('./config-sync/key-bindings').LocalKeyRequirements;
   requireKnownHostKey?: boolean;
   jumpHosts?: SshJumpHost[];
@@ -41,6 +43,8 @@ export interface SshExtendedOptions extends SshIdentityOptions {
 /** Keep every explicit mapping path in sync without copying runtime secrets. */
 export function sshExtendedOptions(source: SshExtendedOptions): SshExtendedOptions {
   return {
+    managedKeyId: source.managedKeyId,
+    tunnelManagedKeyId: source.tunnelManagedKeyId,
     syncKeyRequirements: source.syncKeyRequirements,
     identityFiles: source.identityFiles,
     identityAgent: source.identityAgent,
@@ -56,13 +60,16 @@ export interface SshAuthRequired {
   attempt_id: string;
   endpoint: string;
   key_path: string;
+  managed_key_id?: string;
   key_digest?: string;
   reason: 'encrypted_key' | 'incorrect_passphrase';
 }
 
 export interface SshAuthReply {
+  attempt_id?: string;
   endpoint: string;
   key_path: string;
+  managed_key_id?: string;
   key_digest?: string;
   passphrase?: string;
   skip?: boolean;
@@ -70,6 +77,8 @@ export interface SshAuthReply {
 }
 
 export interface SshIdentityRequest {
+  managed_key_id?: string;
+  tunnel_managed_key_id?: string;
   identity_files?: string[];
   identity_agent?: string;
   identities_only?: boolean;
@@ -80,9 +89,13 @@ export interface SshIdentityRequest {
 
 export function sshIdentityRequest(source: SshExtendedOptions): SshIdentityRequest {
   return {
-    identity_files: source.identityFiles,
+    identity_files: source.managedKeyId ? undefined : source.identityFiles,
     identity_agent: source.identityAgent,
     identities_only: source.identitiesOnly,
-    jump_hosts: source.jumpHosts,
+    jump_hosts: source.jumpHosts?.map(hop => {
+      if (!hop.managedKeyId) return hop;
+      const { privateKeyPath: _path, identityFiles: _files, passphrase: _phrase, ...managed } = hop;
+      return managed;
+    }),
   };
 }

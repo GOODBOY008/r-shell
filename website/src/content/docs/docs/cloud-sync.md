@@ -20,8 +20,16 @@ For your own Cloudflare R2 bucket, use its S3 API endpoint, region `auto` and **
 4. Choose **Save settings and sync now**. Review differences, choose **This device** or **Cloud** for each conflict, then **Apply and sync**.
 5. On the second computer, select the same provider, endpoint and directory or bucket/prefix. Enter the same encryption passphrase and review the merge there.
 
+## Move managed SSH keys
+
+Open **Settings → Security → SSH keys**, import a file or paste the private key, and select **Allow backup and sync** for each key you want to move. Enable private-key sync on each participating device. To carry a remembered key passphrase, enable saved connection credentials too. Review the format upgrade when first syncing a managed key or a host that references one. Older clients need an update before their next sync.
+
+For a one-time move, select **Include portable SSH private keys** when exporting your configuration and protect the file with an export passphrase. If you restore only the connections, import the matching private key once on the new computer to reconnect all hosts using its fingerprint.
+
 ## After pairing
 
-Private key files, local key paths, SSH agent paths and host trust records stay on each device. For a connection that requires a key file, select the appropriate local key on the receiving computer. Review imported monitor commands and targets before enabling collection.
+Changing a previously shared key to device-only removes it from the current cloud snapshot at the next enabled key sync. Other devices and older backups may still have a copy.
+
+External private key files, local key paths, SSH agent paths and host trust records stay on each device. For a connection that requires a key file, select the appropriate local key on the receiving computer. Review imported monitor commands and targets before enabling collection.
 
 Automatic sync runs while the app is open, including after local changes settle and when connectivity returns. **Pause automatic sync** keeps manual sync available. If the service reports a revision change during review, refresh the preview and review the differences again. If an established vault appears missing, check the endpoint, bucket and prefix before creating a new location.

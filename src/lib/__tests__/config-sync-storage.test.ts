@@ -12,6 +12,22 @@ const snapshot = (records: SyncRecords): SyncSnapshot => ({ version: 1, vaultId:
 beforeEach(() => localStorage.clear());
 
 describe('portable configuration projection', () => {
+  it('carries managed key references on targets, hops and tunnel without requiring local paths', () => {
+    const key = 'SHA256:' + 'A'.repeat(43);
+    const hop = { host: 'jump', port: 22, username: 'admin', authMethod: 'publickey', managedKeyId: key };
+    const connection = { ...conn(), authMethod: 'publickey', managedKeyId: key, jumpHosts: [hop],
+      tunnelEnabled: true, tunnelAuthMethod: 'publickey', tunnelManagedKeyId: key,
+      syncKeyRequirements: { target: true, tunnel: true, hops: [true] } };
+    localStorage.setItem('r-shell-connections', JSON.stringify([connection]));
+    const records = captureConfig();
+    expect(records['connections/a']).not.toHaveProperty('localKeyRequirements');
+    localStorage.clear();
+    const after = buildStorageImage({ ...snapshot(records), version: 2 }, readStorageImage(), false);
+    const restored = JSON.parse(after['r-shell-connections']!)[0];
+    expect(restored).toMatchObject({ managedKeyId: key, tunnelManagedKeyId: key, jumpHosts: [hop] });
+    expect(() => assertLocalKeyBindings(restored)).not.toThrow();
+  });
+
   it('round trips the Brazilian Portuguese preference', () => {
     localStorage.setItem('r-shell-language', 'pt-BR');
     const records = captureConfig();

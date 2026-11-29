@@ -22,6 +22,12 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct IdentityRequest {
     pub identity_files: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_managed_key_id: Option<String>,
+    #[serde(skip)]
+    vault: Option<Result<crate::managed_keys::Vault, String>>,
     pub identity_agent: Option<String>,
     #[serde(default)]
     pub identities_only: bool,
@@ -46,6 +52,36 @@ fn build_auth(
     identity: &IdentityRequest,
     endpoint: String,
 ) -> Result<AuthMethod, String> {
+    if let Some(id) = &identity.managed_key_id {
+        if method != "publickey" {
+            return Err("MANAGED_KEY_AUTH_METHOD".into());
+        }
+        let vault = identity.vault.clone().ok_or("MANAGED_KEY_STORAGE")??;
+        // Check availability before transport reuse, including dashboard leases.
+        let revision = vault.revision_for_key(id)?;
+        let reply = identity
+            .auth_responses
+            .iter()
+            .rev()
+            .find(|reply| {
+                reply.endpoint == endpoint
+                    && reply.attempt_id.as_ref() == Some(&identity.attempt_id)
+                    && reply.managed_key_id.as_ref() == Some(id)
+                    && reply.key_digest.as_ref() == Some(id)
+            })
+            .cloned();
+        return Ok(AuthMethod::ManagedKey {
+            id: id.clone(),
+            revision,
+            runtime: Some(crate::managed_keys::ManagedAuth::new(
+                vault,
+                identity.attempt_id.clone(),
+                endpoint,
+                reply,
+                identity.passphrases.clone(),
+            )),
+        });
+    }
     match method {
         "password" => Ok(AuthMethod::Password {
             password: password.ok_or("Password required")?,
@@ -108,32 +144,6 @@ fn build_auth(
     }
 }
 
-fn upgrade_legacy_tunnel(
-    mut tunnel: Option<TunnelConfig>,
-    identity: &IdentityRequest,
-) -> Result<Option<TunnelConfig>, String> {
-    if identity.attempt_id.is_empty() {
-        return Ok(tunnel);
-    }
-    if let Some(hop) = &mut tunnel {
-        if let AuthMethod::PublicKey {
-            key_path,
-            passphrase,
-        } = &hop.auth_method
-        {
-            hop.auth_method = build_auth(
-                "publickey",
-                None,
-                Some(key_path.clone()),
-                passphrase.clone(),
-                identity,
-                format!("jump 1 {}@{}:{}", hop.username, hop.host, hop.port),
-            )?;
-        }
-    }
-    Ok(tunnel)
-}
-
 fn build_jump_chain(
     hops: &[crate::ssh_config::SshEndpoint],
     identity: &IdentityRequest,
@@ -150,6 +160,7 @@ fn build_jump_chain(
             ));
         }
         let hop_identity = IdentityRequest {
+            managed_key_id: hop.managed_key_id.clone(),
             identity_files: hop.identity_files.clone(),
             identity_agent: hop.identity_agent.clone(),
             identities_only: hop.identities_only,
@@ -330,6 +341,7 @@ pub async fn ssh_connect(
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<SshConnectResponse, String> {
     let passphrases = PassphraseAttempt::for_app(&app);
+    request.identity.vault = Some(crate::managed_keys::Vault::for_app(&app));
     request.identity.passphrases = Some(passphrases.clone());
     let proxy = request.proxy.to_config()?;
     let tunnel = build_tunnel(&request)?;
@@ -419,7 +431,7 @@ fn build_tunnel(request: &ConnectRequest) -> Result<Option<TunnelConfig>, String
     if let Some(hops) = &request.jump_hosts {
         return build_jump_chain(hops, &request.identity);
     }
-    let tunnel = build_tunnel_config(
+    build_tunnel_config(
         request.tunnel_enabled,
         request.tunnel_host.clone(),
         request.tunnel_port,
@@ -428,14 +440,13 @@ fn build_tunnel(request: &ConnectRequest) -> Result<Option<TunnelConfig>, String
         request.tunnel_password.clone(),
         request.tunnel_key_path.clone(),
         request.tunnel_passphrase.clone(),
-    )?;
-    upgrade_legacy_tunnel(tunnel, &request.identity)
+        &request.identity,
+    )
 }
 
 /// Shared tunnel-config builder, used by both the SSH and SFTP commands.
 ///
-/// Takes the eight raw request fields rather than a request struct so the two
-/// (otherwise unrelated) connect request types can share it.
+/// Keeps legacy tunnel fields independent of the target and of ProxyJump identities.
 #[allow(clippy::too_many_arguments)]
 fn build_tunnel_config(
     enabled: Option<bool>,
@@ -446,6 +457,7 @@ fn build_tunnel_config(
     password: Option<String>,
     key_path: Option<String>,
     passphrase: Option<String>,
+    identity: &IdentityRequest,
 ) -> Result<Option<TunnelConfig>, String> {
     match enabled {
         Some(true) => {
@@ -455,17 +467,38 @@ fn build_tunnel_config(
             let username = username
                 .filter(|u| !u.trim().is_empty())
                 .ok_or("SSH tunnel username is required")?;
-            let auth_method = match auth_method.as_deref() {
-                None | Some("password") => AuthMethod::Password {
-                    password: password.unwrap_or_default(),
-                },
-                Some("publickey") => AuthMethod::PublicKey {
-                    key_path: key_path.ok_or("SSH tunnel key path required")?,
+            let method = auth_method.as_deref().unwrap_or("password");
+            if !matches!(method, "publickey" | "password") {
+                return Err(format!("Invalid SSH tunnel auth method: {method:?}"));
+            }
+            if method == "publickey"
+                && key_path.is_none()
+                && identity.tunnel_managed_key_id.is_none()
+            {
+                return Err("SSH tunnel key path required".into());
+            }
+            let hop_identity = IdentityRequest {
+                managed_key_id: identity.tunnel_managed_key_id.clone(),
+                ..identity.clone()
+            };
+            // Legacy tunnel callers without a UI attempt keep deferred path lookup.
+            let auth_method = if method == "publickey"
+                && hop_identity.managed_key_id.is_none()
+                && identity.attempt_id.is_empty()
+            {
+                AuthMethod::PublicKey {
+                    key_path: key_path.unwrap_or_default(),
                     passphrase,
-                },
-                other => {
-                    return Err(format!("Invalid SSH tunnel auth method: {other:?}"));
                 }
+            } else {
+                build_auth(
+                    method,
+                    Some(password.unwrap_or_default()),
+                    key_path,
+                    passphrase,
+                    &hop_identity,
+                    format!("jump 1 {username}@{host}:{}", port.unwrap_or(22)),
+                )?
             };
             Ok(Some(TunnelConfig {
                 via: None,
@@ -2788,6 +2821,7 @@ pub async fn sftp_connect(
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<SshConnectResponse, String> {
     let passphrases = PassphraseAttempt::for_app(&app);
+    request.identity.vault = Some(crate::managed_keys::Vault::for_app(&app));
     request.identity.passphrases = Some(passphrases.clone());
     let auth = build_auth(
         &request.auth_method,
@@ -2803,7 +2837,7 @@ pub async fn sftp_connect(
     let tunnel = if let Some(hops) = &request.jump_hosts {
         build_jump_chain(hops, &request.identity)?
     } else {
-        let tunnel = build_tunnel_config(
+        build_tunnel_config(
             request.tunnel_enabled,
             request.tunnel_host,
             request.tunnel_port,
@@ -2812,8 +2846,8 @@ pub async fn sftp_connect(
             request.tunnel_password,
             request.tunnel_key_path,
             request.tunnel_passphrase,
-        )?;
-        upgrade_legacy_tunnel(tunnel, &request.identity)?
+            &request.identity,
+        )?
     };
 
     let host_key_policy = parse_host_key_policy(
@@ -5919,6 +5953,49 @@ mod tunnel_config_tests {
             }
             _ => panic!("expected publickey auth"),
         }
+    }
+
+    #[test]
+    fn target_identity_is_never_inherited_by_a_jump_or_replaced_by_a_default_file() {
+        use crate::managed_keys::Vault;
+        use russh::keys::{ssh_key::LineEnding, Algorithm, PrivateKey};
+        let directory = tempfile::tempdir().unwrap();
+        let vault = Vault::for_test(directory.path().join("vault.enc"), [25; 32]);
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let source = key.to_openssh(LineEnding::LF).unwrap().to_string();
+        let id = vault
+            .import(source, "jump".into(), None, false, false, None)
+            .unwrap()
+            .id;
+        let mut req = request();
+        req.identity.vault = Some(Ok(vault));
+        let absent = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        req.identity.managed_key_id = Some(absent.into());
+        req.identity.tunnel_managed_key_id = Some(id.clone());
+        req.tunnel_auth_method = Some("publickey".into());
+        assert!(
+            matches!(build_tunnel(&req).unwrap().unwrap().auth_method, AuthMethod::ManagedKey { id: selected, .. } if selected == id)
+        );
+        assert_eq!(
+            build_auth(
+                "publickey",
+                None,
+                Some("fallback".into()),
+                None,
+                &req.identity,
+                "target".into()
+            )
+            .unwrap_err(),
+            format!("MANAGED_KEY_MISSING: {absent}")
+        );
+        req.jump_hosts = Some(serde_json::from_value(serde_json::json!([{
+            "host": "jump", "port": 22, "username": "user", "authMethod": "publickey", "managedKeyId": id
+        }])).unwrap());
+        assert!(
+            matches!(build_tunnel(&req).unwrap().unwrap().auth_method, AuthMethod::ManagedKey { id: selected, .. } if selected == id)
+        );
+        req.jump_hosts.as_mut().unwrap()[0].auth_method = "password".into();
+        assert_eq!(build_tunnel(&req).unwrap_err(), "MANAGED_KEY_AUTH_METHOD");
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { isPasswordSavingAllowed } from '../credential-crypto';
 import { applyLanguageFromPreference } from '../i18n';
@@ -20,6 +21,7 @@ let view: SyncView = { status: null, phase: 'disabled', busy: false, error: null
 let previewRecords: SyncRecords | null = null;
 let timer: ReturnType<typeof setInterval> | undefined;
 let started = 0;
+let nativeKeyListener: Promise<UnlistenFn | null> | null = null;
 let observedImage: StorageImage | null = null;
 let observedRecords = '';
 let due = Infinity;
@@ -154,7 +156,7 @@ function resolvedPublicSnapshot(preview: SyncPreview, choices: SyncChoices) {
   for (const conflict of preview.conflicts) {
     const choice = choices[conflict.key];
     if (!choice) throw new Error('SYNC_CONFLICT');
-    if (conflict.key.startsWith('credentials/')) continue; // Opaque to the webview; Rust resolves and seals it.
+    if (/^(credentials|managedKeys|keyPassphrases)\//.test(conflict.key)) continue; // Opaque to the webview; Rust resolves and seals it.
     const value = choice === 'local' ? conflict.local : conflict.remote;
     if (conflict.key === '@relationships') {
       for (const key of Object.keys(snapshot.records)) if (related(key)) delete snapshot.records[key];
@@ -190,7 +192,7 @@ export async function prepareSync(manual = true): Promise<void> {
     }
     if (!preview.conflicts.length) buildStorageImage(preview.snapshot, readStorageImage(), view.status.options.credentials);
     update({ busy: false, preview, reviewOpen: manual, phase: preview.conflicts.length ? 'conflict' : 'review' });
-    if (!manual && !preview.firstSync && !preview.conflicts.length) await commitSync({}, true);
+    if (!manual && !preview.firstSync && !preview.upgradeRequired && !preview.conflicts.length) await commitSync({}, true);
   } catch (error) { fail(error); }
 }
 
@@ -212,7 +214,7 @@ export async function commitSync(choices: SyncChoices, automatic = false): Promi
     if (stable(records) !== stable(previewRecords)) throw new Error('SYNC_STALE');
     // Validate the selected public records before any remote mutation.
     buildStorageImage(resolvedPublicSnapshot(preview, choices), readStorageImage(), false);
-    const batch = await invoke<SyncBatch>('config_sync_commit', { planId: preview.planId, records, choices });
+    const batch = await invoke<SyncBatch>('config_sync_commit', { planId: preview.planId, records, choices, allowUpgrade: !automatic && preview.upgradeRequired });
     // Network I/O never holds a UI editing lock. If edits raced it, retain the
     // old baseline and merge again; never treat un-applied records as deletions.
     if (stable(recordsNow()) !== stable(records) || editing()) throw new Error('SYNC_STALE');
@@ -263,6 +265,10 @@ function tick(): void {
     if (now >= retryAt && now >= Math.min(due, pullDue)) { due = Infinity; pullDue = now + 300_000; void prepareSync(false); }
   } catch (error) { if (view.error !== errorCode(error)) fail(error); }
 }
+function vaultChanged(): void {
+  due = Date.now() + 10_000;
+  if (!view.error?.startsWith('SYNC_RATE_LIMIT')) retryAt = 0;
+}
 function wake(): void {
   if (document.visibilityState === 'hidden') return;
   pullDue = Math.min(pullDue, Date.now() + 1000);
@@ -274,12 +280,14 @@ export function startConfigSync(): () => void {
     try { update({ lastSuccess: localStorage.getItem(LAST_SUCCESS) }); } catch { /* optional status metadata */ }
     void refreshSyncStatus().then(() => { due = Date.now() + 1500; }).catch(fail);
     timer = setInterval(tick, 1000);
+    nativeKeyListener = listen('managed-keys-changed', vaultChanged).catch(() => null);
     window.addEventListener('online', wake); window.addEventListener('focus', wake);
     document.addEventListener('visibilitychange', wake);
   }
   return () => {
     if (--started !== 0) return;
     clearInterval(timer); timer = undefined;
+    void nativeKeyListener?.then(remove => { remove?.(); }); nativeKeyListener = null;
     window.removeEventListener('online', wake); window.removeEventListener('focus', wake);
     document.removeEventListener('visibilitychange', wake);
   };

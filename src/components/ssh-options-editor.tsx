@@ -8,6 +8,7 @@ import { Textarea } from './ui/textarea';
 import { Label } from './ui/label';
 import { Switch } from './ui/switch';
 import { PasswordInput } from './ui/password-input';
+import { ManagedKeyPicker } from './managed-key-picker';
 import { KeyPathInput } from './key-path-input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 
@@ -163,7 +164,7 @@ export function SshJumpHostsEditor({
           <Select
             value={hop.authMethod}
             onValueChange={(authMethod) =>
-              update(index, { authMethod: authMethod as SshJumpHost['authMethod'] })
+              update(index, { authMethod: authMethod as SshJumpHost['authMethod'], managedKeyId: undefined })
             }
           >
             <SelectTrigger aria-label={t('openSsh.fields.authMethod')}>
@@ -190,17 +191,22 @@ export function SshJumpHostsEditor({
           )}
           {hop.authMethod === 'publickey' && (
             <>
-              <KeyPathInput
+              <ManagedKeyPicker
+                id={`hop-key-source-${index}`}
+                selected={hop.managedKeyId}
+                onChange={managedKeyId => update(index, { managedKeyId, privateKeyPath: '', passphrase: '', identityFiles: undefined })}
+              />
+              {!hop.managedKeyId && <KeyPathInput
                 id={`hop-key-${index}`}
                 value={hop.privateKeyPath ?? ''}
                 onChange={(privateKeyPath) => update(index, { privateKeyPath })}
-              />
-              <PasswordInput
+              />}
+              {!hop.managedKeyId && <PasswordInput
                 aria-label={t('connectionDialog.label.passphrase')}
                 placeholder={t('connectionDialog.placeholder.passphrase')}
                 value={hop.passphrase ?? ''}
                 onChange={(e) => update(index, { passphrase: e.target.value })}
-              />
+              />}
             </>
           )}
           <div>

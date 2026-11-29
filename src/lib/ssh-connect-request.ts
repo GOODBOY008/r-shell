@@ -152,8 +152,9 @@ export function buildSshConnectRequest(
     // Nullish coalescing so an intentionally empty password stays `""` instead
     // of becoming `null` (the backend rejects `null` with "Password required").
     password: source.password ?? null,
-    key_path: source.privateKeyPath || null,
-    passphrase: source.passphrase || null,
+    ...(source.managedKeyId && { managed_key_id: source.managedKeyId }),
+    key_path: source.managedKeyId ? null : source.privateKeyPath || null,
+    passphrase: source.managedKeyId ? null : source.passphrase || null,
     host_key_policy: getHostKeyPolicy(),
     require_known_host_key: source.requireKnownHostKey,
     connect_timeout: source.connectTimeout ?? getConnectionTimeoutSetting(),
@@ -168,8 +169,9 @@ export function buildSshConnectRequest(
     tunnel_username: tunnelEnabled ? (source.tunnelUsername || null) : null,
     tunnel_auth_method: tunnelEnabled ? (source.tunnelAuthMethod || 'password') : null,
     tunnel_password: tunnelEnabled ? (source.tunnelPassword || null) : null,
-    tunnel_key_path: tunnelEnabled ? (source.tunnelKeyPath || null) : null,
-    tunnel_passphrase: tunnelEnabled ? (source.tunnelPassphrase || null) : null,
+    ...(tunnelEnabled && source.tunnelManagedKeyId && { tunnel_managed_key_id: source.tunnelManagedKeyId }),
+    tunnel_key_path: tunnelEnabled && !source.tunnelManagedKeyId ? (source.tunnelKeyPath || null) : null,
+    tunnel_passphrase: tunnelEnabled && !source.tunnelManagedKeyId ? (source.tunnelPassphrase || null) : null,
     x11: source.x11 ?? null,
   };
 }
@@ -252,8 +254,9 @@ export function buildSftpConnectRequest(
     username: source.username,
     auth_method: source.authMethod || 'password',
     password: source.password || '',
-    key_path: source.privateKeyPath || null,
-    passphrase: source.passphrase || null,
+    ...(source.managedKeyId && { managed_key_id: source.managedKeyId }),
+    key_path: source.managedKeyId ? null : source.privateKeyPath || null,
+    passphrase: source.managedKeyId ? null : source.passphrase || null,
     host_key_policy: getHostKeyPolicy(),
     require_known_host_key: source.requireKnownHostKey,
     connect_timeout: source.connectTimeout ?? getConnectionTimeoutSetting(),
@@ -263,7 +266,8 @@ export function buildSftpConnectRequest(
     tunnel_username: tunnelEnabled ? (source.tunnelUsername || null) : null,
     tunnel_auth_method: tunnelEnabled ? (source.tunnelAuthMethod || 'password') : null,
     tunnel_password: tunnelEnabled ? (source.tunnelPassword || null) : null,
-    tunnel_key_path: tunnelEnabled ? (source.tunnelKeyPath || null) : null,
-    tunnel_passphrase: tunnelEnabled ? (source.tunnelPassphrase || null) : null,
+    ...(tunnelEnabled && source.tunnelManagedKeyId && { tunnel_managed_key_id: source.tunnelManagedKeyId }),
+    tunnel_key_path: tunnelEnabled && !source.tunnelManagedKeyId ? (source.tunnelKeyPath || null) : null,
+    tunnel_passphrase: tunnelEnabled && !source.tunnelManagedKeyId ? (source.tunnelPassphrase || null) : null,
   };
 }

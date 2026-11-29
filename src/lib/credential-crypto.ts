@@ -169,6 +169,10 @@ export async function sealJumpHosts(
       );
       const result = { ...hop };
       for (const field of ['password', 'passphrase'] as const) {
+        if (field === 'passphrase' && hop.managedKeyId) {
+          delete result.passphrase;
+          continue;
+        }
         const typed = hop[field];
         if (!allowed) result[field] = saved?.[field];
         else if (!typed)

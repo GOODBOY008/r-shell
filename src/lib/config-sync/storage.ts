@@ -18,11 +18,11 @@ export const CONFIG_KEYS = [
 const APP_FIELDS = ['defaultProtocol', 'connectionTimeout', 'keepAliveInterval', 'autoReconnect',
   'theme', 'connectionListFontSize', 'showConnectionHost'] as const;
 const CONNECTION_FIELDS = ['name', 'host', 'port', 'username', 'protocol', 'authMethod', 'favorite', 'color',
-  'tags', 'description', 'notes', 'profileId', 'compression', 'keepAlive', 'keepAliveInterval',
+  'managedKeyId', 'tunnelManagedKeyId', 'tags', 'description', 'notes', 'profileId', 'compression', 'keepAlive', 'keepAliveInterval',
   'serverAliveCountMax', 'ftpsEnabled', 'ftpsVerifyCert', 'proxyType', 'proxyHost', 'proxyPort',
   'proxyUsername', 'tunnelEnabled', 'tunnelHost', 'tunnelPort', 'tunnelUsername', 'tunnelAuthMethod',
   'domain', 'rdpResolution', 'rdpScalingMode', 'vncColorDepth', 'sortOrder', 'identitiesOnly', 'connectTimeout', 'requireKnownHostKey'] as const;
-const HOP_FIELDS = ['host', 'port', 'username', 'authMethod', 'identitiesOnly', 'connectTimeout',
+const HOP_FIELDS = ['host', 'port', 'username', 'authMethod', 'managedKeyId', 'identitiesOnly', 'connectTimeout',
   'requireKnownHostKey', 'compression', 'keepAlive', 'keepAliveInterval', 'serverAliveCountMax'] as const;
 const DEVICE_FIELDS = ['privateKey', 'privateKeyPath', 'identityFiles', 'identityAgent', 'tunnelKeyPath', 'sshConfigSource', 'x11'] as const;
 const BOOL_FIELDS = new Set(['favorite', 'compression', 'keepAlive', 'ftpsEnabled', 'ftpsVerifyCert',
@@ -87,6 +87,8 @@ function connection(row: Row, hop = false): Row {
     else if (NUM_FIELDS.has(key)) {
       if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || !Number.isInteger(value)) throw new Error('SYNC_INVALID_DATA');
       if (['port', 'proxyPort', 'tunnelPort'].includes(key) && (value < 1 || value > 65535)) throw new Error('SYNC_INVALID_DATA');
+    } else if (key === 'managedKeyId' || key === 'tunnelManagedKeyId') {
+      if (typeof value !== 'string' || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(value)) throw new Error('SYNC_INVALID_DATA');
     } else if (key === 'tags') {
       if (!Array.isArray(value) || !value.every(v => typeof v === 'string')) throw new Error('SYNC_INVALID_DATA');
     } else text(value);
@@ -101,9 +103,9 @@ function connection(row: Row, hop = false): Row {
     const needsKey = (v: Row) => !!v.privateKeyPath || !!v.privateKey || keyFiles(v.identityFiles);
     const hops = array(row.jumpHosts ?? []);
     const tunnelKey = row.tunnelEnabled === true && row.tunnelAuthMethod === 'publickey';
-    const requirements: KeyFlags = { target: keyAuth(row) && (needsKey(row) || existing.target),
-      tunnel: tunnelKey && (!!row.tunnelKeyPath || existing.tunnel),
-      hops: hops.map((h, index) => keyAuth(h) && (needsKey(h) || existing.hops[index] === true)) };
+    const requirements: KeyFlags = { target: !row.managedKeyId && keyAuth(row) && (needsKey(row) || existing.target),
+      tunnel: !row.tunnelManagedKeyId && tunnelKey && (!!row.tunnelKeyPath || existing.tunnel),
+      hops: hops.map((h, index) => !h.managedKeyId && keyAuth(h) && (needsKey(h) || existing.hops[index] === true)) };
     // A key that an editor removed stays marked until that slot gets a key again.
     const over: KeyFlags = { target: keyAuth(row) && !requirements.target && ended.target,
       tunnel: tunnelKey && !requirements.tunnel && ended.tunnel,
@@ -251,10 +253,10 @@ function folderPath(records: SyncRecords, folderId: string, seen = new Set<strin
 /** Authentication identity excludes local paths and operational hop options. */
 export function authBinding(row: Row, profiles: Row[] = []): string {
   const fields = ['host', 'port', 'username', 'protocol', 'authMethod', 'domain', 'proxyType', 'proxyHost', 'proxyPort', 'proxyUsername',
-    'tunnelEnabled', 'tunnelHost', 'tunnelPort', 'tunnelUsername', 'tunnelAuthMethod', 'jumpHosts', 'profileId', 'ftpsEnabled'];
+    'tunnelEnabled', 'tunnelHost', 'tunnelPort', 'tunnelUsername', 'tunnelAuthMethod', 'jumpHosts', 'profileId', 'ftpsEnabled', 'managedKeyId', 'tunnelManagedKeyId'];
   const route = (value: Row): Row => {
     const result = pick(connection(value), fields);
-    if (result.jumpHosts !== undefined) result.jumpHosts = array(result.jumpHosts).map(hop => pick(hop, ['host', 'port', 'username', 'authMethod']));
+    if (result.jumpHosts !== undefined) result.jumpHosts = array(result.jumpHosts).map(hop => pick(hop, ['host', 'port', 'username', 'authMethod', 'managedKeyId']));
     return result;
   };
   const profile = profiles.find(p => p.id === row.profileId);
@@ -275,7 +277,7 @@ export function validateShortcutRecords(records: SyncRecords): Record<string, st
 
 /** Build the entire write set first; no partial applies or default-on remote commands. */
 export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, includeCredentials: boolean): StorageImage {
-  if (snapshot.version !== 1) throw new Error('SYNC_VERSION');
+  if (![1, 2].includes(snapshot.version)) throw new Error('SYNC_VERSION');
   const records = object(snapshot.records);
   if (stable(records).length > 16 * 1024 * 1024) throw new Error('SYNC_TOO_LARGE');
   for (const key of Object.keys(records)) {

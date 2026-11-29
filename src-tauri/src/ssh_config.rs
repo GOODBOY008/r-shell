@@ -26,6 +26,8 @@ pub struct SshEndpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_key_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passphrase: Option<String>,
@@ -600,6 +602,7 @@ impl Parser {
                 .unwrap_or_else(|| self.username.clone()),
             auth_method: "auto".into(),
             private_key_path: None,
+            managed_key_id: None,
             password: None,
             passphrase: None,
             identity_files: None,
@@ -658,6 +661,7 @@ impl Parser {
                 .unwrap_or_else(|| self.username.clone()),
             auth_method: "auto".into(),
             private_key_path: None,
+            managed_key_id: None,
             password: None,
             passphrase: None,
             identity_files: None,

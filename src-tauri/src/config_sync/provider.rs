@@ -336,6 +336,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_devices_sync_managed_keys_through_webdav() {
+        let (dav, server) = fixture(false).await;
+        super::super::s3_integration::exercise_managed_keys(&dav).await;
+        server.abort();
+    }
+
+    #[tokio::test]
     #[ignore = "requires an isolated WebDAV directory in RSHELL_TEST_WEBDAV_URL"]
     async fn real_webdav_server_encrypted_roundtrip_and_concurrent_writes() {
         let url = std::env::var("RSHELL_TEST_WEBDAV_URL").expect("isolated WebDAV directory URL");
@@ -346,6 +353,7 @@ mod tests {
         )
         .unwrap();
         dav.probe().await.unwrap();
+        super::super::s3_integration::exercise_managed_keys(&dav).await;
         let name = format!(".rshell-integration-{}", super::super::model::random_id());
         let mut snapshot = super::super::model::Snapshot {
             version: 1,

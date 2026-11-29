@@ -3,21 +3,21 @@ import i18n from '../i18n';
 interface KeyFlags { target: boolean; tunnel: boolean; hops: boolean[] }
 /** Logical requirements travel; actual paths never do. `ended` marks the keys an editor removed. */
 export interface LocalKeyRequirements extends KeyFlags { ended?: KeyFlags }
-interface Keys { privateKeyPath?: string; identityFiles?: string[] }
+interface Keys { managedKeyId?: string; privateKeyPath?: string; identityFiles?: string[] }
 interface Hop extends Keys { authMethod?: string; host?: string; port?: number; username?: string }
 interface KeySource extends Keys {
-  authMethod?: string; tunnelEnabled?: boolean; tunnelAuthMethod?: string; tunnelKeyPath?: string;
+  authMethod?: string; tunnelEnabled?: boolean; tunnelAuthMethod?: string; tunnelManagedKeyId?: string; tunnelKeyPath?: string;
   syncKeyRequirements?: LocalKeyRequirements;
   jumpHosts?: Hop[];
 }
-const hasKey = (row: Keys) => !!row.privateKeyPath || !!row.identityFiles?.some(path => !!path);
+const hasKey = (row: Keys) => !!row.managedKeyId || !!row.privateKeyPath || !!row.identityFiles?.some(path => !!path);
 export function assertLocalKeyBindings(source: KeySource): void {
   const required = source.syncKeyRequirements;
   if (!required) return;
   const usesKey = (method?: string) => ['publickey', 'key', 'auto'].includes(method ?? 'password');
   // Edits take effect immediately, even when cloud sync is paused or disabled.
   if ((required.target && usesKey(source.authMethod) && !hasKey(source))
-    || (required.tunnel && source.tunnelEnabled && usesKey(source.tunnelAuthMethod) && !source.tunnelKeyPath)
+    || (required.tunnel && source.tunnelEnabled && usesKey(source.tunnelAuthMethod) && !source.tunnelKeyPath && !source.tunnelManagedKeyId)
     || source.jumpHosts?.some((hop, index) => required.hops[index] && usesKey(hop.authMethod) && !hasKey(hop))) {
     throw new Error(i18n.t('cloudSync.errors.SYNC_KEY_BINDING'));
   }

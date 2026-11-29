@@ -13,8 +13,12 @@ use std::time::Duration;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct AuthReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
     pub endpoint: String,
     pub key_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_key_id: Option<String>,
     pub passphrase: Option<String>,
     #[serde(default)]
     pub skip: bool,
@@ -55,6 +59,8 @@ pub struct AuthRequired {
     pub attempt_id: String,
     pub endpoint: String,
     pub key_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_key_id: Option<String>,
     pub key_digest: String,
     pub reason: &'static str,
 }
@@ -256,7 +262,7 @@ struct FileIdentity {
     encrypted_text: Option<String>,
 }
 
-fn decode_identity(
+pub(crate) fn decode_identity(
     text: &str,
     passphrase: Option<&str>,
     locked: bool,
@@ -273,7 +279,8 @@ fn decode_identity(
                 passphrase.as_bytes(),
             )
         } else if !locked {
-            openssl::pkey::PKey::private_key_from_pem(text.as_bytes())
+            // Never let a native PEM fallback prompt on the process stdin.
+            openssl::pkey::PKey::private_key_from_pem_passphrase(text.as_bytes(), b"")
         } else {
             return Err(original_error);
         };
@@ -524,6 +531,7 @@ async fn authenticate_with_candidates(
                 attempt_id: options.attempt_id.clone(),
                 endpoint: options.endpoint.clone(),
                 key_path: file.path.clone(),
+                managed_key_id: None,
                 key_digest: file.digest.clone(),
                 reason: if file.wrong_passphrase {
                     "incorrect_passphrase"

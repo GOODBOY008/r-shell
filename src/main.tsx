@@ -6,13 +6,18 @@ import "./index.css";
 import "./styles/globals.css";
 import { initializeTheme } from "./lib/utils";
 import { ConfigSyncRuntime } from './components/config-sync-review';
+import { isTauri } from '@tauri-apps/api/core';
+import { recoverManagedBackup } from './lib/config-export-import';
 import { recoverConfigSync } from './lib/config-sync/controller';
 
 const mode = new URLSearchParams(window.location.search).get("mode");
 async function bootstrap() {
   const target = document.getElementById('root')!;
   try {
-    if (mode !== 'file-viewer') await recoverConfigSync();
+    if (mode !== 'file-viewer') {
+      if (isTauri()) await recoverManagedBackup();
+      await recoverConfigSync();
+    }
     initializeTheme();
     void applyLanguageFromPreference();
     createRoot(target).render(mode === 'file-viewer' ? <FileViewerWindow /> : <><App /><ConfigSyncRuntime /></>);

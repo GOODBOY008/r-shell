@@ -5,7 +5,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[derive(Serialize, Deserialize)]
 struct StoredPassphrase {
@@ -127,11 +127,13 @@ impl PassphraseStore {
 struct PendingPassphrase {
     key_path: String,
     passphrase: String,
+    vault: Option<crate::managed_keys::Vault>,
 }
 
 #[derive(Clone)]
 pub(crate) struct PassphraseAttempt {
     store: Result<PassphraseStore, String>,
+    app: Option<tauri::AppHandle>,
     pending: Arc<Mutex<Option<HashMap<String, PendingPassphrase>>>>,
 }
 
@@ -139,12 +141,16 @@ impl PassphraseAttempt {
     fn new(store: Result<PassphraseStore, String>) -> Self {
         Self {
             store,
+            app: None,
             pending: Arc::new(Mutex::new(Some(HashMap::new()))),
         }
     }
 
     pub(crate) fn for_app(app: &tauri::AppHandle) -> Self {
-        Self::new(PassphraseStore::for_app(app))
+        Self {
+            app: Some(app.clone()),
+            ..Self::new(PassphraseStore::for_app(app))
+        }
     }
 
     pub(super) fn load(&self, digest: &str) -> Option<String> {
@@ -173,6 +179,25 @@ impl PassphraseAttempt {
                 PendingPassphrase {
                     key_path: key_path.into(),
                     passphrase: passphrase.into(),
+                    vault: None,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn stage_managed(
+        &self,
+        vault: crate::managed_keys::Vault,
+        id: &str,
+        phrase: String,
+    ) {
+        if let Some(entries) = self.pending.lock().unwrap().as_mut() {
+            entries.insert(
+                id.into(),
+                PendingPassphrase {
+                    key_path: id.into(),
+                    passphrase: phrase,
+                    vault: Some(vault),
                 },
             );
         }
@@ -185,14 +210,26 @@ impl PassphraseAttempt {
         if entries.is_empty() {
             return true;
         }
+        let _guard = if entries.values().any(|entry| entry.vault.is_some()) {
+            Some(crate::managed_keys::MUTATION_GATE.lock().await)
+        } else {
+            None
+        };
         tokio::task::spawn_blocking(move || {
             let mut saved = true;
             for (digest, entry) in entries {
-                let result = self
-                    .store
-                    .as_ref()
-                    .map_err(Clone::clone)
-                    .and_then(|store| store.save(&digest, entry.key_path, &entry.passphrase));
+                let result = if let Some(vault) = entry.vault {
+                    let result = vault.remember(&digest, &entry.passphrase);
+                    if let (Ok(()), Some(app)) = (&result, &self.app) {
+                        let _ = app.emit("managed-keys-changed", ());
+                    }
+                    result
+                } else {
+                    self.store
+                        .as_ref()
+                        .map_err(Clone::clone)
+                        .and_then(|store| store.save(&digest, entry.key_path, &entry.passphrase))
+                };
                 if let Err(e) = result {
                     tracing::warn!("Could not save SSH key passphrase: {e}");
                     saved = false;

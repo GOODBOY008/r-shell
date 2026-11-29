@@ -108,7 +108,7 @@ export class ConnectionProfileManager {
   /**
    * Import profiles from JSON
    */
-  static importProfiles(json: string, merge: boolean = false): number {
+  static importProfiles(json: string, merge: boolean = false, importedIds?: ReadonlyMap<string, string>): number {
     try {
       const imported = JSON.parse(json) as ConnectionProfile[];
       
@@ -125,7 +125,7 @@ export class ConnectionProfileManager {
         const clone = withoutSecrets(profile);
         profiles.push({
           ...clone,
-          id: crypto.randomUUID(),
+          id: importedIds?.get(profile.id) ?? crypto.randomUUID(),
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         });
