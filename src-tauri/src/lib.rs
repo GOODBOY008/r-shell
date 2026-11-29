@@ -2,6 +2,8 @@ mod desktop_frames;
 #[cfg(test)]
 mod acl_tests;
 mod commands;
+mod managed_backup;
+mod managed_keys;
 mod config_sync;
 mod connection_manager;
 mod cpu_stats;
@@ -637,7 +639,17 @@ pub fn run() {
             commands::credential_seal,
             commands::credential_open,
             commands::backup_seal,
+            managed_backup::managed_backup_export,
+            managed_backup::managed_backup_stage,
+            managed_backup::managed_backup_commit,
+            managed_backup::managed_backup_recovery,
+            managed_backup::managed_backup_finish,
             commands::backup_open,
+            managed_keys::managed_key_list,
+            managed_keys::managed_key_inspect,
+            managed_keys::managed_key_import,
+            managed_keys::managed_key_update,
+            managed_keys::managed_key_delete,
             commands::list_ssh_key_passphrases,
             commands::forget_ssh_key_passphrase,
             // In-app updater (channel endpoints + Homebrew detection)

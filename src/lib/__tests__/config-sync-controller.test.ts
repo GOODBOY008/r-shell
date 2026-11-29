@@ -3,10 +3,11 @@ import { captureConfig, readStorageImage } from '../config-sync/storage';
 import type { SyncPreview, SyncStatus } from '../config-sync/types';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke, isTauri: () => true }));
 vi.mock('../i18n', () => ({ default: { t: (key: string) => key }, applyLanguageFromPreference: vi.fn().mockResolvedValue(undefined) }));
 vi.mock('../utils', () => ({ applyTheme: vi.fn(), getSavedTheme: () => 'light' }));
-const options = { enabled: true, paused: false, target: { kind: 'webdav' as const, url: 'https://storage.example/dav/', username: 'user' }, credentials: false, rememberPassphrase: true };
+const options = { enabled: true, paused: false, target: { kind: 'webdav' as const, url: 'https://storage.example/dav/', username: 'user' }, credentials: false, managedKeys: false, rememberPassphrase: true };
 let status: SyncStatus;
 let preview: SyncPreview;
 let journal: { id: string; before: ReturnType<typeof readStorageImage>; after: ReturnType<typeof readStorageImage> } | null;
@@ -15,7 +16,7 @@ beforeEach(() => {
   vi.resetModules(); invoke.mockReset(); localStorage.clear(); document.body.innerHTML = '<div id="root"></div>';
   status = { options: { ...options }, hasSecret: true, hasSessionToken: false, unlocked: true, initialized: true, lastAppliedId: null };
   const records = captureConfig(); records['settings/theme'] = 'dark';
-  preview = { planId: 'plan', firstSync: false, snapshot: { version: 1, vaultId: 'v', revision: 2, records, tombstones: [] }, conflicts: [], changes: [{ key: 'settings/theme', action: 'update', target: 'local' }] };
+  preview = { planId: 'plan', firstSync: false, upgradeRequired: false, snapshot: { version: 1, vaultId: 'v', revision: 2, records, tombstones: [] }, conflicts: [], changes: [{ key: 'settings/theme', action: 'update', target: 'local' }] };
   journal = null;
   invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
     if (command === 'config_sync_status') return status;
@@ -33,6 +34,16 @@ async function controller() { const module = await import('../config-sync/contro
 const called = (command: string) => invoke.mock.calls.some(args => args[0] === command);
 
 describe('sync commit coordination', () => {
+  it('requires explicit review before upgrading an existing sync space', async () => {
+    preview.upgradeRequired = true;
+    preview.snapshot.version = 2;
+    const sync = await controller();
+    await sync.prepareSync(false);
+    expect(called('config_sync_commit')).toBe(false);
+    await sync.commitSync({});
+    expect(invoke).toHaveBeenCalledWith('config_sync_commit', expect.objectContaining({ allowUpgrade: true }));
+  });
+
   it('recovers the old apply journal before switching storage and clears its displayed sync time', async () => {
     localStorage.setItem('rshell-config-sync-last-success', 'old time');
     const before = readStorageImage();

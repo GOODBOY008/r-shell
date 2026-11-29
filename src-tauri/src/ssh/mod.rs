@@ -202,6 +202,12 @@ pub(crate) fn auth_timeout_for_method(timeout: Duration, method: &AuthMethod) ->
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum AuthMethod {
+    ManagedKey {
+        id: String,
+        revision: u64,
+        #[serde(skip)]
+        runtime: Option<crate::managed_keys::ManagedAuth>,
+    },
     AutoKey {
         options: auto_auth::AutoKeyOptions,
     },
@@ -942,6 +948,21 @@ async fn authenticate(
     method: &AuthMethod,
 ) -> Result<()> {
     let authenticated = match method {
+        AuthMethod::ManagedKey { id, runtime, .. } => {
+            let runtime = runtime
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("MANAGED_KEY_STORAGE"))?;
+            let (key, remember) = runtime.unlock(id).await?;
+            if !offer_key(session, username, key, id).await? {
+                return Err(anyhow::anyhow!(
+                    "Public key authentication rejected for managed key {id}"
+                ));
+            }
+            if let Some(passphrase) = remember {
+                runtime.stage(id, passphrase);
+            }
+            return Ok(());
+        }
         AuthMethod::AutoKey { options } => {
             return auto_auth::authenticate(session, username, options).await
         }

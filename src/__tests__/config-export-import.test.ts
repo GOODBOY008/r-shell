@@ -1189,3 +1189,110 @@ describe('credentials block', () => {
     expect(imported?.password).toBeUndefined();
   });
 });
+
+describe('managed-key backups', () => {
+  const id = 'SHA256:fixture';
+  const sealed = 'b1:salt:nonce:ciphertext';
+
+  beforeEach(() => {
+    mockInvoke.mockReset();
+    mockSave.mockResolvedValue('/tmp/managed.json');
+    ConnectionStorageManager.saveConnection({
+      name: 'Managed host', host: 'host.example', port: 22, username: 'user',
+      protocol: 'SSH', authMethod: 'publickey', managedKeyId: id,
+    });
+  });
+
+  it('carries shared references by default, in an envelope older clients reject', async () => {
+    const { exportAllConfig, pickConfigBundle, bundleHasCredentials } = await import('../lib/config-export-import');
+    await exportAllConfig();
+    const raw = mockWriteTextFile.mock.calls[0][1] as string;
+    const disk = JSON.parse(raw);
+    expect(disk.data).toBeUndefined();
+    expect(disk.configuration.connections.connections.at(-1).managedKeyId).toBe(id);
+    expect(disk.configuration.managedKeys).toBeUndefined();
+    expect(mockInvoke.mock.calls.some(([name]) => name === 'managed_backup_export')).toBe(false);
+    mockReadTextFile.mockResolvedValue(raw);
+    mockOpen.mockResolvedValue('/tmp/managed.json');
+    expect(bundleHasCredentials((await pickConfigBundle())!)).toBe(false);
+  });
+
+  it('keeps remembered passphrases independent of private key export', async () => {
+    mockInvoke.mockImplementation(async (command: unknown) => command === 'managed_backup_export' ? sealed : null);
+    const { exportAllConfig, pickConfigBundle, bundleHasCredentials } = await import('../lib/config-export-import');
+    await exportAllConfig({ managedKeys: { passphrase: 'backup passphrase', expectedIds: [id] } });
+    expect(mockInvoke).toHaveBeenCalledWith('managed_backup_export', expect.objectContaining({
+      expectedIds: [id], includePassphrases: false,
+    }));
+    mockOpen.mockResolvedValue('/tmp/managed.json');
+    mockReadTextFile.mockResolvedValue(mockWriteTextFile.mock.calls[0][1]);
+    const parsed = (await pickConfigBundle())!;
+    expect(parsed.data.managedKeys).toBe(sealed);
+    expect(bundleHasCredentials(parsed)).toBe(true);
+  });
+
+  it('remaps imported profile IDs while retaining the shared key fingerprint', async () => {
+    const { applyConfigBundle } = await import('../lib/config-export-import');
+    const profile = { ...ConnectionProfileManager.getProfiles()[0], managedKeyId: id };
+    const connection = { ...ConnectionStorageManager.getConnections()[0], managedKeyId: id, profileId: profile.id };
+    await applyConfigBundle({ version: 2, exportedAt: '', appVersion: '', data: {
+      profiles: [profile], connections: { connections: [connection], folders: [] },
+    } }, { skipCredentials: true });
+    const actual = ConnectionStorageManager.getConnections()[0];
+    const savedProfile = ConnectionProfileManager.getProfiles()[0];
+    expect(actual.profileId).toBe(savedProfile.id);
+    expect(actual.profileId).not.toBe(profile.id);
+    expect(savedProfile.managedKeyId).toBe(actual.managedKeyId);
+  });
+
+  it('rejects a wrong passphrase before touching local settings', async () => {
+    const { applyConfigBundle, WrongPassphraseError } = await import('../lib/config-export-import');
+    mockInvoke.mockImplementation(async (command: unknown) => {
+      if (command === 'managed_backup_stage') throw new Error('BACKUP_AUTH');
+    });
+    const before = localStorage.getItem('r-shell-connections');
+    await expect(applyConfigBundle({ version: 2, exportedAt: '', appVersion: '', data: {
+      managedKeys: sealed, connections: { connections: [], folders: [] },
+    } }, { credentialsPassphrase: 'wrong' })).rejects.toThrow(WrongPassphraseError);
+    expect(localStorage.getItem('r-shell-connections')).toBe(before);
+    expect(mockInvoke.mock.calls.some(([name]) => name === 'managed_backup_commit')).toBe(false);
+  });
+
+  it('replays the committed native image after a lost commit reply', async () => {
+    const { applyConfigBundle } = await import('../lib/config-export-import');
+    let after: Record<string, string | null> = {};
+    mockInvoke.mockImplementation(async (command: unknown, args: { after?: typeof after }) => {
+      if (command === 'managed_backup_commit') {
+        after = args.after!;
+        localStorage.removeItem('r-shell-language');
+        throw new Error('lost commit response');
+      }
+      if (command === 'managed_backup_recovery') return { id: 'fixture', image: after, committed: true };
+    });
+    const result = await applyConfigBundle({ version: 2, exportedAt: '', appVersion: '', data: {
+      language: 'pl',
+    } }, { skipCredentials: true });
+    expect(result.language).toBe(true);
+    expect(localStorage.getItem('r-shell-language')).toBe('pl');
+    expect(mockInvoke).toHaveBeenCalledWith('managed_backup_finish', { id: 'fixture' });
+  });
+
+  it('restores the pre-import configuration if applying the local batch fails', async () => {
+    const { applyConfigBundle } = await import('../lib/config-export-import');
+    const { readStorageImage } = await import('../lib/config-sync/storage');
+    const before = readStorageImage();
+    mockInvoke.mockImplementation(async (command: unknown) => {
+      if (command === 'managed_backup_recovery') return { id: 'fixture', image: before, committed: false };
+    });
+    const failed = vi.spyOn(ConnectionProfileManager, 'importProfiles').mockImplementationOnce(() => {
+      throw new Error('storage full');
+    });
+    try {
+      await expect(applyConfigBundle({ version: 2, exportedAt: '', appVersion: '', data: {
+        connections: { connections: [], folders: [] }, profiles: [],
+      } }, { skipCredentials: true })).rejects.toThrow('storage full');
+      expect(readStorageImage()).toEqual(before);
+      expect(mockInvoke).toHaveBeenCalledWith('managed_backup_finish', { id: 'fixture' });
+    } finally { failed.mockRestore(); }
+  });
+});

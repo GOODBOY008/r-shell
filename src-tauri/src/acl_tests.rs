@@ -24,7 +24,13 @@ fn registered_commands() -> BTreeSet<String> {
     let lib =
         fs::read_to_string(manifest_dir().join("src/lib.rs")).expect("src/lib.rs must be readable");
     let mut commands = BTreeSet::new();
-    for prefix in ["commands::", "config_sync::", "local_shell::"] {
+    for prefix in [
+        "managed_keys::",
+        "managed_backup::",
+        "commands::",
+        "config_sync::",
+        "local_shell::",
+    ] {
         let mut rest = lib.as_str();
         while let Some(idx) = rest.find(prefix) {
             rest = &rest[idx + prefix.len()..];
@@ -174,7 +180,8 @@ fn file_viewer_does_not_grant_connection_or_credential_commands() {
     let permissions = capability_permissions("file-viewer.json");
     assert!(!permissions
         .iter()
-        .any(|permission| permission.starts_with("allow-config-sync-")));
+        .any(|permission| permission.starts_with("allow-config-sync-")
+            || permission.starts_with("allow-managed-")));
     for forbidden in [
         "allow-local-shell-start",
         "allow-local-shell-close",

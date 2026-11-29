@@ -7,6 +7,7 @@ use std::{env, panic::AssertUnwindSafe};
 
 fn runtime(stored: Stored) -> Runtime {
     Runtime {
+        vault: None,
         passphrase: stored.passphrase.clone(),
         stored,
         plan: None,
@@ -107,6 +108,7 @@ impl Device {
             &preview.plan_id,
             self.records.clone(),
             choices,
+            preview.upgrade_required,
         )
         .await?;
         assert_eq!(read_state(&self.path, &self.key)?.base, previous);
@@ -351,10 +353,12 @@ async fn two_devices_sync_through_real_s3() {
         target,
         enabled: true,
         credentials: true,
+        managed_keys: false,
         remember_passphrase: true,
         paused: false,
     };
     let race = ".rshell-probe-race";
+    exercise_managed_keys(store.as_ref()).await;
     let result = AssertUnwindSafe(exercise(options, auth, store.as_ref(), race))
         .catch_unwind()
         .await;
@@ -365,4 +369,196 @@ async fn two_devices_sync_through_real_s3() {
         .unwrap();
     cleanup_vault.unwrap();
     cleanup_race.unwrap();
+}
+
+// Pin all sync I/O to one disposable object; WebDAV tests may share a directory
+// with other runs. Both provider adapters use the same transaction exercise.
+struct ScopedVault<'a> {
+    store: &'a dyn ObjectStore,
+    file: String,
+}
+#[async_trait::async_trait]
+impl ObjectStore for ScopedVault<'_> {
+    async fn read(&self, name: &str) -> Result<Option<provider::RemoteFile>, String> {
+        assert_eq!(name, FILE);
+        self.store.read(&self.file).await
+    }
+    async fn write(&self, name: &str, body: String, etag: Option<&str>) -> Result<(), String> {
+        assert_eq!(name, FILE);
+        self.store.write(&self.file, body, etag).await
+    }
+    async fn delete(&self, name: &str) -> Result<(), String> {
+        assert_eq!(name, FILE);
+        self.store.delete(&self.file).await
+    }
+}
+
+async fn managed_roundtrip(store: &dyn ObjectStore) -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let device = |name: &str, byte| {
+        let path = dir.path().join(name);
+        let key = [byte; 32];
+        let mut rt = runtime(Stored {
+            options: Options {
+                managed_keys: true,
+                credentials: true,
+                ..Default::default()
+            },
+            passphrase: Some(PHRASE.into()),
+            ..Default::default()
+        });
+        rt.vault = Some(Vault::for_test(path.join("keys.enc"), key));
+        Device {
+            runtime: rt,
+            key,
+            path: path.join("state.enc"),
+            records: root(),
+        }
+    };
+    let mut desktop = device("desktop", 11);
+    let mut laptop = device("laptop", 22);
+    let source = desktop.runtime.vault.clone().unwrap();
+    let target = laptop.runtime.vault.clone().unwrap();
+    let phrase = "private-key-test-passphrase";
+    let private =
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    let text = private
+        .encrypt(&mut rand::rng(), phrase)
+        .unwrap()
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+        .unwrap()
+        .to_string();
+    let key = source
+        .import(
+            text.clone(),
+            "Example key".into(),
+            Some(phrase.into()),
+            true,
+            true,
+            None,
+        )?
+        .id;
+    let secret = format!("managedKeys/{key}");
+    let unlock = format!("keyPassphrases/{key}");
+    desktop.records.insert("connections/Test".into(),json!({"name":"Test","port":22,"username":"test","host":"example.test","managedKeyId":key,"folderId":"$root"}));
+    let choices = BTreeMap::new();
+    let first = desktop.preview(store).await?;
+    assert!(first.upgrade_required);
+    assert_eq!(
+        commit(
+            &mut desktop.runtime,
+            store,
+            &desktop.path,
+            &desktop.key,
+            &first.plan_id,
+            desktop.records.clone(),
+            &choices,
+            false
+        )
+        .await
+        .err()
+        .as_deref(),
+        Some("SYNC_VERSION")
+    );
+    assert!(store.read(FILE).await?.is_none());
+    desktop.apply(store, &first, &choices).await?;
+    let cloud = store.read(FILE).await?.unwrap();
+    let decoded = crypto::decrypt(PHRASE, &cloud.body)?;
+    assert_eq!(decoded.version, 2);
+    assert_eq!(decoded.records[&secret]["text"], text);
+    assert_eq!(decoded.records[&unlock]["passphrase"], phrase);
+    assert!(!cloud.body.contains("PRIVATE KEY") && !cloud.body.contains(phrase));
+
+    laptop.runtime.stored.options.managed_keys = false;
+    let public = laptop.preview(store).await?;
+    assert!(!serde_json::to_string(&public)
+        .unwrap()
+        .contains("PRIVATE KEY"));
+    assert!(!public.snapshot.records.contains_key(&secret));
+    laptop.apply(store, &public, &choices).await?;
+    assert_eq!(laptop.records["connections/Test"]["managedKeyId"], key);
+    assert!(target.snapshot(true)?.keys.is_empty());
+    laptop
+        .records
+        .insert("settings/theme".into(), json!("dark"));
+    let public_edit = laptop.preview(store).await?;
+    laptop.apply(store, &public_edit, &choices).await?;
+    assert_eq!(
+        crypto::decrypt(PHRASE, &store.read(FILE).await?.unwrap().body)?.records[&secret],
+        decoded.records[&secret]
+    );
+
+    laptop.runtime.stored.options.managed_keys = true;
+    laptop.runtime.stored.options.credentials = false;
+    let key_only = laptop.preview(store).await?;
+    let incoming = commit(
+        &mut laptop.runtime,
+        store,
+        &laptop.path,
+        &laptop.key,
+        &key_only.plan_id,
+        laptop.records.clone(),
+        &choices,
+        false,
+    )
+    .await?;
+    let pending = laptop.runtime.stored.pending.as_ref().unwrap();
+    let managed = pending.managed.as_ref().unwrap();
+    // Simulate a crash between the vault's atomic rename and the sync baseline
+    // rename. Recovery uses the durable receipt and can replay exactly once.
+    target.apply(managed.revision, &incoming.id, &managed.patch)?;
+    assert!(target.has_applied(&incoming.id)?);
+    laptop.runtime = runtime(read_state(&laptop.path, &laptop.key)?);
+    laptop.runtime.vault = Some(target.clone());
+    laptop.records = incoming.snapshot.records;
+    let imported_revision = target.snapshot(false)?.revision;
+    acknowledge(&mut laptop.runtime, &laptop.path, &laptop.key, incoming.id)?;
+    assert_eq!(target.snapshot(false)?.revision, imported_revision);
+    assert_eq!(target.snapshot(true)?.keys[&key].text, text);
+    assert!(target.snapshot(true)?.keys[&key].passphrase.is_none());
+    laptop.runtime.stored.options.credentials = true;
+    let include_phrase = laptop.preview(store).await?;
+    laptop.apply(store, &include_phrase, &choices).await?;
+    assert_eq!(
+        target.snapshot(true)?.keys[&key].passphrase.as_deref(),
+        Some(phrase)
+    );
+
+    // A scope change after preview invalidates even an otherwise unchanged upload.
+    let stale = desktop.preview(store).await?;
+    source.update(key.clone(), None, Some(false), None)?;
+    assert_eq!(
+        desktop.apply(store, &stale, &choices).await.unwrap_err(),
+        "SYNC_STALE"
+    );
+    let withdrawal = desktop.preview(store).await?;
+    desktop.apply(store, &withdrawal, &choices).await?;
+    let after = crypto::decrypt(PHRASE, &store.read(FILE).await?.unwrap().body)?;
+    assert!(after.tombstones.contains(&secret) && !after.records.contains_key(&unlock));
+    assert!(source.snapshot(true)?.withdrawals.is_empty());
+    let offline = laptop.preview(store).await?;
+    assert!(offline.conflicts.is_empty());
+    laptop.apply(store, &offline, &choices).await?;
+    assert!(target.snapshot(true)?.local_only.contains(&key));
+    assert!(
+        !crypto::decrypt(PHRASE, &store.read(FILE).await?.unwrap().body)?
+            .records
+            .contains_key(&secret)
+    );
+    Ok(())
+}
+
+pub(super) async fn exercise_managed_keys(store: &dyn ObjectStore) {
+    let scoped = ScopedVault {
+        store,
+        file: format!(".rshell-managed-{}", model::random_id()),
+    };
+    let result = AssertUnwindSafe(managed_roundtrip(&scoped))
+        .catch_unwind()
+        .await;
+    let cleanup = scoped.delete(FILE).await;
+    result
+        .unwrap_or_else(|err| std::panic::resume_unwind(err))
+        .unwrap();
+    cleanup.unwrap();
 }

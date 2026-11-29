@@ -11,6 +11,7 @@ export interface SshConnectResult {
   host_key_changed?: HostKeyChangedInfo;
   auth_required?: SshAuthRequired;
   passphrase_save_failed?: boolean;
+  missing_managed_key_id?: string;
   cancelled?: boolean;
 }
 export class SshConnectionError extends Error {
@@ -111,6 +112,10 @@ export async function connectWithDecisions(
     error: i18n.t('connectionDialog.toast.connectionCancelled'),
   });
   const trusted = new Set<string>();
+  const missingManagedKey = (error: unknown): SshConnectResult | undefined => {
+    const id = String(error).match(/MANAGED_KEY_MISSING:\s*(SHA256:[A-Za-z0-9+/=]+)/)?.[1];
+    return id ? { success: false, missing_managed_key_id: id, error: i18n.t('managedKeys.missing', { id }) } : undefined;
+  };
   try {
     // A cancelled predecessor must finish cleaning up its native session before
     // a new attempt can reuse this id. It can never disconnect the new session.
@@ -125,6 +130,8 @@ export async function connectWithDecisions(
           );
         return cancelled();
       }
+      const missing = result.error && missingManagedKey(result.error);
+      if (missing) return missing;
       if (result.passphrase_save_failed) notify.warning(i18n.t('openSsh.unlock.saveFailed'));
       if (result.success || interaction.interactive === false) return result;
       if (result.host_key_changed) {
@@ -149,11 +156,12 @@ export async function connectWithDecisions(
         accept_new_for: original.accept_new_for,
         auth_responses: [
           ...request.auth_responses.filter(
-            (r) => r.endpoint !== info.endpoint || r.key_path !== info.key_path
+            (r) => r.endpoint !== info.endpoint || r.key_path !== info.key_path || r.managed_key_id !== info.managed_key_id
           ),
           {
             endpoint: info.endpoint,
             key_path: info.key_path,
+            ...(info.managed_key_id && { managed_key_id: info.managed_key_id, attempt_id: info.attempt_id }),
             ...(info.key_digest && { key_digest: info.key_digest }),
             ...answer,
           },
@@ -163,6 +171,8 @@ export async function connectWithDecisions(
     return cancelled();
   } catch (error) {
     if (controller.signal.aborted) return cancelled();
+    const missing = missingManagedKey(error);
+    if (missing) return missing;
     throw error;
   } finally {
     request.auth_responses = [];

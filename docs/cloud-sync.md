@@ -71,7 +71,22 @@ first-merge review after recovering any interrupted local apply.
   Disabling this option stops credential transfers on this device; it does not
   erase credentials previously uploaded by another device.
 
-Private keys and their paths, SSH Agent paths, SSH config provenance, host trust,
+Each device can separately enable **Sync managed SSH private keys on this device**.
+Import keys in **Settings → Security → SSH keys** and mark individual keys as
+portable. A new space uses v1 until its first managed key or connection reference
+is published. Confirm that upgrade in the preview; older clients must upgrade
+to keep using that space. A connection reference can travel without the key.
+Import the matching fingerprint on the new device or choose a different key.
+A remembered unlock passphrase also requires **Include saved connection credentials**.
+
+Switching a key back to device-only withdraws the key and its unlock passphrase
+from the current cloud snapshot the next time this device syncs with key transfer
+enabled. If this device used multiple sync locations for that key, sync each location
+to complete its withdrawal. Unrelated locations that happen to contain a matching key
+are left alone. Existing device copies and historical backups can still contain it.
+Switching off the device-wide key sync setting preserves the cloud copy.
+
+External private key files and their paths, SSH Agent paths, SSH config provenance, host trust,
 OS autostart, update settings, security switches, active sessions and runtime
 statistics stay local. Explicit key-file requirements travel without the paths;
 select a local key in the connection editor before using that connection on a new
@@ -79,6 +94,11 @@ device. The last edit decides for every device: selecting a key file on one devi
 asks the others to select theirs, and removing it in the connection editor removes
 the selection everywhere, so the connection uses the default keys. `Mod` shortcuts retain their platform meaning (Command on macOS,
 Control on Windows/Linux). Reserved or conflicting bindings require review.
+
+For a manual backup, select **Include portable SSH private keys** and enter an
+export passphrase. Including remembered key passphrases also requires the saved
+credentials option. Restore the backup on the new device before opening a host
+that references the key.
 
 ## Storage and recovery
 

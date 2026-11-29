@@ -6,6 +6,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Textarea } from './ui/textarea';
+import { ManagedKeyPicker } from './managed-key-picker';
 import { KeyPathInput } from './key-path-input';
 import { StoredSecretInput } from './stored-secret-input';
 import { Label } from './ui/label';
@@ -165,6 +166,7 @@ function legacyJump(config: ConnectionConfig): SshJumpHost[] | undefined {
     authMethod: config.tunnelAuthMethod ?? 'password',
     password: config.tunnelPassword,
     privateKeyPath: config.tunnelKeyPath,
+    managedKeyId: config.tunnelManagedKeyId,
     passphrase: config.tunnelPassphrase,
   }];
 }
@@ -179,7 +181,7 @@ function retainedJumpSecrets(
     return {
       ...hop,
       password: hop.password || saved?.password || (hop.authMethod === 'password' ? '' : undefined),
-      passphrase: hop.passphrase || saved?.passphrase,
+      passphrase: hop.managedKeyId ? undefined : hop.passphrase || saved?.passphrase,
     };
   });
 }
@@ -289,7 +291,7 @@ export function ConnectionDialog({
   // Stored secrets the user chose to delete; saving writes them as empty.
   const [removedSecrets, setRemovedSecrets] = useState<SecretField[]>([]);
   // What a blank field keeps: the stored secret, unless the user removed it.
-  const keptSecret = (field: SecretField) => (removedSecrets.includes(field) ? '' : previousSecrets[field]);
+  const keptSecret = (field: SecretField) => removedSecrets.includes(field) ? '' : previousSecrets[field];
   const previousJumpHosts = () => {
     if (!editingConnection) return undefined;
     const saved = savedSecretsSource(editingConnection);
@@ -1071,6 +1073,7 @@ const handleCancelConnectionAttempt = async () => {
                         const defaultPort = getDefaultPort(value);
                         updateConfig({
                           protocol: value,
+                          ...(!currentAuthValid && { managedKeyId: undefined }),
                           port: defaultPort,
                           ...(!currentAuthValid && { authMethod: validAuthMethods[0] }),
                           ...(value !== 'FTP' && {
@@ -1249,7 +1252,7 @@ const handleCancelConnectionAttempt = async () => {
                   <Label>{t('connectionDialog.section.authentication')}</Label>
                   <Select
                     value={config.authMethod}
-                    onValueChange={(value: ConnectionConfig['authMethod']) => updateConfig({ authMethod: value })}
+                    onValueChange={(value: ConnectionConfig['authMethod']) => updateConfig({ authMethod: value, managedKeyId: undefined })}
                   >
                     <SelectTrigger aria-label={t('connectionDialog.section.authentication')}>
                       <SelectValue />
@@ -1285,18 +1288,25 @@ const handleCancelConnectionAttempt = async () => {
                 {config.authMethod === 'publickey' && (
                   <div className="space-y-4">
                     <div className="space-y-2">
-                      <Label htmlFor="private-key">{t('connectionDialog.label.privateKey')}</Label>
-                      <KeyPathInput
-                        id="private-key"
-                        placeholder={t('connectionDialog.placeholder.privateKey')}
-                        value={config.privateKeyPath ?? ''}
-                        onChange={(privateKeyPath) => updateConfig({ privateKeyPath })}
+                      <Label htmlFor={config.managedKeyId ? "private-key-source" : "private-key"}>{t(config.managedKeyId ? 'managedKeys.source' : 'connectionDialog.label.privateKey')}</Label>
+                      <ManagedKeyPicker
+                        id="private-key-source"
+                        selected={config.managedKeyId}
+                        onChange={(managedKeyId) => {
+                          updateConfig({ managedKeyId, privateKeyPath: '', passphrase: '', identityFiles: undefined });
+                          setRemovedSecrets(previous => [...previous.filter(f => f !== 'passphrase'), 'passphrase']);
+                        }}
                       />
-                      <p className="text-xs text-muted-foreground">
-                        {t('connectionDialog.placeholder.privateKey')}
-                      </p>
+                      {!config.managedKeyId && (
+                        <KeyPathInput
+                          id="private-key"
+                          placeholder={t('connectionDialog.placeholder.privateKey')}
+                          value={config.privateKeyPath ?? ''}
+                          onChange={(privateKeyPath) => updateConfig({ privateKeyPath })}
+                        />
+                      )}
                     </div>
-                    <div className="space-y-2">
+                    {!config.managedKeyId && <div className="space-y-2">
                       <Label htmlFor="passphrase">{t('connectionDialog.label.passphrase')}</Label>
                       {secretInput(
                         'passphrase',
@@ -1304,7 +1314,7 @@ const handleCancelConnectionAttempt = async () => {
                         t('connectionDialog.label.passphrase'),
                         t('connectionDialog.placeholder.passphrase'),
                       )}
-                    </div>
+                    </div>}
                   </div>
                 )}
 
@@ -1563,7 +1573,7 @@ const handleCancelConnectionAttempt = async () => {
                           <Label>{t('connectionDialog.label.tunnelAuthMethod')}</Label>
                           <Select
                             value={config.tunnelAuthMethod}
-                            onValueChange={(value: string) => updateConfig({ tunnelAuthMethod: value as ConnectionConfig['tunnelAuthMethod'] })}
+                            onValueChange={(value: string) => updateConfig({ tunnelAuthMethod: value as ConnectionConfig['tunnelAuthMethod'], tunnelManagedKeyId: undefined })}
                           >
                             <SelectTrigger aria-label={t('connectionDialog.label.tunnelAuthMethod')}>
                               <SelectValue />
@@ -1590,15 +1600,23 @@ const handleCancelConnectionAttempt = async () => {
                         {config.tunnelAuthMethod === 'publickey' && (
                           <>
                             <div className="space-y-2">
-                              <Label htmlFor="tunnel-key">{t('connectionDialog.label.tunnelKeyPath')}</Label>
-                              <KeyPathInput
+                              <Label htmlFor={config.tunnelManagedKeyId ? "tunnel-key-source" : "tunnel-key"}>{t(config.tunnelManagedKeyId ? 'managedKeys.source' : 'connectionDialog.label.tunnelKeyPath')}</Label>
+                              <ManagedKeyPicker
+                                id="tunnel-key-source"
+                                selected={config.tunnelManagedKeyId}
+                                onChange={(tunnelManagedKeyId) => {
+                                  updateConfig({ tunnelManagedKeyId, tunnelKeyPath: '', tunnelPassphrase: '' });
+                                  setRemovedSecrets(previous => [...previous.filter(f => f !== 'tunnelPassphrase'), 'tunnelPassphrase']);
+                                }}
+                              />
+                              {!config.tunnelManagedKeyId && <KeyPathInput
                                 id="tunnel-key"
                                 placeholder={t('connectionDialog.placeholder.tunnelKeyPath')}
                                 value={config.tunnelKeyPath ?? ''}
                                 onChange={(tunnelKeyPath) => updateConfig({ tunnelKeyPath })}
-                              />
+                              />}
                             </div>
-                            <div className="space-y-2">
+                            {!config.tunnelManagedKeyId && <div className="space-y-2">
                               <Label htmlFor="tunnel-passphrase">{t('connectionDialog.label.tunnelPassphrase')}</Label>
                               {secretInput(
                                 'tunnelPassphrase',
@@ -1606,7 +1624,7 @@ const handleCancelConnectionAttempt = async () => {
                                 t('connectionDialog.label.tunnelPassphrase'),
                                 t('connectionDialog.placeholder.tunnelPassphrase'),
                               )}
-                            </div>
+                            </div>}
                           </>
                         )}
                       </>

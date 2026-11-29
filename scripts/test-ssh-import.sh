@@ -45,7 +45,7 @@ if [ "${1:-}" = --linux ]; then
     -e RSHELL_IMPORT_ONE_PORT=22 -e RSHELL_IMPORT_TWO_PORT=22 -e RSHELL_IMPORT_TARGET_PORT=22 \
     -e RSHELL_UPLOAD_STREAMS=2 -e RSHELL_DOWNLOAD_STREAMS=2 \
     rshell-ssh-import-runner bash -c \
-    'tar -C /source --exclude=target -cf - src-tauri package.json dist | tar -C /work -xf -
+    'tar -C /source --exclude=target -cf - src-tauri package.json dist website/origin.txt | tar -C /work -xf -
      cd /work/src-tauri
      cargo test --lib ssh_import_e2e -- --ignored --test-threads=1'
 else

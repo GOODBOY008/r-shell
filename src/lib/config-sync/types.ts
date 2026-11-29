@@ -1,6 +1,6 @@
 export type SyncRecords = Record<string, unknown>;
 export interface SyncSnapshot {
-  version: 1;
+  version: 1 | 2;
   vaultId: string;
   revision: number;
   records: SyncRecords;
@@ -23,6 +23,7 @@ export interface SyncOptions {
   paused: boolean;
   target: SyncTarget;
   credentials: boolean;
+  managedKeys: boolean;
   rememberPassphrase: boolean;
 }
 export interface SyncStatus {
@@ -37,14 +38,15 @@ export interface SyncConflict { key: string; local: unknown; remote: unknown }
 export interface SyncPreview {
   planId: string;
   firstSync: boolean;
+  upgradeRequired: boolean;
   snapshot: SyncSnapshot;
   conflicts: SyncConflict[];
-  changes: Array<{ key: string; action: 'add' | 'delete' | 'update'; target: 'local' | 'remote' }>;
+  changes: Array<{ key: string; name?: string; action: 'add' | 'delete' | 'update'; target: 'local' | 'remote' }>;
 }
 export interface SyncBatch { id: string; snapshot: SyncSnapshot }
 export type SyncChoices = Record<string, 'local' | 'remote'>;
 export const DEFAULT_SYNC_OPTIONS: SyncOptions = {
-  enabled: false, paused: false, target: { kind: 'webdav', url: '', username: '' }, credentials: false, rememberPassphrase: true,
+  enabled: false, paused: false, target: { kind: 'webdav', url: '', username: '' }, credentials: false, managedKeys: false, rememberPassphrase: true,
 };
 
 export const DEFAULT_S3_TARGET: S3Target = {

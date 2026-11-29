@@ -1,4 +1,8 @@
 mod crypto;
+mod managed;
+mod managed_spaces;
+use crate::managed_keys::{Vault, VaultPatch, VaultSnapshot, MUTATION_GATE};
+use managed_spaces::Spaces;
 mod model;
 mod provider;
 mod s3;
@@ -42,16 +46,32 @@ struct Stored {
     session_token: Option<String>,
     passphrase: Option<String>,
     base: Option<Snapshot>,
+    #[serde(default)]
+    synced_key_passphrases: bool,
+    #[serde(default)]
+    managed_spaces: Spaces,
     pending: Option<Pending>,
     last_applied_id: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Pending {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed: Option<ManagedApply>,
     id: String,
     snapshot: Snapshot,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct ManagedApply {
+    revision: u64,
+    patch: VaultPatch,
+}
+
 struct Plan {
+    spaces: Spaces,
+    finished_withdrawals: std::collections::BTreeSet<String>,
+    vault: Option<VaultSnapshot>,
     id: String,
     raw: Records,
     local: Records,
@@ -59,6 +79,7 @@ struct Plan {
     etag: Option<String>,
 }
 struct Runtime {
+    vault: Option<Vault>,
     stored: Stored,
     passphrase: Option<String>,
     plan: Option<Plan>,
@@ -85,12 +106,15 @@ pub struct Status {
 pub struct Preview {
     plan_id: String,
     first_sync: bool,
+    upgrade_required: bool,
     snapshot: Snapshot,
     conflicts: Vec<Conflict>,
     changes: Vec<Change>,
 }
 #[derive(Serialize)]
 pub struct Change {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     key: String,
     action: &'static str,
     target: &'static str,
@@ -181,6 +205,27 @@ pub async fn config_sync_recovery(
     let text = crate::commands::open_with_key(&machine_key(&app)?, &encrypted, JOURNAL_AAD)
         .map_err(|_| "SYNC_LOCAL_SECRET")?;
     let journal: ApplyJournal = serde_json::from_str(&text).map_err(|_| "SYNC_LOCAL_STORAGE")?;
+    // The vault file and sync state use separate atomic renames. If the app stopped
+    // between them, the durable vault receipt completes the acknowledged operation.
+    let _guard = MUTATION_GATE.lock().await;
+    if runtime
+        .stored
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.id == journal.id && p.managed.is_some())
+        && runtime
+            .vault
+            .as_ref()
+            .ok_or("SYNC_LOCAL_STORAGE")?
+            .has_applied(&journal.id)?
+    {
+        acknowledge(
+            runtime,
+            &state_path(&app)?,
+            &machine_key(&app)?,
+            journal.id.clone(),
+        )?;
+    }
     let committed = runtime.stored.last_applied_id.as_ref() == Some(&journal.id);
     Ok(Some(Recovery {
         id: journal.id,
@@ -224,6 +269,7 @@ fn load<'a>(
 ) -> Result<&'a mut Runtime, String> {
     if runtime.is_none() {
         *runtime = Some(Runtime {
+            vault: Some(Vault::for_app(app)?),
             passphrase: None,
             stored: Stored::default(),
             plan: None,
@@ -310,6 +356,9 @@ fn local_plain(raw: &Records, key: &[u8], enabled: bool) -> Result<Records, Stri
     {
         return Err("SYNC_TOO_LARGE".into());
     }
+    if raw.keys().any(|k| managed::id_of(k).is_some()) {
+        return Err("SYNC_INVALID_DATA".into());
+    }
     let mut records = raw.clone();
     records.retain(|k, _| enabled || !model::secret_key(k));
     for (name, value) in records.iter_mut().filter(|(k, _)| model::secret_key(k)) {
@@ -324,7 +373,7 @@ fn local_plain(raw: &Records, key: &[u8], enabled: bool) -> Result<Records, Stri
         value["binding"] = model::binding(raw, owner);
     }
     let validation = Snapshot {
-        version: 1,
+        version: if managed::needs_v2(&records) { 2 } else { 1 },
         vault_id: "local".into(),
         records: records.clone(),
         ..Default::default()
@@ -341,6 +390,12 @@ fn for_device(
 ) -> Result<Snapshot, String> {
     let plain = local_plain(raw, key, enabled)?;
     let mut result = snapshot.clone();
+    result
+        .records
+        .retain(|name, _| managed::id_of(name).is_none());
+    result
+        .tombstones
+        .retain(|name| managed::id_of(name).is_none());
     result.records.retain(|name, value| {
         !model::secret_key(name)
             || (enabled
@@ -512,6 +567,7 @@ async fn configure(
     let mut next = runtime.stored.clone();
     if target_changed {
         next.base = None;
+        next.synced_key_passphrases = false;
         next.pending = None;
         next.last_applied_id = None;
     }
@@ -663,6 +719,12 @@ pub async fn config_sync_prepare(
 ) -> Result<Preview, String> {
     let mut lock = service.inner.lock().await;
     let runtime = load(&mut lock, &app)?;
+    if journal_path(&app)?
+        .try_exists()
+        .map_err(|_| "SYNC_LOCAL_STORAGE")?
+    {
+        return Err("SYNC_RECOVERY_REQUIRED".into());
+    }
     if !runtime.stored.options.enabled {
         return Err("SYNC_DISABLED".into());
     }
@@ -678,6 +740,17 @@ async fn prepare(
 ) -> Result<Preview, String> {
     let phrase = runtime.passphrase.clone().ok_or("SYNC_LOCKED")?;
     runtime.plan = None;
+    let mut vault = if runtime.stored.options.managed_keys {
+        Some(
+            runtime
+                .vault
+                .as_ref()
+                .ok_or("SYNC_LOCAL_STORAGE")?
+                .snapshot(runtime.stored.options.credentials)?,
+        )
+    } else {
+        None
+    };
     let mut local = local_plain(&records, key, runtime.stored.options.credentials)?;
     let file = provider.read(FILE).await?;
     let (remote, etag) = if let Some(file) = file {
@@ -703,6 +776,7 @@ async fn prepare(
     };
     if let Some(base) = &runtime.stored.base {
         if remote.vault_id != base.vault_id
+            || remote.version < base.version
             || remote.revision < base.revision
             || (remote.revision == base.revision && remote != *base)
         {
@@ -711,6 +785,20 @@ async fn prepare(
     } else {
         model::align_folders(&mut local, &remote.records)?;
     }
+    let target = &runtime.stored.options.target;
+    let mut spaces = runtime.stored.managed_spaces.clone();
+    spaces.observe(target, &remote);
+    let finished_withdrawals = vault
+        .as_mut()
+        .map(|keys| spaces.scope_withdrawals(target, &remote, keys))
+        .unwrap_or_default();
+    managed::capture(
+        &mut local,
+        runtime.stored.base.as_ref(),
+        vault.as_ref(),
+        runtime.stored.options.credentials,
+        runtime.stored.synced_key_passphrases,
+    )?;
     if !runtime.stored.options.credentials {
         // Absence while opted out is not a deletion. Preserve the base for the
         // merge, including secrets another device adds for the first time.
@@ -723,11 +811,13 @@ async fn prepare(
             );
         }
     }
-    let (candidate, conflicts) = model::merge(
+    let (candidate, conflicts) = managed::merge(
         runtime.stored.base.as_ref(),
         &local,
         &remote,
         &BTreeMap::new(),
+        vault.as_ref(),
+        runtime.stored.options.credentials,
     );
     let mut changes = Vec::new();
     for (target, existing) in [("local", &local), ("remote", &remote.records)] {
@@ -739,6 +829,14 @@ async fn prepare(
         changes.extend(
             keys.into_iter()
                 .filter(|k| existing.get(k) != candidate.records.get(k))
+                .filter(|k| {
+                    target == "remote"
+                        || managed::id_of(k).is_none_or(|id| {
+                            vault.as_ref().is_some_and(|v| !v.local_only.contains(id))
+                                && (!k.starts_with("keyPassphrases/")
+                                    || runtime.stored.options.credentials)
+                        })
+                })
                 .map(|key| {
                     let action = if !candidate.records.contains_key(&key) {
                         "delete"
@@ -747,8 +845,19 @@ async fn prepare(
                     } else {
                         "update"
                     };
+                    let name = managed::id_of(&key).and_then(|id| {
+                        let key = managed::key_name(id);
+                        candidate
+                            .records
+                            .get(&key)
+                            .or_else(|| existing.get(&key))
+                            .and_then(|v| v.get("name"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned)
+                    });
                     Change {
                         key,
+                        name,
                         action,
                         target,
                     }
@@ -759,6 +868,10 @@ async fn prepare(
     let preview = Preview {
         plan_id: id.clone(),
         first_sync: runtime.stored.base.is_none(),
+        // A conflicting host can introduce the first managed reference only if
+        // the user selects its local side. Request consent on that preview too.
+        upgrade_required: candidate.version > remote.version
+            || (remote.version == 1 && managed::needs_v2(&local)),
         snapshot: for_device(
             &candidate,
             &records,
@@ -769,6 +882,9 @@ async fn prepare(
         changes,
     };
     runtime.plan = Some(Plan {
+        spaces,
+        finished_withdrawals,
+        vault,
         id,
         raw: records,
         local,
@@ -785,10 +901,13 @@ pub async fn config_sync_commit(
     plan_id: String,
     records: Records,
     choices: BTreeMap<String, Choice>,
+    allow_upgrade: Option<bool>,
 ) -> Result<ApplyBatch, String> {
     let mut lock = service.inner.lock().await;
     let runtime = load(&mut lock, &app)?;
     let provider = runtime.stored.provider()?;
+    // Keep local consent stable until the remote conditional write completes.
+    let _guard = MUTATION_GATE.lock().await;
     commit(
         runtime,
         provider.as_ref(),
@@ -797,6 +916,7 @@ pub async fn config_sync_commit(
         &plan_id,
         records,
         &choices,
+        allow_upgrade.unwrap_or(false),
     )
     .await
 }
@@ -809,7 +929,15 @@ async fn commit(
     plan_id: &str,
     records: Records,
     choices: &BTreeMap<String, Choice>,
+    allow_upgrade: bool,
 ) -> Result<ApplyBatch, String> {
+    if path
+        .with_file_name("apply.enc")
+        .try_exists()
+        .map_err(|_| "SYNC_LOCAL_STORAGE")?
+    {
+        return Err("SYNC_RECOVERY_REQUIRED".into());
+    }
     let plan = runtime
         .plan
         .as_ref()
@@ -818,16 +946,31 @@ async fn commit(
     if records != plan.raw {
         return Err("SYNC_STALE".into());
     }
-    let (mut candidate, conflicts) = model::merge(
+    let (mut candidate, conflicts) = managed::merge(
         runtime.stored.base.as_ref(),
         &plan.local,
         &plan.remote,
         choices,
+        plan.vault.as_ref(),
+        runtime.stored.options.credentials,
     );
+    if candidate.version > plan.remote.version && !allow_upgrade {
+        return Err("SYNC_VERSION".into());
+    }
     if !conflicts.is_empty() {
         return Err("SYNC_CONFLICT".into());
     }
     model::validate(&candidate)?;
+    let managed = if let Some(before) = &plan.vault {
+        let mut patch = managed::patch(&candidate, before, runtime.stored.options.credentials)?;
+        patch.acknowledge = plan.finished_withdrawals.clone();
+        (!managed::empty(&patch)).then_some(ManagedApply {
+            revision: before.revision,
+            patch,
+        })
+    } else {
+        None
+    };
     // Prepare every local secret before publishing; no partial credential restore.
     let mut local = for_device(
         &candidate,
@@ -835,12 +978,26 @@ async fn commit(
         key,
         runtime.stored.options.credentials,
     )?;
+    // An import or portability change in another running instance needs the
+    // same vault lock. Hold this revision stable through the provider's CAS.
+    let _vault_lock = if let Some(before) = &plan.vault {
+        let vault = runtime.vault.clone().ok_or("SYNC_LOCAL_STORAGE")?;
+        let revision = before.revision;
+        Some(
+            tokio::task::spawn_blocking(move || vault.lock_revision(revision))
+                .await
+                .map_err(|_| "SYNC_LOCAL_STORAGE")??,
+        )
+    } else {
+        None
+    };
     // Revalidate even a download-only plan: choices cannot target an obsolete revision.
     let current = provider.read(FILE).await?;
     if current.as_ref().map(|f| f.etag.as_str()) != plan.etag.as_deref() {
         return Err("SYNC_STALE".into());
     }
-    if candidate.records != plan.remote.records
+    if candidate.version != plan.remote.version
+        || candidate.records != plan.remote.records
         || candidate.tombstones != plan.remote.tombstones
         || plan.etag.is_none()
     {
@@ -854,6 +1011,17 @@ async fn commit(
         let encrypted = tokio::task::spawn_blocking(move || crypto::encrypt(&phrase, &copy))
             .await
             .map_err(|_| "SYNC_LOCAL_SECRET")??;
+        if let Some(vault) = &plan.vault {
+            let mut intent = runtime.stored.clone();
+            intent.managed_spaces = plan.spaces.clone();
+            intent
+                .managed_spaces
+                .participating(&intent.options.target, &candidate, vault, true);
+            if intent.managed_spaces != runtime.stored.managed_spaces {
+                write_state(path, &intent, key)?;
+                runtime.stored = intent;
+            }
+        }
         provider
             .write(FILE, encrypted, plan.etag.as_deref())
             .await?;
@@ -861,9 +1029,15 @@ async fn commit(
     local.revision = candidate.revision;
     let id = model::random_id();
     let mut next = runtime.stored.clone();
+    next.managed_spaces = plan.spaces.clone();
+    if let Some(vault) = &plan.vault {
+        next.managed_spaces
+            .participating(&next.options.target, &candidate, vault, false);
+    }
     next.pending = Some(Pending {
         id: id.clone(),
         snapshot: candidate,
+        managed,
     });
     write_state(path, &next, key)?;
     runtime.stored = next;
@@ -882,7 +1056,21 @@ pub async fn config_sync_ack(
 ) -> Result<(), String> {
     let mut lock = service.inner.lock().await;
     let runtime = load(&mut lock, &app)?;
-    acknowledge(runtime, &state_path(&app)?, &machine_key(&app)?, id)?;
+    let _guard = MUTATION_GATE.lock().await;
+    let state = state_path(&app)?;
+    if !journal_path(&app)?.exists() {
+        return Err("SYNC_RECOVERY_REQUIRED".into());
+    }
+    let changed = runtime
+        .stored
+        .pending
+        .as_ref()
+        .filter(|p| p.id == id)
+        .is_some_and(|p| p.managed.is_some());
+    acknowledge(runtime, &state, &machine_key(&app)?, id)?;
+    if changed {
+        let _ = app.emit("managed-keys-changed", ());
+    }
     let _ = app.emit("config-sync-state", status(runtime));
     Ok(())
 }
@@ -898,7 +1086,12 @@ fn acknowledge(runtime: &mut Runtime, path: &Path, key: &[u8], id: String) -> Re
         .filter(|p| p.id == id)
         .ok_or("SYNC_STALE")?;
     let mut next = runtime.stored.clone();
+    if let Some(batch) = &pending.managed {
+        let vault = runtime.vault.as_ref().ok_or("SYNC_LOCAL_STORAGE")?;
+        vault.apply(batch.revision, &id, &batch.patch)?;
+    }
     next.base = Some(pending.snapshot.clone());
+    next.synced_key_passphrases = next.options.credentials && next.options.managed_keys;
     next.pending = None;
     next.last_applied_id = Some(id);
     write_state(path, &next, key)?;
@@ -931,6 +1124,7 @@ mod tests {
         );
         let options = stored.options.clone();
         let mut rt = Runtime {
+            vault: None,
             passphrase: stored.passphrase.clone(),
             stored,
             plan: None,
@@ -971,6 +1165,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let key = [5; 32];
         let runtime = |stored: Stored| Runtime {
+            vault: None,
             passphrase: None,
             stored,
             plan: None,
@@ -1058,6 +1253,7 @@ mod tests {
                 Stored {
                     pending: Some(Pending {
                         id: "next".into(),
+                        managed: None,
                         snapshot: Snapshot::default(),
                     }),
                     ..Default::default()
@@ -1162,6 +1358,7 @@ mod tests {
             .session_token
             .is_none());
         let rt = Runtime {
+            vault: None,
             stored,
             passphrase: None,
             plan: None,

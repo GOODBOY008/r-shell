@@ -310,3 +310,18 @@ describe('buildSshConnectRequest x11 fields', () => {
     expect(req.x11).toEqual({ enabled: true, display: undefined });
   });
 });
+
+describe.each([buildSshConnectRequest, buildSftpConnectRequest])('managed SSH identities', build => {
+  it('keeps the target, tunnel and each hop independent and omits stale file credentials', () => {
+    const payload = build('session', {
+      ...baseSource, authMethod: 'publickey', managedKeyId: 'target', privateKeyPath: '/old', passphrase: 'old',
+      tunnelEnabled: true, tunnelAuthMethod: 'publickey', tunnelManagedKeyId: 'tunnel', tunnelKeyPath: '/old-tunnel',
+      tunnelPassphrase: 'old phrase', jumpHosts: [{ host: 'via', port: 22, username: 'j', authMethod: 'publickey', managedKeyId: 'hop' }],
+    });
+    expect(payload.managed_key_id).toBe('target');
+    expect(payload.tunnel_managed_key_id).toBe('tunnel');
+    expect(payload.jump_hosts?.[0].managedKeyId).toBe('hop');
+    expect([payload.key_path, payload.passphrase, payload.tunnel_key_path, payload.tunnel_passphrase]).toEqual([null, null, null, null]);
+    expect(build('session', { ...baseSource, tunnelEnabled: false, tunnelManagedKeyId: 'unused' })).not.toHaveProperty('tunnel_managed_key_id');
+  });
+});

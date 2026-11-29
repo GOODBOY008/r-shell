@@ -21,6 +21,7 @@ import {
 import {
   SECRET_FIELDS,
   isBackupSealed,
+  isPasswordSavingAllowed,
   isSealed,
   openFromBackup,
   openSecret,
@@ -33,6 +34,7 @@ import { ConnectionProfileManager, type ConnectionProfile } from './connection-p
 import {
   loadAppearanceSettings,
   saveAppearanceSettings,
+  normalizeAppearanceSettings,
   type TerminalAppearanceSettings,
 } from './terminal-config';
 import {
@@ -46,6 +48,7 @@ import {
   APP_SETTINGS_CHANGED_EVENT,
   stripRemovedSettingsKeys,
 } from './keyboard-shortcuts';
+import type { StorageImage } from './config-sync/storage';
 import { migrateLegacyShortcutBindings } from './shortcut-registry';
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -77,6 +80,7 @@ export interface ConfigBundle {
      * sealed by the backend under the same passphrase. The sync encryption
      * passphrase is never exported.
      */
+    managedKeys?: string;
     credentials?: { format: string; sealed: string; syncStorage?: string };
   };
 }
@@ -89,6 +93,7 @@ interface CredentialsBlock {
 }
 
 export interface ExportOptions {
+  managedKeys?: { passphrase: string; expectedIds: string[] };
   /** Include the credentials block, encrypted under this passphrase. */
   credentialsPassphrase?: string;
 }
@@ -124,7 +129,7 @@ export interface ImportResult {
 const EXPORT_STRIPPED_FIELDS = SECRET_FIELDS;
 
 function credentialMetadata(bundle: ConfigBundle): string {
-  const { credentials: _credentials, ...data } = bundle.data;
+  const { credentials: _credentials, managedKeys: _managedKeys, ...data } = bundle.data;
   const canonicalize = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(canonicalize);
     if (!isRecord(value)) return value;
@@ -149,6 +154,20 @@ async function readBackupSecrets(record: SecretValues): Promise<SecretValues> {
     }
   }
   return secrets;
+}
+
+function referencesManagedKey(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(referencesManagedKey);
+  if (!isRecord(value)) return false;
+  return !!value.managedKeyId || !!value.tunnelManagedKeyId || referencesManagedKey(value.jumpHosts);
+}
+
+// v3.4.2 accepts any numeric version with a data field. The new envelope
+// makes it reject an unsupported backup before applying any configuration.
+function serializeBundle(bundle: ConfigBundle): string {
+  if (bundle.version === 1) return JSON.stringify(bundle, null, 2);
+  const { data, ...header } = bundle;
+  return JSON.stringify({ ...header, kind: 'r-shell-config', configuration: data }, null, 2);
 }
 
 export async function exportAllConfig(options: ExportOptions = {}): Promise<boolean> {
@@ -210,6 +229,10 @@ export async function exportAllConfig(options: ExportOptions = {}): Promise<bool
     const lang = localStorage.getItem(LANGUAGE_STORAGE_KEY);
     if (lang) bundle.data.language = lang;
 
+    if (options.managedKeys || referencesManagedKey(connections) || referencesManagedKey(profiles)) {
+      bundle.version = 2;
+    }
+
     // 2. Ask where to save -----------------------------------------------------
     const dateStr = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
     const filePath = await save({
@@ -257,9 +280,20 @@ export async function exportAllConfig(options: ExportOptions = {}): Promise<bool
       }
     }
 
+    if (options.managedKeys) {
+      const { passphrase, expectedIds } = options.managedKeys;
+      if (!passphrase || (options.credentialsPassphrase && options.credentialsPassphrase !== passphrase)) {
+        throw new Error('A single export passphrase is required.');
+      }
+      bundle.data.managedKeys = await invoke<string>('managed_backup_export', {
+        passphrase, expectedIds, metadata: credentialMetadata(bundle),
+        includePassphrases: !!options.credentialsPassphrase && isPasswordSavingAllowed(),
+      });
+    }
+
     // 3. Write ------------------------------------------------------------------
     // The fs plugin may only touch files the user picked, so grant this one.
-    await writeLocalTextFile(filePath, JSON.stringify(bundle, null, 2));
+    await writeLocalTextFile(filePath, serializeBundle(bundle));
     return true;
   } catch (error) {
     console.error('[config-export] Failed:', error);
@@ -302,12 +336,21 @@ export async function pickConfigBundle(): Promise<ConfigBundle | null> {
 
     // The fs plugin may only touch files the user picked, so grant this one.
     const raw = await readLocalTextFile(filePath);
-    const bundle = JSON.parse(raw) as ConfigBundle;
-
-    if (typeof bundle.version !== 'number' || !bundle.data) {
+    const value: unknown = JSON.parse(raw);
+    if (!isRecord(value)) throw new Error('Invalid config file');
+    if (value.version === 2 && value.kind === 'r-shell-config' && isRecord(value.configuration) && !('data' in value)) {
+      return { version: 2, exportedAt: String(value.exportedAt), appVersion: String(value.appVersion),
+        data: value.configuration };
+    }
+    if (typeof value.version !== 'number' || !isRecord(value.data)) {
       throw new Error('Invalid config file: missing version or data block.');
     }
-    return bundle;
+    if (value.version !== 1 || 'managedKeys' in value.data ||
+        referencesManagedKey((value.data.connections as ConfigBundle['data']['connections'])?.connections) ||
+        referencesManagedKey(value.data.profiles)) {
+      throw new Error('Unsupported configuration backup.');
+    }
+    return value as unknown as ConfigBundle;
   } catch (error) {
     console.error('[config-import] Failed:', error);
     throw error;
@@ -316,7 +359,7 @@ export async function pickConfigBundle(): Promise<ConfigBundle | null> {
 
 /** Presence triggers the prompt even when the credentials block is damaged. */
 export function bundleHasCredentials(bundle: ConfigBundle): boolean {
-  return Object.prototype.hasOwnProperty.call(bundle.data, 'credentials');
+  return 'credentials' in bundle.data || 'managedKeys' in bundle.data;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -366,6 +409,43 @@ function hasSecret(secrets: SecretValues): boolean {
   return SECRET_FIELDS.some((field) => !!secrets[field]);
 }
 
+// Only stage stores the file will change. Background dashboard writes can
+// continue while the settings window is open.
+const BACKUP_STORES = {
+  connections: ['r-shell-connections', 'r-shell-connection-folders'],
+  profiles: ['r-shell-connection-profiles'],
+  terminalAppearance: ['terminalAppearance'],
+  editorConfig: ['rshell-editor-config'],
+  appSettings: [APP_SETTINGS_STORAGE_KEY],
+  language: [LANGUAGE_STORAGE_KEY],
+} as const;
+function backupBeforeImage(data: ConfigBundle['data']): StorageImage {
+  return Object.fromEntries(Object.entries(BACKUP_STORES)
+    .filter(([field]) => Object.prototype.hasOwnProperty.call(data, field))
+    .flatMap(([, names]) => names.map(name => [name, localStorage.getItem(name)])));
+}
+
+/** Run before mounting the app, and after a failed managed-key import. */
+export async function recoverManagedBackup(): Promise<boolean> {
+  const recovery = await invoke<{ id: string; image: StorageImage; committed: boolean } | null>('managed_backup_recovery');
+  if (!recovery) return false;
+  // Free space before growing another store. A near-quota image may fit
+  // as a whole while writing its largest restored value first does not.
+  const changed = Object.values(BACKUP_STORES).flat().filter(name =>
+    recovery.image[name] !== undefined && recovery.image[name] !== localStorage.getItem(name));
+  for (const name of changed) localStorage.removeItem(name);
+  for (const name of changed) {
+    const value = recovery.image[name];
+    if (typeof value === 'string') localStorage.setItem(name, value);
+  }
+  await invoke('managed_backup_finish', { id: recovery.id });
+  // Also refresh already mounted consumers when recovering a failed live import.
+  window.dispatchEvent(new Event('rshell-connections-changed'));
+  window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
+  dispatchEditorConfigChanged();
+  return recovery.committed;
+}
+
 /**
  * Write every category of a parsed bundle into localStorage, optionally
  * merging connections, then hand the cloud sync storage settings to the
@@ -377,6 +457,7 @@ export async function applyConfigBundle(
   bundle: ConfigBundle,
   { merge = false, credentialsPassphrase, skipCredentials = false }: ImportOptions = {},
 ): Promise<ImportResult> {
+  let managedImportId: string | undefined;
   try {
     const result: ImportResult = {
       connections: 0,
@@ -390,6 +471,15 @@ export async function applyConfigBundle(
     };
 
     const { data } = bundle;
+    // Manual imports allocate new profile IDs. Rebind the host reference so
+    // this restored configuration can subsequently join a cloud space.
+    const profileIds = new Map<string, string>();
+    if (bundle.version === 2) {
+      for (const profile of data.profiles ?? []) {
+        if (!profile.id || profileIds.has(profile.id)) throw new Error('Invalid profile identity');
+        profileIds.set(profile.id, crypto.randomUUID());
+      }
+    }
     // Appearance lives in its own storage key but shares the settings-changed
     // broadcast with app settings. Track whether either was imported so the
     // event fires once, after every write has landed.
@@ -398,7 +488,7 @@ export async function applyConfigBundle(
     // 2. Credentials block first: a wrong passphrase must fail before any write.
     let restored: CredentialsBlock['connections'] = {};
     const block = data.credentials;
-    if (bundleHasCredentials(bundle) && !skipCredentials) {
+    if ('credentials' in data && !skipCredentials) {
       if (!isRecord(block) || block.format !== CREDENTIALS_FORMAT || !isBackupSealed(block.sealed)) {
         throw new WrongPassphraseError();
       }
@@ -414,12 +504,35 @@ export async function applyConfigBundle(
       }
     }
 
+    if (bundle.version === 2) {
+      const include = 'managedKeys' in data && !skipCredentials;
+      if (include && (!credentialsPassphrase || !isBackupSealed(data.managedKeys))) {
+        throw new WrongPassphraseError();
+      }
+      const id = crypto.randomUUID();
+      try {
+        await invoke('managed_backup_stage', {
+          id, before: backupBeforeImage(data), metadata: credentialMetadata(bundle),
+          sealed: include ? data.managedKeys : null, passphrase: include ? credentialsPassphrase : null,
+          remember: isPasswordSavingAllowed() && data.appSettings?.allowPasswordSaving !== false,
+        });
+      } catch (error) {
+        if (String(error).includes('BACKUP_AUTH')) throw new WrongPassphraseError();
+        throw error;
+      }
+      managedImportId = id;
+    }
+
     // 3a. Connections + folders -------------------------------------------------
     if (data.connections) {
       // Re-seal restored secrets with this machine's master key separately
       // from the untrusted JSON, whose secret fields are stripped on import.
       // A malformed list is left for importConnections to reject.
-      const payload = data.connections;
+      const payload = profileIds.size ? {
+        ...data.connections,
+        connections: data.connections.connections.map(connection => connection.profileId && profileIds.has(connection.profileId)
+          ? { ...connection, profileId: profileIds.get(connection.profileId) } : connection),
+      } : data.connections;
       const locallySealedCredentials = new Map<string, ConnectionSecrets>();
       if (Object.keys(restored).length > 0 && Array.isArray(payload.connections)) {
         // Complete key initialization and every seal before writing anything.
@@ -454,13 +567,20 @@ export async function applyConfigBundle(
       const importedCount = ConnectionProfileManager.importProfiles(
         JSON.stringify(data.profiles),
         merge,
+        profileIds,
       );
       result.profiles = importedCount;
     }
 
     // 3c. Terminal appearance ---------------------------------------------------
     if (data.terminalAppearance) {
-      saveAppearanceSettings(data.terminalAppearance);
+      if (managedImportId) {
+        // The ordinary appearance helper treats storage errors as best-effort.
+        // Transactional imports must surface quota errors and roll back.
+        localStorage.setItem('terminalAppearance', JSON.stringify(normalizeAppearanceSettings(data.terminalAppearance)));
+      } else {
+        saveAppearanceSettings(data.terminalAppearance);
+      }
       settingsChanged = true;
       result.terminalAppearance = true;
     }
@@ -495,6 +615,19 @@ export async function applyConfigBundle(
       result.language = true;
     }
 
+    if (managedImportId) {
+      try {
+        await invoke('managed_backup_commit', { id: managedImportId, after: backupBeforeImage(data) });
+        await invoke('managed_backup_finish', { id: managedImportId });
+      } catch (error) {
+        // The native vault's operation receipt decides which image is valid,
+        // including when the commit completed but its IPC reply was lost.
+        managedImportId = undefined;
+        if (!await recoverManagedBackup()) throw error;
+      }
+      managedImportId = undefined;
+    }
+
     // 3g. Cloud sync storage settings -------------------------------------------
     // Last and never fatal: everything else is already imported. The backend
     // takes them only on a device that has no sync storage of its own.
@@ -520,6 +653,7 @@ export async function applyConfigBundle(
 
     return result;
   } catch (error) {
+    if (managedImportId) await recoverManagedBackup();
     console.error('[config-import] Failed:', error);
     throw error;
   }

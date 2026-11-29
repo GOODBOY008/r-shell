@@ -10,12 +10,16 @@ function ConflictRow({ conflict, choice, onChange, disabled }: { conflict: SyncC
   const { t } = useTranslation();
   const inputId = useId();
   const translate = t as unknown as (key: string) => string;
+  const fingerprint = /^(managedKeys|keyPassphrases)\//.test(conflict.key) ? conflict.key.slice(conflict.key.indexOf('/') + 1) : '';
   const title = conflict.key === '@relationships' ? t('cloudSync.relationships') : translate(`cloudSync.groups.${conflict.key.split('/')[0]}`);
-  const value = (data: unknown) => conflict.key.startsWith('credentials/')
-    ? data == null ? t('cloudSync.removed') : t('cloudSync.credentialChanged')
-    : data == null ? t('cloudSync.removed') : JSON.stringify(data, null, 2);
+  const value = (data: unknown) => {
+    if (data == null) return t('cloudSync.removed');
+    if (fingerprint && typeof data === 'object' && 'name' in data && typeof data.name === 'string') return data.name;
+    if (fingerprint || conflict.key.startsWith('credentials/')) return t('cloudSync.credentialChanged');
+    return JSON.stringify(data, null, 2);
+  };
   return <fieldset disabled={disabled} className="rounded-lg border p-3 space-y-3 min-w-0">
-    <legend className="px-1 text-sm font-medium">{title}</legend>
+    <legend className="px-1 text-sm font-medium">{title} {fingerprint}</legend>
     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
       {(['local', 'remote'] as const).map(side => <div key={side} className="block rounded border p-3 min-w-0">
         <label htmlFor={`${inputId}-${side}`} className="flex items-center gap-2 text-sm cursor-pointer"><input id={`${inputId}-${side}`} type="radio" name={`sync-${conflict.key}`} checked={choice === side}
@@ -33,7 +37,7 @@ export function ConfigSyncRuntime() {
   useEffect(startConfigSync, []);
   const announced = useRef('');
   useEffect(() => {
-    const attention = state.preview && (state.preview.firstSync || state.preview.conflicts.length > 0);
+    const attention = state.preview && (state.preview.firstSync || state.preview.upgradeRequired || state.preview.conflicts.length > 0);
     const marker = attention ? state.preview!.planId : state.error ?? '';
     if (!marker || marker === announced.current || state.reviewOpen) return;
     announced.current = marker;
@@ -52,6 +56,7 @@ export function ConfigSyncRuntime() {
         <DialogDescription>{t('cloudSync.reviewHint')}</DialogDescription></DialogHeader>
       <div className="min-h-0 flex-1 overflow-y-auto space-y-4">
         {preview && <>
+          {preview.upgradeRequired && <p className="text-sm font-medium">{t('cloudSync.upgradeManagedKeys')}</p>}
           <p className="text-sm">{t('cloudSync.changes', { count: preview.changes.length })}</p>
           {!!preview.changes.length && <ul className="text-sm space-y-1">
             {preview.changes.map(change => {
@@ -59,8 +64,10 @@ export function ConfigSyncRuntime() {
               const name = data && typeof data === 'object' && 'name' in data && typeof data.name === 'string' ? data.name : '';
               const prefix = change.key.split('/')[0];
               const fieldKey = `cloudSync.fields.${change.key.split('/')[1]}`;
-              const label = name || (i18n.exists(fieldKey) ? translate(fieldKey) : translate(`cloudSync.groups.${prefix}`));
-              return <li key={`${change.target}:${change.key}`}>{translate(`cloudSync.actions.${change.action}`)} · {label} · {translate(`cloudSync.${change.target}`)}</li>;
+              const fingerprint = ['managedKeys', 'keyPassphrases'].includes(prefix) ? change.key.slice(prefix.length + 1) : '';
+              const keyLabel = fingerprint && [change.name, fingerprint].filter(Boolean).join(' · ');
+              const label = keyLabel || name || (i18n.exists(fieldKey) ? translate(fieldKey) : translate(`cloudSync.groups.${prefix}`));
+              return <li className="break-words" key={`${change.target}:${change.key}`}>{translate(`cloudSync.actions.${change.action}`)} · {label} · {translate(`cloudSync.${change.target}`)}</li>;
             })}
           </ul>}
           {preview.conflicts.map(conflict => <ConflictRow key={`${preview.planId}:${conflict.key}`} conflict={conflict} choice={choices[conflict.key]} disabled={state.busy}

@@ -1015,6 +1015,11 @@ function AppContent() {
         } catch (error) {
           dispatch({ type: 'UPDATE_TAB_STATUS', tabId: sessionId, status: 'disconnected' });
           if (error instanceof SshConnectionError && error.result.cancelled) return;
+          if (error instanceof SshConnectionError && error.result.missing_managed_key_id && liveTabIdsRef.current.has(sessionId)) {
+            setEditingConnection(toConnectionConfig(connectionData));
+            setPendingConnectionId(connection.id);
+            setConnectionDialogOpen(true);
+          }
           notify.error(t('app.connectionFailed'), {
             description: error instanceof Error ? error.message : String(error),
           });
@@ -1446,7 +1451,8 @@ function AppContent() {
         } else {
           // Decisions belong to an explicit user attempt. Cancellation and
           // unattended challenges must never schedule another prompt/retry.
-          if (result.cancelled || result.auth_required || result.host_key_changed) {
+          if (result.cancelled || result.auth_required || result.host_key_changed || result.missing_managed_key_id) {
+            if (result.missing_managed_key_id && !automatic) notify.error(t('managedKeys.missing', { id: result.missing_managed_key_id }));
             clearReconnectRetry(tabId);
             dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'pending' });
             failPending();
@@ -1482,7 +1488,8 @@ function AppContent() {
       }
     } catch (error) {
       if (error instanceof SshConnectionError &&
-          (error.result.cancelled || error.result.auth_required || error.result.host_key_changed)) {
+          (error.result.cancelled || error.result.auth_required || error.result.host_key_changed || error.result.missing_managed_key_id)) {
+        if (error.result.missing_managed_key_id && !automatic) notify.error(error.message);
         clearReconnectRetry(tabId);
         dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'pending' });
         failPending();

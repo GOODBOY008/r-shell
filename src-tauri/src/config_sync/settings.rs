@@ -7,6 +7,8 @@ pub struct Options {
     pub paused: bool,
     pub target: Target,
     pub credentials: bool,
+    #[serde(default)]
+    pub managed_keys: bool,
     pub remember_passphrase: bool,
 }
 
@@ -17,6 +19,7 @@ impl Default for Options {
             paused: false,
             target: Target::default(),
             credentials: false,
+            managed_keys: false,
             remember_passphrase: true,
         }
     }
@@ -132,6 +135,7 @@ pub fn read_stored_options<'de, D: Deserializer<'de>>(d: D) -> Result<Options, D
                 username: old.username,
             },
             credentials: old.credentials,
+            managed_keys: false,
             remember_passphrase: old.remember_passphrase,
         },
     })
