@@ -5,7 +5,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 
 #[derive(Serialize, Deserialize)]
 struct StoredPassphrase {
@@ -130,10 +130,15 @@ struct PendingPassphrase {
     vault: Option<crate::managed_keys::Vault>,
 }
 
+#[derive(Default)]
+pub(crate) struct PassphraseSave {
+    pub failed: bool,
+    pub managed_keys_changed: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct PassphraseAttempt {
     store: Result<PassphraseStore, String>,
-    app: Option<tauri::AppHandle>,
     pending: Arc<Mutex<Option<HashMap<String, PendingPassphrase>>>>,
 }
 
@@ -141,16 +146,12 @@ impl PassphraseAttempt {
     fn new(store: Result<PassphraseStore, String>) -> Self {
         Self {
             store,
-            app: None,
             pending: Arc::new(Mutex::new(Some(HashMap::new()))),
         }
     }
 
     pub(crate) fn for_app(app: &tauri::AppHandle) -> Self {
-        Self {
-            app: Some(app.clone()),
-            ..Self::new(PassphraseStore::for_app(app))
-        }
+        Self::new(PassphraseStore::for_app(app))
     }
 
     pub(super) fn load(&self, digest: &str) -> Option<String> {
@@ -205,10 +206,10 @@ impl PassphraseAttempt {
 
     /// Commit only on success. Closing the batch also prevents an attached
     /// transfer session from saving the same unlock reply again later.
-    pub(crate) async fn save(self) -> bool {
+    pub(crate) async fn save(self) -> PassphraseSave {
         let entries = self.pending.lock().unwrap().take().unwrap_or_default();
         if entries.is_empty() {
-            return true;
+            return PassphraseSave::default();
         }
         let _guard = if entries.values().any(|entry| entry.vault.is_some()) {
             Some(crate::managed_keys::MUTATION_GATE.lock().await)
@@ -216,13 +217,11 @@ impl PassphraseAttempt {
             None
         };
         tokio::task::spawn_blocking(move || {
-            let mut saved = true;
+            let mut outcome = PassphraseSave::default();
             for (digest, entry) in entries {
                 let result = if let Some(vault) = entry.vault {
                     let result = vault.remember(&digest, &entry.passphrase);
-                    if let (Ok(()), Some(app)) = (&result, &self.app) {
-                        let _ = app.emit("managed-keys-changed", ());
-                    }
+                    outcome.managed_keys_changed |= result.is_ok();
                     result
                 } else {
                     self.store
@@ -232,13 +231,16 @@ impl PassphraseAttempt {
                 };
                 if let Err(e) = result {
                     tracing::warn!("Could not save SSH key passphrase: {e}");
-                    saved = false;
+                    outcome.failed = true;
                 }
             }
-            saved
+            outcome
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(PassphraseSave {
+            failed: true,
+            managed_keys_changed: false,
+        })
     }
 
     #[cfg(test)]
@@ -255,6 +257,42 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn successful_managed_save_is_reported_even_if_another_entry_fails() {
+        use crate::managed_keys::Vault;
+        use openssl::{rsa::Rsa, symm::Cipher};
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::for_test(dir.path().join("keys/vault.enc"), [7; 32]);
+        let phrase = "fixture passphrase";
+        let pem = Rsa::generate(2048)
+            .unwrap()
+            .private_key_to_pem_passphrase(Cipher::aes_256_cbc(), phrase.as_bytes())
+            .unwrap();
+        let id = vault
+            .import(
+                String::from_utf8(pem).unwrap(),
+                "fixture".into(),
+                Some(phrase.into()),
+                false,
+                true,
+                None,
+            )
+            .unwrap()
+            .id;
+        let attempt = PassphraseAttempt::new(Err("unavailable file passphrase store".into()));
+        attempt.stage("file-digest", "/key", "file passphrase");
+        attempt.stage_managed(vault.clone(), &id, phrase.into());
+        let outcome = attempt.save().await;
+        assert!(outcome.failed);
+        assert!(outcome.managed_keys_changed);
+        assert_eq!(
+            vault.snapshot(true).unwrap().keys[&id]
+                .passphrase
+                .as_deref(),
+            Some(phrase)
+        );
+    }
+
+    #[tokio::test]
     async fn commits_only_on_success_and_never_resaves_a_forgotten_passphrase() {
         let dir = tempfile::tempdir().unwrap();
         let digest = "a".repeat(64);
@@ -268,7 +306,8 @@ mod tests {
 
         let connected = new_attempt();
         connected.stage(&digest, "/keys/first", "valid passphrase");
-        assert!(connected.clone().save().await);
+        let outcome = connected.clone().save().await;
+        assert!(!outcome.failed && !outcome.managed_keys_changed);
 
         let reopened = new_attempt();
         let store = reopened.store.as_ref().unwrap();
@@ -290,7 +329,7 @@ mod tests {
         store.forget(&digest).unwrap();
 
         connected.stage(&digest, "/keys/first", "valid passphrase");
-        assert!(connected.save().await);
+        assert!(!connected.save().await.failed);
         assert!(new_attempt().load(&digest).is_none());
     }
 }

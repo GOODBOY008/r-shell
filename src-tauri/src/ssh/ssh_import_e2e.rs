@@ -370,7 +370,7 @@ async fn remembered_passphrase_reconnects_with_the_same_key_file_contents() {
     options.replies[0].passphrase = Some("fixture-passphrase".into());
     let mut first = connect(&cfg).await.unwrap();
     first.disconnect().await.unwrap();
-    assert!(attempt.save().await);
+    assert!(!attempt.save().await.failed);
 
     let copy = dir.path().join("copied-key");
     std::fs::copy(&challenge.key_path, &copy).unwrap();

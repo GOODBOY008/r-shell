@@ -304,6 +304,19 @@ pub struct SshConnectResponse {
     pub passphrase_save_failed: bool,
 }
 
+// Keep the UI handle at the command boundary. Authentication state also lives in
+// pooled SSH transports and is used by the standalone Windows test binary.
+async fn save_connection_passphrases(
+    app: &tauri::AppHandle,
+    passphrases: PassphraseAttempt,
+) -> bool {
+    let outcome = passphrases.save().await;
+    if outcome.managed_keys_changed {
+        let _ = app.emit("managed-keys-changed", ());
+    }
+    !outcome.failed
+}
+
 /// Endpoint named by an "accept-new" request: the host whose changed key the
 /// user confirmed in the "host key changed" dialog.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -410,7 +423,7 @@ pub async fn ssh_connect(
             error: None,
             host_key_changed: None,
             auth_required: None,
-            passphrase_save_failed: !passphrases.save().await,
+            passphrase_save_failed: !save_connection_passphrases(&app, passphrases).await,
         }),
         Err(e) => Ok(SshConnectResponse {
             success: false,
@@ -2888,7 +2901,7 @@ pub async fn sftp_connect(
             error: None,
             host_key_changed: None,
             auth_required: None,
-            passphrase_save_failed: !passphrases.save().await,
+            passphrase_save_failed: !save_connection_passphrases(&app, passphrases).await,
         }),
         Err(e) => Ok(SshConnectResponse {
             success: false,
