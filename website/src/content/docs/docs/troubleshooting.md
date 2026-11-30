@@ -1,9 +1,11 @@
 ---
-title: "Troubleshoot a connection or download"
-description: "Diagnose connection, file-transfer, update, and synchronization problems without losing your working settings."
+title: "Troubleshoot SSH connections, SFTP transfers and update downloads"
+description: "Find the cause of SSH timeouts, changed host keys, failed SFTP transfers and interrupted updates. Check remote desktop connectivity and monitoring data."
+sidebar:
+  label: "Troubleshooting"
 ---
 
-Start with the exact message and the stage where it appeared. Connecting to a host, verifying its identity, signing in and starting a terminal use different parts of the connection settings.
+Find the operation that failed below and keep the exact error message. For SSH, note whether the error appeared before login, while verifying the host key, or after the terminal opened. For SFTP and updates, the failed filename and destination help narrow down the cause.
 
 ## SSH times out or refuses the connection
 
@@ -17,7 +19,7 @@ Expand the transfer queue, select the entry for the affected host and inspect it
 
 ## An installer or update won't download
 
-Open the [downloads page](/download/), select the same file from the other source and compare its SHA-256. A macOS installation managed by Homebrew updates with `brew upgrade --cask r-shell`. On a direct installation, check **Settings → Advanced → Update Proxy** if your network requires an HTTP or HTTPS proxy. Version 3.4.1 needs access to GitHub to discover an update, so upgrading manually is an option when only the mirror is reachable.
+Direct installations starting with **v3.4.2** try Cloudflare if GitHub cannot supply a valid update. If both sources fail and your network requires an HTTP or HTTPS proxy, check **Settings → Advanced → Update Proxy**, then retry. On **v3.4.1**, which checks GitHub for updates, use the [downloads page](/download/) to get the latest stable installer from Cloudflare and verify its SHA-256. For Homebrew installations, use `brew upgrade --cask r-shell`. See the [installation and update guide](/docs/installation/) for the package and verification command for your platform.
 
 A checksum mismatch means the local file differs from the published release. Discard it, download the intended file again and confirm the checksum before opening it.
 

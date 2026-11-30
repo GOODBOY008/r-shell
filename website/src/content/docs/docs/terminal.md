@@ -1,13 +1,15 @@
 ---
-title: "Terminal tabs and split panes"
-description: "Arrange interactive SSH shells, search their output, and reattach a background session."
+title: "Split SSH terminals and search session output"
+description: "Arrange SSH sessions side by side, focus the pane that receives your commands, search terminal output, and reattach a background session."
+sidebar:
+  label: "Terminal tabs and split panes"
 ---
 
-Each SSH terminal tab has its own shell and current directory. Open two sessions if you want to watch a service in one pane while working in another.
+Use split panes to watch a service on one host while running commands on another. Each SSH session has its own shell and working directory, and your keystrokes go to the focused terminal.
 
 ## Work in two panes
 
-1. Open a second session from the connection sidebar.
+1. Open your [first SSH connection](/docs/ssh/), then open a second session from the connection sidebar. You can use the same host for both.
 2. Drag its tab toward the edge of the first terminal. Drop on the left, right, top or bottom target to create a split. Drop on the center target to move it into the same tab group.
 3. Drag the divider to adjust the space each shell gets. Click inside a pane before typing. The active tab identifies the host that will receive your input.
 

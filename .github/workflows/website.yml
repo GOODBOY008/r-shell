@@ -69,7 +69,7 @@ jobs:
           if [[ -n "$REQUESTED_TAG" ]]; then args+=(--tag "$REQUESTED_TAG"); fi
           python scripts/release-mirror.py "$MODE" --cache "$RUNNER_TEMP/packages" --catalog "$RSHELL_SITE_CATALOG" "${args[@]}"
       - working-directory: website
-        run: pnpm install --frozen-lockfile && pnpm build
+        run: pnpm install --frozen-lockfile && pnpm build && python scripts/check-links.py
       - name: Deploy production Pages site
         working-directory: website
         env:

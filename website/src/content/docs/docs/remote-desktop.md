@@ -1,9 +1,11 @@
 ---
-title: "Use RDP and VNC"
-description: "Connect to a graphical desktop, choose the resolution, and control how it appears in your workspace."
+title: "Connect to a remote desktop with RDP or VNC"
+description: "Open a remote desktop in R-Shell, set the RDP resolution, connect to a VNC server, and check local network permissions on macOS."
+sidebar:
+  label: "RDP and VNC"
 ---
 
-Open **New Connection** and select the protocol enabled on the remote computer. The host address and port must be reachable from your network or VPN.
+Open **New Connection** and choose RDP for a host running Remote Desktop Services or an RDP server such as xrdp. Choose VNC for a host running a VNC server. You will need its address and a port reachable from your network or VPN.
 
 ## RDP
 
@@ -18,4 +20,4 @@ Select **VNC**, enter the host and the port configured on the server (commonly `
 
 ## macOS local-network access
 
-On macOS 15 and later, connecting to a LAN host or local virtual machine can trigger a **Local Network** permission prompt. Choose **Allow** for the installed application. If a connection still reports “No route to host,” check **System Settings → Privacy & Security → Local Network** for R-Shell, then check the host, VPN and route before reconnecting.
+On macOS 15 and later, connecting to a LAN host or local virtual machine can trigger a **Local Network** permission prompt. Choose **Allow** for the installed application. If a connection still reports “No route to host,” check **System Settings → Privacy & Security → Local Network** for R-Shell, then [check the host, VPN and route](/docs/troubleshooting/) before reconnecting.

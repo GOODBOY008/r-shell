@@ -15,7 +15,7 @@ const github='https://github.com/GOODBOY008/r-shell/releases';
 const channels=['stable','current'] as const;
 const title=t('site.downloads.title');
 ---
-<SiteShell title={title} description={t('site.downloads.description')}>
+<SiteShell title={t('site.downloads.pageTitle')} description={t('site.downloads.description')} stableVersion={catalogs.stable.version}>
 <div class="downloads">
   <h1>{title}</h1>
   <p class="intro">{t('site.downloads.intro')}</p>
