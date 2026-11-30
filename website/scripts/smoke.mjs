@@ -1,10 +1,12 @@
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import assert from "node:assert/strict";
 
 const origin = (
   await readFile(new URL("../origin.txt", import.meta.url), "utf8")
 ).trim();
 const catalogs = JSON.parse(await readFile(process.argv[2], "utf8"));
+const publicDir = new URL("../public/", import.meta.url);
+const googleFiles = (await readdir(publicDir)).filter(name => /^google[0-9a-f]+\.html$/.test(name));
 async function get(path, options) {
   const response = await fetch(origin + path, {
     ...options,
@@ -14,6 +16,13 @@ async function get(path, options) {
   return response;
 }
 async function smoke() {
+  const robots = await (await get("/robots.txt", { redirect: "error" })).text();
+  assert.ok(robots.includes("Sitemap: " + origin + "/sitemap-index.xml"));
+  assert.ok(robots.includes("Content-Signal: search=yes, ai-input=yes, ai-train=yes"));
+  for (const name of googleFiles) {
+    const file = await get("/" + name, { redirect: "error" });
+    assert.equal(await file.text(), await readFile(new URL(name, publicDir), "utf8"), name);
+  }
   for (const prefix of ["", "/zh"]) {
     const home = await (await get(prefix + "/")).text();
     assert.ok(
@@ -59,7 +68,7 @@ for (let n = 1; ; n++) {
   try {
     await smoke();
     console.log(
-      "Verified both languages, catalogs, download links, search and ranged delivery.",
+      "Verified robots.txt, Google ownership file, both languages, catalogs, download links, search and ranged delivery.",
     );
     break;
   } catch (e) {

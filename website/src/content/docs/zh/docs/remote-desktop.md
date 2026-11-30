@@ -1,9 +1,11 @@
 ---
-title: "使用 RDP 与 VNC"
-description: "连接图形桌面，选择分辨率，并在工作区控制远程画面的显示方式。"
+title: "使用 RDP 或 VNC 连接远程桌面"
+description: "在 R-Shell 中连接 RDP 或 VNC 桌面，调整 RDP 分辨率，并检查 macOS 访问局域网主机所需的权限。"
+sidebar:
+  label: "RDP 与 VNC"
 ---
 
-打开「新建连接」，选择远程电脑已启用的协议。主机地址和端口应能从当前网络或 VPN 到达。
+打开「新建连接」。远程主机启用了 Windows 远程桌面或 xrdp 等 RDP 服务时，选择 RDP。运行 VNC 服务时，选择 VNC。准备好主机地址，并确认当前网络或 VPN 可以访问服务端口。
 
 ## RDP
 
@@ -18,4 +20,4 @@ description: "连接图形桌面，选择分辨率，并在工作区控制远程
 
 ## macOS 本地网络权限
 
-macOS 15 及以上版本连接局域网主机或本地虚拟机时，可能弹出「本地网络」权限提示。请为已安装的 R-Shell 选择「允许」。连接仍提示“No route to host”时，在「系统设置 → 隐私与安全性 → 本地网络」核对 R-Shell 的权限，同时检查主机、VPN 和路由，再重新连接。
+macOS 15 及以上版本连接局域网主机或本地虚拟机时，可能弹出「本地网络」权限提示。请为已安装的 R-Shell 选择「允许」。连接仍提示“No route to host”时，在「系统设置 → 隐私与安全性 → 本地网络」核对 R-Shell 的权限，再[检查主机、VPN 和路由](/zh/docs/troubleshooting/)后重新连接。

@@ -1,9 +1,11 @@
 ---
-title: "Install and update"
-description: "Choose a package for your computer, verify its checksum, and use the update method for your installation."
+title: "Install and update on Windows, macOS and Linux"
+description: "Choose a stable R-Shell installer, verify its SHA-256, and update a direct or Homebrew installation. Find the Cloudflare mirror when GitHub is unavailable."
+sidebar:
+  label: "Installation and updates"
 ---
 
-Open the [downloads page](/download/) and choose the **stable** release for everyday use. Each package has a GitHub link and a Cloudflare link. Both serve the file named in that row.
+Choose the **stable** package for your operating system and processor on the [downloads page](/download/). The GitHub and Cloudflare links in each row serve the same installer. Compare its SHA-256 before opening it.
 
 | Your computer | Package to choose |
 | --- | --- |
@@ -26,7 +28,9 @@ Compare your local SHA-256 with the checksum next to the **same release, platfor
 
 ## Update an installed copy
 
-For a direct installation, choose **Check for Updates**, download the available update, and follow the restart prompt. Version 3.4.1 checks GitHub. If it cannot reach GitHub, use the Cloudflare link on the downloads page to install a newer stable release manually. An installation gains automatic source switching once it runs a release containing that feature.
+For a direct installation, choose **Check for Updates** and follow the restart prompt after installation. Starting with **v3.4.2**, the updater checks GitHub first and tries Cloudflare if the update manifest is unavailable or invalid. If a package download fails or its signature cannot be verified, the updater tries the other source once for the same version and checks the original signature again.
+
+If you're running **v3.4.1** and cannot reach GitHub, choose the latest **stable** installer for your platform on the [downloads page](/download/), download it from Cloudflare and verify its checksum. Install it over your existing copy. See [update troubleshooting](/docs/troubleshooting/) if the download still fails.
 
 To install the stable version with Homebrew on macOS, run the following commands.
 

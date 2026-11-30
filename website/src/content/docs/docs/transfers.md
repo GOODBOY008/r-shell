@@ -1,16 +1,18 @@
 ---
-title: "Transfer and synchronize files"
-description: "Upload or download files, inspect the transfer queue, and compare two directories before syncing."
+title: "Transfer files over SFTP and sync directories"
+description: "Upload or download files between your computer and an SSH server, compare local and remote directories, and review changes before synchronizing them."
+sidebar:
+  label: "SFTP file transfers"
 ---
 
-Use the file browser on an active SSH connection to transfer files over SFTP. For a file-only workspace, choose SFTP or FTP in **New Connection**. For a server configured for FTP over TLS, enable **FTPS** in the FTP settings.
+Use the file browser in an [SSH session](/docs/ssh/) to copy files over SFTP or compare local and remote directories before syncing selected changes. For a file-only workspace, choose SFTP or FTP in **New Connection**. For a server configured for FTP over TLS, enable **FTPS** in the FTP settings.
 
 ## Upload or download
 
 1. Open the file browser. The **Local** pane shows files on your computer. The **Remote** pane shows the connected server.
 2. Navigate **both** panes. Before uploading, set the destination in Remote. Before downloading, set it in Local. Each pane displays the transfer destination.
 3. Select the files or directories in the source pane, then use its upload or download action. Folders transfer recursively. In a narrow layout, switch between **Local** and **Remote** or press **F6** to see the other pane.
-4. Expand the transfer queue at the bottom to inspect progress, destination and any error for each item. Filter by the current connection when several hosts have active transfers. Retry a failed item after checking the path, permissions and connection.
+4. Expand the transfer queue at the bottom to inspect progress, destination and any error for each item. Filter by the current connection when several hosts have active transfers. If an item fails, [check the destination and permissions](/docs/troubleshooting/#a-transfer-failed) before retrying.
 
 ![The local and remote file lists above a queue of transfers to two connections.](/media/file-transfer-workspace.webp)
 

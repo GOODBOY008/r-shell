@@ -1,12 +1,50 @@
 ---
-interface Props { title: string; description: string }
-const { title, description } = Astro.props;
+interface Props {
+  title: string;
+  description: string;
+  stableVersion?: string;
+}
+const { title, description, stableVersion } = Astro.props;
 const { t } = Astro.locals;
 const zh = Astro.url.pathname.startsWith('/zh/');
 const prefix = zh ? '/zh' : '';
 const path = Astro.url.pathname.replace(/^\/zh(?=\/)/,'');
 const destinations = [[prefix + '/',t('site.nav.home')],[prefix + '/docs/',t('site.nav.docs')],[prefix + '/download/',t('site.nav.download')]];
 const canonical = new URL(Astro.url.pathname, Astro.site);
+const englishUrl = new URL(path, Astro.site);
+const chineseUrl = new URL('/zh' + path, Astro.site);
+const home = new URL('/', Astro.site).href;
+const downloads = new URL(prefix + '/download/', Astro.site).href;
+const image = new URL('/media/ssh-workspace-social.png', Astro.site).href;
+const imageAlt = t('site.home.screenshot');
+const repository = 'https://github.com/GOODBOY008/r-shell';
+const license = repository + '/blob/main/LICENSE';
+const software = {
+  '@type': 'SoftwareApplication',
+  '@id': home + '#software',
+  name: 'R-Shell',
+  url: home,
+  description: t('site.home.description'),
+  applicationCategory: 'DeveloperApplication',
+  operatingSystem: ['Windows', 'macOS', 'Linux'],
+  license,
+  image,
+  sameAs: repository,
+  offers: { '@type': 'Offer', price: 0, priceCurrency: 'USD', url: downloads },
+  softwareVersion: stableVersion,
+};
+const website = {
+  '@type': 'WebSite',
+  '@id': home + '#website',
+  name: 'R-Shell',
+  url: home,
+  inLanguage: ['en', 'zh-CN'],
+  about: { '@id': software['@id'] },
+};
+const structuredData = {
+  '@context': 'https://schema.org',
+  '@graph': path === '/' ? [website, software] : [software],
+};
 ---
 <!doctype html>
 <html lang={zh?'zh-CN':'en'}>
@@ -14,19 +52,42 @@ const canonical = new URL(Astro.url.pathname, Astro.site);
     <meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
     <title>{title}</title><meta name="description" content={description}/><meta name="theme-color" content="#0c1217"/>
     <link rel="icon" href="/media/r-shell-icon.svg" type="image/svg+xml"/><link rel="canonical" href={canonical}/>
-    <link rel="alternate" hreflang="en" href={new URL(path,Astro.site)}/><link rel="alternate" hreflang="zh-CN" href={new URL('/zh'+path,Astro.site)}/>
+    <link rel="alternate" hreflang="en" href={englishUrl}/>
+    <link rel="alternate" hreflang="zh-CN" href={chineseUrl}/>
+    <link rel="alternate" hreflang="x-default" href={englishUrl}/>
+    <meta property="og:type" content="website"/>
+    <meta property="og:site_name" content="R-Shell"/>
+    <meta property="og:url" content={canonical.href}/>
+    <meta property="og:title" content={title}/>
+    <meta property="og:description" content={description}/>
+    <meta property="og:locale" content={zh ? 'zh_CN' : 'en_US'}/>
+    <meta property="og:locale:alternate" content={zh ? 'en_US' : 'zh_CN'}/>
+    <meta property="og:image" content={image}/>
+    <meta property="og:image:type" content="image/png"/>
+    <meta property="og:image:width" content="1200"/>
+    <meta property="og:image:height" content="630"/>
+    <meta property="og:image:alt" content={imageAlt}/>
+    <meta name="twitter:card" content="summary_large_image"/>
+    <meta name="twitter:title" content={title}/>
+    <meta name="twitter:description" content={description}/>
+    <meta name="twitter:image" content={image}/>
+    <meta name="twitter:image:alt" content={imageAlt}/>
+    <script type="application/ld+json" set:html={JSON.stringify(structuredData).replace(/</g, '\\u003c')} />
   </head>
   <body>
     <a class="skip" href="#main">{t('site.nav.skip')}</a>
     <header class="top"><div class="navwrap">
       <a class="brand" href={prefix+'/'}><img src="/media/r-shell-icon.svg" alt="" width="34" height="34"/>R-Shell</a>
       <nav aria-label={t('site.nav.navigation')}>{destinations.map(([href,label])=><a href={href} aria-current={Astro.url.pathname===href?'page':undefined}>{label}</a>)}
-        <a href="https://github.com/GOODBOY008/r-shell">GitHub</a>
+        <a href={repository}>GitHub</a>
         <a class="lang" href={zh?path:'/zh'+path} lang={zh?'en':'zh-CN'}>{t('site.nav.language')}</a>
       </nav>
     </div></header>
     <main id="main"><slot/></main>
-    <footer class="foot"><a class="brand" href={prefix+'/'}><img src="/media/r-shell-icon.svg" alt="" width="24" height="24"/>R-Shell</a><a href="https://github.com/GOODBOY008/r-shell">{t('site.nav.source')}</a></footer>
+    <footer class="foot">
+      <a class="brand" href={prefix+'/'}><img src="/media/r-shell-icon.svg" alt="" width="24" height="24"/>R-Shell</a>
+      <div class="foot-links"><a href={license}>{t('site.nav.license')}</a><a href={repository}>{t('site.nav.source')}</a></div>
+    </footer>
   </body>
 </html>
 <style is:global>
@@ -38,7 +99,8 @@ const canonical = new URL(Astro.url.pathname, Astro.site);
   .navwrap,.foot{width:min(100% - 2.5rem,75rem);margin:auto;display:flex;align-items:center;justify-content:space-between;gap:1rem}
   .navwrap{min-height:4.3rem;flex-wrap:wrap;padding:.6rem 0}.brand{display:inline-flex;align-items:center;gap:.6rem;text-decoration:none;font-weight:720;letter-spacing:-.035em;font-size:1.2rem}
   .top nav,.foot{display:flex;align-items:center;flex-wrap:wrap}.top nav{gap:clamp(.5rem,2.4vw,1.65rem)}
-  .top nav a,.foot>a:last-child{display:inline-block;color:#c0ced3;text-underline-offset:.35em;font-size:.94rem;padding:.4rem .05rem;text-decoration:none}.top nav a[aria-current],.top nav a:hover,.foot>a:hover{color:#9ee5cb;text-decoration:underline}
+  .foot-links{display:flex;flex-wrap:wrap;gap:1rem}
+  .top nav a,.foot-links a{display:inline-block;color:#c0ced3;text-underline-offset:.35em;font-size:.94rem;padding:.4rem .05rem;text-decoration:none}.top nav a[aria-current],.top nav a:hover,.foot a:hover{color:#9ee5cb;text-decoration:underline}
   .lang{border-left:1px solid #3a464b;padding-left:.8rem!important}.foot{border-top:1px solid #2b373b;min-height:5rem;margin-top:3rem}
   @media(max-width:38rem){.navwrap{gap:.4rem}.top nav{width:100%;justify-content:space-between}.lang{border:0;padding-left:.05rem!important}}
 </style>

@@ -1,14 +1,16 @@
 ---
-title: "Connect with SSH"
-description: "Open a shell, verify a changed host key, and reuse existing OpenSSH profiles."
+title: "Make your first SSH connection and verify the host key"
+description: "Connect to an SSH server with a password or private key, check a changed host fingerprint, and import hosts from your OpenSSH configuration."
+sidebar:
+  label: "SSH connections"
 ---
 
-Have the host address, SSH port, username and authentication method for your server ready. Ask the administrator for these if the server is managed by someone else.
+To open your first SSH terminal, you need the server address, SSH port, username, and either a password or an accepted private key. R-Shell remembers the server's host key and shows its new fingerprint if the key changes.
 
 1. Open **New Connection** in the connection manager and choose **SSH**.
 2. Enter the host and port, normally `22`, and your remote username. Give the connection a name you will recognize in the sidebar. Select **Save as persistent connection** if you want to reuse it.
 3. In **Auth**, choose the method your server accepts. For password authentication, enter the remote account password. For public-key authentication, browse to the **private key** on this computer. If it is encrypted, R-Shell can prompt for its passphrase.
-4. Choose **Connect**. In the new terminal, run `hostname` and `pwd` to check which host and directory you reached. Open the saved connection from the sidebar again to start a second terminal to the same host.
+4. Choose **Connect**. In the new terminal, run `hostname` and `pwd` to check which host and directory you reached. Open the saved connection again to [work in two terminal panes](/docs/terminal/), or open its file browser to [transfer files over SFTP](/docs/transfers/).
 
 ## Verify the server identity
 
