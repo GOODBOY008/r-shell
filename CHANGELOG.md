@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.4.3] - 2026-12-02
+
+### 🔖 R-Shell 3.4.3 — Managed SSH Keys
+
+Import an SSH private key once in Settings → Security → SSH keys, then select it for SSH, SFTP, or jump hosts. Keys stay on the current device by default. To include a key in encrypted backups or cloud sync, mark it portable and enable private-key export or sync.
+
+The first sync that publishes a managed key or key reference asks you to upgrade the sync space. Update the other devices sharing that space before syncing them again. Backups containing managed keys or references require v3.4.3 or later.
+
+### New Features 🎉
+
+- feat(ssh): add a managed SSH key vault with encrypted backup and sync by @GOODBOY008 in #367
+
+### Documentation 📚
+
+- docs(website): improve search discovery for the bilingual site and guides by @GOODBOY008 in #368
+
+### Other Changes
+
+- chore(ci): update actions/setup-python from v6 to v7 by @dependabot[bot] in #369
+- chore(deps): update Rust dependencies by @dependabot[bot] in #370
+- chore(deps): update 15 JavaScript dependencies by @dependabot[bot] in #371
+- chore(deps): update react-i18next from 17.1.13 to 18.0.3 by @dependabot[bot] in #372
+
+### Contributors
+
+Thanks to [@GOODBOY008](https://github.com/GOODBOY008) and [Dependabot](https://github.com/apps/dependabot).
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.4.2...v3.4.3
+
 ## [3.4.2] - 2026-11-28
 
 ### 🔖 R-Shell 3.4.2 — Signed Update Failover
