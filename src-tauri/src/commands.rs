@@ -1638,46 +1638,51 @@ fn categorize_log_file(name: &str) -> String {
     }
 }
 
-/// Build the `/var/log` discovery command. `find -readable` is a GNU
-/// extension: BSD find (macOS) rejects the whole expression with
-/// "unknown primary or operator", and stderr is discarded, so the command
-/// looks like it simply found nothing. Callers try the GNU form first and
-/// retry without it on hosts that don't support it.
-fn log_discovery_find_command(require_readable: bool) -> String {
-    let readable = if require_readable { " -readable" } else { "" };
-    format!(
-        concat!(
-            "find /var/log -maxdepth 3 -type f \\( ",
-            "-name '*.log' -o -name '*.log.*' -o ",
-            "-name 'syslog' -o -name 'syslog.*' -o ",
-            "-name 'messages' -o -name 'messages.*' -o ",
-            "-name 'auth.log' -o -name 'auth.log.*' -o ",
-            "-name 'secure' -o -name 'secure.*' -o ",
-            "-name 'kern.log' -o -name 'daemon.log' -o ",
-            "-name 'dmesg' -o -name 'mail.log' -o ",
-            "-name 'cron' -o -name 'cron.log' -o ",
-            "-name 'boot.log' -o -name 'dpkg.log' -o ",
-            "-name 'yum.log' -o -name 'alternatives.log' ",
-            "\\){} 2>/dev/null | head -80"
-        ),
-        readable
-    )
-}
+// BSD and GNU find both support -exec; test -r checks access as the SSH user.
+const LOG_DISCOVERY_COMMAND: &str = concat!(
+    "find /var/log -maxdepth 3 -type f \\( ",
+    "-name '*.log' -o -name '*.log.*' -o ",
+    "-name 'syslog' -o -name 'syslog.*' -o ",
+    "-name 'messages' -o -name 'messages.*' -o ",
+    "-name 'auth.log' -o -name 'auth.log.*' -o ",
+    "-name 'secure' -o -name 'secure.*' -o ",
+    "-name 'kern.log' -o -name 'daemon.log' -o ",
+    "-name 'dmesg' -o -name 'mail.log' -o ",
+    "-name 'cron' -o -name 'cron.log' -o ",
+    "-name 'boot.log' -o -name 'dpkg.log' -o ",
+    "-name 'yum.log' -o -name 'alternatives.log' ",
+    "\\) -exec test -r {} \\; -print 2>/dev/null | head -80"
+);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod log_discovery_command_tests {
-    use super::log_discovery_find_command;
+    use super::LOG_DISCOVERY_COMMAND;
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
     #[test]
-    fn gnu_variant_keeps_the_readable_primary() {
-        assert!(log_discovery_find_command(true).contains(" -readable "));
-    }
+    fn discovers_only_matching_files_readable_by_the_current_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private.log");
+        fs::write(&private, "").unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(dir.path().join("with spaces.log"), "").unwrap();
+        fs::write(dir.path().join("other.txt"), "").unwrap();
 
-    #[test]
-    fn portable_variant_omits_the_gnu_primary() {
-        let command = log_discovery_find_command(false);
-        assert!(!command.contains("-readable"));
-        assert!(command.ends_with("2>/dev/null | head -80"));
+        let output = Command::new("sh")
+            .args(["-c", &LOG_DISCOVERY_COMMAND.replacen("/var/log", ".", 1)])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let paths: Vec<_> = stdout.lines().collect();
+        assert!(paths.contains(&"./with spaces.log"));
+        assert!(!paths.contains(&"./other.txt"));
+        // A privileged account can legitimately read a mode-000 file.
+        assert_eq!(
+            paths.contains(&"./private.log"),
+            fs::File::open(private).is_ok()
+        );
     }
 }
 
@@ -1694,39 +1699,23 @@ pub async fn discover_log_sources(
 
     let mut sources: Vec<LogSource> = Vec::new();
 
-    // 1. Discover log files in /var/log (broad search). Try the GNU form with
-    // `-readable` first; on BSD find retry without it so macOS hosts list
-    // their logs instead of silently returning nothing.
-    let mut discovered: Vec<String> = Vec::new();
-    for require_readable in [true, false] {
-        let file_cmd = log_discovery_find_command(require_readable);
-        if let Ok(output) = client
-            .execute_command_with_timeout(&file_cmd, LONG_COMMAND_TIMEOUT)
-            .await
-        {
-            discovered = output
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_string)
-                .collect();
-            if !discovered.is_empty() {
-                break;
-            }
+    // 1. Discover readable log files in /var/log.
+    if let Ok(output) = client
+        .execute_command_with_timeout(LOG_DISCOVERY_COMMAND, LONG_COMMAND_TIMEOUT)
+        .await
+    {
+        for path in output.lines().map(str::trim).filter(|path| !path.is_empty()) {
+            let name = path.rsplit('/').next().unwrap_or(path).to_string();
+            let category = categorize_log_file(&name);
+            sources.push(LogSource {
+                id: format!("file:{}", path),
+                name,
+                source_type: "file".into(),
+                path: path.to_string(),
+                category,
+                size_human: None,
+            });
         }
-    }
-
-    for path in discovered {
-        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-        let category = categorize_log_file(&name);
-        sources.push(LogSource {
-            id: format!("file:{}", path),
-            name,
-            source_type: "file".into(),
-            path,
-            category,
-            size_human: None,
-        });
     }
 
     // Get file sizes using du -h
