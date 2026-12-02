@@ -73,19 +73,18 @@ export function TerminalGroupProvider({ children }: { children: React.ReactNode 
 
   const isInitialMount = useRef(true);
   const prevGroupCountRef = useRef(Object.keys(state.groups).length);
-  // Last tab that owned a real connection (not a dashboard/local shell).
-  // SPLIT_GROUP activates a brand-new empty group, which would otherwise make
-  // `activeConnection` null and blank the file browser / monitor panels. The
-  // fallback below keeps the last usable connection visible until the new
-  // pane gets a tab.
+  // An empty split inherits the panels of the tab the user just left.
   const lastConnectionTabIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     const group = state.groups[state.activeGroupId];
     const tab = group?.tabs.find((t) => t.id === group.activeTabId);
-    if (tab && tab.tabType !== 'dashboard' && tab.tabType !== 'local-terminal') {
-      lastConnectionTabIdRef.current = tab.id;
-    }
+    if (!tab) return;
+    // Legacy SSH tabs can lack a type or protocol. Clear the fallback when
+    // leaving a tab whose protocol cannot serve the SSH panels.
+    const supportsPanels = (tab.tabType === undefined || tab.tabType === 'terminal' || tab.tabType === 'editor')
+      && (!tab.protocol || tab.protocol === 'SSH');
+    lastConnectionTabIdRef.current = supportsPanels ? tab.id : null;
   }, [state.activeGroupId, state.groups]);
 
   // Save state on every change (skip the initial mount to avoid re-saving loaded state)
