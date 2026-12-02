@@ -52,6 +52,7 @@
     "allow-get-network-latency",
     "allow-get-network-stats",
     "allow-get-processes",
+    "allow-get-remote-home-dir",
     "allow-get-session-health",
     "allow-get-system-locale",
     "allow-get-system-stats",
