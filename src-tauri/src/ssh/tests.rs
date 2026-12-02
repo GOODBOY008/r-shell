@@ -309,8 +309,9 @@ mod tests {
 mod shell_integration_tests {
     use crate::sftp_client::list_sftp_dir;
     use crate::ssh::{
-        bash_shell_integration_command, bash_version_from_probe, AuthMethod, BashVersion,
-        PtySession, SshClient, SshConfig, TunnelConfig,
+        bash_shell_integration_command, bash_version_from_probe, remote_shell_from_probe,
+        shell_integration_command, zsh_version_from_probe, AuthMethod, BashVersion, PtySession,
+        RemoteShell, SshClient, SshConfig, TunnelConfig,
     };
     use std::time::Duration;
     use tokio::time::{timeout, Instant};
@@ -366,6 +367,48 @@ mod shell_integration_tests {
         ] {
             assert_eq!(bash_version_from_probe(output), None, "output: {output:?}");
         }
+    }
+
+    #[test]
+    fn detects_zsh_from_the_combined_version_probe() {
+        assert_eq!(
+            zsh_version_from_probe("__RSHELL_BASH_VERSION____RSHELL_ZSH_VERSION__5.9"),
+            Some("5.9")
+        );
+        assert_eq!(
+            remote_shell_from_probe("__RSHELL_BASH_VERSION____RSHELL_ZSH_VERSION__5.9"),
+            Some(RemoteShell::Zsh)
+        );
+    }
+
+    #[test]
+    fn prefers_bash_when_both_version_variables_are_set() {
+        assert_eq!(
+            remote_shell_from_probe(
+                "__RSHELL_BASH_VERSION__5.2.15__RSHELL_ZSH_VERSION__5.9"
+            ),
+            Some(RemoteShell::Bash(BashVersion { major: 5, minor: 2 }))
+        );
+    }
+
+    #[test]
+    fn does_not_detect_unsupported_or_missing_shells() {
+        for output in [
+            "",
+            "__RSHELL_BASH_VERSION____RSHELL_ZSH_VERSION__",
+            "__RSHELL_ZSH_VERSION__",
+        ] {
+            assert_eq!(remote_shell_from_probe(output), None, "output: {output:?}");
+        }
+    }
+
+    #[test]
+    fn zsh_integration_installs_precmd_hook_and_emits_osc_7() {
+        let command = String::from_utf8(shell_integration_command(RemoteShell::Zsh)).unwrap();
+        assert!(command.starts_with(" stty echo;"));
+        assert!(command.contains("precmd_functions+=(__rshell_report_cwd)"));
+        assert!(command.contains("]7;file://"));
+        assert!(command.ends_with('\n'));
     }
 
     #[test]
