@@ -1638,6 +1638,49 @@ fn categorize_log_file(name: &str) -> String {
     }
 }
 
+/// Build the `/var/log` discovery command. `find -readable` is a GNU
+/// extension: BSD find (macOS) rejects the whole expression with
+/// "unknown primary or operator", and stderr is discarded, so the command
+/// looks like it simply found nothing. Callers try the GNU form first and
+/// retry without it on hosts that don't support it.
+fn log_discovery_find_command(require_readable: bool) -> String {
+    let readable = if require_readable { " -readable" } else { "" };
+    format!(
+        concat!(
+            "find /var/log -maxdepth 3 -type f \\( ",
+            "-name '*.log' -o -name '*.log.*' -o ",
+            "-name 'syslog' -o -name 'syslog.*' -o ",
+            "-name 'messages' -o -name 'messages.*' -o ",
+            "-name 'auth.log' -o -name 'auth.log.*' -o ",
+            "-name 'secure' -o -name 'secure.*' -o ",
+            "-name 'kern.log' -o -name 'daemon.log' -o ",
+            "-name 'dmesg' -o -name 'mail.log' -o ",
+            "-name 'cron' -o -name 'cron.log' -o ",
+            "-name 'boot.log' -o -name 'dpkg.log' -o ",
+            "-name 'yum.log' -o -name 'alternatives.log' ",
+            "\\){} 2>/dev/null | head -80"
+        ),
+        readable
+    )
+}
+
+#[cfg(test)]
+mod log_discovery_command_tests {
+    use super::log_discovery_find_command;
+
+    #[test]
+    fn gnu_variant_keeps_the_readable_primary() {
+        assert!(log_discovery_find_command(true).contains(" -readable "));
+    }
+
+    #[test]
+    fn portable_variant_omits_the_gnu_primary() {
+        let command = log_discovery_find_command(false);
+        assert!(!command.contains("-readable"));
+        assert!(command.ends_with("2>/dev/null | head -80"));
+    }
+}
+
 #[tauri::command]
 pub async fn discover_log_sources(
     connection_id: String,
@@ -1651,42 +1694,39 @@ pub async fn discover_log_sources(
 
     let mut sources: Vec<LogSource> = Vec::new();
 
-    // 1. Discover log files in /var/log (broad search)
-    let file_cmd = concat!(
-        "find /var/log -maxdepth 3 -type f \\( ",
-        "-name '*.log' -o -name '*.log.*' -o ",
-        "-name 'syslog' -o -name 'syslog.*' -o ",
-        "-name 'messages' -o -name 'messages.*' -o ",
-        "-name 'auth.log' -o -name 'auth.log.*' -o ",
-        "-name 'secure' -o -name 'secure.*' -o ",
-        "-name 'kern.log' -o -name 'daemon.log' -o ",
-        "-name 'dmesg' -o -name 'mail.log' -o ",
-        "-name 'cron' -o -name 'cron.log' -o ",
-        "-name 'boot.log' -o -name 'dpkg.log' -o ",
-        "-name 'yum.log' -o -name 'alternatives.log' ",
-        "\\) -readable 2>/dev/null | head -80"
-    );
-
-    if let Ok(output) = client
-        .execute_command_with_timeout(file_cmd, LONG_COMMAND_TIMEOUT)
-        .await
-    {
-        for line in output.lines() {
-            let path = line.trim().to_string();
-            if path.is_empty() {
-                continue;
+    // 1. Discover log files in /var/log (broad search). Try the GNU form with
+    // `-readable` first; on BSD find retry without it so macOS hosts list
+    // their logs instead of silently returning nothing.
+    let mut discovered: Vec<String> = Vec::new();
+    for require_readable in [true, false] {
+        let file_cmd = log_discovery_find_command(require_readable);
+        if let Ok(output) = client
+            .execute_command_with_timeout(&file_cmd, LONG_COMMAND_TIMEOUT)
+            .await
+        {
+            discovered = output
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !discovered.is_empty() {
+                break;
             }
-            let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-            let category = categorize_log_file(&name);
-            sources.push(LogSource {
-                id: format!("file:{}", path),
-                name,
-                source_type: "file".into(),
-                path,
-                category,
-                size_human: None,
-            });
         }
+    }
+
+    for path in discovered {
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let category = categorize_log_file(&name);
+        sources.push(LogSource {
+            id: format!("file:{}", path),
+            name,
+            source_type: "file".into(),
+            path,
+            category,
+            size_human: None,
+        });
     }
 
     // Get file sizes using du -h
