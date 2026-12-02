@@ -877,6 +877,69 @@ pub async fn list_files(
     Ok(entries)
 }
 
+/// Resolve the session user's home directory on the remote host.
+///
+/// The file browser used to hard-code `/home`, which is wrong for any host
+/// whose user home lives elsewhere (macOS, BSD, `/root`, containers). SFTP's
+/// `canonicalize(".")` resolves the server-side default directory without
+/// assuming a shell, so it is the primary source for SFTP/SSH. An SSH
+/// connection falls back to `$HOME` when the server has no SFTP subsystem.
+#[tauri::command]
+pub async fn get_remote_home_dir(
+    connection_id: String,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<String, String> {
+    let connection_type = state.get_connection_type(&connection_id).await;
+
+    match connection_type.as_deref() {
+        Some("SFTP") => {
+            let sftp_map = state.get_sftp_connection().await;
+            let connections = sftp_map.read().await;
+            let client = connections
+                .get(&connection_id)
+                .ok_or("SFTP connection not found")?;
+            let sftp = client.sftp_session().map_err(|e| e.to_string())?;
+            let path = sftp
+                .canonicalize(".")
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(path)
+        }
+        // FTP has no per-user home concept in this client; stay at the root.
+        Some("FTP") => Ok("/".to_string()),
+        None | Some("SSH") => {
+            let connection = state
+                .get_connection(&connection_id)
+                .await
+                .ok_or("Connection not found")?;
+            let client = connection.read().await;
+
+            // Prefer the SFTP default directory: it is shell-independent and
+            // matches what an `sftp` client lands on.
+            if let Ok(sftp) = client.open_sftp_session().await {
+                if let Ok(path) = sftp.canonicalize(".").await {
+                    if path.starts_with('/') {
+                        return Ok(path);
+                    }
+                }
+            }
+
+            // No SFTP subsystem — fall back to the login shell's $HOME.
+            let output = client
+                .execute_command(r#"printf '%s' "$HOME""#)
+                .await
+                .map_err(|e| e.to_string())?;
+            let home = output.trim();
+            if home.starts_with('/') {
+                Ok(home.to_string())
+            } else {
+                Err("Unable to resolve remote home directory".to_string())
+            }
+        }
+        Some(other) => Err(format!("Unsupported protocol: {}", other)),
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FileTransferRequest {
     pub connection_id: String,
