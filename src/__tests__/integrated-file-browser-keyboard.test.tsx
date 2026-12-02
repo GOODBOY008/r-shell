@@ -100,6 +100,61 @@ describe('IntegratedFileBrowser loading cleanup', () => {
   });
 });
 
+describe('IntegratedFileBrowser remote home and session restore', () => {
+  it('restores the directory of the selected host when switching back to a cached tab', async () => {
+    mocks.invoke.mockImplementation(async (command, { connectionId, path }) => {
+      if (command === 'get_remote_home_dir') return '/home';
+      if (command !== 'list_files') return [];
+      const name = connectionId + path.split('/').join('-') + '.txt';
+      return [{ name, file_type: 'File', size: 1 }];
+    });
+    const panel = (id: string) => <IntegratedFileBrowser connectionId={id} isConnected onClose={vi.fn()} />;
+    const visit = (path: string) => {
+      fireEvent.click(screen.getByTitle('Edit path'));
+      const input = screen.getByRole('textbox', { name: 'Edit path' });
+      fireEvent.change(input, { target: { value: path } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+    };
+
+    const view = render(panel('cache-a'));
+    await screen.findByTitle('cache-a-home.txt');
+    visit('/srv/first');
+    await screen.findByTitle('cache-a-srv-first.txt');
+    view.rerender(panel('cache-b'));
+    await screen.findByTitle('cache-b-home.txt');
+    visit('/opt/second');
+    await screen.findByTitle('cache-b-opt-second.txt');
+
+    mocks.invoke.mockClear();
+    view.rerender(panel('cache-a'));
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('list_files', {
+      connectionId: 'cache-a', path: '/srv/first',
+    }));
+    expect(screen.getByTitle('/srv/first')).toBeTruthy();
+    expect(screen.getByTitle('cache-a-srv-first.txt')).toBeTruthy();
+    expect(mocks.invoke).not.toHaveBeenCalledWith('list_files', { connectionId: 'cache-a', path: '/opt/second' });
+  });
+
+  it('resolves the initial home again after the panel closes during lookup', async () => {
+    let resolveFirstLookup!: (home: string) => void;
+    const firstLookup = new Promise<string>(resolve => { resolveFirstLookup = resolve; });
+    const getHome = vi.fn().mockReturnValueOnce(firstLookup).mockResolvedValue('/Users/remote');
+    mocks.invoke.mockImplementation(async command => command === 'get_remote_home_dir' ? getHome() : []);
+    const panel = <IntegratedFileBrowser connectionId="pending-lookup" isConnected onClose={vi.fn()} />;
+
+    const first = render(panel);
+    expect(getHome).toHaveBeenCalledTimes(1);
+    first.unmount();
+    render(panel);
+    await screen.findByTitle('/Users/remote');
+    await act(async () => resolveFirstLookup('/Users/stale'));
+
+    expect(mocks.invoke).toHaveBeenCalledWith('list_files', { connectionId: 'pending-lookup', path: '/Users/remote' });
+    expect(mocks.invoke).not.toHaveBeenCalledWith('list_files', { connectionId: 'pending-lookup', path: '/home' });
+    expect(screen.queryByTitle('/Users/stale')).toBeNull();
+  });
+});
+
 describe('IntegratedFileBrowser keyboard shortcuts', () => {
   it('does not intercept document shortcuts from editable targets', () => {
     render(
@@ -214,9 +269,7 @@ describe('IntegratedFileBrowser terminal directory following', () => {
     // out under CI timing jitter (pre-existing flake, seen on Windows + macOS).
     await screen.findByTitle('/srv/app');
     fireEvent.click(screen.getByTitle('Home'));
-    // Require the Home click to trigger its own load (1 mount safety-net call
-    // + 1 navigation call) — a bare "called with" can be satisfied by the
-    // mount's safety-net loadFiles('/home') and masks a no-op navigation.
+    // Expect both the initial listing and the Home click's navigation request.
     await waitFor(() => {
       expect(
         mocks.invoke.mock.calls.filter(([, args]) => args.path === '/home'),

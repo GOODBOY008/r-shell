@@ -63,6 +63,7 @@ fn main() {
             "get_network_latency",
             "get_network_stats",
             "get_processes",
+            "get_remote_home_dir",
             "get_session_health",
             "get_system_locale",
             "get_system_stats",
