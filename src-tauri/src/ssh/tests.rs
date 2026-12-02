@@ -411,6 +411,57 @@ mod shell_integration_tests {
         assert!(command.ends_with('\n'));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn installed_prompt_hooks_round_trip_cwd_in_real_shells() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let paths = [("ordinary", "ordinary"), ("空 格%#?", "空%20格%25%23%3F")];
+        for (name, _) in paths {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+
+        let bash = RemoteShell::Bash(BashVersion { major: 3, minor: 2 });
+        for (program, shell, hook) in [
+            ("bash", bash, "\"$PROMPT_COMMAND\""),
+            ("zsh", RemoteShell::Zsh, "\"${precmd_functions[@]}\""),
+        ] {
+            let mut script = String::from_utf8(shell_integration_command(shell)).unwrap();
+            script.push_str(hook);
+            for (name, encoded_name) in paths {
+                let cwd = root.join(name);
+                let output = std::process::Command::new(program)
+                    .args(["-c", &script])
+                    .current_dir(&cwd)
+                    .env_clear()
+                    .env("HOSTNAME", "rshell.test")
+                    .env("ZDOTDIR", &root)
+                    .output();
+                let output = match output {
+                    // macOS ships both shells. Other Unix hosts may have only one.
+                    Err(err)
+                        if !cfg!(target_os = "macos")
+                            && err.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        break
+                    }
+                    result => result.unwrap(),
+                };
+                assert!(output.status.success(), "{program}: {:?}", output.stderr);
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                let path = stdout
+                    .strip_prefix("\r\x1b[2K\x1b]7;file://rshell.test")
+                    .and_then(|s| s.strip_suffix("\x1b\\"))
+                    .unwrap_or_else(|| panic!("{program} emitted {stdout:?}"));
+                assert!(path.ends_with(encoded_name), "{program} emitted {path:?}");
+                let decoded = percent_encoding::percent_decode_str(path)
+                    .decode_utf8()
+                    .unwrap();
+                assert_eq!(decoded.as_ref(), cwd.to_str().unwrap(), "{program}");
+            }
+        }
+    }
+
     #[test]
     fn uses_scalar_prompt_command_before_bash_5_1() {
         for version in [
