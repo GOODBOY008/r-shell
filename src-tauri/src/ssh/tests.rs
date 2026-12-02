@@ -309,8 +309,9 @@ mod tests {
 mod shell_integration_tests {
     use crate::sftp_client::list_sftp_dir;
     use crate::ssh::{
-        bash_shell_integration_command, bash_version_from_probe, AuthMethod, BashVersion,
-        PtySession, SshClient, SshConfig, TunnelConfig,
+        bash_shell_integration_command, bash_version_from_probe, remote_shell_from_probe,
+        shell_integration_command, zsh_version_from_probe, AuthMethod, BashVersion, PtySession,
+        RemoteShell, SshClient, SshConfig, TunnelConfig,
     };
     use std::time::Duration;
     use tokio::time::{timeout, Instant};
@@ -365,6 +366,99 @@ mod shell_integration_tests {
             "5.2.37",
         ] {
             assert_eq!(bash_version_from_probe(output), None, "output: {output:?}");
+        }
+    }
+
+    #[test]
+    fn detects_zsh_from_the_combined_version_probe() {
+        assert_eq!(
+            zsh_version_from_probe("__RSHELL_BASH_VERSION____RSHELL_ZSH_VERSION__5.9"),
+            Some("5.9")
+        );
+        assert_eq!(
+            remote_shell_from_probe("__RSHELL_BASH_VERSION____RSHELL_ZSH_VERSION__5.9"),
+            Some(RemoteShell::Zsh)
+        );
+    }
+
+    #[test]
+    fn prefers_bash_when_both_version_variables_are_set() {
+        assert_eq!(
+            remote_shell_from_probe(
+                "__RSHELL_BASH_VERSION__5.2.15__RSHELL_ZSH_VERSION__5.9"
+            ),
+            Some(RemoteShell::Bash(BashVersion { major: 5, minor: 2 }))
+        );
+    }
+
+    #[test]
+    fn does_not_detect_unsupported_or_missing_shells() {
+        for output in [
+            "",
+            "__RSHELL_BASH_VERSION____RSHELL_ZSH_VERSION__",
+            "__RSHELL_ZSH_VERSION__",
+        ] {
+            assert_eq!(remote_shell_from_probe(output), None, "output: {output:?}");
+        }
+    }
+
+    #[test]
+    fn zsh_integration_installs_precmd_hook_and_emits_osc_7() {
+        let command = String::from_utf8(shell_integration_command(RemoteShell::Zsh)).unwrap();
+        assert!(command.starts_with(" stty echo;"));
+        assert!(command.contains("precmd_functions+=(__rshell_report_cwd)"));
+        assert!(command.contains("]7;file://"));
+        assert!(command.ends_with('\n'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_prompt_hooks_round_trip_cwd_in_real_shells() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let paths = [("ordinary", "ordinary"), ("空 格%#?", "空%20格%25%23%3F")];
+        for (name, _) in paths {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+
+        let bash = RemoteShell::Bash(BashVersion { major: 3, minor: 2 });
+        for (program, shell, hook) in [
+            ("bash", bash, "\"$PROMPT_COMMAND\""),
+            ("zsh", RemoteShell::Zsh, "\"${precmd_functions[@]}\""),
+        ] {
+            let mut script = String::from_utf8(shell_integration_command(shell)).unwrap();
+            script.push_str(hook);
+            for (name, encoded_name) in paths {
+                let cwd = root.join(name);
+                let output = std::process::Command::new(program)
+                    .args(["-c", &script])
+                    .current_dir(&cwd)
+                    .env_clear()
+                    .env("HOSTNAME", "rshell.test")
+                    .env("ZDOTDIR", &root)
+                    .output();
+                let output = match output {
+                    // macOS ships both shells. Other Unix hosts may have only one.
+                    Err(err)
+                        if !cfg!(target_os = "macos")
+                            && err.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        break
+                    }
+                    result => result.unwrap(),
+                };
+                assert!(output.status.success(), "{program}: {:?}", output.stderr);
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                let path = stdout
+                    .strip_prefix("\r\x1b[2K\x1b]7;file://rshell.test")
+                    .and_then(|s| s.strip_suffix("\x1b\\"))
+                    .unwrap_or_else(|| panic!("{program} emitted {stdout:?}"));
+                assert!(path.ends_with(encoded_name), "{program} emitted {path:?}");
+                let decoded = percent_encoding::percent_decode_str(path)
+                    .decode_utf8()
+                    .unwrap();
+                assert_eq!(decoded.as_ref(), cwd.to_str().unwrap(), "{program}");
+            }
         }
     }
 
