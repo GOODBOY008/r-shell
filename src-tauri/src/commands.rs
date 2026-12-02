@@ -2302,10 +2302,10 @@ pub struct GpuStats {
     pub index: u32,
     pub name: String,
     pub vendor: GpuVendor,
-    pub utilization: f64,          // GPU core usage %
-    pub memory_used: u64,          // MiB
-    pub memory_total: u64,         // MiB
-    pub memory_percent: f64,       // Calculated
+    pub utilization: f64,  // GPU core usage %
+    pub memory_used: u64,  // MiB
+    pub memory_total: u64, // MiB
+    pub memory_percent: Option<f64>,
     pub temperature: Option<f64>,  // Celsius
     pub power_draw: Option<f64>,   // Watts
     pub power_limit: Option<f64>,  // Watts
@@ -2376,32 +2376,45 @@ fn parse_ioreg_number(output: &str, key: &str) -> Option<f64> {
 /// Parse the GPU block emitted by `ioreg -r -d 1 -w 0 -c IOAccelerator`.
 /// Returns `None` when the output has no recognisable Apple accelerator data.
 pub(crate) fn parse_apple_gpu_ioreg(output: &str) -> Option<AppleGpuSample> {
-    let model = output.lines().find_map(|line| {
-        let line = line.trim();
-        let rest = line.strip_prefix("\"model\"")?;
-        let rest = rest.trim_start().strip_prefix('=')?;
-        parse_ioreg_string(rest)
-    });
-    let utilization = parse_ioreg_number(output, "Device Utilization %");
-    let memory_used_bytes = parse_ioreg_number(output, "In use system memory")
-        .map(|bytes| bytes.max(0.0) as u64);
-
-    if model.is_none() && utilization.is_none() && memory_used_bytes.is_none() {
-        None
-    } else {
+    // At depth 1 each root accelerator starts with "+-o ". The performance
+    // keys are shared with other vendors, so read only the Apple device's block.
+    let devices = output.trim_start().strip_prefix("+-o ")?;
+    devices.split("\n+-o ").find_map(|device| {
+        let (header, properties) = device.split_once('\n')?;
+        let agx = header.contains("<class AGXAccelerator");
+        let apple_vendor = properties
+            .lines()
+            .any(|line| line.trim() == "\"vendor-id\" = <6b100000>");
+        if !agx && !apple_vendor {
+            return None;
+        }
+        let model = properties.lines().find_map(|line| {
+            let rest = line.trim().strip_prefix("\"model\"")?;
+            parse_ioreg_string(rest.trim_start().strip_prefix('=')?)
+        });
+        let utilization = parse_ioreg_number(properties, "Device Utilization %");
+        let memory_used_bytes = parse_ioreg_number(properties, "In use system memory")
+            .map(|bytes| bytes.max(0.0) as u64);
+        if model.is_none() && utilization.is_none() && memory_used_bytes.is_none() {
+            return None;
+        }
         Some(AppleGpuSample {
             model,
             utilization,
             memory_used_bytes,
         })
-    }
+    })
+}
+
+fn gpu_memory_percent(used: u64, total: u64) -> Option<f64> {
+    (total > 0).then(|| used as f64 / total as f64 * 100.0)
 }
 
 const IOREG_GPU_COMMAND: &str = "ioreg -r -d 1 -w 0 -c IOAccelerator 2>/dev/null";
 
 #[cfg(test)]
 mod apple_gpu_parse_tests {
-    use super::parse_apple_gpu_ioreg;
+    use super::{gpu_memory_percent, parse_apple_gpu_ioreg};
 
     const SAMPLE: &str = r#"
 +-o AGXAcceleratorG16G  <class AGXAcceleratorG16G, id 0x1000005d9>
@@ -2429,7 +2442,10 @@ mod apple_gpu_parse_tests {
 
     #[test]
     fn accepts_the_older_angle_bracket_model_form() {
-        let output = "\"model\" = <\"Apple M2\">\n";
+        let output = r#"+-o gpu  <class IOAccelerator>
+            "vendor-id" = <6b100000>
+            "model" = <"Apple M2">
+        "#;
         let sample = parse_apple_gpu_ioreg(output).unwrap();
         assert_eq!(sample.model.as_deref(), Some("Apple M2"));
         assert_eq!(sample.utilization, None);
@@ -2439,6 +2455,29 @@ mod apple_gpu_parse_tests {
     fn rejects_output_without_accelerator_fields() {
         assert_eq!(parse_apple_gpu_ioreg(""), None);
         assert_eq!(parse_apple_gpu_ioreg("+-o something\n  \"foo\" = 1\n"), None);
+    }
+
+    #[test]
+    fn ignores_other_vendors_and_keeps_counters_on_their_own_accelerator() {
+        let intel = r#"+-o IntelAccelerator  <class IntelAccelerator>
+    "model" = "Intel Iris"
+    "PerformanceStatistics" = {"Device Utilization %"=89,"In use system memory"=4096}
+"#;
+        let apple = "+-o gpu  <class AGXAcceleratorG16G>\n  \"model\" = \"Apple M4\"\n";
+        assert_eq!(parse_apple_gpu_ioreg(intel), None);
+        for output in [format!("{intel}{apple}"), format!("{apple}{intel}")] {
+            let sample = parse_apple_gpu_ioreg(&output).unwrap();
+            assert_eq!(sample.model.as_deref(), Some("Apple M4"));
+            assert_eq!(sample.utilization, None);
+            assert_eq!(sample.memory_used_bytes, None);
+        }
+    }
+
+    #[test]
+    fn distinguishes_missing_vram_capacity_from_an_idle_device() {
+        assert_eq!(gpu_memory_percent(807, 0), None);
+        assert_eq!(gpu_memory_percent(0, 4096), Some(0.0));
+        assert_eq!(gpu_memory_percent(100, 400), Some(25.0));
     }
 }
 
@@ -2659,12 +2698,7 @@ pub async fn get_gpu_stats(
                     let name = parts[1].to_string();
                     let utilization = parts[2].parse::<f64>().unwrap_or(0.0);
                     let memory_used = parts[3].parse::<u64>().unwrap_or(0);
-                    let memory_total = parts[4].parse::<u64>().unwrap_or(1);
-                    let memory_percent = if memory_total > 0 {
-                        (memory_used as f64 / memory_total as f64) * 100.0
-                    } else {
-                        0.0
-                    };
+                    let memory_total = parts[4].parse::<u64>().unwrap_or(0);
 
                     let temperature = parts.get(5).and_then(|s| s.parse::<f64>().ok());
                     let power_draw = parts.get(6).and_then(|s| s.parse::<f64>().ok());
@@ -2680,7 +2714,7 @@ pub async fn get_gpu_stats(
                         utilization,
                         memory_used,
                         memory_total,
-                        memory_percent,
+                        memory_percent: gpu_memory_percent(memory_used, memory_total),
                         temperature,
                         power_draw,
                         power_limit,
@@ -2736,13 +2770,7 @@ pub async fn get_gpu_stats(
                                 .and_then(|v| v.as_str())
                                 .and_then(|s| s.parse::<u64>().ok())
                                 .map(|b| b / (1024 * 1024))
-                                .unwrap_or(1);
-
-                            let memory_percent = if memory_total > 0 {
-                                (memory_used as f64 / memory_total as f64) * 100.0
-                            } else {
-                                0.0
-                            };
+                                .unwrap_or(0);
 
                             let temperature = value
                                 .get("Temperature (Sensor edge) (C)")
@@ -2766,7 +2794,7 @@ pub async fn get_gpu_stats(
                                 utilization,
                                 memory_used,
                                 memory_total,
-                                memory_percent,
+                                memory_percent: gpu_memory_percent(memory_used, memory_total),
                                 temperature,
                                 power_draw,
                                 power_limit: None,
@@ -2829,12 +2857,7 @@ done
                     let index = parts[0].parse::<u32>().unwrap_or(0);
                     let utilization = parts[1].parse::<f64>().unwrap_or(0.0);
                     let memory_used = parts[2].parse::<u64>().unwrap_or(0) / (1024 * 1024); // bytes to MiB
-                    let memory_total = parts[3].parse::<u64>().unwrap_or(1) / (1024 * 1024);
-                    let memory_percent = if memory_total > 0 {
-                        (memory_used as f64 / memory_total as f64) * 100.0
-                    } else {
-                        0.0
-                    };
+                    let memory_total = parts[3].parse::<u64>().unwrap_or(0) / (1024 * 1024);
 
                     // Temperature is in millidegrees
                     let temperature = parts[4].parse::<f64>().ok().map(|t| t / 1000.0);
@@ -2853,7 +2876,7 @@ done
                         utilization,
                         memory_used,
                         memory_total,
-                        memory_percent,
+                        memory_percent: gpu_memory_percent(memory_used, memory_total),
                         temperature,
                         power_draw,
                         power_limit: None,
@@ -2889,7 +2912,7 @@ done
                     utilization: sample.utilization.unwrap_or(0.0),
                     memory_used,
                     memory_total: 0,
-                    memory_percent: 0.0,
+                    memory_percent: None,
                     temperature: None,
                     power_draw: None,
                     power_limit: None,

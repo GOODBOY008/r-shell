@@ -71,7 +71,7 @@ interface GpuStats {
   utilization: number;
   memory_used: number;      // MiB
   memory_total: number;     // MiB
-  memory_percent: number;
+  memory_percent: number | null;
   temperature?: number;     // Celsius
   power_draw?: number;      // Watts
   power_limit?: number;     // Watts
@@ -466,8 +466,10 @@ export function BuiltinMonitorModules({ connectionId, active, visible, enabled, 
     color: MONITOR_CHART_COLORS[index % MONITOR_CHART_COLORS.length],
   })) : [
     { key: `utilization:${selectedGpuIndex}`, label: t('systemMonitor.gpuLabel'), color: firstColor },
-    { key: `memory:${selectedGpuIndex}`, label: t('systemMonitor.vram'), color: secondColor },
   ];
+  if (selectedGpuIndex !== 'all' && currentGpu?.memory_percent != null) {
+    gpuSeries.push({ key: `memory:${selectedGpuIndex}`, label: t('systemMonitor.vram'), color: secondColor });
+  }
   const tempKey = `temperature:${selectedGpuIndex}`;
 
   return (
@@ -544,11 +546,11 @@ export function BuiltinMonitorModules({ connectionId, active, visible, enabled, 
                             <div className="space-y-0.5">
                               <div className="flex justify-between text-[11px]">
                                 <span className="text-muted-foreground">{t('systemMonitor.vram')}</span>
-                                <span className={`font-semibold ${getUsageColor(gpu.memory_percent ?? 0)}`}>
-                                  {(gpu.memory_percent ?? 0).toFixed(0)}%
-                                </span>
+                                {gpu.memory_percent != null && <span className={`font-semibold ${getUsageColor(gpu.memory_percent)}`}>
+                                  {gpu.memory_percent.toFixed(0)}%
+                                </span>}
                               </div>
-                              <Progress value={gpu.memory_percent ?? 0} className={`h-1 ${getProgressColor(gpu.memory_percent ?? 0)}`} />
+                              {gpu.memory_percent != null && <Progress value={gpu.memory_percent} className={`h-1 ${getProgressColor(gpu.memory_percent)}`} />}
                               <div className="text-[11px] text-muted-foreground text-right">
                                 {(gpu.memory_total ?? 0) > 0
                                   ? `${(gpu.memory_used ?? 0).toLocaleString()} MiB / ${(gpu.memory_total ?? 0).toLocaleString()} MiB`
@@ -615,11 +617,11 @@ export function BuiltinMonitorModules({ connectionId, active, visible, enabled, 
                     <div className="space-y-1">
                       <div className="flex justify-between items-center gap-1">
                         <span className="text-xs font-medium">{t('systemMonitor.vram')}</span>
-                        <span className={`text-xs font-semibold ${getUsageColor(currentGpu.memory_percent ?? 0)}`}>
-                          {(currentGpu.memory_percent ?? 0).toFixed(1)}%
-                        </span>
+                        {currentGpu.memory_percent != null && <span className={`text-xs font-semibold ${getUsageColor(currentGpu.memory_percent)}`}>
+                          {currentGpu.memory_percent.toFixed(1)}%
+                        </span>}
                       </div>
-                      <Progress value={currentGpu.memory_percent ?? 0} className={`h-1.5 ${getProgressColor(currentGpu.memory_percent ?? 0)}`} />
+                      {currentGpu.memory_percent != null && <Progress value={currentGpu.memory_percent} className={`h-1.5 ${getProgressColor(currentGpu.memory_percent)}`} />}
                       <div className="text-[11px] text-muted-foreground text-right leading-tight">
                         {(currentGpu.memory_total ?? 0) > 0
                           ? `${currentGpu.memory_used ?? 0} MiB / ${currentGpu.memory_total ?? 0} MiB`

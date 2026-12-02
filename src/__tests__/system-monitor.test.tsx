@@ -200,7 +200,7 @@ it('keeps chart cards visible while sampling and draws a first reading, includin
   mocks.invoke.mockImplementation(async (command, args) => {
     switch (command) {
       case 'detect_gpu': return { available: true, gpus: [{ index: 0, name: 'GPU', vendor: 'nvidia' }] };
-      case 'get_gpu_stats': return { success: true, gpus: [{ index: 0, name: 'GPU', vendor: 'nvidia', utilization: 0, memory_percent: 0 }] };
+      case 'get_gpu_stats': return { success: true, gpus: [{ index: 0, name: 'GPU', vendor: 'nvidia', utilization: 0, memory_used: 0, memory_total: 4096, memory_percent: 0 }] };
       case 'get_network_latency': return { success: true, latency_ms: 0 };
       case 'run_monitor_command': return { status: 'success', stdout: '0' };
       default: return defaults(command, args);
@@ -226,6 +226,39 @@ it('keeps chart cards visible while sampling and draws a first reading, includin
   } finally {
     unmount();
     localStorage.removeItem(MONITOR_STORAGE_KEY);
+  }
+});
+
+it.each([1, 2])('shows unified memory in MiB without a percentage in the %i-GPU layout', async count => {
+  setupInvoke();
+  const defaults = mocks.invoke.getMockImplementation()!;
+  const gpus = [
+    { index: 0, name: 'Apple M4', vendor: 'apple', utilization: 30, memory_used: 807, memory_total: 0, memory_percent: null },
+    { index: 1, name: 'Discrete GPU', vendor: 'amd', utilization: 20, memory_used: 100, memory_total: 400, memory_percent: 25 },
+  ].slice(0, count);
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'detect_gpu') return { available: true, gpus };
+    if (command === 'get_gpu_stats') return { success: true, gpus };
+    return defaults(command, args);
+  });
+  const { unmount } = render(<SystemMonitor connectionId="mac" />);
+  try {
+    const amount = await screen.findByText('807 MiB');
+    const memory = within(amount.parentElement!);
+    expect(memory.getByText('VRAM')).toBeTruthy();
+    expect(memory.queryByText(/%/)).toBeNull();
+    expect(memory.queryByRole('progressbar')).toBeNull();
+    const chart = await screen.findByLabelText('GPU Monitor history');
+    const [point] = JSON.parse(chart.getAttribute('data-history')!);
+    expect(point).toMatchObject({ 'utilization:0': 30, 'memory:0': null });
+    if (count === 1) {
+      expect(within(chart.closest('figure')!).queryByText('VRAM')).toBeNull();
+    } else {
+      expect(screen.getByText('25%')).toBeTruthy();
+      expect(point['memory:1']).toBe(25);
+    }
+  } finally {
+    unmount();
   }
 });
 
