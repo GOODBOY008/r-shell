@@ -202,6 +202,7 @@ interface IntegratedFileBrowserProps {
 
 // Cache to store state per session
 const sessionStateCache = new Map<string, {
+  homePath: string;
   currentPath: string;
   files: FileItem[];
   selectedFiles: Set<string>;
@@ -248,10 +249,6 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   );
   const loadingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastFailedFollowPathRef = useRef<string | null>(null);
-  // Tracks which connectionId the current path/files state belongs to.
-  // Updated synchronously (via ref) in the restore effect so the save effect
-  // never writes stale data from the previous connection under the new id.
-  const effectiveConnectionIdRef = useRef<string | undefined>(undefined);
   // Monotonic counter: each loadFiles call stamps its own gen; stale responses are discarded.
   const loadGenRef = useRef(0);
   useEffect(() => () => {
@@ -260,12 +257,6 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     if (loadingTimerRef.current !== null) clearTimeout(loadingTimerRef.current);
     loadingTimerRef.current = null;
   }, []);
-  // Tracks the connectionId for which files were last successfully loaded.
-  const lastLoadedConnectionIdRef = useRef<string | null>(null);
-  // Tracks the previous connectionId so the main load effect can skip
-  // connection-change loads (leaving them to the safety-net) and only handle
-  // path / isConnected changes within the same connection.
-  const prevConnectionIdRef = useRef<string | undefined>(undefined);
   // A successful follow load already fetched its target before committing the
   // breadcrumb path. Skip the normal path-change load once to avoid a duplicate request.
   const followedPathLoadRef = useRef<string | null>(null);
@@ -336,42 +327,25 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     { name: 'data.json', type: 'file', size: 5120, modified: new Date('2024-01-12'), permissions: '-rw-r--r--', owner: 'www-data', group: 'www-data', path: 'data.json' }
   ];
 
-  // Restore or initialize state when connection changes.
-  // IMPORTANT: update effectiveConnectionIdRef and committedPathRef FIRST
-  // (synchronously) so the save effect and load effects read correct values.
-  //
-  // When switching to a connection that has cached state, we deliberately
-  // do NOT call any setState — this avoids an unnecessary re-render that
-  // would flash the previous connection's files.  The safety-net effect
-  // below handles loading fresh files for the new connection.
-  //
-  // For a brand-new connection (no cache), we reset state to defaults so the
-  // UI starts clean.
+  // Restore path, home and visible entries together. A render between the tab
+  // switch and the first listing must never mirror the previous tab's path.
   useEffect(() => {
-    effectiveConnectionIdRef.current = connectionId;
-    if (connectionId) {
-      const cached = sessionStateCache.get(connectionId);
-      freshConnectionRef.current = cached ? null : connectionId;
-      const newPath = cached?.currentPath ?? '/home';
-      committedPathRef.current = newPath;
-      if (!cached) {
-        // New connection — reset state to defaults.
-        setCurrentPath('/home');
-        setFiles([]);
-        setSelectedFiles(new Set());
-        setSearchTerm('');
-        setNavHistory(['/home']);
-        setNavIndex(0);
-      }
-      // Cached connection: skip setState to avoid re-render.
-      // The safety-net effect will load fresh files.
-    }
-    // A cached path is immediately loadable; a fresh connection waits for
-    // `get_remote_home_dir` (see the effect below) so it never requests /home
-    // on a host whose home lives elsewhere.
-    if (connectionId && sessionStateCache.has(connectionId)) {
-      setHomeResolvedFor(connectionId);
-    }
+    const cached = sessionStateCache.get(connectionId);
+    const path = cached?.currentPath ?? '/home';
+    const home = cached?.homePath ?? '/home';
+    loadGenRef.current += 1;
+    followedPathLoadRef.current = null;
+    freshConnectionRef.current = cached ? null : connectionId;
+    committedPathRef.current = path;
+    homePathRef.current = home;
+    setHomeResolvedFor(cached ? connectionId : null);
+    setHomePath(home);
+    setCurrentPath(path);
+    setFiles(cached?.files ?? []);
+    setSelectedFiles(cached?.selectedFiles ?? new Set());
+    setSearchTerm(cached?.searchTerm ?? '');
+    setNavHistory([path]);
+    setNavIndex(0);
   }, [connectionId]);
 
   // Resolve the real home directory before the first listing of a fresh
@@ -395,16 +369,14 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
           && home !== '/home'
         ) {
           committedPathRef.current = home;
-          followedPathLoadRef.current = home;
           setCurrentPath(home);
           setNavHistory([home]);
           setNavIndex(0);
         }
+        freshConnectionRef.current = null;
       })
       .catch(() => {
         if (cancelled) return;
-        homePathRef.current = '/home';
-        setHomePath('/home');
         setHomeResolvedFor(connectionId);
       });
     return () => {
@@ -412,57 +384,28 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     };
   }, [connectionId, isConnected]);
 
-  // Persist state to cache whenever data changes.
-  // connectionId is intentionally omitted from deps: we only want this to fire
-  // when the *data* changes for the currently active connection, not when we
-  // switch connections (which would write the old connection's path under the
-  // new connection's id before the restore effect sets the correct data).
+  // A provisional /home is not a visited directory. If the panel is closed
+  // while lookup is in flight, the next mount must still resolve the home.
+  const homeReady = homeResolvedFor === connectionId;
   useEffect(() => {
-    const id = effectiveConnectionIdRef.current;
-    if (id) {
-      sessionStateCache.set(id, {
-        currentPath,
-        files,
-        selectedFiles,
-        searchTerm
-      });
+    if (homeReady) {
+      sessionStateCache.set(connectionId, { currentPath, homePath, files, selectedFiles, searchTerm });
     }
-  }, [currentPath, files, selectedFiles, searchTerm]);
+  }, [connectionId, currentPath, homePath, homeReady, files, selectedFiles, searchTerm]);
 
-  // Home resolution is a prerequisite for the first listing of a connection:
-  // loading before it answers would request the wrong `/home` on some hosts.
-  const homeReady = !connectionId || !isConnected || homeResolvedFor === connectionId;
+  useEffect(() => {
+    setCreateTarget(null);
+  }, [connectionId, isConnected]);
 
-  // Main load effect: handles currentPath and isConnected changes within the
-  // SAME connection.  Connection switches are handled exclusively by the
-  // safety-net effect below, avoiding duplicate concurrent loads that race
-  // on the generation counter and can leave the file list empty.
   useEffect(() => {
     if (!isConnected || !connectionId || !homeReady) return;
-    // Skip if connectionId just changed — the safety-net effect handles that.
-    if (prevConnectionIdRef.current !== connectionId) return;
-    if (followedPathLoadRef.current === committedPathRef.current) {
+    if (followedPathLoadRef.current === currentPath) {
       followedPathLoadRef.current = null;
       return;
     }
-    void loadFiles(committedPathRef.current);
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- loadFiles is a stable inline fn; adding it would cause infinite re-renders, and homeReady is only a gate (the safety-net effect performs the first load once it flips)
-  }, [currentPath, isConnected, connectionId]);
-
-  // Safety-net: fires on every connectionId change AND when the connection
-  // (re-)establishes.  Guarantees a fresh directory load when switching
-  // connections, even if the main load effect was short-circuited by the
-  // generation counter during a rapid switch (A→B→A).  Also covers the
-  // case where isConnected was false at switch time (e.g. PtyTerminal
-  // auto-reconnecting) and later became true.
-  useEffect(() => {
-    prevConnectionIdRef.current = connectionId;
-    setCreateTarget(null);
-    if (isConnected && connectionId && homeReady) {
-      void loadFiles(committedPathRef.current);
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- loadFiles is a stable inline fn
-  }, [connectionId, isConnected, homeReady]);
+    void loadFiles(currentPath);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- loadFiles changes on render
+  }, [connectionId, isConnected, homeReady, currentPath]);
 
   useEffect(() => {
     if (
@@ -764,11 +707,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
         
         if (gen !== loadGenRef.current) return; // stale — a newer load superseded us
         setFiles(parsedFiles);
-        // Sync the breadcrumb path with what was actually loaded.
-        // This is essential on connection switch: the restore effect
-        // intentionally skips setCurrentPath to avoid an extra re-render,
-        // so we update it here together with files in a single batched
-        // setState — breadcrumb and file list stay consistent.
+        // A follow or fallback listing may load a path other than the current breadcrumb.
         if (currentPath !== targetPath) {
           if (preservePathOnError) followedPathLoadRef.current = targetPath;
           setCurrentPath(targetPath);
@@ -776,7 +715,6 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
           setNavIndex(0);
           setSelectedFiles(new Set());
         }
-        lastLoadedConnectionIdRef.current = connectionId;
         lastFailedFollowPathRef.current = null;
       } else {
         // Empty or whitespace-only output — directory is genuinely empty
@@ -800,7 +738,6 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
           setNavIndex(0);
           setSelectedFiles(new Set());
         }
-        lastLoadedConnectionIdRef.current = connectionId;
         lastFailedFollowPathRef.current = null;
       }
     } catch (error) {
