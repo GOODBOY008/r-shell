@@ -1638,6 +1638,54 @@ fn categorize_log_file(name: &str) -> String {
     }
 }
 
+// BSD and GNU find both support -exec; test -r checks access as the SSH user.
+const LOG_DISCOVERY_COMMAND: &str = concat!(
+    "find /var/log -maxdepth 3 -type f \\( ",
+    "-name '*.log' -o -name '*.log.*' -o ",
+    "-name 'syslog' -o -name 'syslog.*' -o ",
+    "-name 'messages' -o -name 'messages.*' -o ",
+    "-name 'auth.log' -o -name 'auth.log.*' -o ",
+    "-name 'secure' -o -name 'secure.*' -o ",
+    "-name 'kern.log' -o -name 'daemon.log' -o ",
+    "-name 'dmesg' -o -name 'mail.log' -o ",
+    "-name 'cron' -o -name 'cron.log' -o ",
+    "-name 'boot.log' -o -name 'dpkg.log' -o ",
+    "-name 'yum.log' -o -name 'alternatives.log' ",
+    "\\) -exec test -r {} \\; -print 2>/dev/null | head -80"
+);
+
+#[cfg(all(test, unix))]
+mod log_discovery_command_tests {
+    use super::LOG_DISCOVERY_COMMAND;
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    #[test]
+    fn discovers_only_matching_files_readable_by_the_current_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private.log");
+        fs::write(&private, "").unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(dir.path().join("with spaces.log"), "").unwrap();
+        fs::write(dir.path().join("other.txt"), "").unwrap();
+
+        let output = Command::new("sh")
+            .args(["-c", &LOG_DISCOVERY_COMMAND.replacen("/var/log", ".", 1)])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let paths: Vec<_> = stdout.lines().collect();
+        assert!(paths.contains(&"./with spaces.log"));
+        assert!(!paths.contains(&"./other.txt"));
+        // A privileged account can legitimately read a mode-000 file.
+        assert_eq!(
+            paths.contains(&"./private.log"),
+            fs::File::open(private).is_ok()
+        );
+    }
+}
+
 #[tauri::command]
 pub async fn discover_log_sources(
     connection_id: String,
@@ -1651,38 +1699,19 @@ pub async fn discover_log_sources(
 
     let mut sources: Vec<LogSource> = Vec::new();
 
-    // 1. Discover log files in /var/log (broad search)
-    let file_cmd = concat!(
-        "find /var/log -maxdepth 3 -type f \\( ",
-        "-name '*.log' -o -name '*.log.*' -o ",
-        "-name 'syslog' -o -name 'syslog.*' -o ",
-        "-name 'messages' -o -name 'messages.*' -o ",
-        "-name 'auth.log' -o -name 'auth.log.*' -o ",
-        "-name 'secure' -o -name 'secure.*' -o ",
-        "-name 'kern.log' -o -name 'daemon.log' -o ",
-        "-name 'dmesg' -o -name 'mail.log' -o ",
-        "-name 'cron' -o -name 'cron.log' -o ",
-        "-name 'boot.log' -o -name 'dpkg.log' -o ",
-        "-name 'yum.log' -o -name 'alternatives.log' ",
-        "\\) -readable 2>/dev/null | head -80"
-    );
-
+    // 1. Discover readable log files in /var/log.
     if let Ok(output) = client
-        .execute_command_with_timeout(file_cmd, LONG_COMMAND_TIMEOUT)
+        .execute_command_with_timeout(LOG_DISCOVERY_COMMAND, LONG_COMMAND_TIMEOUT)
         .await
     {
-        for line in output.lines() {
-            let path = line.trim().to_string();
-            if path.is_empty() {
-                continue;
-            }
-            let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        for path in output.lines().map(str::trim).filter(|path| !path.is_empty()) {
+            let name = path.rsplit('/').next().unwrap_or(path).to_string();
             let category = categorize_log_file(&name);
             sources.push(LogSource {
                 id: format!("file:{}", path),
                 name,
                 source_type: "file".into(),
-                path,
+                path: path.to_string(),
                 category,
                 size_human: None,
             });
