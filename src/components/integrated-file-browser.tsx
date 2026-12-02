@@ -223,6 +223,10 @@ const FOLLOW_TERMINAL_DIRECTORY_KEY = 'rshell-follow-terminal-directory';
 export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, terminalWorkingDirectory, onClose: _onClose, onOpenInLogMonitor, onOpenInEditor }: IntegratedFileBrowserProps) {
   const { t } = useTranslation();
   const [currentPath, setCurrentPath] = useState('/home');
+  // Real remote home directory. `/home` is only the provisional fallback used
+  // until `get_remote_home_dir` answers for the current connection.
+  const [homePath, setHomePath] = useState('/home');
+  const [homeResolvedFor, setHomeResolvedFor] = useState<string | null>(null);
   const [files, setFiles] = useState<FileItem[]>([]);
   const [selectedFiles, setSelectedFiles] = useState<Set<string>>(new Set());
   const [openingFiles, setOpeningFiles] = useState<Set<string>>(new Set());
@@ -271,6 +275,10 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   // new state value. This prevents the stale-path → error-toast race on tab switch.
   const committedPathRef = useRef('/home');
   committedPathRef.current = currentPath; // mirror latest state every render
+  const homePathRef = useRef('/home');
+  // Connection whose state had no cache at restore time. We only auto-navigate
+  // such a fresh connection to the resolved home; cached paths must be kept.
+  const freshConnectionRef = useRef<string | null>(null);
   const [fileClipboard, setFileClipboard] = useState<FileClipboard | null>(null);
   const clipboard = fileClipboard?.connectionId === connectionId ? fileClipboard : null;
   const [isPasting, setIsPasting] = useState(false);
@@ -343,6 +351,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     effectiveConnectionIdRef.current = connectionId;
     if (connectionId) {
       const cached = sessionStateCache.get(connectionId);
+      freshConnectionRef.current = cached ? null : connectionId;
       const newPath = cached?.currentPath ?? '/home';
       committedPathRef.current = newPath;
       if (!cached) {
@@ -357,7 +366,51 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       // Cached connection: skip setState to avoid re-render.
       // The safety-net effect will load fresh files.
     }
+    // A cached path is immediately loadable; a fresh connection waits for
+    // `get_remote_home_dir` (see the effect below) so it never requests /home
+    // on a host whose home lives elsewhere.
+    if (connectionId && sessionStateCache.has(connectionId)) {
+      setHomeResolvedFor(connectionId);
+    }
   }, [connectionId]);
+
+  // Resolve the real home directory before the first listing of a fresh
+  // connection. Without this the browser asked for `/home` unconditionally,
+  // which fails on macOS/BSD/`/root` hosts.
+  useEffect(() => {
+    if (!connectionId || !isConnected) return;
+    let cancelled = false;
+    void invoke<string>('get_remote_home_dir', { connectionId })
+      .then((resolved) => {
+        if (cancelled) return;
+        const home = typeof resolved === 'string' && resolved.startsWith('/') ? resolved : '/home';
+        homePathRef.current = home;
+        setHomePath(home);
+        setHomeResolvedFor(connectionId);
+        // Move a fresh connection off the provisional /home once. Cached
+        // connections already restored their own path above.
+        if (
+          freshConnectionRef.current === connectionId
+          && committedPathRef.current === '/home'
+          && home !== '/home'
+        ) {
+          committedPathRef.current = home;
+          followedPathLoadRef.current = home;
+          setCurrentPath(home);
+          setNavHistory([home]);
+          setNavIndex(0);
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        homePathRef.current = '/home';
+        setHomePath('/home');
+        setHomeResolvedFor(connectionId);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [connectionId, isConnected]);
 
   // Persist state to cache whenever data changes.
   // connectionId is intentionally omitted from deps: we only want this to fire
@@ -376,12 +429,16 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     }
   }, [currentPath, files, selectedFiles, searchTerm]);
 
+  // Home resolution is a prerequisite for the first listing of a connection:
+  // loading before it answers would request the wrong `/home` on some hosts.
+  const homeReady = !connectionId || !isConnected || homeResolvedFor === connectionId;
+
   // Main load effect: handles currentPath and isConnected changes within the
   // SAME connection.  Connection switches are handled exclusively by the
   // safety-net effect below, avoiding duplicate concurrent loads that race
   // on the generation counter and can leave the file list empty.
   useEffect(() => {
-    if (!isConnected || !connectionId) return;
+    if (!isConnected || !connectionId || !homeReady) return;
     // Skip if connectionId just changed — the safety-net effect handles that.
     if (prevConnectionIdRef.current !== connectionId) return;
     if (followedPathLoadRef.current === committedPathRef.current) {
@@ -389,7 +446,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       return;
     }
     void loadFiles(committedPathRef.current);
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- loadFiles is a stable inline fn; adding it would cause infinite re-renders
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- loadFiles is a stable inline fn; adding it would cause infinite re-renders, and homeReady is only a gate (the safety-net effect performs the first load once it flips)
   }, [currentPath, isConnected, connectionId]);
 
   // Safety-net: fires on every connectionId change AND when the connection
@@ -401,16 +458,17 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   useEffect(() => {
     prevConnectionIdRef.current = connectionId;
     setCreateTarget(null);
-    if (isConnected && connectionId) {
+    if (isConnected && connectionId && homeReady) {
       void loadFiles(committedPathRef.current);
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps -- loadFiles is a stable inline fn
-  }, [connectionId, isConnected]);
+  }, [connectionId, isConnected, homeReady]);
 
   useEffect(() => {
     if (
       !followTerminalDirectory
       || !isConnected
+      || !homeReady
       || !terminalWorkingDirectory
       || terminalWorkingDirectory.path === committedPathRef.current
     ) {
@@ -419,7 +477,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
 
     void loadFiles(terminalWorkingDirectory.path, true);
   // eslint-disable-next-line react-hooks/exhaustive-deps -- sequence intentionally re-runs follow after every completed prompt
-  }, [connectionId, isConnected, followTerminalDirectory, terminalWorkingDirectory?.path, terminalWorkingDirectory?.sequence]);
+  }, [connectionId, isConnected, homeReady, followTerminalDirectory, terminalWorkingDirectory?.path, terminalWorkingDirectory?.sequence]);
 
   useCommandShortcuts({
     refreshFiles: () => { void loadFiles(); },
@@ -765,12 +823,12 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       }
 
       // If the target path doesn't exist on this server (ls exit code 2),
-      // fall back to /home.  This commonly happens when switching to a
-      // connection whose cached path from a previous session doesn't exist
-      // on the new server (e.g. /etc/nginx on server A, but not on B).
-      if (targetPath !== '/home') {
-        committedPathRef.current = '/home';
-        void loadFiles('/home');
+      // fall back to the resolved home.  This commonly happens when switching
+      // to a connection whose cached path from a previous session doesn't
+      // exist on the new server (e.g. /etc/nginx on server A, but not on B).
+      if (targetPath !== homePathRef.current) {
+        committedPathRef.current = homePathRef.current;
+        void loadFiles(homePathRef.current);
         return;
       }
 
@@ -1581,7 +1639,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
             size="icon"
             className="h-7 w-7 shrink-0 rounded-md"
             title={t('fileBrowser.toolbar.home')}
-            onClick={() => navigateTo('/home')}
+            onClick={() => navigateTo(homeResolvedFor === connectionId ? homePath : '/home')}
           >
             <Home className="h-3.5 w-3.5" />
           </Button>
