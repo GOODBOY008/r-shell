@@ -1554,7 +1554,7 @@
     "selectGpu": "GPU",
     "allGpus": "Todas",
     "noGpuDetected": "Nenhuma GPU foi detectada ou os drivers não estão instalados.",
-    "supportedGpus": "Compatível com NVIDIA (nvidia-smi) e AMD (rocm-smi/sysfs)",
+    "supportedGpus": "Compatível com NVIDIA (nvidia-smi), AMD (rocm-smi/sysfs) e Apple (ioreg)",
     "gpuLabel": "GPU",
     "gpuUtilization": "GPU",
     "vram": "VRAM",

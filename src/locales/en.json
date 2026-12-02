@@ -1523,7 +1523,7 @@
     "selectGpu": "GPU",
     "allGpus": "All",
     "noGpuDetected": "No GPU detected or drivers not installed.",
-    "supportedGpus": "Supported: NVIDIA (nvidia-smi), AMD (rocm-smi/sysfs)",
+    "supportedGpus": "Supported: NVIDIA (nvidia-smi), AMD (rocm-smi/sysfs), Apple (ioreg)",
     "gpuLabel": "GPU",
     "gpuUtilization": "GPU",
     "vram": "VRAM",

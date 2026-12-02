@@ -54,7 +54,7 @@ interface DiskUsage {
 }
 
 // GPU Types
-type GpuVendor = 'nvidia' | 'amd' | 'unknown';
+type GpuVendor = 'nvidia' | 'amd' | 'apple' | 'unknown';
 
 interface GpuInfo {
   index: number;
@@ -550,7 +550,9 @@ export function BuiltinMonitorModules({ connectionId, active, visible, enabled, 
                               </div>
                               <Progress value={gpu.memory_percent ?? 0} className={`h-1 ${getProgressColor(gpu.memory_percent ?? 0)}`} />
                               <div className="text-[11px] text-muted-foreground text-right">
-                                {(gpu.memory_used ?? 0).toLocaleString()} MiB / {(gpu.memory_total ?? 0).toLocaleString()} MiB
+                                {(gpu.memory_total ?? 0) > 0
+                                  ? `${(gpu.memory_used ?? 0).toLocaleString()} MiB / ${(gpu.memory_total ?? 0).toLocaleString()} MiB`
+                                  : `${(gpu.memory_used ?? 0).toLocaleString()} MiB`}
                               </div>
                             </div>
                           </div>
@@ -584,7 +586,7 @@ export function BuiltinMonitorModules({ connectionId, active, visible, enabled, 
                         {currentGpu.name}
                       </span>
                       {currentGpu.vendor !== 'unknown' && <Badge variant="outline" className="text-[11px] px-1 py-0 h-4">
-                        {currentGpu.vendor === 'nvidia' ? 'NVIDIA' : 'AMD'}
+                        {currentGpu.vendor === 'nvidia' ? 'NVIDIA' : currentGpu.vendor === 'apple' ? 'Apple' : 'AMD'}
                       </Badge>}
                       {gpuInfo?.driver_version && (
                         <Badge variant="secondary" className="text-[11px] px-1 py-0 h-4">
@@ -619,7 +621,9 @@ export function BuiltinMonitorModules({ connectionId, active, visible, enabled, 
                       </div>
                       <Progress value={currentGpu.memory_percent ?? 0} className={`h-1.5 ${getProgressColor(currentGpu.memory_percent ?? 0)}`} />
                       <div className="text-[11px] text-muted-foreground text-right leading-tight">
-                        {currentGpu.memory_used ?? 0} MiB / {currentGpu.memory_total ?? 0} MiB
+                        {(currentGpu.memory_total ?? 0) > 0
+                          ? `${currentGpu.memory_used ?? 0} MiB / ${currentGpu.memory_total ?? 0} MiB`
+                          : `${currentGpu.memory_used ?? 0} MiB`}
                       </div>
                     </div>
 

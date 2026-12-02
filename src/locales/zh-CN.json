@@ -1517,7 +1517,7 @@
     "selectGpu": "GPU",
     "allGpus": "全部",
     "noGpuDetected": "未检测到 GPU 或未安装驱动程序。",
-    "supportedGpus": "支持：NVIDIA（nvidia-smi），AMD（rocm-smi/sysfs）",
+    "supportedGpus": "支持：NVIDIA（nvidia-smi），AMD（rocm-smi/sysfs），Apple（ioreg）",
     "gpuLabel": "GPU",
     "gpuUtilization": "GPU",
     "vram": "VRAM",
