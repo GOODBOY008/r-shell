@@ -563,6 +563,7 @@ pub fn run() {
             commands::cancel_monitor_command,
             commands::get_system_stats,
             commands::list_files,
+            commands::get_remote_home_dir,
             commands::list_connections,
             commands::sftp_download_file,
             commands::sftp_upload_file,
