@@ -2376,6 +2376,7 @@ pub async fn get_disk_usage(
 pub enum GpuVendor {
     Nvidia,
     Amd,
+    Apple,
     Unknown,
 }
 
@@ -2393,10 +2394,10 @@ pub struct GpuStats {
     pub index: u32,
     pub name: String,
     pub vendor: GpuVendor,
-    pub utilization: f64,          // GPU core usage %
-    pub memory_used: u64,          // MiB
-    pub memory_total: u64,         // MiB
-    pub memory_percent: f64,       // Calculated
+    pub utilization: f64,  // GPU core usage %
+    pub memory_used: u64,  // MiB
+    pub memory_total: u64, // MiB
+    pub memory_percent: Option<f64>,
     pub temperature: Option<f64>,  // Celsius
     pub power_draw: Option<f64>,   // Watts
     pub power_limit: Option<f64>,  // Watts
@@ -2418,6 +2419,158 @@ pub struct GpuStatsResponse {
     pub success: bool,
     pub gpus: Vec<GpuStats>,
     pub error: Option<String>,
+}
+
+/// Values read from `ioreg -c IOAccelerator` on Apple Silicon macOS.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct AppleGpuSample {
+    pub model: Option<String>,
+    pub utilization: Option<f64>,
+    pub memory_used_bytes: Option<u64>,
+}
+
+/// Extract a quoted value from an ioreg assignment. Handles both `"model" = "Apple M4"`
+/// (plain `-w 0` output) and the `"model" = <"Apple M4">` form older ioreg versions print.
+fn parse_ioreg_string(value: &str) -> Option<String> {
+    let value = value.trim().trim_end_matches(',').trim();
+    let inner = if value.starts_with('<') && value.ends_with('>') {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    };
+    let inner = inner.trim().trim_matches('"').trim();
+    (!inner.is_empty()).then(|| inner.to_string())
+}
+
+/// Find `"key"` in an ioreg line and parse the numeric value after the following `=`.
+/// An exact key match avoids picking up `"In use system memory (driver)"`.
+fn parse_ioreg_number(output: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{}\"", key);
+    for line in output.lines() {
+        let Some(key_pos) = line.find(&needle) else {
+            continue;
+        };
+        let Some(eq_offset) = line[key_pos + needle.len()..].find('=') else {
+            continue;
+        };
+        let rest = line[key_pos + needle.len() + eq_offset + 1..].trim_start();
+        let token: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+            .collect();
+        if let Ok(value) = token.parse::<f64>() {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Parse the GPU block emitted by `ioreg -r -d 1 -w 0 -c IOAccelerator`.
+/// Returns `None` when the output has no recognisable Apple accelerator data.
+pub(crate) fn parse_apple_gpu_ioreg(output: &str) -> Option<AppleGpuSample> {
+    // At depth 1 each root accelerator starts with "+-o ". The performance
+    // keys are shared with other vendors, so read only the Apple device's block.
+    let devices = output.trim_start().strip_prefix("+-o ")?;
+    devices.split("\n+-o ").find_map(|device| {
+        let (header, properties) = device.split_once('\n')?;
+        let agx = header.contains("<class AGXAccelerator");
+        let apple_vendor = properties
+            .lines()
+            .any(|line| line.trim() == "\"vendor-id\" = <6b100000>");
+        if !agx && !apple_vendor {
+            return None;
+        }
+        let model = properties.lines().find_map(|line| {
+            let rest = line.trim().strip_prefix("\"model\"")?;
+            parse_ioreg_string(rest.trim_start().strip_prefix('=')?)
+        });
+        let utilization = parse_ioreg_number(properties, "Device Utilization %");
+        let memory_used_bytes = parse_ioreg_number(properties, "In use system memory")
+            .map(|bytes| bytes.max(0.0) as u64);
+        if model.is_none() && utilization.is_none() && memory_used_bytes.is_none() {
+            return None;
+        }
+        Some(AppleGpuSample {
+            model,
+            utilization,
+            memory_used_bytes,
+        })
+    })
+}
+
+fn gpu_memory_percent(used: u64, total: u64) -> Option<f64> {
+    (total > 0).then(|| used as f64 / total as f64 * 100.0)
+}
+
+const IOREG_GPU_COMMAND: &str = "ioreg -r -d 1 -w 0 -c IOAccelerator 2>/dev/null";
+
+#[cfg(test)]
+mod apple_gpu_parse_tests {
+    use super::{gpu_memory_percent, parse_apple_gpu_ioreg};
+
+    const SAMPLE: &str = r#"
++-o AGXAcceleratorG16G  <class AGXAcceleratorG16G, id 0x1000005d9>
+    {
+      "vendor-id" = <6b100000>
+      "PerformanceStatistics" = {"In use system memory (driver)"=0,"Alloc system memory"=3576643584,"Tiler Utilization %"=9,"Renderer Utilization %"=9,"Device Utilization %"=9,"In use system memory"=724271104}
+      "model" = "Apple M4"
+      "gpu-core-count" = 10
+    }
+"#;
+
+    #[test]
+    fn parses_model_utilization_and_unified_memory() {
+        let sample = parse_apple_gpu_ioreg(SAMPLE).expect("sample must parse");
+        assert_eq!(sample.model.as_deref(), Some("Apple M4"));
+        assert_eq!(sample.utilization, Some(9.0));
+        assert_eq!(sample.memory_used_bytes, Some(724271104));
+    }
+
+    #[test]
+    fn ignores_the_driver_memory_key() {
+        let sample = parse_apple_gpu_ioreg(SAMPLE).unwrap();
+        assert_ne!(sample.memory_used_bytes, Some(0));
+    }
+
+    #[test]
+    fn accepts_the_older_angle_bracket_model_form() {
+        let output = r#"+-o gpu  <class IOAccelerator>
+            "vendor-id" = <6b100000>
+            "model" = <"Apple M2">
+        "#;
+        let sample = parse_apple_gpu_ioreg(output).unwrap();
+        assert_eq!(sample.model.as_deref(), Some("Apple M2"));
+        assert_eq!(sample.utilization, None);
+    }
+
+    #[test]
+    fn rejects_output_without_accelerator_fields() {
+        assert_eq!(parse_apple_gpu_ioreg(""), None);
+        assert_eq!(parse_apple_gpu_ioreg("+-o something\n  \"foo\" = 1\n"), None);
+    }
+
+    #[test]
+    fn ignores_other_vendors_and_keeps_counters_on_their_own_accelerator() {
+        let intel = r#"+-o IntelAccelerator  <class IntelAccelerator>
+    "model" = "Intel Iris"
+    "PerformanceStatistics" = {"Device Utilization %"=89,"In use system memory"=4096}
+"#;
+        let apple = "+-o gpu  <class AGXAcceleratorG16G>\n  \"model\" = \"Apple M4\"\n";
+        assert_eq!(parse_apple_gpu_ioreg(intel), None);
+        for output in [format!("{intel}{apple}"), format!("{apple}{intel}")] {
+            let sample = parse_apple_gpu_ioreg(&output).unwrap();
+            assert_eq!(sample.model.as_deref(), Some("Apple M4"));
+            assert_eq!(sample.utilization, None);
+            assert_eq!(sample.memory_used_bytes, None);
+        }
+    }
+
+    #[test]
+    fn distinguishes_missing_vram_capacity_from_an_idle_device() {
+        assert_eq!(gpu_memory_percent(807, 0), None);
+        assert_eq!(gpu_memory_percent(0, 4096), Some(0.0));
+        assert_eq!(gpu_memory_percent(100, 400), Some(25.0));
+    }
 }
 
 #[tauri::command]
@@ -2577,6 +2730,26 @@ pub async fn detect_gpu(
         }
     }
 
+    // Apple Silicon GPU (macOS): ioreg exposes the AGX accelerator and its
+    // performance counters. `ioreg` is absent on other platforms, where the
+    // command simply produces no parseable output.
+    if let Ok(output) = client.execute_command(IOREG_GPU_COMMAND).await {
+        if let Some(sample) = parse_apple_gpu_ioreg(&output) {
+            return Ok(GpuDetectionResult {
+                available: true,
+                vendor: GpuVendor::Apple,
+                gpus: vec![GpuInfo {
+                    index: 0,
+                    name: sample.model.unwrap_or_else(|| "Apple GPU".to_string()),
+                    vendor: GpuVendor::Apple,
+                    driver_version: None,
+                    cuda_version: None,
+                }],
+                detection_method: "ioreg".to_string(),
+            });
+        }
+    }
+
     // No GPU detected
     Ok(GpuDetectionResult {
         available: false,
@@ -2617,12 +2790,7 @@ pub async fn get_gpu_stats(
                     let name = parts[1].to_string();
                     let utilization = parts[2].parse::<f64>().unwrap_or(0.0);
                     let memory_used = parts[3].parse::<u64>().unwrap_or(0);
-                    let memory_total = parts[4].parse::<u64>().unwrap_or(1);
-                    let memory_percent = if memory_total > 0 {
-                        (memory_used as f64 / memory_total as f64) * 100.0
-                    } else {
-                        0.0
-                    };
+                    let memory_total = parts[4].parse::<u64>().unwrap_or(0);
 
                     let temperature = parts.get(5).and_then(|s| s.parse::<f64>().ok());
                     let power_draw = parts.get(6).and_then(|s| s.parse::<f64>().ok());
@@ -2638,7 +2806,7 @@ pub async fn get_gpu_stats(
                         utilization,
                         memory_used,
                         memory_total,
-                        memory_percent,
+                        memory_percent: gpu_memory_percent(memory_used, memory_total),
                         temperature,
                         power_draw,
                         power_limit,
@@ -2694,13 +2862,7 @@ pub async fn get_gpu_stats(
                                 .and_then(|v| v.as_str())
                                 .and_then(|s| s.parse::<u64>().ok())
                                 .map(|b| b / (1024 * 1024))
-                                .unwrap_or(1);
-
-                            let memory_percent = if memory_total > 0 {
-                                (memory_used as f64 / memory_total as f64) * 100.0
-                            } else {
-                                0.0
-                            };
+                                .unwrap_or(0);
 
                             let temperature = value
                                 .get("Temperature (Sensor edge) (C)")
@@ -2724,7 +2886,7 @@ pub async fn get_gpu_stats(
                                 utilization,
                                 memory_used,
                                 memory_total,
-                                memory_percent,
+                                memory_percent: gpu_memory_percent(memory_used, memory_total),
                                 temperature,
                                 power_draw,
                                 power_limit: None,
@@ -2787,12 +2949,7 @@ done
                     let index = parts[0].parse::<u32>().unwrap_or(0);
                     let utilization = parts[1].parse::<f64>().unwrap_or(0.0);
                     let memory_used = parts[2].parse::<u64>().unwrap_or(0) / (1024 * 1024); // bytes to MiB
-                    let memory_total = parts[3].parse::<u64>().unwrap_or(1) / (1024 * 1024);
-                    let memory_percent = if memory_total > 0 {
-                        (memory_used as f64 / memory_total as f64) * 100.0
-                    } else {
-                        0.0
-                    };
+                    let memory_total = parts[3].parse::<u64>().unwrap_or(0) / (1024 * 1024);
 
                     // Temperature is in millidegrees
                     let temperature = parts[4].parse::<f64>().ok().map(|t| t / 1000.0);
@@ -2811,7 +2968,7 @@ done
                         utilization,
                         memory_used,
                         memory_total,
-                        memory_percent,
+                        memory_percent: gpu_memory_percent(memory_used, memory_total),
                         temperature,
                         power_draw,
                         power_limit: None,
@@ -2829,6 +2986,34 @@ done
                     error: None,
                 });
             }
+        }
+    }
+
+    // Apple Silicon GPU (macOS). Unified memory has no VRAM total exposed by
+    // ioreg, so memory_total stays 0 and the UI shows the in-use amount only.
+    if let Ok(output) = client.execute_command(IOREG_GPU_COMMAND).await {
+        if let Some(sample) = parse_apple_gpu_ioreg(&output) {
+            let name = sample.model.unwrap_or_else(|| "Apple GPU".to_string());
+            let memory_used = sample.memory_used_bytes.unwrap_or(0) / (1024 * 1024);
+            return Ok(GpuStatsResponse {
+                success: true,
+                gpus: vec![GpuStats {
+                    index: 0,
+                    name,
+                    vendor: GpuVendor::Apple,
+                    utilization: sample.utilization.unwrap_or(0.0),
+                    memory_used,
+                    memory_total: 0,
+                    memory_percent: None,
+                    temperature: None,
+                    power_draw: None,
+                    power_limit: None,
+                    fan_speed: None,
+                    encoder_util: None,
+                    decoder_util: None,
+                }],
+                error: None,
+            });
         }
     }
 

@@ -1579,7 +1579,7 @@
     "selectGpu": "GPU",
     "allGpus": "Wszystkie",
     "noGpuDetected": "Nie wykryto karty GPU lub nie zainstalowano sterowników.",
-    "supportedGpus": "Obsługiwane: NVIDIA (nvidia-smi), AMD (rocm-smi/sysfs)",
+    "supportedGpus": "Obsługiwane: NVIDIA (nvidia-smi), AMD (rocm-smi/sysfs), Apple (ioreg)",
     "gpuLabel": "GPU",
     "gpuUtilization": "GPU",
     "vram": "VRAM",
