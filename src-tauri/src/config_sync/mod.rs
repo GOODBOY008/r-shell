@@ -921,6 +921,9 @@ pub async fn config_sync_commit(
     .await
 }
 
+// The sync record fields are already grouped at the call site; splitting this
+// internal helper into a context struct would obscure the upload flow.
+#[allow(clippy::too_many_arguments)]
 async fn commit(
     runtime: &mut Runtime,
     provider: &dyn ObjectStore,

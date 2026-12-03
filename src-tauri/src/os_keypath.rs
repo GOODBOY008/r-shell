@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 /// Identity files offered, in OpenSSH's order, when no key file is configured.
 /// Security-key (`*_sk`) and DSA keys are left out: russh cannot use them.

@@ -286,13 +286,6 @@ pub struct JumpConnectionOptions {
     pub keepalive_max: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct SshSession {
-    pub id: String,
-    pub config: SshConfig,
-    pub connected: bool,
-}
-
 /// Default hard ceiling for a single non-interactive command. Monitoring
 /// polls and other short probes share this path via
 /// [`SshClient::execute_command`]; a command that never exits must not block

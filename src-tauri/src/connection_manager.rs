@@ -17,8 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::Emitter;
-use tokio::sync::mpsc;
 use tokio::sync::RwLock;
+#[cfg(test)]
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// State of a single active SOCKS proxy rule. Every entry in the manager's
@@ -164,6 +165,10 @@ pub struct SessionHealth {
     pub connection_type: Option<String>,
 }
 
+/// A desktop (RDP/VNC) connection: write-locked because the protocol state is
+/// mutated for every frame and input event.
+type DesktopConnection = Arc<RwLock<Box<dyn DesktopProtocol>>>;
+
 pub struct ConnectionManager {
     pub(crate) monitor_jobs: Arc<crate::ssh::monitor::MonitorJobs>,
     connections: Arc<RwLock<HashMap<String, Arc<RwLock<SshClient>>>>>,
@@ -182,7 +187,7 @@ pub struct ConnectionManager {
     /// long transfer from blocking every other connection's operations.
     ftp_connections: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<FtpClient>>>>>,
     /// Remote desktop (RDP/VNC) connections
-    desktop_connections: Arc<RwLock<HashMap<String, Arc<RwLock<Box<dyn DesktopProtocol>>>>>>,
+    desktop_connections: Arc<RwLock<HashMap<String, DesktopConnection>>>,
     /// Keep cancelled attempts registered until they finish, so an old
     /// attempt cannot clear a newer attempt's token or resurrect a closed tab.
     pending_desktop_connections: RwLock<HashMap<String, CancellationToken>>,

@@ -66,6 +66,9 @@ pub struct FtpClient {
     config: Option<FtpConfig>,
 }
 
+// `new`, `is_connected`, and the transfer helpers form the client's surface
+// and are exercised by the unit tests; they have no non-test caller yet.
+#[cfg_attr(not(test), allow(dead_code))]
 impl FtpClient {
     pub fn new() -> Self {
         Self {

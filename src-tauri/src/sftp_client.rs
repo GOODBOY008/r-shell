@@ -180,6 +180,9 @@ fn sftp_transport_config(config: &SftpConfig, window_size: u32) -> client::Confi
     transport
 }
 
+// `new` and the transfer helpers are covered by the unit tests; the
+// connection-manager path only calls `connect`, so keep the surface quiet.
+#[cfg_attr(not(test), allow(dead_code))]
 impl StandaloneSftpClient {
     pub fn new() -> Self {
         Self {
