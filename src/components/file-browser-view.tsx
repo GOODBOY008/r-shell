@@ -1,5 +1,5 @@
 import { useCommandShortcuts } from '@/lib/keyboard-shortcuts';
-import React, { useState, useEffect, useLayoutEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useRef } from "react";
 import { useTranslation } from 'react-i18next';
 import { emit, listen } from "@tauri-apps/api/event";
 import { EDITOR_FILE_SAVED_EVENT, EDITOR_FILE_STATE_EVENT, EDITOR_FILE_STATE_REQUEST_EVENT, type EditorFileSavedEvent, type EditorFileStateEvent } from "@/lib/editor-windows-store";

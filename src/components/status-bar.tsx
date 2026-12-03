@@ -1,4 +1,3 @@
-import React from 'react';
 import { Terminal } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Badge } from './ui/badge';
