@@ -6,6 +6,7 @@ import { applyTheme, getSavedTheme, initializeTheme } from '../utils';
 function stubMatchMedia(matches: boolean): void {
   Object.defineProperty(window, 'matchMedia', {
     writable: true,
+    configurable: true,
     value: (query: string) => ({
       matches,
       media: query,
