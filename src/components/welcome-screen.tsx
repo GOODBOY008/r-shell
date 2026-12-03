@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowRight, ArrowUpRight, FolderTree, History, Keyboard, LayoutGrid, MonitorDot, Plus, Server, Settings, Terminal } from 'lucide-react';
 import { Button } from './ui/button';
