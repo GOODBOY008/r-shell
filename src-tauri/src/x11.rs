@@ -280,6 +280,7 @@ pub(crate) fn read_cookie_from(
     // xauth family constants (X.h / libXau Family*).
     const FAMILY_INTERNET: u16 = 0;
     const FAMILY_INTERNET6: u16 = 6;
+    #[cfg(unix)]
     const FAMILY_LOCAL: u16 = 256;
     const FAMILY_WILD: u16 = 65535;
 

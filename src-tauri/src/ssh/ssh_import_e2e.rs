@@ -2,6 +2,7 @@
 use super::*;
 use crate::sftp_client::SftpConfig;
 use auto_auth::{AuthReply, AuthRequired, AutoKeyOptions};
+#[cfg(unix)]
 use std::sync::atomic::Ordering;
 
 fn key(name: &str) -> String {
