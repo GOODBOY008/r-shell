@@ -1,0 +1,49 @@
+{
+  "name": "get_app_state",
+  "description": "Get the current state of an app: its accessibility UI tree and, unless disabled, a screenshot of its key window. The first observation returns a full UI tree; later unchanged or partially changed observations may return compact no_change or diff data based on the SDK revision. Apply diff data to the previous observation. For local dev builds that share a bundle ID with production, pass the full .app path or executable path instead of the bundle ID. This MUST be called once per turn before interacting with any app. If the app is not running, it will be launched automatically. If the app has no interactable window, one will be brought up. If you only need to check whether an app is running without bringing up its window, use list_apps instead.\nReturns a <ui_tree> block. Each line is one UI element:\n  role \"label\" (traits) [actions] val=value id=ID\n  - role: element type (button, text-field, menu-item, check-box, …)\n  - \"label\": visible text or accessibility description\n  - (traits): state — focused, disabled, selected, expanded, collapsed\n  - [actions]: what you can do — AXPress, AXOpen, AXConfirm, AXPick, AXIncrement, AXDecrement\n  - val=: current value (text content, checkbox state, slider position)\n  - id=: element identifier — pass directly to click(element_id=), scroll(element_id=), perform_action(element_id=), or set_value(element_id=)\n  - windowId=: system window identifier — pass only to the windowId parameter; it is not an element id\nIndentation shows parent→child nesting. Collapsed nodes hide children until expanded via [AXPress].\nAll coordinates in the response are in image pixel — relative to the app's window. For apps with multiple windows, pass windowId from list_apps or a previous get_app_state to switch the target window. Use element_id for scroll when possible; coordinates are for click/drag or custom-drawn fallback regions.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "app": {
+        "type": "string",
+        "description": "App name, bundle ID, full .app path, or executable path. Use a full path for local dev builds that share a bundle ID with production."
+      },
+      "windowId": {
+        "description": "Specific window ID to inspect for multi-window apps (from list_apps or get_app_state). Omit to use the remembered/key window.",
+        "type": "integer",
+        "maximum": 9007199254740991
+      },
+      "disableDiff": {
+        "description": "When true, force a full UI tree instead of returning a compact no-change result when the app/window state has not changed.",
+        "type": "boolean"
+      },
+      "coordinate_space": {
+        "type": "object",
+        "properties": {
+          "width": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "description": "Width of the custom screenshot-relative coordinate space."
+          },
+          "height": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "description": "Height of the custom screenshot-relative coordinate space."
+          }
+        },
+        "required": [
+          "width",
+          "height"
+        ],
+        "description": "Coordinate space of the supplied coordinates, not the physical image size. Pass explicitly for fixed-space model coordinates (e.g. width=1000, height=1000 for a 0-999 model). Overrides model metadata and server configuration. If omitted, valid model metadata or the configured legacy default applies."
+      },
+      "disableScreenshot": {
+        "description": "When true, skip screenshot capture for this observation. The accessibility state remains available for element_id-based actions; call get_app_state again with false before visual or coordinate-based actions. Supported on macOS and Windows. Defaults to false.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "app"
+    ]
+  }
+}

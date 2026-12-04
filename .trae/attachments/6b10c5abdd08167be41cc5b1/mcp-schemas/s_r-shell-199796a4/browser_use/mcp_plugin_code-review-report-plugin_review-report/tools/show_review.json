@@ -1,0 +1,16 @@
+{
+  "name": "show_review",
+  "description": "code-review-report-plugin / review-report / show_review. Reopen the native card for an explicitly identified published report when the user asks to open a historical report. Read-only: does not start review, reread the repository, or republish. Requires report_id; never guess an ID or select global latest. Do not call immediately after successful publish_review_report.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "report_id": {
+        "type": "string",
+        "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+      }
+    },
+    "required": [
+      "report_id"
+    ]
+  }
+}

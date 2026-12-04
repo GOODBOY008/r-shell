@@ -17,9 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::Emitter;
-use tokio::sync::RwLock;
 #[cfg(test)]
 use tokio::sync::mpsc;
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 /// State of a single active SOCKS proxy rule. Every entry in the manager's
@@ -584,7 +584,12 @@ impl ConnectionManager {
 
         // Create PTY session. The map lock is released first so a slow or
         // failing handshake can't block unrelated connections.
-        let pty = match client.read().await.create_pty_session(cols, rows, connection_id).await {
+        let pty = match client
+            .read()
+            .await
+            .create_pty_session(cols, rows, connection_id)
+            .await
+        {
             Ok(pty) => pty,
             Err(e) => {
                 if is_session_dead_error(&e) {
@@ -792,8 +797,16 @@ impl ConnectionManager {
     pub async fn session_health(&self, connection_id: &str) -> SessionHealth {
         let ssh_connected = self.connections.read().await.contains_key(connection_id);
         let file_connected = ssh_connected
-            || self.sftp_connections.read().await.contains_key(connection_id)
-            || self.ftp_connections.read().await.contains_key(connection_id);
+            || self
+                .sftp_connections
+                .read()
+                .await
+                .contains_key(connection_id)
+            || self
+                .ftp_connections
+                .read()
+                .await
+                .contains_key(connection_id);
         let has_pty = self
             .pty_sessions
             .read()
@@ -2103,7 +2116,10 @@ mod tests {
         assert!(dashboard_job.cancel.is_cancelled());
         assert!(!terminal_job.cancel.is_cancelled());
         assert!(!transfer.is_cancelled());
-        assert!(Arc::ptr_eq(&client, &mgr.get_connection("terminal").await.unwrap()));
+        assert!(Arc::ptr_eq(
+            &client,
+            &mgr.get_connection("terminal").await.unwrap()
+        ));
         assert!(mgr.get_connection("dashboard").await.is_none());
         mgr.close_connection("terminal").await.unwrap();
         assert!(terminal_job.cancel.is_cancelled());

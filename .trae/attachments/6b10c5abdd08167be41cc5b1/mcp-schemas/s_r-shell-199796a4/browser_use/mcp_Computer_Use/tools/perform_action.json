@@ -1,0 +1,35 @@
+{
+  "name": "perform_action",
+  "description": "Invoke an accessibility action on a UI element by element_id from the UI tree.\nThe action is dispatched directly via the accessibility API (e.g. AXPress, AXShowMenu).\nFALLBACK: if this fails, use click or keyboard shortcuts instead.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pid": {
+        "description": "PID of the target app (from list_apps or get_app_state).",
+        "type": "integer",
+        "maximum": 9007199254740991
+      },
+      "app": {
+        "type": "string",
+        "description": "Target app name"
+      },
+      "windowId": {
+        "description": "Window handle from get_app_state / list_apps. Pass to avoid window-lookup failures.",
+        "type": "integer",
+        "maximum": 9007199254740991
+      },
+      "element_id": {
+        "description": "Element id from UI tree (e.g. '42')",
+        "type": "string",
+        "pattern": "^(?:0|[1-9]\\d*)$"
+      },
+      "action": {
+        "description": "AX action name (e.g. 'AXPress', 'AXShowMenu', 'AXIncrement', 'AXDecrement', 'AXScrollToVisible').",
+        "type": "string"
+      }
+    },
+    "required": [
+      "app"
+    ]
+  }
+}

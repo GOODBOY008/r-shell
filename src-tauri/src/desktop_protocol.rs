@@ -128,7 +128,12 @@ pub trait DesktopProtocol: Send + Sync {
     async fn resize(&mut self, width: u16, height: u16) -> Result<()>;
 
     /// Resize with an optional Windows text-scale hint (ignored by other protocols).
-    async fn resize_with_scale(&mut self, width: u16, height: u16, _scale_factor: Option<u32>) -> Result<()> {
+    async fn resize_with_scale(
+        &mut self,
+        width: u16,
+        height: u16,
+        _scale_factor: Option<u32>,
+    ) -> Result<()> {
         self.resize(width, height).await
     }
 
@@ -274,9 +279,25 @@ mod display_tests {
         for mode in [None, Some("fit"), Some("retina")] {
             assert_eq!(request(mode, None).parse_resolution(), (1920, 1080));
         }
-        assert_eq!(request(Some("2560x1440"), None).parse_resolution(), (2560, 1440));
-        assert_eq!(request(Some("retina"), Some(200)).to_rdp_config().desktop_scale_factor, 200);
-        assert_eq!(request(None, Some(0)).to_rdp_config().desktop_scale_factor, 100);
-        assert_eq!(request(None, Some(900)).to_rdp_config().desktop_scale_factor, 500);
+        assert_eq!(
+            request(Some("2560x1440"), None).parse_resolution(),
+            (2560, 1440)
+        );
+        assert_eq!(
+            request(Some("retina"), Some(200))
+                .to_rdp_config()
+                .desktop_scale_factor,
+            200
+        );
+        assert_eq!(
+            request(None, Some(0)).to_rdp_config().desktop_scale_factor,
+            100
+        );
+        assert_eq!(
+            request(None, Some(900))
+                .to_rdp_config()
+                .desktop_scale_factor,
+            500
+        );
     }
 }

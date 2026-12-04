@@ -1,0 +1,57 @@
+{
+  "name": "show_deployment_card",
+  "description": "Show one read-only deployment result card after all successful deployments are known. Pass a complete snapshot for every successful site once; do not call when all deployments failed.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "sites": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "site_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[a-zA-Z0-9._:-]+$"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            },
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "maxLength": 8192
+            },
+            "visibility": {
+              "type": "string",
+              "enum": [
+                "private",
+                "public"
+              ]
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[Vv]?\\d+$"
+            }
+          },
+          "required": [
+            "site_id",
+            "name",
+            "url",
+            "visibility"
+          ]
+        },
+        "minItems": 1,
+        "maxItems": 50
+      }
+    },
+    "required": [
+      "sites"
+    ]
+  }
+}

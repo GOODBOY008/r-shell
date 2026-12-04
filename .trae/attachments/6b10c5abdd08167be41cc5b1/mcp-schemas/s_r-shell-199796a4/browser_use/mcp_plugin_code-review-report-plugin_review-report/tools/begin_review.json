@@ -1,0 +1,46 @@
+{
+  "name": "begin_review",
+  "description": "code-review-report-plugin / review-report / begin_review. Stage A: capture immutable local Git scope for an explicitly requested code review; not a document creation/editing tool. Returns reviewId, reportPath and fixed commits. Continue discovery and candidate validation with normal Git/Read/Search tools. No MCP diff reads, protocol inspection or report preparation needed here.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "repository": {
+        "type": "string"
+      },
+      "scope": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "default": "workspace",
+            "type": "string",
+            "enum": [
+              "workspace",
+              "branches",
+              "commits"
+            ]
+          },
+          "base": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 12000
+          },
+          "target": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 12000
+          },
+          "comparison": {
+            "type": "string",
+            "enum": [
+              "direct",
+              "merge-base"
+            ]
+          }
+        }
+      }
+    },
+    "required": [
+      "repository"
+    ]
+  }
+}

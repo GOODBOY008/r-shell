@@ -133,12 +133,14 @@ async fn rdp_connect_attempt_body(
     enable_credssp: bool,
     enable_tls: bool,
     progress: &ConnectProgress,
-) -> Result<
-    (ironrdp_tokio::TokioFramed<ErasedStream>, ConnectionResult),
-    anyhow::Error,
-> {
+) -> Result<(ironrdp_tokio::TokioFramed<ErasedStream>, ConnectionResult), anyhow::Error> {
     let dest = format!("{}:{}", config.host, config.port);
-    tracing::info!("RDP connecting to {} (credssp={}, tls={})", dest, enable_credssp, enable_tls);
+    tracing::info!(
+        "RDP connecting to {} (credssp={}, tls={})",
+        dest,
+        enable_credssp,
+        enable_tls
+    );
 
     // ── 1. TCP connect ──────────────────────────────────────────────────
     tracing::info!("RDP: attempting TCP connect to {}", dest);
@@ -165,38 +167,70 @@ async fn rdp_connect_attempt_body(
     let (initial_stream, leftover_bytes) = framed.into_inner();
 
     tracing::info!("RDP: trying OpenSSL TLS (host={})", config.host);
-    let (tls_stream, tls_cert, final_leftover, mut final_connector, final_should_upgrade): (ErasedStream, x509_cert::Certificate, _, ClientConnector, _) =
-        match tls_upgrade_openssl(initial_stream, &config.host).await {
+    let (tls_stream, tls_cert, final_leftover, mut final_connector, final_should_upgrade): (
+        ErasedStream,
+        x509_cert::Certificate,
+        _,
+        ClientConnector,
+        _,
+    ) = match tls_upgrade_openssl(initial_stream, &config.host).await {
         Ok((stream, cert)) => {
             tracing::info!("RDP: TLS upgrade succeeded (OpenSSL, host={})", config.host);
-            (Box::new(stream) as ErasedStream, cert, leftover_bytes, connector, should_upgrade)
+            (
+                Box::new(stream) as ErasedStream,
+                cert,
+                leftover_bytes,
+                connector,
+                should_upgrade,
+            )
         }
         Err(e) => {
-            tracing::warn!("RDP OpenSSL TLS failed: {:?}, falling back to native-tls", e);
+            tracing::warn!(
+                "RDP OpenSSL TLS failed: {:?}, falling back to native-tls",
+                e
+            );
             // Reconnect TCP and redo X.224 negotiation
             tracing::info!("RDP: reconnecting TCP for native-tls fallback");
             let new_stream = connect_tcp(config, progress).await?;
 
             let mut new_framed = ironrdp_tokio::TokioFramed::new(new_stream);
             let mut new_connector = new_connector(config, client_addr, enable_credssp, enable_tls);
-            let new_should_upgrade = ironrdp_tokio::connect_begin(&mut new_framed, &mut new_connector)
-                .await
-                .map_err(|e| anyhow::anyhow!("RDP re-negotiation failed: {}", e))?;
+            let new_should_upgrade =
+                ironrdp_tokio::connect_begin(&mut new_framed, &mut new_connector)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("RDP re-negotiation failed: {}", e))?;
 
             #[cfg(target_os = "macos")]
             {
                 let (stream2, leftover2) = new_framed.into_inner();
                 let native_sni = "rdp.local".to_string();
-                tracing::info!("RDP: trying native-tls (host={}, sni={})", config.host, native_sni);
+                tracing::info!(
+                    "RDP: trying native-tls (host={}, sni={})",
+                    config.host,
+                    native_sni
+                );
                 match tls_upgrade_native(stream2, &native_sni).await {
                     Ok((stream, cert)) => {
-                        tracing::info!("RDP: TLS upgrade succeeded (native-tls, sni={})", native_sni);
+                        tracing::info!(
+                            "RDP: TLS upgrade succeeded (native-tls, sni={})",
+                            native_sni
+                        );
                         let _ = leftover_bytes;
-                        (Box::new(stream) as ErasedStream, cert, leftover2, new_connector, new_should_upgrade)
+                        (
+                            Box::new(stream) as ErasedStream,
+                            cert,
+                            leftover2,
+                            new_connector,
+                            new_should_upgrade,
+                        )
                     }
                     Err(e2) => {
                         tracing::error!("RDP native-tls also failed: {:?}", e2);
-                        return Err(anyhow::anyhow!("RDP TLS upgrade failed (OpenSSL: {}, native-tls: {})", e, e2));
+                        return Err(anyhow::anyhow!(
+                            "RDP TLS upgrade failed (OpenSSL: {}, native-tls: {})",
+                            e,
+                            e2
+                        ));
                     }
                 }
             }
@@ -279,7 +313,10 @@ async fn rdp_connect_attempt_body(
         }
         Err(e) => {
             tracing::error!("RDP connection finalization failed: {:?}", e);
-            return Err(anyhow::anyhow!("RDP connection finalization failed: {:?}", e));
+            return Err(anyhow::anyhow!(
+                "RDP connection finalization failed: {:?}",
+                e
+            ));
         }
     };
 
@@ -287,7 +324,10 @@ async fn rdp_connect_attempt_body(
     {
         let (_, buf) = upgraded_framed.get_inner();
         if !buf.is_empty() {
-            tracing::warn!("RDP: unexpected leftover after connect_finalize: {} bytes", buf.len());
+            tracing::warn!(
+                "RDP: unexpected leftover after connect_finalize: {} bytes",
+                buf.len()
+            );
         }
     }
 
@@ -299,8 +339,8 @@ async fn rdp_connect_attempt_body(
 // ---------------------------------------------------------------------------
 
 fn build_ironrdp_config(cfg: &RdpConfig, enable_credssp: bool, enable_tls: bool) -> IronRdpConfig {
-    use ironrdp_pdu::gcc::KeyboardType;
     use ironrdp_pdu::gcc::ConnectionType;
+    use ironrdp_pdu::gcc::KeyboardType;
     use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
     use ironrdp_pdu::rdp::capability_sets::RailSupportLevel;
     use ironrdp_pdu::rdp::client_info::PerformanceFlags;
@@ -384,12 +424,22 @@ fn build_ironrdp_config(cfg: &RdpConfig, enable_credssp: bool, enable_tls: bool)
 
 /// Build a `ClientConnector` with the Display Control dynamic virtual channel
 /// registered, enabling server-side display resize via `encode_resize`.
-fn new_connector(config: &RdpConfig, client_addr: SocketAddr, enable_credssp: bool, enable_tls: bool) -> ClientConnector {
-    use ironrdp_dvc::DrdynvcClient;
+fn new_connector(
+    config: &RdpConfig,
+    client_addr: SocketAddr,
+    enable_credssp: bool,
+    enable_tls: bool,
+) -> ClientConnector {
     use ironrdp_displaycontrol::client::DisplayControlClient;
+    use ironrdp_dvc::DrdynvcClient;
 
-    ClientConnector::new(build_ironrdp_config(config, enable_credssp, enable_tls), client_addr).with_static_channel(
-        DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new()))),
+    ClientConnector::new(
+        build_ironrdp_config(config, enable_credssp, enable_tls),
+        client_addr,
+    )
+    .with_static_channel(
+        DrdynvcClient::new()
+            .with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new()))),
     )
 }
 
@@ -890,7 +940,8 @@ mod tests {
                     scancode: 0x2a,
                     down,
                 };
-                let expected = encode_slow_path_input_pdus(1001, 1003, 1, &map_input(&cmd)).concat();
+                let expected =
+                    encode_slow_path_input_pdus(1001, 1003, 1, &map_input(&cmd)).concat();
                 input_tx.send(cmd).unwrap();
                 let mut actual = vec![0; expected.len()];
                 tokio::time::timeout(

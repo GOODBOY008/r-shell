@@ -1,0 +1,42 @@
+{
+  "name": "press_key",
+  "description": "Press a key or key combination. Supports modifier keys.\nFor single key: press_key(key='enter'). For combo: press_key(key='v', modifiers=['cmd']).",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "pid": {
+        "description": "PID of the target app (from list_apps or get_app_state).",
+        "type": "integer",
+        "maximum": 9007199254740991
+      },
+      "app": {
+        "type": "string",
+        "description": "Target app name"
+      },
+      "windowId": {
+        "description": "Window handle from get_app_state / open_app. Pass to avoid window-lookup failures.",
+        "type": "integer",
+        "maximum": 9007199254740991
+      },
+      "key": {
+        "description": "Key name (e.g. 'enter', 'tab', 'escape', 'a', 'space', 'backspace', 'up', 'down', 'left', 'right')",
+        "type": "string"
+      },
+      "modifiers": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Modifier keys: 'cmd', 'ctrl', 'alt', 'shift'"
+      },
+      "element_id": {
+        "description": "Element id of the target input field from get_app_state. Used by the Windows SDK to route the key event.",
+        "type": "string",
+        "pattern": "^(?:0|[1-9]\\d*)$"
+      }
+    },
+    "required": [
+      "app"
+    ]
+  }
+}

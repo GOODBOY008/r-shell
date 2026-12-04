@@ -1,0 +1,40 @@
+{
+  "name": "suggest_plugins",
+  "description": "Show one optional recommendation card for the best-fit uninstalled plugin from search, with a task-specific reason. Pass exactly one plugin. Does not install, authorize, or block the task; do not split a batch into repeated calls.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "plugins": {
+        "type": "array",
+        "minItems": 1,
+        "description": "Exactly one best-fit plugin selected from search results; never an array of alternatives.",
+        "maxItems": 1,
+        "items": {
+          "type": "object",
+          "properties": {
+            "plugin_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "description": "Copy the exact plugin_id from a search result. Do not use its name or invent an ID."
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500,
+              "description": "Briefly explain how the plugin helps this user task, based on its returned capabilities. Do not claim it is already installed or authorized."
+            }
+          },
+          "required": [
+            "plugin_id",
+            "reason"
+          ]
+        }
+      }
+    },
+    "required": [
+      "plugins"
+    ],
+    "x-trae-main-agent-only": true
+  }
+}

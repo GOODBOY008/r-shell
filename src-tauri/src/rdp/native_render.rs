@@ -10,16 +10,16 @@
 //! and may differ in both scale and aspect.
 
 use crate::desktop_protocol::FrameUpdate;
-use raw_window_handle::{
-    HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
-};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::num::NonZeroU32;
 
 /// Wrapper that implements `HasDisplayHandle` for a `RawDisplayHandle`.
 struct DisplayHandleWrapper(RawDisplayHandle);
 
 impl HasDisplayHandle for DisplayHandleWrapper {
-    fn display_handle(&self) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
         Ok(unsafe { raw_window_handle::DisplayHandle::borrow_raw(self.0) })
     }
 }
@@ -28,7 +28,9 @@ impl HasDisplayHandle for DisplayHandleWrapper {
 struct WindowHandleWrapper(RawWindowHandle);
 
 impl HasWindowHandle for WindowHandleWrapper {
-    fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
         Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(self.0) })
     }
 }
@@ -246,7 +248,15 @@ impl NativeRenderer {
         ) else {
             return;
         };
-        composite_scaled_into(&mut self.framebuffer, self.surface_w as usize, frame, dx0, dy0, dw, dh);
+        composite_scaled_into(
+            &mut self.framebuffer,
+            self.surface_w as usize,
+            frame,
+            dx0,
+            dy0,
+            dw,
+            dh,
+        );
         self.present();
     }
 

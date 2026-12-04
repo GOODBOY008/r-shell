@@ -1,0 +1,101 @@
+{
+  "name": "grounding",
+  "description": "Locate one visible target in the specified window. Returns normalized_1000 coordinates, not_found or error. Does not click, retry or verify actions. No mode parameter.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "app": {
+        "type": "string",
+        "minLength": 1
+      },
+      "pid": {
+        "type": "integer",
+        "maximum": 9007199254740991
+      },
+      "windowId": {
+        "type": "integer",
+        "maximum": 9007199254740991
+      },
+      "target": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 8192,
+        "description": "Uniquely identify one visible target from the current observation and request a point inside it; do not invent unobserved layout."
+      },
+      "routing": {
+        "type": "object",
+        "properties": {
+          "fallback_reason": {
+            "type": "string",
+            "enum": [
+              "target_not_exposed",
+              "visual_only",
+              "unstable_or_stale_tree",
+              "ambiguous_tree",
+              "ax_action_failed"
+            ]
+          },
+          "ax_target": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "role": {
+                "type": "string"
+              },
+              "match": {
+                "default": "exact",
+                "type": "string",
+                "enum": [
+                  "exact",
+                  "contains"
+                ]
+              },
+              "case_sensitive": {
+                "default": true,
+                "type": "boolean"
+              },
+              "ancestor": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "role": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              },
+              "action": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ]
+          },
+          "failed_element_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "For ax_action_failed only: copy the observed AX element_id whose action failed, then re-observe before calling."
+          }
+        },
+        "required": [
+          "fallback_reason"
+        ],
+        "description": "AX-first evidence for visual localization. Required when enforcement is enabled. visual_only is for canvas/image targets; other reasons require an observed ax_target for matching against the fresh captured UI tree."
+      }
+    },
+    "required": [
+      "windowId",
+      "target"
+    ],
+    "description": "Provide exactly one app or pid and a current windowId. Returns only visual coordinates; no mode parameter."
+  }
+}

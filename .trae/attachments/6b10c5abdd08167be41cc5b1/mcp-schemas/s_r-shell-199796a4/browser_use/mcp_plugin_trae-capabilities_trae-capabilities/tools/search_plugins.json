@@ -1,0 +1,25 @@
+{
+  "name": "search_plugins",
+  "description": "Discover plugins for an external app, service, or missing capability. Use a provider name or focused capability keywords, even when the user has not mentioned plugins. Prefer installed and connected tools; verify the returned descriptions before suggesting.",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 120,
+        "description": "A provider name (for example Postman) or focused capability keywords. Omit the full user request, credentials, and private resource IDs."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 10,
+        "default": 5
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "x-trae-main-agent-only": true
+  }
+}
