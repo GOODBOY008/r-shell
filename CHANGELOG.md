@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.4.4] - 2026-12-04
+
+### 🔖 R-Shell 3.4.4 — Custom Fonts and macOS Monitoring
+
+Import a Nerd Font in Settings → Terminal or Editor to display prompt icons without installing the font on your operating system. The file stays on this device. Saving applies the font to open terminals and editors, and cancelling a removal keeps the font available.
+
+### New Features 🎉
+
+- feat(settings): import TTF, OTF, WOFF, and WOFF2 files for terminal and editor text by @ahsanf in #396
+- feat(monitor): show Apple Silicon GPU model, utilization, and memory usage reported by macOS by @sunxiaobin89 in #383
+
+### Bug Fixes 🐛
+
+- fix(settings): preserve same-named font imports, defer removal until Save, reset affected terminal and editor preferences, and translate picker and storage messages by @GOODBOY008 in #399
+- fix(file-browser): open the remote login user's home directory on SSH and SFTP connections by @sunxiaobin89 in #380
+- fix(terminal): keep the file browser and monitor attached to the last connected tab when a split opens an empty pane by @sunxiaobin89 in #381
+- fix(terminal): let the file browser follow directory changes in remote zsh sessions using OSC 7 by @sunxiaobin89 in #382
+- fix(logs): discover macOS log files on hosts that use BSD `find` by @sunxiaobin89 in #384
+- fix(window): preserve error handling when closing an empty window while integrating the frontend and Rust changes by @GOODBOY008 in #393
+
+### Performance Improvements 🚀
+
+- perf(frontend): split vendor bundles and load CodeMirror when a file editor opens by @sunxiaobin89 in #387
+- perf(i18n): load non-English language packs on demand and keep the selected language consistent through startup and recovery by @sunxiaobin89 and @GOODBOY008 in #395
+
+### Other Changes
+
+- chore(frontend): remove unused React imports and enforce ESLint in CI by @sunxiaobin89 in #385
+- chore(rust): resolve Clippy warnings across all targets, format the crate, and enforce both checks in CI by @sunxiaobin89 in #386, #390, #391, and #392
+- test(frontend): reuse jsdom environments across tests and remove order dependencies from shuffled suites by @sunxiaobin89 in #388, #389, and #397
+- chore(repo): ignore local agent tooling directories by @sunxiaobin89 in #394
+- chore(website): publish the IndexNow ownership verification file by @GOODBOY008 in #398
+
+### Contributors
+
+Thanks to [@ahsanf](https://github.com/ahsanf) for the custom-font feature, [@sunxiaobin89](https://github.com/sunxiaobin89) for the terminal, monitoring, performance, and test improvements, and [@GOODBOY008](https://github.com/GOODBOY008) for integrating the changes and hardening font persistence.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.4.3...v3.4.4
+
 ## [3.4.3] - 2026-12-02
 
 ### 🔖 R-Shell 3.4.3 — Managed SSH Keys
