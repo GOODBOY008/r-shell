@@ -435,12 +435,12 @@ impl HostKeyReport {
     }
 }
 
-/// Where OpenSSH keeps the user's known hosts on every platform, including
-/// Windows (`%USERPROFILE%\.ssh\known_hosts`). Sharing the file means a host
-/// already trusted from the command line needs no new decision here.
-///
-/// Not `russh_keys::check_known_hosts`: on Windows that looks in `~/ssh/`
-/// (no dot), which OpenSSH for Windows does not use.
+// Where OpenSSH keeps the user's known hosts on every platform, including
+// Windows (`%USERPROFILE%\.ssh\known_hosts`). Sharing the file means a host
+// already trusted from the command line needs no new decision here.
+//
+// Not `russh_keys::check_known_hosts`: on Windows that looks in `~/ssh/`
+// (no dot), which OpenSSH for Windows does not use.
 #[cfg(test)]
 tokio::task_local! { static TEST_KNOWN_HOSTS: PathBuf; }
 

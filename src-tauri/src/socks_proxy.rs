@@ -716,6 +716,7 @@ mod tests {
         cancel.cancel();
         client.disconnect().await.ok();
         python.kill().ok();
+        python.wait().ok();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

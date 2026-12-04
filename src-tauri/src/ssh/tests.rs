@@ -1,4 +1,5 @@
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use crate::ssh::{AuthMethod, SshClient, SshConfig};
     use std::sync::Arc;
@@ -736,10 +737,6 @@ mod shell_integration_tests {
         (host, port)
     }
 
-    /// Serialises ignored docker tests that repoint $HOME — a process-wide env
-    /// var other tests could otherwise observe while running in parallel.
-    static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     // The exact path a user hits when creating a connection with publickey auth
     // and no key path: commands.rs resolves the empty key path to "" and
     // authentication offers id_rsa, id_ecdsa, id_ed25519 in turn. Only the last
@@ -748,7 +745,6 @@ mod shell_integration_tests {
     #[tokio::test]
     #[ignore]
     async fn docker_ssh_default_keypath_fallback() {
-        let _guard = HOME_LOCK.lock().unwrap();
         let home = tempfile::tempdir().expect("tempdir for fake HOME");
         let ssh_dir = home.path().join(".ssh");
         std::fs::create_dir_all(&ssh_dir).expect("create $HOME/.ssh");
@@ -1286,12 +1282,6 @@ mod shell_integration_tests {
             .await
             .expect("authenticate to default-key fixture");
             session
-        }
-
-        async fn rekey_fixture_session(
-            rekey_write_limit: usize,
-        ) -> russh::client::Handle<crate::ssh::Client> {
-            rekey_fixture_session_on(None, rekey_write_limit, false).await
         }
 
         /// Same connection as the field: the SERVER decides when to rekey.

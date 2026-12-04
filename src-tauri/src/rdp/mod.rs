@@ -695,7 +695,7 @@ mod e2e_tests {
         crate::rdp::init_e2e_logging();
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config)
+        let client = RdpClient::connect(&config)
             .await
             .expect("NLA logon with valid credentials should succeed");
 
@@ -869,6 +869,7 @@ mod e2e_tests {
     /// restricted to a fractional region of the framebuffer (x0..x1, y0..y1
     /// in 0.0..=1.0 of the desktop size). Used to assert that a specific UI
     /// element (e.g. the logon password box) appeared.
+    #[allow(clippy::too_many_arguments)]
     fn fb_region_diff(
         a: &[u8],
         b: &[u8],
@@ -954,7 +955,7 @@ mod e2e_tests {
         crate::rdp::init_e2e_logging();
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config).await.expect("connect");
+        let client = RdpClient::connect(&config).await.expect("connect");
         let (w, h) = client.desktop_size();
         println!("connected: desktop {w}x{h}");
 
@@ -1052,7 +1053,7 @@ mod e2e_tests {
         crate::rdp::init_e2e_logging();
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config).await.expect("connect");
+        let client = RdpClient::connect(&config).await.expect("connect");
         let (w, h) = client.desktop_size();
         println!("connected: desktop {w}x{h}");
 
@@ -1112,7 +1113,7 @@ mod e2e_tests {
         crate::rdp::init_e2e_logging();
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config).await.expect("connect");
+        let client = RdpClient::connect(&config).await.expect("connect");
         let (w, h) = client.desktop_size();
         println!("connected: desktop {w}x{h}");
 
@@ -1209,7 +1210,7 @@ mod e2e_tests {
         crate::rdp::init_e2e_logging();
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config).await.expect("connect");
+        let client = RdpClient::connect(&config).await.expect("connect");
         let (w, h) = client.desktop_size();
         println!("connected: desktop {w}x{h}");
 
@@ -1432,7 +1433,7 @@ mod e2e_tests {
         crate::rdp::init_e2e_logging();
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config).await.expect("connect");
+        let client = RdpClient::connect(&config).await.expect("connect");
         let (w, h) = client.desktop_size();
         println!("connected: desktop {w}x{h}");
 
@@ -1453,7 +1454,7 @@ mod e2e_tests {
         // highlight is an unambiguous mouse-visual. The cmd window sits at
         // roughly (55..1165, 60..675) of the 1920×1080 desktop.
         let (dx0, dy0) = ((w as u32) * 8 / 100, (h as u32) * 13 / 100);
-        let (dx1, dy1) = ((w as u32) * 45 / 100, (h as u32) * 13 / 100);
+        let (dx1, _dy1) = ((w as u32) * 45 / 100, (h as u32) * 13 / 100);
         client.send_pointer(dx0 as u16, dy0 as u16, 0x01).await.expect("drag down");
         tokio::time::sleep(Duration::from_millis(120)).await;
         for step in 1..8 {
@@ -1547,7 +1548,7 @@ mod e2e_tests {
         crate::rdp::init_e2e_logging();
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config).await.expect("connect");
+        let client = RdpClient::connect(&config).await.expect("connect");
         let (w, h) = client.desktop_size();
         println!("connected: desktop {w}x{h}");
 
@@ -1615,7 +1616,7 @@ mod e2e_tests {
         }
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config).await.expect("connect");
+        let client = RdpClient::connect(&config).await.expect("connect");
         let (w, h) = client.desktop_size();
         println!("connected: desktop {w}x{h}");
 
@@ -1680,7 +1681,7 @@ mod e2e_tests {
         crate::rdp::init_e2e_logging();
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config).await.expect("connect");
+        let client = RdpClient::connect(&config).await.expect("connect");
         let (w, h) = client.desktop_size();
         println!("connected: desktop {w}x{h}");
 

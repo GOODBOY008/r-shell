@@ -174,12 +174,11 @@ async fn connect_restored_hosts(vault: Vault, configuration: &serde_json::Value)
             .await
             .unwrap();
         assert!(
-            crate::remote_editor::read_file(&manager, "fixture", "/etc/os-release")
+            !crate::remote_editor::read_file(&manager, "fixture", "/etc/os-release")
                 .await
                 .unwrap()
                 .unwrap()
-                .len()
-                > 0
+                .is_empty()
         );
         manager.close_sftp_connection("fixture").await.unwrap();
     }

@@ -359,7 +359,7 @@ async fn proxy_rejection_does_not_open_a_direct_vnc_connection() {
 #[tokio::test]
 async fn decodes_low_color_depth_frames_and_rejects_out_of_bounds_rectangles() {
     for (depth, mut raw, rgba) in [
-        (8, &[0b111_001_10][..], [255, 36, 170, 255]),
+        (8, &[0b1110_0110][..], [255, 36, 170, 255]),
         (16, &[0x1f, 0xf8][..], [255, 0, 255, 255]),
     ] {
         let format = PixelFormat::from_depth(depth).unwrap();
