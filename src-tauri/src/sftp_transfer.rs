@@ -1798,13 +1798,16 @@ mod tests {
     // OpUnsupported, so every upload test also covers the
     // fsync-failure-is-ignored path.
 
+    /// Log of every WRITE request that reached the mock server.
+    type WriteLog = Arc<Mutex<Vec<(u64, Vec<u8>)>>>;
+
     /// In-memory sink served by the mock, with hooks for the behaviours the
     /// engine must survive: writes that never complete past a gate offset
     /// (stalled server), a failing write (generic Failure status), and a log
     /// of every WRITE request that reached the server.
     struct MockSink {
         /// Records the (offset, data) of every write request the server saw.
-        write_log: Option<Arc<Mutex<Vec<(u64, Vec<u8>)>>>>,
+        write_log: Option<WriteLog>,
         /// Writes at offsets >= this value never resolve (stalled server).
         gate_at: Option<u64>,
         /// The write at exactly this offset fails with a generic status.
@@ -1856,8 +1859,6 @@ mod tests {
             })
         }
     }
-
-    type WriteLog = Arc<Mutex<Vec<(u64, Vec<u8>)>>>;
 
     /// Drive [`upload_via_raw`] against the mock and return
     /// `(transferred, progress log)`. Uses the no-limits-fallback WRITE size

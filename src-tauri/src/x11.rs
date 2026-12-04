@@ -1164,9 +1164,9 @@ mod tests {
         b.extend_from_slice(&(data.len() as u16).to_le_bytes());
         b.extend_from_slice(&0u16.to_le_bytes()); // spare
         b.extend_from_slice(name);
-        b.extend(std::iter::repeat(0).take(pad(name.len())));
+        b.extend(std::iter::repeat_n(0, pad(name.len())));
         b.extend_from_slice(data);
-        b.extend(std::iter::repeat(0).take(pad(data.len())));
+        b.extend(std::iter::repeat_n(0, pad(data.len())));
         b
     }
 

@@ -107,8 +107,7 @@ async fn bitwarden_desktop_live_agent() {
         let result = client.connect(&cfg).await;
         if scenario == "reject" {
             let error = result
-                .err()
-                .expect("denying Bitwarden approval must refuse login");
+                .expect_err("denying Bitwarden approval must refuse login");
             assert!(
                 error
                     .to_string()
