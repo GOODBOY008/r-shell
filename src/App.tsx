@@ -8,6 +8,7 @@ import { useLazyTabs } from './lib/use-lazy-tabs';
 import { isSshTerminalTab, reconcileSessionHealth } from './lib/session-health';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { MenuBar } from './components/menu-bar';
 import { ConnectionManager } from './components/connection-manager';
 import { DashboardSidebar } from './components/dashboard-sidebar';
@@ -477,9 +478,8 @@ function AppContent() {
       // on Windows/Linux the process exits with the last window per
       // platform convention. Every close entry point (keyboard shortcut,
       // web menu and macOS menu close_connection) converges here.
-      import('@tauri-apps/api/window')
-        .then(({ getCurrentWindow }) => getCurrentWindow().close())
-        .catch(() => {});
+      // Window lookup can throw outside Tauri, and the native close can reject.
+      void Promise.resolve().then(() => getCurrentWindow().close()).catch(() => {});
       return;
     }
 

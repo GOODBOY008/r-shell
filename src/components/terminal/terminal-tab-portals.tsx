@@ -1,5 +1,7 @@
 import React, {
+  Suspense,
   createContext,
+  lazy,
   useCallback,
   useContext,
   useEffect,
@@ -23,10 +25,15 @@ import type { DesktopScalingMode } from '../../lib/desktop-utils';
 import { PtyTerminal } from '../pty-terminal';
 import { FileBrowserView } from '../file-browser-view';
 import { DesktopViewer } from '../desktop-viewer';
-import { FileEditorView } from '../file-editor-view';
 import { createEditorTab } from '../../lib/editor-tabs';
 import { useEditorTabs } from '../../lib/editor-tabs-context';
 import { DashboardView } from '../dashboard-view';
+
+// The editor owns CodeMirror (~1 MB of chunks). Most sessions never open a
+// file, so load it on first use instead of paying for it at startup.
+const FileEditorView = lazy(() =>
+  import('../file-editor-view').then((module) => ({ default: module.FileEditorView })),
+);
 
 interface TerminalTabPortalContextValue {
   getPortalNode: (tabId: string) => HTMLDivElement;
@@ -215,23 +222,31 @@ function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab
     );
   } else if (tab.tabType === 'editor' && tab.editorFilePath && tab.editorConnectionId) {
     content = (
-      <FileEditorView
-        tabId={tab.id}
-        backTarget={tab.protocol === 'SFTP' || tab.protocol === 'FTP' ? 'files' : 'terminal'}
-        isActive={isActive}
-        host={tab.host}
-        onClose={onCloseTab ? () => onCloseTab(tab.id) : undefined}
-        onBackToTerminal={tab.editorConnectionId && state.tabToGroupMap[tab.editorConnectionId] ? () => {
-          const ownerId = tab.editorConnectionId!;
-          const ownerGroup = state.tabToGroupMap[ownerId];
-          dispatch({ type: 'ACTIVATE_GROUP', groupId: ownerGroup });
-          dispatch({ type: 'ACTIVATE_TAB', groupId: ownerGroup, tabId: ownerId });
-        } : undefined}
-        connectionId={tab.editorConnectionId}
-        filePath={tab.editorFilePath}
-        fileName={tab.name}
-        isConnected={tab.connectionStatus === 'connected'}
-      />
+      <Suspense
+        fallback={
+          <div className="flex h-full items-center justify-center">
+            <RefreshCw className="h-4 w-4 animate-spin text-muted-foreground" />
+          </div>
+        }
+      >
+        <FileEditorView
+          tabId={tab.id}
+          backTarget={tab.protocol === 'SFTP' || tab.protocol === 'FTP' ? 'files' : 'terminal'}
+          isActive={isActive}
+          host={tab.host}
+          onClose={onCloseTab ? () => onCloseTab(tab.id) : undefined}
+          onBackToTerminal={tab.editorConnectionId && state.tabToGroupMap[tab.editorConnectionId] ? () => {
+            const ownerId = tab.editorConnectionId!;
+            const ownerGroup = state.tabToGroupMap[ownerId];
+            dispatch({ type: 'ACTIVATE_GROUP', groupId: ownerGroup });
+            dispatch({ type: 'ACTIVATE_TAB', groupId: ownerGroup, tabId: ownerId });
+          } : undefined}
+          connectionId={tab.editorConnectionId}
+          filePath={tab.editorFilePath}
+          fileName={tab.name}
+          isConnected={tab.connectionStatus === 'connected'}
+        />
+      </Suspense>
     );
   } else if (isLocal && !isVisible && !localMounted) {
     content = null;

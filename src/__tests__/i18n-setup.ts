@@ -21,6 +21,10 @@ i18n.use(initReactI18next).init({
 if (typeof window.matchMedia !== 'function') {
   Object.defineProperty(window, 'matchMedia', {
     writable: true,
+    // Reused jsdom contexts (pool: 'vmThreads') run many files against the
+    // same window; a non-configurable stub blocks later files from replacing
+    // it and fails with "Cannot redefine property: matchMedia".
+    configurable: true,
     value: (query: string) => ({
       matches: false,
       media: query,
