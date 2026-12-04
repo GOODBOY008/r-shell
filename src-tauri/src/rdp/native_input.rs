@@ -74,15 +74,15 @@ pub fn macos_keycode_to_scancode(keycode: u16) -> Option<u16> {
         0x5A => Some(0x6B), // F20
 
         // Modifiers
-        0x38 => Some(0x2A), // Left Shift
-        0x3B => Some(0x1D), // Left Control
-        0x3A => Some(0x38), // Left Alt/Option
+        0x38 => Some(0x2A),   // Left Shift
+        0x3B => Some(0x1D),   // Left Control
+        0x3A => Some(0x38),   // Left Alt/Option
         0x37 => Some(0xE05B), // Left Command → Left GUI
-        0x3C => Some(0x36), // Right Shift
+        0x3C => Some(0x36),   // Right Shift
         0x3E => Some(0xE01D), // Right Control
         0x3D => Some(0xE038), // Right Alt/Option
         0x36 => Some(0xE05C), // Right Command → Right GUI
-        0x39 => Some(0x3A), // Caps Lock
+        0x39 => Some(0x3A),   // Caps Lock
 
         // Navigation
         0x7B => Some(0xE04B), // Left Arrow
@@ -118,21 +118,21 @@ pub fn macos_keycode_to_scancode(keycode: u16) -> Option<u16> {
         0x0A => Some(0x56), // ISO Section (102nd key)
 
         // Numpad
-        0x52 => Some(0x52), // Numpad 0
-        0x53 => Some(0x4F), // Numpad 1
-        0x54 => Some(0x50), // Numpad 2
-        0x55 => Some(0x51), // Numpad 3
-        0x56 => Some(0x4B), // Numpad 4
-        0x57 => Some(0x4C), // Numpad 5
-        0x58 => Some(0x4D), // Numpad 6
-        0x59 => Some(0x47), // Numpad 7
-        0x5B => Some(0x48), // Numpad 8
-        0x5C => Some(0x49), // Numpad 9
-        0x47 => Some(0x45), // Keypad Clear / Num Lock
-        0x43 => Some(0x37), // Numpad *
-        0x45 => Some(0x4E), // Numpad +
-        0x4E => Some(0x4A), // Numpad -
-        0x41 => Some(0x53), // Numpad .
+        0x52 => Some(0x52),   // Numpad 0
+        0x53 => Some(0x4F),   // Numpad 1
+        0x54 => Some(0x50),   // Numpad 2
+        0x55 => Some(0x51),   // Numpad 3
+        0x56 => Some(0x4B),   // Numpad 4
+        0x57 => Some(0x4C),   // Numpad 5
+        0x58 => Some(0x4D),   // Numpad 6
+        0x59 => Some(0x47),   // Numpad 7
+        0x5B => Some(0x48),   // Numpad 8
+        0x5C => Some(0x49),   // Numpad 9
+        0x47 => Some(0x45),   // Keypad Clear / Num Lock
+        0x43 => Some(0x37),   // Numpad *
+        0x45 => Some(0x4E),   // Numpad +
+        0x4E => Some(0x4A),   // Numpad -
+        0x41 => Some(0x53),   // Numpad .
         0x4B => Some(0xE035), // Numpad /
         0x4C => Some(0xE01C), // Numpad Enter
 
@@ -302,7 +302,9 @@ pub fn take_native_input_monitor(connection_id: &str) -> Option<*mut std::ffi::c
 /// coordinates stay correct across window resizes and DPI changes; the
 /// session thread scales them to the current remote desktop size.
 #[cfg(target_os = "macos")]
-unsafe fn get_event_location_normalized(event: *mut objc2::runtime::AnyObject) -> Option<(f32, f32)> {
+unsafe fn get_event_location_normalized(
+    event: *mut objc2::runtime::AnyObject,
+) -> Option<(f32, f32)> {
     use objc2::msg_send;
     use objc2::runtime::AnyObject;
 

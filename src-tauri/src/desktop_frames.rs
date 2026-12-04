@@ -129,7 +129,10 @@ impl DesktopEventSender {
     pub fn release_framebuffer(&self) {
         let mut buffer = self.buffer.lock().unwrap();
         let session_info = buffer.session_info.take();
-        *buffer = Framebuffer { session_info, ..Default::default() };
+        *buffer = Framebuffer {
+            session_info,
+            ..Default::default()
+        };
     }
 
     pub fn send(&self, event: DesktopEvent) -> Result<(), ()> {
@@ -176,18 +179,36 @@ mod tests {
     #[tokio::test]
     async fn native_metadata_route_does_not_retain_the_canvas_framebuffer() {
         let (tx, mut rx) = desktop_event_channel();
-        tx.send(DesktopEvent::Resized { width: 1000, height: 1000 }).unwrap();
+        tx.send(DesktopEvent::Resized {
+            width: 1000,
+            height: 1000,
+        })
+        .unwrap();
         tx.send(patch(0, 0, 42)).unwrap();
         let metadata = tx.clone();
-        metadata.send(DesktopEvent::SessionInfo(Default::default())).unwrap();
+        metadata
+            .send(DesktopEvent::SessionInfo(Default::default()))
+            .unwrap();
         metadata.release_framebuffer();
         assert_eq!(metadata.buffer.lock().unwrap().pixels.capacity(), 0);
-        assert!(matches!(rx.recv().await, Some(DesktopEvent::SessionInfo(_))));
+        assert!(matches!(
+            rx.recv().await,
+            Some(DesktopEvent::SessionInfo(_))
+        ));
         // The same channel can safely resume after an explicit new size.
-        tx.send(DesktopEvent::Resized { width: 1, height: 1 }).unwrap();
+        tx.send(DesktopEvent::Resized {
+            width: 1,
+            height: 1,
+        })
+        .unwrap();
         tx.send(patch(0, 0, 7)).unwrap();
-        assert!(matches!(rx.recv().await, Some(DesktopEvent::Resized { .. })));
-        assert!(matches!(rx.recv().await, Some(DesktopEvent::Frame(frame)) if frame.rgba_data == vec![7; 4]));
+        assert!(matches!(
+            rx.recv().await,
+            Some(DesktopEvent::Resized { .. })
+        ));
+        assert!(
+            matches!(rx.recv().await, Some(DesktopEvent::Frame(frame)) if frame.rgba_data == vec![7; 4])
+        );
     }
 
     #[tokio::test]
@@ -196,18 +217,32 @@ mod tests {
         let (tx, mut rx) = desktop_event_channel();
         let info = SessionInfo {
             session_id: Some(7),
-            notification: Some(LogonNotification { code: 0xc000_006d, data: 0 }),
+            notification: Some(LogonNotification {
+                code: 0xc000_006d,
+                data: 0,
+            }),
             ..Default::default()
         };
         for _ in 0..10_000 {
             tx.send(DesktopEvent::SessionInfo(info.clone())).unwrap();
         }
-        tx.send(DesktopEvent::Resized { width: 1, height: 1 }).unwrap();
+        tx.send(DesktopEvent::Resized {
+            width: 1,
+            height: 1,
+        })
+        .unwrap();
         tx.send(patch(0, 0, 77)).unwrap();
         drop(tx);
-        assert!(matches!(rx.recv().await, Some(DesktopEvent::SessionInfo(actual)) if actual == info));
-        assert!(matches!(rx.recv().await, Some(DesktopEvent::Resized { .. })));
-        assert!(matches!(rx.recv().await, Some(DesktopEvent::Frame(frame)) if frame.rgba_data == vec![77; 4]));
+        assert!(
+            matches!(rx.recv().await, Some(DesktopEvent::SessionInfo(actual)) if actual == info)
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(DesktopEvent::Resized { .. })
+        ));
+        assert!(
+            matches!(rx.recv().await, Some(DesktopEvent::Frame(frame)) if frame.rgba_data == vec![77; 4])
+        );
         assert!(rx.recv().await.is_none());
     }
 

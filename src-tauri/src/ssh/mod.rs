@@ -1,7 +1,7 @@
 pub mod auto_auth;
-pub(crate) mod monitor;
 #[cfg(all(test, unix))]
 mod bitwarden_e2e;
+pub(crate) mod monitor;
 pub(crate) mod passphrase_store;
 #[cfg(test)]
 mod ssh_import_e2e;
@@ -1507,7 +1507,11 @@ impl SshClient {
     /// retains this transport. Exclusive client access also orders this cleanup
     /// after any in-progress PTY/X11 registration.
     pub(crate) async fn close_x11_forwarding(&mut self, connection_id: &str) {
-        self.x11_registry.senders.write().await.remove(connection_id);
+        self.x11_registry
+            .senders
+            .write()
+            .await
+            .remove(connection_id);
     }
 
     #[cfg(test)]
@@ -2401,9 +2405,8 @@ mod host_key_tests {
             ("[other.test]:2222", false),
             ("[*.test]:2222,![example.test]:2222", false),
         ] {
-            let saved = format!(
-                "[example.test]:2222 {openssh_key}\n@revoked\t{pattern}\t{openssh_key}\n"
-            );
+            let saved =
+                format!("[example.test]:2222 {openssh_key}\n@revoked\t{pattern}\t{openssh_key}\n");
             std::fs::write(&path, &saved).unwrap();
             let accepted = client::Handler::check_server_key(&mut handler, &key)
                 .await

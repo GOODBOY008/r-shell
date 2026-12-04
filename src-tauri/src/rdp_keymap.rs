@@ -83,8 +83,8 @@ pub fn keycode_to_scancode(keycode: u32) -> Option<u16> {
         46 => Some(0xE053), // Delete
 
         // Common keys
-        8  => Some(0x0E), // Backspace
-        9  => Some(0x0F), // Tab
+        8 => Some(0x0E),  // Backspace
+        9 => Some(0x0F),  // Tab
         13 => Some(0x1C), // Enter
         27 => Some(0x01), // Escape
         32 => Some(0x39), // Space
@@ -103,20 +103,20 @@ pub fn keycode_to_scancode(keycode: u32) -> Option<u16> {
         222 => Some(0x28), // '  (single quote)
 
         // Numpad
-        96  => Some(0x52), // Numpad 0
-        97  => Some(0x4F), // Numpad 1
-        98  => Some(0x50), // Numpad 2
-        99  => Some(0x51), // Numpad 3
-        100 => Some(0x4B), // Numpad 4
-        101 => Some(0x4C), // Numpad 5
-        102 => Some(0x4D), // Numpad 6
-        103 => Some(0x47), // Numpad 7
-        104 => Some(0x48), // Numpad 8
-        105 => Some(0x49), // Numpad 9
-        106 => Some(0x37), // Numpad *
-        107 => Some(0x4E), // Numpad +
-        109 => Some(0x4A), // Numpad -
-        110 => Some(0x53), // Numpad .
+        96 => Some(0x52),    // Numpad 0
+        97 => Some(0x4F),    // Numpad 1
+        98 => Some(0x50),    // Numpad 2
+        99 => Some(0x51),    // Numpad 3
+        100 => Some(0x4B),   // Numpad 4
+        101 => Some(0x4C),   // Numpad 5
+        102 => Some(0x4D),   // Numpad 6
+        103 => Some(0x47),   // Numpad 7
+        104 => Some(0x48),   // Numpad 8
+        105 => Some(0x49),   // Numpad 9
+        106 => Some(0x37),   // Numpad *
+        107 => Some(0x4E),   // Numpad +
+        109 => Some(0x4A),   // Numpad -
+        110 => Some(0x53),   // Numpad .
         111 => Some(0xE035), // Numpad /
 
         // Misc
