@@ -176,7 +176,7 @@ pub(super) async fn rdp_session_loop(
     // the slow-path sequence instead.
 
     // ── Main session loop ───────────────────────────────────────────
-    let mut consecutive_errors = 0;
+    let mut consecutive_errors;
     let mut loop_iter: u64 = 0;
     let mut pending_resize = PendingResize::default();
     loop {
@@ -864,7 +864,7 @@ struct InputRoute {
 /// (via `encode_resize`).
 fn map_input_to_outputs(
     route: InputRoute,
-    enable_server_pointer: bool,
+    _enable_server_pointer: bool,
     active_stage: &mut ActiveStage,
     image: &mut DecodedImage,
     cmd: InputCommand,

@@ -24,21 +24,12 @@ use tokio::sync::RwLock;
 /// dropped immediately (instant EOF on the bridge). There is no reliable way to
 /// make untrusted work with russh + the common X server ecosystem, so the
 /// option would only mislead users.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct X11Config {
     pub enabled: bool,
     /// DISPLAY override; None => auto-detect from `$DISPLAY` or default to `:0`.
     #[serde(default)]
     pub display: Option<String>,
-}
-
-impl Default for X11Config {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            display: None,
-        }
-    }
 }
 
 /// Parsed `$DISPLAY` value: how to reach the local X server and which screen.
@@ -74,7 +65,7 @@ impl ParsedDisplay {
 /// - `localhost:N`        -> TCP `127.0.0.1:{6000+N}`
 /// - `host:N`             -> TCP `host:{6000+N}` (resolved at connect time)
 /// - `/abs/path:N`        -> Unix socket at `/abs/path` (macOS launchd form,
-///                           e.g. `/var/run/com.apple.launchd.<id>/org.xquartz:0`)
+///   e.g. `/var/run/com.apple.launchd.<id>/org.xquartz:0`)
 pub fn parse_display(display: &str) -> anyhow::Result<ParsedDisplay> {
     let display = display.trim();
 
@@ -162,6 +153,10 @@ fn tcp_port_for_display(num: u32, display: &str) -> anyhow::Result<u16> {
 /// Uses `/dev/urandom` on Unix for cryptographic randomness without pulling a
 /// new crate. On non-Unix (where X11 forwarding is uncommon), falls back to a
 /// time+pid-seeded RNG and logs a warning.
+///
+/// Production code sends the raw bytes through [`generate_fake_cookie_bytes`];
+/// this hex wrapper exists for the unit tests.
+#[cfg(test)]
 pub fn generate_fake_cookie() -> String {
     cookie_bytes_to_hex(&generate_fake_cookie_bytes())
 }
@@ -617,6 +612,7 @@ pub fn swap_x11_setup_cookie(buf: &mut [u8], swap: &X11CookieSwap) -> SetupSwap 
 ///     driven by `channel.wait()` (borrows `&mut Channel`).
 ///   - Task B (inner): local socket read half -> SSH channel, using an owned
 ///     `impl AsyncWrite` from `channel.make_writer()` (no `Channel` borrow).
+///
 /// Splitting the socket via `tokio::io::split` lets each task own a half
 /// without conflicting borrows, and keeps both directions streaming
 /// independently so X11 traffic doesn't stall when one side is momentarily idle.

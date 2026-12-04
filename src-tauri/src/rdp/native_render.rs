@@ -61,8 +61,8 @@ fn map_rect(
 
     let x0 = (fx * sw / rw) as usize;
     let y0 = (fy * sh / rh) as usize;
-    let x1 = (((fx + fw) * sw + rw - 1) / rw) as usize;
-    let y1 = (((fy + fh) * sh + rh - 1) / rh) as usize;
+    let x1 = ((fx + fw) * sw).div_ceil(rw) as usize;
+    let y1 = ((fy + fh) * sh).div_ceil(rh) as usize;
 
     let x1 = x1.min(surface_w as usize);
     let y1 = y1.min(surface_h as usize);
@@ -175,16 +175,6 @@ impl NativeRenderer {
         })
     }
 
-    /// Current surface (window pixel) dimensions.
-    pub fn size(&self) -> (u32, u32) {
-        (self.surface_w, self.surface_h)
-    }
-
-    /// Current remote desktop dimensions.
-    pub fn remote_size(&self) -> (u16, u16) {
-        (self.remote_w, self.remote_h)
-    }
-
     /// Track a remote desktop size change (reactivation / Display Control
     /// resize). Does not touch the surface — that follows the window.
     pub fn set_remote_size(&mut self, remote_w: u16, remote_h: u16) {
@@ -257,12 +247,6 @@ impl NativeRenderer {
             return;
         };
         composite_scaled_into(&mut self.framebuffer, self.surface_w as usize, frame, dx0, dy0, dw, dh);
-        self.present();
-    }
-
-    /// Present the full framebuffer without compositing anything new
-    /// (e.g. right after a surface resize that preserved the composite).
-    pub fn present_full(&mut self) {
         self.present();
     }
 

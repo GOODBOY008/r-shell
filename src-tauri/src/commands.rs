@@ -804,9 +804,9 @@ pub async fn get_system_stats(
     // Disk stats for root filesystem
     let disk_cmd = os_info.disk_cmd();
     let disk_output = client.execute_command(disk_cmd).await.unwrap_or_default();
-    let disk_parts: Vec<&str> = disk_output.trim().split_whitespace().collect();
+    let disk_parts: Vec<&str> = disk_output.split_whitespace().collect();
     let disk = DiskStats {
-        total: disk_parts.get(0).unwrap_or(&"0").to_string(),
+        total: disk_parts.first().unwrap_or(&"0").to_string(),
         used: disk_parts.get(1).unwrap_or(&"0").to_string(),
         available: disk_parts.get(2).unwrap_or(&"0").to_string(),
         use_percent: disk_parts
@@ -1592,13 +1592,6 @@ pub async fn list_connections(
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<Vec<String>, String> {
     Ok(state.list_connections().await)
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TailLogRequest {
-    pub connection_id: String,
-    pub log_path: String,
-    pub lines: Option<u32>, // Number of lines to show (default 50)
 }
 
 #[tauri::command]
@@ -3553,6 +3546,7 @@ pub async fn cancel_transfer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn transfer_directory(
     connection_id: String,
@@ -3613,6 +3607,7 @@ pub async fn download_remote_file(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn download_remote_file_confined(
     connection_id: String,

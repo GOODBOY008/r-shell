@@ -361,6 +361,7 @@ fn decode_input_frame(data: &[u8]) -> Option<(String, &[u8])> {
 ///   [0x02][id_len: u16 BE][connection_id bytes]
 ///   [stream_id: u32 BE][frame_id: u32 BE]
 ///   [x: u16 BE][y: u16 BE][w: u16 BE][h: u16 BE][rgba bytes]
+#[allow(clippy::too_many_arguments)]
 fn encode_desktop_frame(
     connection_id: &str,
     stream_id: u32,
@@ -656,6 +657,9 @@ impl WebSocketServer {
     }
 
     /// Handle a single WebSocket connection
+    // tungstenite's `accept_hdr_async` callback must return its own large
+    // `ErrorResponse` type, so the Err variant cannot be boxed here.
+    #[allow(clippy::result_large_err)]
     async fn handle_connection(&self, stream: TcpStream) -> Result<()> {
         // Authenticate the handshake before any protocol message is read: the
         // listener is on loopback, but loopback is reachable by every local

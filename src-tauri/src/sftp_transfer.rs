@@ -262,6 +262,10 @@ pub struct TransferProgress {
 /// `(transferred, total)`; `total` is 0 when unknown.
 pub type ProgressCallback<'a> = Option<&'a (dyn Fn(u64, u64) + Send + Sync)>;
 
+/// Per-stream progress sink: the callback is moved into each concurrent stream
+/// task, so it cannot borrow like [`ProgressCallback`].
+type StreamProgressCallback<'a> = Box<dyn Fn(u64, u64) + Send + Sync + 'a>;
+
 /// Open a dedicated raw SFTP subsystem session with transfer-friendly
 /// settings. A fresh channel per transfer keeps stalls isolated from listing
 /// traffic on the shared session. Returns the session plus the negotiated
@@ -572,7 +576,7 @@ async fn download_segments(
 
     let aggregate = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let throttle = Arc::new(std::sync::Mutex::new(Instant::now() - PROGRESS_INTERVAL));
-    let mut stream_cbs: Vec<Option<Box<dyn Fn(u64, u64) + Send + Sync>>> =
+    let mut stream_cbs: Vec<Option<StreamProgressCallback<'_>>> =
         Vec::with_capacity(streams);
     for _ in 0..streams {
         let cb = match progress {
@@ -1029,7 +1033,7 @@ async fn upload_segments(
     // the outer callback monotonic and throttled.
     let aggregate = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let throttle = Arc::new(std::sync::Mutex::new(Instant::now() - PROGRESS_INTERVAL));
-    let mut stream_cbs: Vec<Option<Box<dyn Fn(u64, u64) + Send + Sync>>> =
+    let mut stream_cbs: Vec<Option<StreamProgressCallback<'_>>> =
         Vec::with_capacity(streams);
     for _ in 0..streams {
         let cb = match progress {

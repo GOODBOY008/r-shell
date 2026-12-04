@@ -1,10 +1,10 @@
-/// Maps JavaScript `keyCode` (virtual-key codes) to PC Set-1 scancodes used by RDP.
-///
-/// Coverage: letters, digits, F-keys, modifiers, arrows, navigation cluster,
-/// Enter / Escape / Tab / Backspace / Space, and common punctuation.
-/// Keys not in this table return `None` and are silently dropped.
-///
-/// Reference: <https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes>
+//! Maps JavaScript `keyCode` (virtual-key codes) to PC Set-1 scancodes used by RDP.
+//!
+//! Coverage: letters, digits, F-keys, modifiers, arrows, navigation cluster,
+//! Enter / Escape / Tab / Backspace / Space, and common punctuation.
+//! Keys not in this table return `None` and are silently dropped.
+//!
+//! Reference: <https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes>
 
 /// Convert a JS keyCode to a PC Set-1 scancode.
 /// Returns `None` when the key is unmapped.

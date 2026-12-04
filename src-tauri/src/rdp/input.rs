@@ -33,10 +33,6 @@ mod pointer_wire {
     pub const MIDDLE_BUTTON_OR_WHEEL: u16 = 0x4000;
     pub const RIGHT_BUTTON: u16 = 0x2000;
     pub const VERTICAL_WHEEL: u16 = 0x0200;
-    pub const HORIZONTAL_WHEEL: u16 = 0x0400;
-    /// Set by `MousePdu::encode` itself when the rotation value is negative;
-    /// never set it in the flags here.
-    pub const WHEEL_NEGATIVE: u16 = 0x0100;
 }
 
 /// One wheel rotation unit on the wire is a 120th of a notch
