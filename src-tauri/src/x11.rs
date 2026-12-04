@@ -3,17 +3,17 @@
 #[cfg(unix)]
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
-use russh::ChannelMsg;
+use crate::ssh::bounded_channel_close;
 use russh::client::Msg;
 use russh::Channel;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_util::sync::CancellationToken;
-use tokio::sync::mpsc;
-use crate::ssh::bounded_channel_close;
+use russh::ChannelMsg;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
 /// X11 forwarding configuration, carried inside `SshConfig`.
 ///
@@ -74,7 +74,12 @@ pub fn parse_display(display: &str) -> anyhow::Result<ParsedDisplay> {
     // mistaken for a screen suffix.
     let (host_part, num_part) = match display.rfind(':') {
         Some(idx) => (&display[..idx], &display[idx + 1..]),
-        None => return Err(anyhow::anyhow!("invalid DISPLAY '{}': no ':' found", display)),
+        None => {
+            return Err(anyhow::anyhow!(
+                "invalid DISPLAY '{}': no ':' found",
+                display
+            ))
+        }
     };
 
     // The screen suffix `.M` lives only in the part after `:`.
@@ -86,9 +91,9 @@ pub fn parse_display(display: &str) -> anyhow::Result<ParsedDisplay> {
         None => (num_part, 0),
     };
 
-    let num: u32 = num_str
-        .parse()
-        .map_err(|_| anyhow::anyhow!("invalid DISPLAY '{}': display number not numeric", display))?;
+    let num: u32 = num_str.parse().map_err(|_| {
+        anyhow::anyhow!("invalid DISPLAY '{}': display number not numeric", display)
+    })?;
 
     let server = if host_part.is_empty() || host_part == "unix" {
         // `:N` and `unix:N` are Unix-domain socket forms. On Windows the local
@@ -101,7 +106,10 @@ pub fn parse_display(display: &str) -> anyhow::Result<ParsedDisplay> {
         #[cfg(not(unix))]
         {
             let port = tcp_port_for_display(num, display)?;
-            LocalXServer::Tcp { host: "127.0.0.1".to_string(), port }
+            LocalXServer::Tcp {
+                host: "127.0.0.1".to_string(),
+                port,
+            }
         }
     } else if host_part.starts_with('/') {
         // macOS launchd form: $DISPLAY is an absolute path to a unix socket,
@@ -118,7 +126,10 @@ pub fn parse_display(display: &str) -> anyhow::Result<ParsedDisplay> {
             // Absolute-path DISPLAY never appears on Windows; if it somehow
             // does, fall back to TCP loopback with the parsed display number.
             let port = tcp_port_for_display(num, display)?;
-            LocalXServer::Tcp { host: "127.0.0.1".to_string(), port }
+            LocalXServer::Tcp {
+                host: "127.0.0.1".to_string(),
+                port,
+            }
         }
     } else {
         // `localhost` and arbitrary hosts both carry their host string as-is;
@@ -133,7 +144,11 @@ pub fn parse_display(display: &str) -> anyhow::Result<ParsedDisplay> {
         LocalXServer::Tcp { host, port }
     };
 
-    Ok(ParsedDisplay { server, screen, display_num: num })
+    Ok(ParsedDisplay {
+        server,
+        screen,
+        display_num: num,
+    })
 }
 
 /// Compute the TCP port (6000 + display_number) for an X server, with overflow
@@ -145,7 +160,9 @@ fn tcp_port_for_display(num: u32, display: &str) -> anyhow::Result<u16> {
     6000u32
         .checked_add(num)
         .and_then(|p| u16::try_from(p).ok())
-        .ok_or_else(|| anyhow::anyhow!("invalid DISPLAY '{}': display number out of range", display))
+        .ok_or_else(|| {
+            anyhow::anyhow!("invalid DISPLAY '{}': display number out of range", display)
+        })
 }
 
 /// Generate a fake MIT-MAGIC-COOKIE-1 (16 random bytes, 32 lowercase hex chars).
@@ -253,7 +270,10 @@ pub fn read_local_cookie(parsed: &ParsedDisplay) -> anyhow::Result<String> {
 /// hand host A's forwarding cookie to host B (cross-host leak) or present the
 /// wrong cookie to the local X server (auth failure). Display-number matching
 /// with address pinning keeps the choice inside the local display's entries.
-pub(crate) fn read_cookie_from(path: &std::path::Path, parsed: &ParsedDisplay) -> anyhow::Result<String> {
+pub(crate) fn read_cookie_from(
+    path: &std::path::Path,
+    parsed: &ParsedDisplay,
+) -> anyhow::Result<String> {
     let bytes = std::fs::read(path)
         .map_err(|e| anyhow::anyhow!("failed to read {}: {}", path.display(), e))?;
 
@@ -283,21 +303,24 @@ pub(crate) fn read_cookie_from(path: &std::path::Path, parsed: &ParsedDisplay) -
         if name != b"MIT-MAGIC-COOKIE-1" || data.len() != 16 {
             continue;
         }
-        let entry_display: Option<u32> =
-            std::str::from_utf8(&disp).ok().and_then(|d| d.trim().parse().ok());
+        let entry_display: Option<u32> = std::str::from_utf8(&disp)
+            .ok()
+            .and_then(|d| d.trim().parse().ok());
         if entry_display != Some(parsed.display_num) {
             continue;
         }
-        candidates.push((data.iter().map(|b| format!("{:02x}", b)).collect(), family, addr));
+        candidates.push((
+            data.iter().map(|b| format!("{:02x}", b)).collect(),
+            family,
+            addr,
+        ));
     }
 
     let want_host = |addr: &[u8]| -> bool {
         match &parsed.server {
-            LocalXServer::Tcp { host, .. } => {
-                std::str::from_utf8(addr)
-                    .map(|a| a.eq_ignore_ascii_case(host))
-                    .unwrap_or(false)
-            }
+            LocalXServer::Tcp { host, .. } => std::str::from_utf8(addr)
+                .map(|a| a.eq_ignore_ascii_case(host))
+                .unwrap_or(false),
             // FamilyLocal entries carry an empty (or hostname/unix) address;
             // the socket path itself is not recorded. Any addr with the right
             // display number is accepted for unix displays.
@@ -355,8 +378,7 @@ pub struct InboundX11Channel {
 /// Monotonic token distinguishing successive dispatcher registrations under
 /// the same connection id (reconnect overwrites the entry; the replaced
 /// dispatcher's cleanup must not remove its successor's entry).
-static NEXT_DISPATCHER_TOKEN: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+static NEXT_DISPATCHER_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(crate) fn next_dispatcher_token() -> u64 {
     NEXT_DISPATCHER_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -493,7 +515,8 @@ pub async fn connect_local_x_server(parsed: &ParsedDisplay) -> anyhow::Result<Lo
                     // before giving up so X11 forwarding works on macOS even
                     // when the launchd socket refuses the connection.
                     if path.is_absolute() && !path.starts_with("/tmp/.X11-unix") {
-                        let fallback = PathBuf::from(format!("/tmp/.X11-unix/X{}", parsed.display_num));
+                        let fallback =
+                            PathBuf::from(format!("/tmp/.X11-unix/X{}", parsed.display_num));
                         if let Ok(s) = tokio::net::UnixStream::connect(&fallback).await {
                             tracing::info!(
                                 "[X11] launchd socket {} did not accept connection ({}); fell back to {}",
@@ -502,7 +525,11 @@ pub async fn connect_local_x_server(parsed: &ParsedDisplay) -> anyhow::Result<Lo
                             return Ok(LocalXConnection::Unix(s));
                         }
                     }
-                    Err(anyhow::anyhow!("failed to connect to X socket {}: {}", path.display(), e))
+                    Err(anyhow::anyhow!(
+                        "failed to connect to X socket {}: {}",
+                        path.display(),
+                        e
+                    ))
                 }
             }
         }
@@ -754,7 +781,9 @@ mod tests {
     #[cfg(unix)]
     fn parse_display_unix() {
         let p = parse_display(":0").unwrap();
-        assert!(matches!(p.server, LocalXServer::Unix(ref path) if path == std::path::Path::new("/tmp/.X11-unix/X0")));
+        assert!(
+            matches!(p.server, LocalXServer::Unix(ref path) if path == std::path::Path::new("/tmp/.X11-unix/X0"))
+        );
         assert_eq!(p.screen, 0);
     }
 
@@ -762,7 +791,9 @@ mod tests {
     #[cfg(unix)]
     fn parse_display_unix_screen() {
         let p = parse_display(":0.1").unwrap();
-        assert!(matches!(p.server, LocalXServer::Unix(ref path) if path == std::path::Path::new("/tmp/.X11-unix/X0")));
+        assert!(
+            matches!(p.server, LocalXServer::Unix(ref path) if path == std::path::Path::new("/tmp/.X11-unix/X0"))
+        );
         assert_eq!(p.screen, 1);
     }
 
@@ -770,7 +801,9 @@ mod tests {
     #[cfg(unix)]
     fn parse_display_unix_keyword() {
         let p = parse_display("unix:0").unwrap();
-        assert!(matches!(p.server, LocalXServer::Unix(ref path) if path == std::path::Path::new("/tmp/.X11-unix/X0")));
+        assert!(
+            matches!(p.server, LocalXServer::Unix(ref path) if path == std::path::Path::new("/tmp/.X11-unix/X0"))
+        );
     }
 
     #[test]
@@ -981,10 +1014,7 @@ mod tests {
             xauth_record(256, b"", "0", MIT, &cookie(0xBB)),
         ]);
         let parsed = parse_display(":0").unwrap();
-        assert_eq!(
-            read_cookie_from(&path, &parsed).unwrap(),
-            cookie_hex(0xBB)
-        );
+        assert_eq!(read_cookie_from(&path, &parsed).unwrap(), cookie_hex(0xBB));
     }
 
     #[test]
@@ -994,10 +1024,7 @@ mod tests {
             xauth_record(0, b"remote.example.com", "10", MIT, &cookie(0xAA)),
         ]);
         let parsed = parse_display("remote.example.com:10").unwrap();
-        assert_eq!(
-            read_cookie_from(&path, &parsed).unwrap(),
-            cookie_hex(0xAA)
-        );
+        assert_eq!(read_cookie_from(&path, &parsed).unwrap(), cookie_hex(0xAA));
     }
 
     #[test]
@@ -1005,30 +1032,27 @@ mod tests {
         // The leak scenario: a remote entry for display 10 exists, and the
         // user's unix DISPLAY is also :10. A unix display must NOT pick up
         // the remote host's cookie (family mismatch) — fail closed instead.
-        let path = write_xauth(&[
-            xauth_record(0, b"remote.example.com", "10", MIT, &cookie(0xAA)),
-        ]);
+        let path = write_xauth(&[xauth_record(
+            0,
+            b"remote.example.com",
+            "10",
+            MIT,
+            &cookie(0xAA),
+        )]);
         let parsed = parse_display(":10").unwrap();
         assert!(read_cookie_from(&path, &parsed).is_err());
     }
 
     #[test]
     fn cookie_wildcard_entry_is_a_fallback_only() {
-        let path = write_xauth(&[
-            xauth_record(65535, b"", "0", MIT, &cookie(0xCC)),
-        ]);
+        let path = write_xauth(&[xauth_record(65535, b"", "0", MIT, &cookie(0xCC))]);
         let parsed = parse_display(":0").unwrap();
-        assert_eq!(
-            read_cookie_from(&path, &parsed).unwrap(),
-            cookie_hex(0xCC)
-        );
+        assert_eq!(read_cookie_from(&path, &parsed).unwrap(), cookie_hex(0xCC));
     }
 
     #[test]
     fn cookie_no_matching_display_is_err() {
-        let path = write_xauth(&[
-            xauth_record(256, b"", "0", MIT, &cookie(0xBB)),
-        ]);
+        let path = write_xauth(&[xauth_record(256, b"", "0", MIT, &cookie(0xBB))]);
         let parsed = parse_display(":5").unwrap();
         assert!(read_cookie_from(&path, &parsed).is_err());
     }
@@ -1043,10 +1067,7 @@ mod tests {
             xauth_record(256, b"", "0", MIT, &cookie(0xBB)),
         ]);
         let parsed = parse_display(":0").unwrap();
-        assert_eq!(
-            read_cookie_from(&path, &parsed).unwrap(),
-            cookie_hex(0xBB)
-        );
+        assert_eq!(read_cookie_from(&path, &parsed).unwrap(), cookie_hex(0xBB));
     }
 
     #[test]
@@ -1061,7 +1082,9 @@ mod tests {
     #[test]
     fn cookie_missing_file_is_err() {
         let parsed = parse_display(":0").unwrap();
-        assert!(read_cookie_from(std::path::Path::new("/nonexistent/.Xauthority"), &parsed).is_err());
+        assert!(
+            read_cookie_from(std::path::Path::new("/nonexistent/.Xauthority"), &parsed).is_err()
+        );
     }
 
     // ===== dispatcher registry lifecycle =====
@@ -1079,17 +1102,9 @@ mod tests {
         let registry = X11DispatcherRegistry::new();
         let first = entry();
         let second = entry();
-        registry
-            .senders
-            .write()
-            .await
-            .insert("c1".into(), first);
+        registry.senders.write().await.insert("c1".into(), first);
         // Reconnect under the same id replaces the entry...
-        registry
-            .senders
-            .write()
-            .await
-            .insert("c1".into(), second);
+        registry.senders.write().await.insert("c1".into(), second);
         assert_eq!(registry.senders.read().await.len(), 1);
     }
 
@@ -1098,20 +1113,12 @@ mod tests {
         let registry = X11DispatcherRegistry::new();
         let first = entry();
         let first_token = first.token;
-        registry
-            .senders
-            .write()
-            .await
-            .insert("c1".into(), first);
+        registry.senders.write().await.insert("c1".into(), first);
         // The successor registers (reconnect); the replaced dispatcher's task
         // then gets around to its cleanup — it must NOT remove the live entry.
         let second = entry();
         let second_token = second.token;
-        registry
-            .senders
-            .write()
-            .await
-            .insert("c1".into(), second);
+        registry.senders.write().await.insert("c1".into(), second);
         registry.remove_if_current("c1", first_token).await;
         assert!(
             registry.senders.read().await.contains_key("c1"),

@@ -465,7 +465,7 @@ mod tests {
                 host_key_policy: crate::ssh::HostKeyPolicy::default(),
                 require_known_host_key: false,
                 tunnel: None,
-            x11: None,
+                x11: None,
             })
             .await
             .expect("SSH connect to fixture");

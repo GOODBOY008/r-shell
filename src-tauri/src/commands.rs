@@ -899,10 +899,7 @@ pub async fn get_remote_home_dir(
                 .get(&connection_id)
                 .ok_or("SFTP connection not found")?;
             let sftp = client.sftp_session().map_err(|e| e.to_string())?;
-            let path = sftp
-                .canonicalize(".")
-                .await
-                .map_err(|e| e.to_string())?;
+            let path = sftp.canonicalize(".").await.map_err(|e| e.to_string())?;
             Ok(path)
         }
         // FTP has no per-user home concept in this client; stay at the root.
@@ -1205,7 +1202,9 @@ pub async fn create_file(
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<bool, String> {
     if crate::remote_editor::write_file(&state, &connection_id, &path, content.as_bytes())
-        .await.map_err(|error| error.to_string())? {
+        .await
+        .map_err(|error| error.to_string())?
+    {
         return Ok(true);
     }
     let connection = state
@@ -1232,7 +1231,9 @@ pub async fn read_file_content(
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<String, String> {
     if let Some(bytes) = crate::remote_editor::read_file(&state, &connection_id, &path)
-        .await.map_err(|error| error.to_string())? {
+        .await
+        .map_err(|error| error.to_string())?
+    {
         return crate::remote_editor::decode_text(bytes).map_err(|error| error.to_string());
     }
     let connection = state
@@ -1271,7 +1272,9 @@ pub async fn read_remote_file_base64(
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<Base64FileResponse, String> {
     if let Some(bytes) = crate::remote_editor::read_file(&state, &connection_id, &path)
-        .await.map_err(|error| error.to_string())? {
+        .await
+        .map_err(|error| error.to_string())?
+    {
         return Ok(Base64FileResponse {
             size: bytes.len() as u64,
             data: BASE64.encode(&bytes),
@@ -1760,7 +1763,11 @@ pub async fn discover_log_sources(
         .execute_command_with_timeout(LOG_DISCOVERY_COMMAND, LONG_COMMAND_TIMEOUT)
         .await
     {
-        for path in output.lines().map(str::trim).filter(|path| !path.is_empty()) {
+        for path in output
+            .lines()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        {
             let name = path.rsplit('/').next().unwrap_or(path).to_string();
             let category = categorize_log_file(&name);
             sources.push(LogSource {
@@ -2539,7 +2546,10 @@ mod apple_gpu_parse_tests {
     #[test]
     fn rejects_output_without_accelerator_fields() {
         assert_eq!(parse_apple_gpu_ioreg(""), None);
-        assert_eq!(parse_apple_gpu_ioreg("+-o something\n  \"foo\" = 1\n"), None);
+        assert_eq!(
+            parse_apple_gpu_ioreg("+-o something\n  \"foo\" = 1\n"),
+            None
+        );
     }
 
     #[test]
@@ -4559,7 +4569,8 @@ pub async fn desktop_disconnect(
     #[cfg(target_os = "macos")]
     {
         let id = connection_id.clone();
-        let _ = app.run_on_main_thread(move || crate::rdp::keyboard_capture::release_connection(&id));
+        let _ =
+            app.run_on_main_thread(move || crate::rdp::keyboard_capture::release_connection(&id));
     }
     // Tear down a native RDP window first — closing the connection cancels
     // the session and would leave the window showing a frozen last frame.
@@ -4598,9 +4609,11 @@ pub async fn rdp_set_keyboard_capture(
             if !client.is_connected() {
                 return Err("RDP session is disconnected".into());
             }
-            Some(client.input_sender().ok_or_else(|| {
-                "Session does not support native keyboard input".to_string()
-            })?)
+            Some(
+                client
+                    .input_sender()
+                    .ok_or_else(|| "Session does not support native keyboard input".to_string())?,
+            )
         } else {
             None
         };
@@ -4714,7 +4727,9 @@ pub async fn desktop_resize(
         .await
         .ok_or_else(|| format!("Desktop connection not found: {}", connection_id))?;
     let mut c = client.write().await;
-    c.resize_with_scale(width, height, scale_factor).await.map_err(|e| e.to_string())
+    c.resize_with_scale(width, height, scale_factor)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // ========== SOCKS Proxy Commands ==========
@@ -4848,7 +4863,8 @@ async fn open_rdp_native_window_macos(
     let (w, h, input_tx) = {
         let c = client.read().await;
         let (w, h) = c.desktop_size();
-        let tx = c.input_sender()
+        let tx = c
+            .input_sender()
             .ok_or_else(|| "Protocol does not support native input".to_string())?;
         (w, h, tx)
     };
@@ -4883,7 +4899,8 @@ async fn open_rdp_native_window_macos(
     // match the window's backing store or blits only cover a fraction of a
     // Retina window.
     let (wp, hp) = {
-        let s = window.inner_size()
+        let s = window
+            .inner_size()
             .map_err(|e| format!("Failed to read window size: {}", e))?;
         (s.width.max(1), s.height.max(1))
     };
@@ -4995,7 +5012,9 @@ async fn open_rdp_native_window_macos(
 
     tracing::info!(
         "RDP native window opened: label={}, size={}x{}",
-        label, w, h
+        label,
+        w,
+        h
     );
 
     Ok(label)
@@ -5047,10 +5066,12 @@ fn extract_window_handles(
     window: &tauri::Window,
 ) -> Result<crate::desktop_protocol::SendableHandles, String> {
     use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-    let display = window.display_handle()
+    let display = window
+        .display_handle()
         .map_err(|e| format!("Failed to get display handle: {}", e))?
         .as_raw();
-    let win = window.window_handle()
+    let win = window
+        .window_handle()
         .map_err(|e| format!("Failed to get window handle: {}", e))?
         .as_raw();
     Ok(crate::desktop_protocol::SendableHandles {
@@ -5183,7 +5204,9 @@ fn keychain_disabled() -> bool {
 /// Tauri-resolved app-data dir (`app_data_dir()` — the same dir the app
 /// already uses for localStorage), so the key persists across dev relaunches
 /// and follows tauri.conf.json's identifier instead of a hardcoded copy.
-pub(crate) fn dev_master_key_path(app: &tauri::AppHandle) -> Result<Option<std::path::PathBuf>, String> {
+pub(crate) fn dev_master_key_path(
+    app: &tauri::AppHandle,
+) -> Result<Option<std::path::PathBuf>, String> {
     if keychain_disabled() {
         app.path()
             .app_data_dir()
@@ -5310,7 +5333,10 @@ pub(crate) fn seal_with_key(key: &[u8], secret: &str, aad: &[u8]) -> Result<Stri
     let ciphertext = cipher
         .encrypt(
             &Nonce::from(nonce_bytes),
-            Payload { msg: secret.as_bytes(), aad },
+            Payload {
+                msg: secret.as_bytes(),
+                aad,
+            },
         )
         .map_err(|e| format!("Failed to encrypt secret: {e}"))?;
 
@@ -5339,7 +5365,13 @@ pub(crate) fn open_with_key(key: &[u8], sealed: &str, aad: &[u8]) -> Result<Stri
     let cipher =
         Aes256Gcm::new_from_slice(key).map_err(|e| format!("Failed to init cipher: {e}"))?;
     let plaintext = cipher
-        .decrypt(&Nonce::from(nonce_bytes), Payload { msg: &ciphertext, aad })
+        .decrypt(
+            &Nonce::from(nonce_bytes),
+            Payload {
+                msg: &ciphertext,
+                aad,
+            },
+        )
         .map_err(|e| format!("Failed to decrypt secret: {e}"))?;
 
     String::from_utf8(plaintext).map_err(|e| format!("Decrypted secret is not UTF-8: {e}"))
@@ -5442,12 +5474,17 @@ pub async fn credential_open(app: tauri::AppHandle, sealed: String) -> Result<St
 }
 
 #[tauri::command]
-pub async fn list_ssh_key_passphrases(app: tauri::AppHandle) -> Result<Vec<SavedKeyPassphrase>, String> {
+pub async fn list_ssh_key_passphrases(
+    app: tauri::AppHandle,
+) -> Result<Vec<SavedKeyPassphrase>, String> {
     PassphraseStore::for_app(&app)?.list()
 }
 
 #[tauri::command]
-pub async fn forget_ssh_key_passphrase(app: tauri::AppHandle, digest: String) -> Result<(), String> {
+pub async fn forget_ssh_key_passphrase(
+    app: tauri::AppHandle,
+    digest: String,
+) -> Result<(), String> {
     PassphraseStore::for_app(&app)?.forget(&digest)
 }
 

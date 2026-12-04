@@ -1,12 +1,10 @@
-mod desktop_frames;
 #[cfg(test)]
 mod acl_tests;
 mod commands;
-mod managed_backup;
-mod managed_keys;
 mod config_sync;
 mod connection_manager;
 mod cpu_stats;
+mod desktop_frames;
 mod desktop_protocol;
 mod desktop_tcp;
 mod folder_transfer;
@@ -14,13 +12,15 @@ mod ftp_client;
 mod local_pty;
 mod local_shell;
 mod ls_parser;
+mod managed_backup;
+mod managed_keys;
 mod os_detect;
 mod os_keypath;
 mod proxy;
 mod quit_guard;
-mod remote_editor;
 mod rdp;
 mod rdp_keymap;
+mod remote_editor;
 mod sftp_client;
 mod sftp_transfer;
 mod socks_proxy;
@@ -206,13 +206,7 @@ fn build_app_menu<F: Fn(&str) -> String>(
         t("menuBar.tools"),
         true,
         &[
-            &MenuItem::with_id(
-                app,
-                "settings",
-                t("menuBar.options"),
-                true,
-                None::<&str>,
-            )?,
+            &MenuItem::with_id(app, "settings", t("menuBar.options"), true, None::<&str>)?,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(
                 app,
@@ -231,13 +225,7 @@ fn build_app_menu<F: Fn(&str) -> String>(
         t("menuBar.connection"),
         true,
         &[
-            &MenuItem::with_id(
-                app,
-                "new_tab",
-                t("menuBar.newTab"),
-                true,
-                None::<&str>,
-            )?,
+            &MenuItem::with_id(app, "new_tab", t("menuBar.newTab"), true, None::<&str>)?,
             &MenuItem::with_id(
                 app,
                 "clone_tab",
@@ -397,7 +385,8 @@ pub fn run() {
 
                 // Start WebSocket server for terminal I/O
                 // Try ports 9001-9010 to avoid conflicts with other instances
-                let ws_server = Arc::new(WebSocketServer::new(connection_manager_clone, local_shells));
+                let ws_server =
+                    Arc::new(WebSocketServer::new(connection_manager_clone, local_shells));
                 tauri::async_runtime::spawn(async move {
                     if let Err(e) = ws_server.start().await {
                         tracing::error!("WebSocket server error: {}", e);
@@ -446,7 +435,9 @@ pub fn run() {
                     let app = window.app_handle().clone();
                     let connection_id = connection_id.to_string();
                     tauri::async_runtime::spawn(async move {
-                        let state = app.state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>();
+                        let state = app
+                            .state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>(
+                            );
                         if let Err(e) = state.stop_desktop_native_render(&connection_id).await {
                             tracing::debug!(
                                 "stop_desktop_native_render for {}: {}",
@@ -467,7 +458,10 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main"
-                    && window.state::<Arc<local_shell::LocalShells>>().active_count() > 0
+                    && window
+                        .state::<Arc<local_shell::LocalShells>>()
+                        .active_count()
+                        > 0
                 {
                     api.prevent_close();
                     quit_guard::request_quit(window.app_handle());
@@ -515,7 +509,9 @@ pub fn run() {
                     let app = window.app_handle().clone();
                     let connection_id = connection_id.to_string();
                     tauri::async_runtime::spawn(async move {
-                        let state = app.state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>();
+                        let state = app
+                            .state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>(
+                            );
                         if let Err(e) = state.stop_desktop_native_render(&connection_id).await {
                             tracing::debug!(
                                 "stop_desktop_native_render for {}: {}",
@@ -528,8 +524,6 @@ pub fn run() {
                         }
                     });
                 }
-
-
             }
         })
         .manage(local_shells)

@@ -576,8 +576,7 @@ async fn download_segments(
 
     let aggregate = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let throttle = Arc::new(std::sync::Mutex::new(Instant::now() - PROGRESS_INTERVAL));
-    let mut stream_cbs: Vec<Option<StreamProgressCallback<'_>>> =
-        Vec::with_capacity(streams);
+    let mut stream_cbs: Vec<Option<StreamProgressCallback<'_>>> = Vec::with_capacity(streams);
     for _ in 0..streams {
         let cb = match progress {
             Some(cb) => cb,
@@ -1033,8 +1032,7 @@ async fn upload_segments(
     // the outer callback monotonic and throttled.
     let aggregate = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let throttle = Arc::new(std::sync::Mutex::new(Instant::now() - PROGRESS_INTERVAL));
-    let mut stream_cbs: Vec<Option<StreamProgressCallback<'_>>> =
-        Vec::with_capacity(streams);
+    let mut stream_cbs: Vec<Option<StreamProgressCallback<'_>>> = Vec::with_capacity(streams);
     for _ in 0..streams {
         let cb = match progress {
             Some(cb) => cb,
