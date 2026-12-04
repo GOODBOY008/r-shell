@@ -151,13 +151,11 @@ jobs:
 
       - name: Run Rust clippy
         working-directory: src-tauri
-        run: cargo clippy -- -D warnings
-        continue-on-error: true
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Check Rust formatting
         working-directory: src-tauri
         run: cargo fmt --check
-        continue-on-error: true
 
   # Lightweight i18n key-parity check. Pure Node.js — no Rust/Tauri deps needed,
   # so it runs on a single platform and fails fast independently of the matrix.
