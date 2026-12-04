@@ -1,5 +1,11 @@
 {
   "fontFamilySelect": {
+    "fileFilter": "Fontes",
+    "defaultLabel": "Fonte personalizada",
+    "upgradeBlocked": "Feche as outras janelas do R-Shell para atualizar o banco de dados de fontes personalizadas.",
+    "storageUnavailable": "Não foi possível abrir o banco de dados de fontes personalizadas.",
+    "transactionAborted": "A operação no banco de dados de fontes foi interrompida.",
+    "dataMissing": "Os dados da fonte personalizada não foram encontrados.",
     "add": "Adicionar fonte personalizada…",
     "loadError": "Não foi possível carregar o arquivo de fonte",
     "remove": "Remover fonte personalizada {{name}}",

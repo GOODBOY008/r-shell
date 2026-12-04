@@ -1,5 +1,11 @@
 {
   "fontFamilySelect": {
+    "fileFilter": "Fonts",
+    "defaultLabel": "Custom Font",
+    "upgradeBlocked": "Close other R-Shell windows to upgrade custom font storage",
+    "storageUnavailable": "Cannot open custom font storage",
+    "transactionAborted": "Font transaction aborted",
+    "dataMissing": "Custom font data is missing",
     "add": "Add custom font…",
     "loadError": "Could not load the font file",
     "remove": "Remove custom font {{name}}",

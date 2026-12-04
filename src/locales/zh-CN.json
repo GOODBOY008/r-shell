@@ -1,5 +1,11 @@
 {
   "fontFamilySelect": {
+    "fileFilter": "字体",
+    "defaultLabel": "自定义字体",
+    "upgradeBlocked": "请关闭其他 R-Shell 窗口，以便升级自定义字体数据库。",
+    "storageUnavailable": "无法打开自定义字体数据库。",
+    "transactionAborted": "字体数据库操作已中止。",
+    "dataMissing": "缺少自定义字体数据。",
     "add": "添加自定义字体…",
     "loadError": "无法加载字体文件",
     "remove": "删除自定义字体 {{name}}",

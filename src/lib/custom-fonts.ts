@@ -1,5 +1,6 @@
 import { isTauri } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import i18n from './i18n';
 import { readLocalBinaryFile } from './local-file-access';
 
 const EXTENSIONS = ['ttf', 'otf', 'woff', 'woff2'];
@@ -59,7 +60,7 @@ function openDatabase(): Promise<IDBDatabase> {
     let blocked = false;
     open.onblocked = () => {
       blocked = true;
-      reject(new Error('Close other R-Shell windows to upgrade custom font storage'));
+      reject(new Error(i18n.t('fontFamilySelect.upgradeBlocked')));
     };
     open.onupgradeneeded = event => {
       const db = open.result;
@@ -79,7 +80,7 @@ function openDatabase(): Promise<IDBDatabase> {
         };
       }
     };
-    open.onerror = () => reject(open.error ?? new Error('Cannot open custom font storage'));
+    open.onerror = () => reject(open.error ?? new Error(i18n.t('fontFamilySelect.storageUnavailable')));
     open.onsuccess = () => {
       if (blocked) open.result.close();
       else resolve(open.result);
@@ -94,7 +95,7 @@ async function transaction<T>(mode: IDBTransactionMode, run: (tx: IDBTransaction
   try {
     return await new Promise<T>((resolve, reject) => {
       const tx = db.transaction([CATALOG, FONTS], mode);
-      tx.onabort = () => reject(tx.error ?? new Error('Font transaction aborted'));
+      tx.onabort = () => reject(tx.error ?? new Error(i18n.t('fontFamilySelect.transactionAborted')));
       try {
         const result = run(tx);
         tx.oncomplete = () => resolve(result);
@@ -146,7 +147,7 @@ async function refresh(strictFamilies?: ReadonlySet<string>): Promise<void> {
   }
   const loaded = await Promise.allSettled(entries.map(async ({ font, bytes }) => {
     if (!bytes) return;
-    if (!bytes.result) throw new Error('Custom font data is missing');
+    if (!bytes.result) throw new Error(i18n.t('fontFamilySelect.dataMissing'));
     const face = await new FontFace(font.id, bytes.result).load();
     document.fonts.add(face);
     faces.set(font.id, face);
@@ -200,7 +201,7 @@ export function ensureCustomFont(value: string): Promise<void> {
 export function addCustomFont(fileName: string, data: ArrayBuffer): Promise<CustomFont> {
   observeChanges();
   return enqueue(async () => {
-    const basename = fileName.split(/[\\/]/).pop() || 'Custom Font';
+    const basename = fileName.split(/[\\/]/).pop() || i18n.t('fontFamilySelect.defaultLabel');
     const label = basename.replace(/\.[^.]+$/, '') || basename;
     const font = fontEntry(`rshell-font-${crypto.randomUUID()}`, label);
     const face = await new FontFace(font.id, data).load();
@@ -234,7 +235,10 @@ export function removeCustomFonts(ids: readonly string[]): Promise<void> {
 /** Ask the user for a font file: native dialog in Tauri, file input in the browser. */
 export async function pickFontFile(): Promise<{ name: string; data: ArrayBuffer } | null> {
   if (isTauri()) {
-    const path = await openDialog({ multiple: false, filters: [{ name: 'Fonts', extensions: EXTENSIONS }] });
+    const path = await openDialog({
+      multiple: false,
+      filters: [{ name: i18n.t('fontFamilySelect.fileFilter'), extensions: EXTENSIONS }],
+    });
     if (!path) return null;
     const bytes = await readLocalBinaryFile(path);
     return { name: path.split(/[\\/]/).pop() ?? path, data: bytes.slice().buffer };
