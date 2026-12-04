@@ -1,8 +1,0 @@
-{
-  "name": "check_permissions",
-  "description": "Check accessibility and screen recording permission status",
-  "arguments": {
-    "type": "object",
-    "properties": {}
-  }
-}

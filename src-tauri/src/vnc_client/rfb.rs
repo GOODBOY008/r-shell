@@ -108,7 +108,7 @@ fn challenge_response(password: &str, mut challenge: [u8; 16]) -> [u8; 16] {
         *target = byte.reverse_bits();
     }
     let cipher = Des::new(&key.into());
-    for bytes in challenge.chunks_exact_mut(8) {
+    for bytes in challenge.as_chunks_mut::<8>().0 {
         let mut block = Block::<Des>::default();
         block.copy_from_slice(bytes);
         cipher.encrypt_block(&mut block);
@@ -187,7 +187,7 @@ impl PixelFormat {
         match self {
             Self::Bgrx8888 => {
                 stream.read_exact(&mut rgba_data).await?;
-                for pixel in rgba_data.chunks_exact_mut(4) {
+                for pixel in rgba_data.as_chunks_mut::<4>().0 {
                     pixel.swap(0, 2);
                     pixel[3] = 255;
                 }
@@ -198,7 +198,9 @@ impl PixelFormat {
                 for target in rgba_data.chunks_exact_mut(usize::from(width) * 4) {
                     stream.read_exact(&mut row).await?;
                     for (pixel, color) in target
-                        .chunks_exact_mut(4)
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
                         .zip(row.chunks_exact(bytes_per_pixel))
                     {
                         let rgb = match self {

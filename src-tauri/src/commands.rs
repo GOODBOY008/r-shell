@@ -4832,10 +4832,10 @@ pub async fn rdp_open_native_window(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (&connection_id, &title, &resolution, &app, &state);
-        return Err(
+        Err(
             "The standalone RDP window is currently supported on macOS; the in-tab canvas works on all platforms."
                 .to_string(),
-        );
+        )
     }
 
     #[cfg(target_os = "macos")]
@@ -5062,6 +5062,7 @@ async fn close_rdp_native_window(
 
 /// Extract raw window handles from a Tauri Window.
 /// Isolated in a helper so non-Send values don't cross await points.
+#[cfg(target_os = "macos")]
 fn extract_window_handles(
     window: &tauri::Window,
 ) -> Result<crate::desktop_protocol::SendableHandles, String> {

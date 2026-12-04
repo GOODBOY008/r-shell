@@ -230,7 +230,7 @@ fn weak_cookie_bytes() -> [u8; 16] {
         .unwrap_or(0xdeadbeef);
     seed ^= std::process::id() as u64;
     let mut out = [0u8; 16];
-    for chunk in out.chunks_exact_mut(8) {
+    for chunk in out.as_chunks_mut::<8>().0 {
         // xorshift64
         seed ^= seed << 13;
         seed ^= seed >> 7;

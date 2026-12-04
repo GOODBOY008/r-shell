@@ -74,6 +74,7 @@ pub enum InputCommand {
     /// Used by the native-window input path, whose coordinates only make
     /// sense relative to the window; the session thread scales them to the
     /// current remote desktop size.
+    #[cfg(target_os = "macos")]
     PointerNorm {
         xn: f32,
         yn: f32,
@@ -104,6 +105,7 @@ pub fn map_input(cmd: &InputCommand) -> SmallVec<[FastPathInputEvent; 4]> {
         }
         // PointerNorm must be resolved to a concrete remote position by the
         // session (which knows the remote size) before mapping.
+        #[cfg(target_os = "macos")]
         InputCommand::PointerNorm { .. } => SmallVec::new(),
         InputCommand::Resize { .. } | InputCommand::FullFrame => SmallVec::new(),
     }
