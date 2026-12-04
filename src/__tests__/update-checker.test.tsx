@@ -96,6 +96,10 @@ let progressListener: ((event: { payload: { downloaded: number; total: number | 
 describe('UpdateChecker', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // clearAllMocks only drops call history; restore the clipboard default so
+    // the rejection set by the "write fails" test cannot leak into later tests
+    // when Vitest shuffles tests within this file.
+    mockWriteText.mockResolvedValue(undefined);
     localStorage.clear();
     progressListener = null;
     mockGetVersion.mockResolvedValue('2.9.3');
@@ -454,9 +458,13 @@ describe('UpdateChecker', () => {
       render(<>{description}</>);
       expect(screen.getByText('brew upgrade --cask r-shell')).toBeTruthy();
       fireEvent.click(screen.getByRole('button', { name: 'Copy update command' }));
-      await act(async () => { await Promise.resolve(); });
-      expect(mockWriteText).toHaveBeenCalledWith('brew upgrade --cask r-shell');
-      expect(mockToast.success).toHaveBeenCalledWith('Upgrade command copied — run it in your terminal.');
+      // The click handler chains clipboard write → success toast; under a
+      // shared worker the promise continuation can land after one microtask,
+      // so wait for the observable result instead of assuming a single tick.
+      await waitFor(() => expect(mockWriteText).toHaveBeenCalledWith('brew upgrade --cask r-shell'));
+      await waitFor(() =>
+        expect(mockToast.success).toHaveBeenCalledWith('Upgrade command copied — run it in your terminal.'),
+      );
     });
 
     it('stays quiet when the guidance-toast clipboard write fails', async () => {
@@ -478,9 +486,9 @@ describe('UpdateChecker', () => {
       const { description } = mockToast.info.mock.calls[0][1];
       render(<>{description}</>);
       fireEvent.click(screen.getByRole('button', { name: 'Copy update command' }));
+      await waitFor(() => expect(mockWriteText).toHaveBeenCalledWith('brew upgrade --cask r-shell'));
+      // Let the rejection handler drain before asserting no success feedback.
       await act(async () => { await Promise.resolve(); });
-      expect(mockWriteText).toHaveBeenCalledWith('brew upgrade --cask r-shell');
-      // No false success feedback when the clipboard write failed
       expect(mockToast.success).not.toHaveBeenCalled();
     });
   });
