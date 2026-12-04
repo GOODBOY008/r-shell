@@ -176,15 +176,18 @@ describe('i18n language preference', () => {
     expect(i18n.language).toBe('pt-BR');
   });
 
-  it('keeps a manual choice when the startup system locale resolves later', async () => {
+  it.each([
+    ['startup', applyLanguageFromPreference],
+    ['an earlier Auto selection', () => changeLanguage(AUTO)],
+  ] as const)('keeps a manual choice when the system locale from %s resolves later', async (_source, applyAuto) => {
     let resolveSystemLocale!: (locale: string) => void;
     const systemLocale = new Promise<string>(resolve => { resolveSystemLocale = resolve; });
     vi.mocked(invoke).mockReturnValueOnce(systemLocale);
-    const startup = applyLanguageFromPreference();
+    const pending = applyAuto();
 
     await changeLanguage('pt-BR');
     resolveSystemLocale('en-US');
-    await startup;
+    await pending;
 
     expect(getLanguagePreference()).toBe('pt-BR');
     expect(i18n.language).toBe('pt-BR');

@@ -21,8 +21,9 @@ async function bootstrap() {
       await recoverConfigSync();
     }
     initializeTheme();
-    void applyLanguageFromPreference();
     await initialLanguage;
+    // Apply the OS preference last so a slow WebView locale cannot override it.
+    void applyLanguageFromPreference();
     const root = createRoot(target);
     if (mode === 'file-viewer') {
       // The detached file viewer owns CodeMirror and its language packages.
@@ -35,6 +36,7 @@ async function bootstrap() {
     }
   } catch {
     // Never let loaders observe a partially restored configuration.
+    await initialLanguage;
     const message = document.createElement('p'); message.textContent = i18n.t('cloudSync.errors.SYNC_RECOVERY_REQUIRED');
     const retry = document.createElement('button'); retry.type = 'button'; retry.textContent = i18n.t('cloudSync.retry');
     retry.onclick = () => { void bootstrap(); };

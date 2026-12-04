@@ -6,6 +6,7 @@ import { APP_SETTINGS_STORAGE_KEY } from '../lib/keyboard-shortcuts';
 import { pickConfigBundle } from '../lib/config-export-import';
 import i18n from '../lib/i18n';
 import { readLocalShellPath } from '../lib/local-shell-settings';
+import { notify } from '../lib/notifications';
 
 vi.mock('../lib/config-export-import', async importOriginal => ({
   ...await importOriginal<typeof import('../lib/config-export-import')>(),
@@ -89,14 +90,30 @@ describe('SettingsModal default values', () => {
     selectValue('Update Channel', 'Stable (recommended)');
   });
 
-  it('can find and select Brazilian Portuguese and shows it when settings are reopened', async () => {
+  it('keeps the prior language when a pack fails and lets the user retry the same selection', async () => {
+    localStorage.setItem('r-shell-language', 'auto');
+    const loadBundle = vi.spyOn(i18n, 'addResourceBundle').mockImplementationOnce(() => {
+      throw new Error('Portuguese bundle unavailable');
+    });
+    const showError = vi.spyOn(notify, 'error').mockImplementation(() => {});
+    const choosePortuguese = () => {
+      fireEvent.keyDown(screen.getByRole('combobox', { name: 'Language' }), { key: 'ArrowDown' });
+      fireEvent.click(screen.getByRole('option', { name: 'Portuguese (Brazil)' }));
+    };
     const view = render(<SettingsModal open onOpenChange={vi.fn()} />);
     try {
       fireEvent.change(screen.getByRole('searchbox', { name: 'Search settings' }), { target: { value: 'Portuguese' } });
-      fireEvent.keyDown(screen.getByRole('combobox', { name: 'Language' }), { key: 'ArrowDown' });
-      fireEvent.click(screen.getByRole('option', { name: 'Portuguese (Brazil)' }));
+      choosePortuguese();
+      await waitFor(() => expect(loadBundle).toHaveBeenCalledOnce());
+      expect(i18n.language).toBe('en');
+      expect(localStorage.getItem('r-shell-language')).toBe('auto');
+      selectValue('Language', 'Auto (System)');
+      expect(showError).toHaveBeenCalledWith(i18n.t('settings.language.loadFailed'));
+
+      choosePortuguese();
       await screen.findByRole('heading', { name: 'Configurações e preferências' });
 
+      expect(i18n.language).toBe('pt-BR');
       expect(localStorage.getItem('r-shell-language')).toBe('pt-BR');
       view.rerender(<SettingsModal open={false} onOpenChange={vi.fn()} />);
       view.rerender(<SettingsModal open onOpenChange={vi.fn()} />);

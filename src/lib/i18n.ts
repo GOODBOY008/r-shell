@@ -142,22 +142,22 @@ async function resolvePreference(pref: string): Promise<string> {
 
 let latestPreferenceRequest = 0;
 
-async function applyPreference(pref: string): Promise<void> {
-  const request = ++latestPreferenceRequest;
+async function applyPreference(pref: string, request: number): Promise<boolean> {
   const code = await resolvePreference(pref);
   // A delayed system locale lookup may finish after a manual language change.
-  if (request !== latestPreferenceRequest || i18n.language === code) return;
+  if (request !== latestPreferenceRequest) return false;
+  if (i18n.language === code) return true;
   try {
     // Load before switching: i18next would otherwise render missing keys or
     // briefly fall back to English while the chunk is in flight.
     await ensureLocale(code);
+    if (request !== latestPreferenceRequest) return false;
+    if (i18n.language !== code) await i18n.changeLanguage(code);
+    return true;
   } catch (error) {
     console.warn(`[i18n] Failed to load "${code}"; keeping "${i18n.language}"`, error);
-    return;
+    return false;
   }
-  // The user may have picked another language while this chunk loaded.
-  if (request !== latestPreferenceRequest || i18n.language === code) return;
-  await i18n.changeLanguage(code);
 }
 
 /**
@@ -180,14 +180,18 @@ export async function ensureInitialLanguage(): Promise<void> {
  *
  * Pass {@link AUTO} to follow the OS locale; the concrete code is resolved
  * at call time and applied immediately. Any other value is treated as an
- * explicit language choice. The preference (not the resolved code) is persisted.
+ * explicit language choice. Persist the preference only after it is applied.
  */
-export async function changeLanguage(lang: string): Promise<void> {
+export async function changeLanguage(lang: string): Promise<'applied' | 'failed' | 'superseded'> {
   const pref = lang === AUTO ? AUTO : resolveCode(lang) ?? 'en';
+  const request = ++latestPreferenceRequest;
+  const applied = await applyPreference(pref, request);
+  if (request !== latestPreferenceRequest) return 'superseded';
+  if (!applied) return 'failed';
   try {
     localStorage.setItem(STORAGE_KEY, pref);
   } catch { /* ignore */ }
-  await applyPreference(pref);
+  return 'applied';
 }
 
 /**
@@ -196,7 +200,7 @@ export async function changeLanguage(lang: string): Promise<void> {
  * picked up on the next app start. Safe in browsers (Tauri call fails silently).
  */
 export async function applyLanguageFromPreference(): Promise<void> {
-  await applyPreference(readPreference());
+  await applyPreference(readPreference(), ++latestPreferenceRequest);
 }
 
 /** The user's stored preference: {@link AUTO} or a concrete language code. */
