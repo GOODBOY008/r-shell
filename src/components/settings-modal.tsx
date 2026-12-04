@@ -306,6 +306,15 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
     return true;
   };
 
+  const handleLanguageChange = async (value: string) => {
+    setLanguagePref(value);
+    const result = await changeLanguage(value);
+    if (result === 'superseded') return;
+    // Settings may have reopened and read the old preference while the pack loaded.
+    setLanguagePref(result === 'applied' ? value : getLanguagePreference());
+    if (result === 'failed') notify.error(t('settings.language.loadFailed'));
+  };
+
   const handleReset = () => {
     if (confirm(t('settings.resetConfirm'))) {
       // Reset terminal appearance, editor config, and shortcut overrides
@@ -314,8 +323,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
       setEditorConfig(DEFAULT_EDITOR_CONFIG);
       setShortcutOverrides({});
       setSettings(DEFAULT_SETTINGS);
-      setLanguagePref(AUTO);
-      void changeLanguage(AUTO);
+      void handleLanguageChange(AUTO);
 
       // Resetting is a deliberate change — don't let a pending OS query undo it
       if (settings.autostart) {
@@ -390,10 +398,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
               // Apply theme immediately for instant preview
               applyTheme(value as ThemeMode);
             }}
-            onLanguageChange={(value) => {
-              setLanguagePref(value);
-              void changeLanguage(value);
-            }}
+            onLanguageChange={(value) => { void handleLanguageChange(value); }}
             onAutostartChange={(checked) => {
               autostartTouchedRef.current = true;
               updateSetting('autostart', checked);

@@ -513,6 +513,7 @@
     },
     "language": {
       "label": "Language",
+      "loadFailed": "Couldn’t load this language. Select it again to retry.",
       "auto": "Auto (System)",
       "en": "English",
       "zhCN": "Chinese (Simplified)",

@@ -5,7 +5,7 @@ import { TerminalGroupProvider, useTerminalGroups } from '../lib/terminal-group-
 import type { TerminalGroupAction } from '../lib/terminal-group-types';
 import { GridRenderer } from '../components/terminal/grid-renderer';
 import { STORAGE_KEY } from '../lib/terminal-group-serializer';
-import i18n from '../lib/i18n';
+import i18n, { changeLanguage } from '../lib/i18n';
 import pl from '../locales/pl.json';
 
 // jsdom has no ResizeObserver; react-resizable-panels v4 constructs it from
@@ -196,7 +196,7 @@ describe('unread output through real group state and stable portals', () => {
     ['zh-CN', '终端有未读输出'],
     ['pl', 'Nieprzeczytane dane wyjściowe terminala'],
   ])('exposes the unread indicator in %s without a hardcoded fallback', async (language, label) => {
-    await i18n.changeLanguage(language);
+    await changeLanguage(language);
     setup(); output('b');
     const marker = screen.getByRole('img', { name: label });
     expect(marker.getAttribute('title')).toBe(label);
