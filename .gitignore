@@ -13,6 +13,9 @@ dist-ssr
 *.local
 target
 .qoder
+# Local agent tooling output; never commit generated MCP schemas or scans.
+.trae
+.security
 test-results/
 
 # Editor directories and files
