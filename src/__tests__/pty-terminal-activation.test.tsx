@@ -307,6 +307,9 @@ describe('PtyTerminal activation', () => {
     cleanup();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    // Clipboard tests override navigator.platform per OS; leaving the
+    // override in place makes MenuBar's isMac-dependent menus order-dependent.
+    Reflect.deleteProperty(navigator, 'platform');
   });
 
   it('does not focus the terminal when it mounts inactive', () => {
@@ -376,6 +379,12 @@ describe('PtyTerminal activation', () => {
   });
 
   it('routes Edit menu commands only to the addressed active terminal', () => {
+    // The in-app Edit menu only renders on non-macOS; state the platform
+    // explicitly instead of inheriting it from whichever test ran before.
+    Object.defineProperty(navigator, 'platform', {
+      configurable: true,
+      value: 'Win32',
+    });
     render(
       <>
         <div data-testid="terminal-one">

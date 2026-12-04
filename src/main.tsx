@@ -1,4 +1,4 @@
-import i18n, { applyLanguageFromPreference } from "./lib/i18n";
+import i18n, { applyLanguageFromPreference, ensureInitialLanguage } from "./lib/i18n";
 import { createRoot } from "react-dom/client";
 import App from "./App.tsx";
 import "./index.css";
@@ -15,6 +15,9 @@ import { loadEditorConfig } from './lib/editor-config';
 const mode = new URLSearchParams(window.location.search).get("mode");
 async function bootstrap() {
   const target = document.getElementById('root')!;
+  // Fetch a restored non-English bundle while the recovery loaders run so the
+  // first paint is already translated and the extra chunk adds no latency.
+  const initialLanguage = ensureInitialLanguage();
   try {
     if (mode !== 'file-viewer') {
       if (isTauri()) await recoverManagedBackup();
@@ -25,6 +28,8 @@ async function bootstrap() {
     if (mode !== 'file-viewer') selectedFonts.push(loadAppearanceSettings().fontFamily);
     await loadCustomFonts(selectedFonts).catch(() => {});
     initializeTheme();
+    await initialLanguage;
+    // Apply the OS preference last so a slow WebView locale cannot override it.
     void applyLanguageFromPreference();
     const root = createRoot(target);
     if (mode === 'file-viewer') {
@@ -38,6 +43,7 @@ async function bootstrap() {
     }
   } catch {
     // Never let loaders observe a partially restored configuration.
+    await initialLanguage;
     const message = document.createElement('p'); message.textContent = i18n.t('cloudSync.errors.SYNC_RECOVERY_REQUIRED');
     const retry = document.createElement('button'); retry.type = 'button'; retry.textContent = i18n.t('cloudSync.retry');
     retry.onclick = () => { void bootstrap(); };

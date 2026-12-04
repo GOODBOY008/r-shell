@@ -524,6 +524,7 @@
     },
     "language": {
       "label": "Język",
+      "loadFailed": "Nie udało się wczytać tego języka. Wybierz go ponownie, aby spróbować jeszcze raz.",
       "auto": "Automatycznie (systemowy)",
       "en": "Angielski",
       "zhCN": "Chiński (uproszczony)",

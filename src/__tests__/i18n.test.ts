@@ -16,6 +16,13 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 describe('i18n', () => {
+  // The i18n instance is process-global; without this reset, shuffled tests
+  // inherit whatever language the previous test left behind.
+  beforeEach(async () => {
+    localStorage.clear();
+    await changeLanguage('en');
+  });
+
   it('should initialize with English', () => {
     expect(i18n.language).toBe('en');
   });
@@ -26,7 +33,7 @@ describe('i18n', () => {
   });
 
   it('should switch language to zh-CN', async () => {
-    await i18n.changeLanguage('zh-CN');
+    await changeLanguage('zh-CN');
     expect(i18n.language).toBe('zh-CN');
     await i18n.changeLanguage('en');
     expect(i18n.language).toBe('en');
@@ -45,14 +52,14 @@ describe('i18n', () => {
   });
 
   it('should switch language to pl', async () => {
-    await i18n.changeLanguage('pl');
+    await changeLanguage('pl');
     expect(i18n.language).toBe('pl');
     expect(i18n.t('common.cancel')).toBe('Anuluj');
     await i18n.changeLanguage('en');
   });
 
   it('uses the Polish plural forms i18next selects per count', async () => {
-    await i18n.changeLanguage('pl');
+    await changeLanguage('pl');
     // Polish has three integer plural categories; each must resolve to its
     // own form rather than falling back to _other.
     expect(i18n.t('filePanel.statusBar.items', { count: 1 })).toBe('1 element');
@@ -62,7 +69,7 @@ describe('i18n', () => {
   });
 
   it('uses Brazilian Portuguese plural forms and syncs the native menu and document language', async () => {
-    await i18n.changeLanguage('pt-BR');
+    await changeLanguage('pt-BR');
     try {
       expect(i18n.t('filePanel.statusBar.items', { count: 0 })).toBe('Nenhum item');
       expect(i18n.t('filePanel.statusBar.items', { count: 1 })).toBe('1 item');
@@ -70,8 +77,10 @@ describe('i18n', () => {
       expect(i18n.t('filePanel.statusBar.items', { count: 1_000_000 })).toBe('1.000.000 de itens');
       expect(i18n.t('connectionDialog.toast.profileSaved', { name: 'My Server' })).toBe('Perfil salvo: My Server');
       expect(document.documentElement.lang).toBe('pt-BR');
-      expect(invoke).toHaveBeenLastCalledWith('update_menu_language', {
-        translations: expect.objectContaining({ 'menuBar.file': 'Arquivo', 'menuBar.quit': 'Encerrar R-Shell' }),
+      await vi.waitFor(() => {
+        expect(invoke).toHaveBeenLastCalledWith('update_menu_language', {
+          translations: expect.objectContaining({ 'menuBar.file': 'Arquivo', 'menuBar.quit': 'Encerrar R-Shell' }),
+        });
       });
     } finally {
       await i18n.changeLanguage('en');
@@ -176,15 +185,18 @@ describe('i18n language preference', () => {
     expect(i18n.language).toBe('pt-BR');
   });
 
-  it('keeps a manual choice when the startup system locale resolves later', async () => {
+  it.each([
+    ['startup', applyLanguageFromPreference],
+    ['an earlier Auto selection', () => changeLanguage(AUTO)],
+  ] as const)('keeps a manual choice when the system locale from %s resolves later', async (_source, applyAuto) => {
     let resolveSystemLocale!: (locale: string) => void;
     const systemLocale = new Promise<string>(resolve => { resolveSystemLocale = resolve; });
     vi.mocked(invoke).mockReturnValueOnce(systemLocale);
-    const startup = applyLanguageFromPreference();
+    const pending = applyAuto();
 
     await changeLanguage('pt-BR');
     resolveSystemLocale('en-US');
-    await startup;
+    await pending;
 
     expect(getLanguagePreference()).toBe('pt-BR');
     expect(i18n.language).toBe('pt-BR');

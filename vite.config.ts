@@ -51,7 +51,10 @@ export default defineConfig(async () => ({
               test: /[\\/]node_modules[\\/](@codemirror|@lezer)[\\/]/,
               priority: 30,
             },
-            { name: 'locales', test: /[\\/]src[\\/]locales[\\/]/, priority: 30 },
+            // Do not group src/locales here: i18n.ts statically imports only
+            // en.json and dynamically imports the rest, so rolldown emits the
+            // other locales as on-demand chunks. A manual group would merge
+            // them back into one eagerly preloaded chunk.
           ],
         },
       },

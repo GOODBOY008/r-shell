@@ -522,6 +522,7 @@
     },
     "language": {
       "label": "Idioma",
+      "loadFailed": "Não foi possível carregar este idioma. Selecione-o novamente para tentar de novo.",
       "auto": "Automático (sistema)",
       "en": "Inglês",
       "zhCN": "Chinês (simplificado)",
