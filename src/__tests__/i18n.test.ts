@@ -16,6 +16,13 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 describe('i18n', () => {
+  // The i18n instance is process-global; without this reset, shuffled tests
+  // inherit whatever language the previous test left behind.
+  beforeEach(async () => {
+    localStorage.clear();
+    await changeLanguage('en');
+  });
+
   it('should initialize with English', () => {
     expect(i18n.language).toBe('en');
   });
@@ -70,8 +77,10 @@ describe('i18n', () => {
       expect(i18n.t('filePanel.statusBar.items', { count: 1_000_000 })).toBe('1.000.000 de itens');
       expect(i18n.t('connectionDialog.toast.profileSaved', { name: 'My Server' })).toBe('Perfil salvo: My Server');
       expect(document.documentElement.lang).toBe('pt-BR');
-      expect(invoke).toHaveBeenLastCalledWith('update_menu_language', {
-        translations: expect.objectContaining({ 'menuBar.file': 'Arquivo', 'menuBar.quit': 'Encerrar R-Shell' }),
+      await vi.waitFor(() => {
+        expect(invoke).toHaveBeenLastCalledWith('update_menu_language', {
+          translations: expect.objectContaining({ 'menuBar.file': 'Arquivo', 'menuBar.quit': 'Encerrar R-Shell' }),
+        });
       });
     } finally {
       await i18n.changeLanguage('en');
