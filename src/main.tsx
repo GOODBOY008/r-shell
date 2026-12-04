@@ -1,4 +1,4 @@
-import i18n, { applyLanguageFromPreference } from "./lib/i18n";
+import i18n, { applyLanguageFromPreference, ensureInitialLanguage } from "./lib/i18n";
 import { createRoot } from "react-dom/client";
 import App from "./App.tsx";
 import "./index.css";
@@ -12,6 +12,9 @@ import { recoverConfigSync } from './lib/config-sync/controller';
 const mode = new URLSearchParams(window.location.search).get("mode");
 async function bootstrap() {
   const target = document.getElementById('root')!;
+  // Fetch a restored non-English bundle while the recovery loaders run so the
+  // first paint is already translated and the extra chunk adds no latency.
+  const initialLanguage = ensureInitialLanguage();
   try {
     if (mode !== 'file-viewer') {
       if (isTauri()) await recoverManagedBackup();
@@ -19,6 +22,7 @@ async function bootstrap() {
     }
     initializeTheme();
     void applyLanguageFromPreference();
+    await initialLanguage;
     const root = createRoot(target);
     if (mode === 'file-viewer') {
       // The detached file viewer owns CodeMirror and its language packages.

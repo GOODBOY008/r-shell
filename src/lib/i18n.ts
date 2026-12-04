@@ -2,9 +2,6 @@ import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import en from '@/locales/en.json';
-import zhCN from '@/locales/zh-CN.json';
-import pl from '@/locales/pl.json';
-import ptBR from '@/locales/pt-BR.json';
 
 /** Keys used by the native macOS menu bar */
 const NATIVE_MENU_KEYS = [
@@ -82,14 +79,46 @@ const INITIAL_LANG = (() => {
   return pref === AUTO ? resolveCode(navigator.language ?? 'en') ?? 'en' : pref;
 })();
 
+/**
+ * Non-English bundles are split into their own chunks and fetched only when
+ * selected. English stays in the entry because every render needs a fallback
+ * and most sessions never switch away from it.
+ */
+type LocaleModule = { default: Record<string, unknown> };
+const LOCALE_LOADERS: Record<string, () => Promise<LocaleModule>> = {
+  'zh-CN': () => import('@/locales/zh-CN.json'),
+  pl: () => import('@/locales/pl.json'),
+  'pt-BR': () => import('@/locales/pt-BR.json'),
+};
+const loadedLocales = new Set(['en']);
+const pendingLocales = new Map<string, Promise<void>>();
+
+/**
+ * Register a locale's translations, fetching its chunk on first use. The
+ * in-flight promise is shared so startup's guessed language and the later
+ * OS-locale resolution load each chunk once. Failures are not cached, so a
+ * later switch retries; callers stay on the current language meanwhile.
+ */
+async function ensureLocale(code: string): Promise<void> {
+  if (loadedLocales.has(code)) return;
+  const load = LOCALE_LOADERS[code];
+  if (!load) return;
+  let pending = pendingLocales.get(code);
+  if (!pending) {
+    pending = load()
+      .then((module) => {
+        i18n.addResourceBundle(code, 'translation', module.default, true, true);
+        loadedLocales.add(code);
+      })
+      .finally(() => pendingLocales.delete(code));
+    pendingLocales.set(code, pending);
+  }
+  await pending;
+}
+
 i18n.use(initReactI18next).init({
-  resources: {
-    en: { translation: en },
-    'zh-CN': { translation: zhCN },
-    pl: { translation: pl },
-    'pt-BR': { translation: ptBR },
-  },
-  lng: INITIAL_LANG,
+  resources: { en: { translation: en } },
+  lng: 'en',
   fallbackLng: 'en',
   interpolation: { escapeValue: false },
   returnNull: false,
@@ -117,8 +146,32 @@ async function applyPreference(pref: string): Promise<void> {
   const request = ++latestPreferenceRequest;
   const code = await resolvePreference(pref);
   // A delayed system locale lookup may finish after a manual language change.
-  if (request === latestPreferenceRequest && i18n.language !== code) {
-    await i18n.changeLanguage(code);
+  if (request !== latestPreferenceRequest || i18n.language === code) return;
+  try {
+    // Load before switching: i18next would otherwise render missing keys or
+    // briefly fall back to English while the chunk is in flight.
+    await ensureLocale(code);
+  } catch (error) {
+    console.warn(`[i18n] Failed to load "${code}"; keeping "${i18n.language}"`, error);
+    return;
+  }
+  // The user may have picked another language while this chunk loaded.
+  if (request !== latestPreferenceRequest || i18n.language === code) return;
+  await i18n.changeLanguage(code);
+}
+
+/**
+ * Load the synchronously guessed startup language before the first render, so
+ * a restored non-English preference never paints untranslated keys. English is
+ * already bundled; a failed load leaves English in place.
+ */
+export async function ensureInitialLanguage(): Promise<void> {
+  if (INITIAL_LANG === 'en') return;
+  try {
+    await ensureLocale(INITIAL_LANG);
+    if (i18n.language !== INITIAL_LANG) await i18n.changeLanguage(INITIAL_LANG);
+  } catch (error) {
+    console.warn(`[i18n] Failed to load startup language "${INITIAL_LANG}"; using English`, error);
   }
 }
 

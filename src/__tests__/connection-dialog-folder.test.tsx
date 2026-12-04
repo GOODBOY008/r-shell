@@ -7,7 +7,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { ConnectionDialog } from '../components/connection-dialog';
-import i18n from '../lib/i18n';
+import { changeLanguage } from '../lib/i18n';
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
@@ -92,13 +92,13 @@ describe('ConnectionDialog folder pre-selection', () => {
   });
 
   it('displays the translated root folder for the stored root path', async () => {
-    await i18n.changeLanguage('pt-BR');
+    await changeLanguage('pt-BR');
     const view = renderDialog({ initialFolder: 'All Connections' });
     try {
       expect(getFolderSelect().textContent).toBe('Todas as conexões');
     } finally {
       view.unmount();
-      await i18n.changeLanguage('en');
+      await changeLanguage('en');
     }
   });
 
