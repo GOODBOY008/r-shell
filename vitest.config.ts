@@ -9,6 +9,9 @@ export default defineConfig({
   },
   test: {
     environment: 'jsdom',
+    // Reuse one jsdom per worker instead of rebuilding it for all 181 files;
+    // per-file isolation is preserved.
+    pool: 'vmThreads',
     globals: true,
     include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
     // connection.test.ts is an integration test requiring a live SSH server
