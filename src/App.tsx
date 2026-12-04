@@ -478,10 +478,8 @@ function AppContent() {
       // on Windows/Linux the process exits with the last window per
       // platform convention. Every close entry point (keyboard shortcut,
       // web menu and macOS menu close_connection) converges here.
-      // `@tauri-apps/api/window` is already pulled in by the menu bar and the
-      // editor windows, so a dynamic import here only split nothing and warned
-      // at build time. Import it statically and close directly.
-      getCurrentWindow().close();
+      // Window lookup can throw outside Tauri, and the native close can reject.
+      void Promise.resolve().then(() => getCurrentWindow().close()).catch(() => {});
       return;
     }
 

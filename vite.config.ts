@@ -26,7 +26,7 @@ export default defineConfig(async () => ({
   // Rolldown emits one 3.4 MB entry chunk by default, which trips the 500 kB
   // warning and blocks the first paint on parsing code the shell does not need
   // yet. Split the predictable heavy vendors into their own cacheable chunks so
-  // the entry stays small; anything unmatched is still split by maxSize.
+  // the entry stays small.
   build: {
     rolldownOptions: {
       output: {
