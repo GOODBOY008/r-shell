@@ -48,7 +48,11 @@ export interface FileBrowserViewProps {
 
 // ---------- Component ----------
 
-export function FileBrowserView({
+export function FileBrowserView(props: FileBrowserViewProps) {
+  return <FileBrowserSession key={props.connectionId} {...props} />;
+}
+
+function FileBrowserSession({
   connectionId,
   connectionName,
   host,
@@ -71,6 +75,8 @@ export function FileBrowserView({
   const [localHomePath, setLocalHomePath] = useState<string | undefined>(
     undefined,
   );
+
+  const [sftpHomePath, setSftpHomePath] = useState<string>();
 
   const rootRef = useRef<HTMLDivElement>(null);
   const [localPath, setLocalPath] = useState<string>();
@@ -120,6 +126,23 @@ export function FileBrowserView({
       .then((home) => setLocalHomePath(home))
       .catch(() => setLocalHomePath("/"));
   }, []);
+
+  useEffect(() => {
+    if (!isConnected || protocol !== 'SFTP' || sftpHomePath !== undefined) return;
+    let cancelled = false;
+    async function resolveHome() {
+      let path = '/';
+      try {
+        const home = await invoke<string>('get_remote_home_dir', { connectionId });
+        if (home.startsWith('/')) path = home;
+      } catch {
+        // Servers without REALPATH support can still list an absolute directory.
+      }
+      if (!cancelled) setSftpHomePath(path);
+    }
+    void resolveHome();
+    return () => { cancelled = true; };
+  }, [connectionId, isConnected, protocol, sftpHomePath]);
 
   // ------ Local panel callbacks ------
   const loadLocalDirectory = useCallback(async (path: string) => {
@@ -390,7 +413,7 @@ export function FileBrowserView({
               mode="remote"
               label={host ?? connectionName}
               isActive={isActive && activePanel === "remote"}
-              initialPath="/"
+              initialPath={protocol === 'SFTP' ? sftpHomePath : '/'}
               onLoadDirectory={loadRemoteDirectory}
               onOpenFile={onOpenInEditor}
               editorStates={editorStates}
