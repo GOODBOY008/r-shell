@@ -35,11 +35,14 @@ vi.mock('sonner', () => ({
 }));
 
 type ChangeHandler = (event: { payload: SocksProxyInfo[] }) => void;
-let changeHandler: ChangeHandler | null = null;
+// Keep every registered listener. A test resets modules to simulate a fresh
+// boot, which adds a second store's listener; replacing the single handler
+// would leave the original store's subscribers unreachable.
+const changeHandlers = new Set<ChangeHandler>();
 
 function pushList(list: SocksProxyInfo[]) {
   act(() => {
-    changeHandler?.({ payload: list });
+    changeHandlers.forEach(handler => handler({ payload: list }));
   });
 }
 
@@ -69,14 +72,18 @@ describe('PortForwardingPanel', () => {
     mocks.toastError.mockReset();
     mocks.toastSuccess.mockReset();
     mocks.listen.mockReset().mockImplementation(async (_event, handler) => {
-      changeHandler = handler as ChangeHandler;
+      const registered = handler as ChangeHandler;
+      changeHandlers.add(registered);
       return () => {
-        changeHandler = null;
+        changeHandlers.delete(registered);
       };
     });
     mocks.invoke.mockResolvedValue([]);
     await initSocksProxyStore();
     pushList([]);
+    // The one-time store init fetches the proxy list; clear it so a test that
+    // asserts "the backend was not invoked" only sees its own call.
+    mocks.invoke.mockClear();
   });
 
   afterEach(() => {
@@ -171,9 +178,10 @@ describe('socks-proxy-store persistence', () => {
     localStorage.removeItem(SOCKS_PROXY_STATE_KEY);
     mocks.invoke.mockReset();
     mocks.listen.mockReset().mockImplementation(async (_event, handler) => {
-      changeHandler = handler as ChangeHandler;
+      const registered = handler as ChangeHandler;
+      changeHandlers.add(registered);
       return () => {
-        changeHandler = null;
+        changeHandlers.delete(registered);
       };
     });
     mocks.invoke.mockResolvedValue([]);
@@ -185,14 +193,10 @@ describe('socks-proxy-store persistence', () => {
   });
 
   it('persists exactly on change events, including the empty list', () => {
-    act(() => {
-      changeHandler?.({ payload: [proxy()] });
-    });
+    pushList([proxy()]);
     expect(JSON.parse(localStorage.getItem(SOCKS_PROXY_STATE_KEY)!)).toHaveLength(1);
 
-    act(() => {
-      changeHandler?.({ payload: [] });
-    });
+    pushList([]);
     expect(JSON.parse(localStorage.getItem(SOCKS_PROXY_STATE_KEY)!)).toHaveLength(0);
   });
 
