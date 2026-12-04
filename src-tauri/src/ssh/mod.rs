@@ -1694,6 +1694,7 @@ impl SshClient {
                                     // Emit the macOS XQuartz hint at most once per
                                     // session: a flapping remote X app must not
                                     // spam toasts on every inbound channel.
+                                    #[cfg(target_os = "macos")]
                                     let mut hinted = false;
                                     while let Some(inbound) = x11_rx.recv().await {
                                         let crate::x11::InboundX11Channel {

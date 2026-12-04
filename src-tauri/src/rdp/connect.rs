@@ -237,6 +237,7 @@ async fn rdp_connect_attempt_body(
 
             #[cfg(not(target_os = "macos"))]
             {
+                let _ = new_should_upgrade;
                 return Err(anyhow::anyhow!("RDP TLS upgrade failed: {}", e));
             }
         }

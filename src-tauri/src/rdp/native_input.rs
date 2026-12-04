@@ -4,7 +4,9 @@
 //! mouse events directly from the OS event loop — no web layer. Keyboard
 //! capture is shared with embedded RDP views in keyboard_capture.rs.
 
+#[cfg(target_os = "macos")]
 use crate::rdp::input::InputCommand;
+#[cfg(target_os = "macos")]
 use tokio::sync::mpsc;
 
 /// macOS virtual keycode → PC Set-1 scancode mapping.

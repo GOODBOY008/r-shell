@@ -5,6 +5,7 @@ pub mod input;
 pub(crate) mod keyboard_capture;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) mod keyboard_state;
+#[cfg(any(target_os = "macos", test))]
 pub mod native_input;
 pub mod native_render;
 
@@ -459,6 +460,7 @@ impl DesktopProtocol for RdpClient {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
     fn input_sender(&self) -> Option<mpsc::UnboundedSender<InputCommand>> {
         Some(self.input_tx.clone())
     }
@@ -1311,12 +1313,12 @@ mod e2e_tests {
         // The VM idle-locks and powers off its display; input wakes it.
         let size = (w as usize) * (h as usize) * 4;
         let black_ratio = |fb: &[u8]| {
-            let px = fb.len() / 4;
-            let black = fb
-                .chunks_exact(4)
+            let (pixels, _) = fb.as_chunks::<4>();
+            let black = pixels
+                .iter()
                 .filter(|p| p[0] < 8 && p[1] < 8 && p[2] < 8)
                 .count();
-            black as f64 / px as f64
+            black as f64 / pixels.len() as f64
         };
         let mut prev = vec![0u8; size];
         for _ in 0..6 {

@@ -1,11 +1,14 @@
 use anyhow::Result;
 use async_trait::async_trait;
+#[cfg(target_os = "macos")]
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::proxy::{ProxyConfig, ProxyRequest};
+#[cfg(target_os = "macos")]
 use crate::rdp::input::InputCommand;
 
 /// Wrapper to allow sending raw window handles across threads.
@@ -15,7 +18,9 @@ use crate::rdp::input::InputCommand;
 /// (guaranteed by the CancellationToken: the window is only destroyed
 /// after the token is cancelled and the thread exits).
 pub struct SendableHandles {
+    #[cfg(target_os = "macos")]
     pub display: RawDisplayHandle,
+    #[cfg(target_os = "macos")]
     pub window: RawWindowHandle,
     /// Pre-built softbuffer renderer. On macOS the surface must be created on
     /// the app main thread (Core Graphics constraint), so the command layer
@@ -142,6 +147,7 @@ pub trait DesktopProtocol: Send + Sync {
 
     /// Get the input command sender (for native input routing).
     /// Returns `None` for protocols that don't support direct input injection.
+    #[cfg(target_os = "macos")]
     fn input_sender(&self) -> Option<mpsc::UnboundedSender<InputCommand>> {
         None
     }

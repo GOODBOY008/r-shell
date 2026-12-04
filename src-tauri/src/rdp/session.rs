@@ -345,6 +345,7 @@ pub(super) async fn rdp_session_loop(
                     // Native-window pointer events arrive normalized to the
                     // window content; scale them to the remote desktop here,
                     // where the current size is known.
+                    #[cfg(target_os = "macos")]
                     InputCommand::PointerNorm { xn, yn, mask, prev_mask } => {
                         let x = ((xn.clamp(0.0, 1.0) * image.width() as f32) as u16)
                             .min(image.width().saturating_sub(1));

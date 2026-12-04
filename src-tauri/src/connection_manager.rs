@@ -56,21 +56,13 @@ pub const SOCKS_PROXIES_CHANGED_EVENT: &str = "socks-proxies-changed";
 /// struct field so the manager's type stays tauri-free.
 static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 
-/// The process-global app handle, if it was injected (lib.rs setup). Single
-/// injection point for every backend → frontend event, including the X11
-/// dispatcher's `x11-local-server-unreachable`; `None` in unit tests, where
-/// emits are skipped.
-fn app_handle() -> Option<tauri::AppHandle> {
-    APP_HANDLE.get().cloned()
-}
-
 /// Emit `x11-local-server-unreachable` for a connection. Lives here rather
 /// than in the ssh layer so `ssh/mod.rs` instantiates no tauri types — a
 /// Windows-only loader failure (0xc0000139, see PR #33) follows tauri type
 /// use around, and the connection manager's unit is proven safe.
+#[cfg(target_os = "macos")]
 pub(crate) fn emit_x11_unreachable(connection_id: &str) {
-    if let Some(handle) = app_handle() {
-        use tauri::Emitter;
+    if let Some(handle) = APP_HANDLE.get() {
         let _ = handle.emit("x11-local-server-unreachable", connection_id);
     }
 }
@@ -1157,6 +1149,10 @@ impl ConnectionManager {
     }
 
     /// Start native rendering for a desktop connection (RDP only).
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "only macOS exposes the native RDP window")
+    )]
     pub async fn start_desktop_native_render(
         &self,
         connection_id: &str,
@@ -1194,6 +1190,10 @@ impl ConnectionManager {
 
     /// Resize the native renderer surface for a desktop connection (its
     /// window changed size). No-op unless rendering natively.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "only macOS exposes the native RDP window")
+    )]
     pub async fn resize_desktop_native_surface(
         &self,
         connection_id: &str,

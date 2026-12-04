@@ -138,6 +138,7 @@ impl NativeRenderer {
     /// The `RawDisplayHandle` and `RawWindowHandle` must remain valid for the
     /// lifetime of this renderer. The caller (RDP dedicated thread) ensures the
     /// Tauri window outlives the renderer via the cancellation token.
+    #[cfg(target_os = "macos")]
     pub fn new(
         display_handle: RawDisplayHandle,
         window_handle: RawWindowHandle,
@@ -331,16 +332,11 @@ mod tests {
         // 2x2 remote upscaled into a 4x4 surface: each remote pixel becomes
         // a 2x2 block.
         let mut f = frame(0, 0, 2, 2);
-        for px in f.rgba_data.chunks_exact_mut(4) {
-            px.copy_from_slice(&[255, 0, 0, 255]);
-        }
+        let (pixels, _) = f.rgba_data.as_chunks_mut::<4>();
+        pixels.fill([255, 0, 0, 255]);
         // Right column (row 0 col 1 + row 1 col 1) → green
-        for px in f.rgba_data[4..8].chunks_exact_mut(4) {
-            px.copy_from_slice(&[0, 255, 0, 255]);
-        }
-        for px in f.rgba_data[12..16].chunks_exact_mut(4) {
-            px.copy_from_slice(&[0, 255, 0, 255]);
-        }
+        pixels[1] = [0, 255, 0, 255];
+        pixels[3] = [0, 255, 0, 255];
 
         let mut dst = vec![0u32; 16];
         composite_scaled_into(&mut dst, 4, &f, 0, 0, 4, 4);
@@ -357,9 +353,7 @@ mod tests {
         // Remote 100x100 into surface 50x50 (0.5x): remote dirty rect
         // (50,0,50,50) maps to surface (25,0,25,25).
         let mut f = frame(50, 0, 50, 50);
-        for px in f.rgba_data.chunks_exact_mut(4) {
-            px.copy_from_slice(&[10, 20, 30, 255]);
-        }
+        f.rgba_data.as_chunks_mut::<4>().0.fill([10, 20, 30, 255]);
         let mut dst = vec![0u32; 50 * 50];
         let (dx0, dy0, dw, dh) = map_rect(&f, 100, 100, 50, 50).unwrap();
         assert_eq!((dx0, dy0, dw, dh), (25, 0, 25, 25));
