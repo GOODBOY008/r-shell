@@ -1,7 +1,6 @@
 import i18n, { applyLanguageFromPreference } from "./lib/i18n";
 import { createRoot } from "react-dom/client";
 import App from "./App.tsx";
-import { FileViewerWindow } from "./FileViewerWindow.tsx";
 import "./index.css";
 import "./styles/globals.css";
 import { initializeTheme } from "./lib/utils";
@@ -20,7 +19,16 @@ async function bootstrap() {
     }
     initializeTheme();
     void applyLanguageFromPreference();
-    createRoot(target).render(mode === 'file-viewer' ? <FileViewerWindow /> : <><App /><ConfigSyncRuntime /></>);
+    const root = createRoot(target);
+    if (mode === 'file-viewer') {
+      // The detached file viewer owns CodeMirror and its language packages.
+      // Importing it lazily keeps that ~1 MB out of the main window's initial
+      // bundle; this window is only created when the user opens a file.
+      const { FileViewerWindow } = await import("./FileViewerWindow.tsx");
+      root.render(<FileViewerWindow />);
+    } else {
+      root.render(<><App /><ConfigSyncRuntime /></>);
+    }
   } catch {
     // Never let loaders observe a partially restored configuration.
     const message = document.createElement('p'); message.textContent = i18n.t('cloudSync.errors.SYNC_RECOVERY_REQUIRED');

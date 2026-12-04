@@ -465,7 +465,7 @@ mod tests {
                 host_key_policy: crate::ssh::HostKeyPolicy::default(),
                 require_known_host_key: false,
                 tunnel: None,
-            x11: None,
+                x11: None,
             })
             .await
             .expect("SSH connect to fixture");
@@ -716,6 +716,7 @@ mod tests {
         cancel.cancel();
         client.disconnect().await.ok();
         python.kill().ok();
+        python.wait().ok();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

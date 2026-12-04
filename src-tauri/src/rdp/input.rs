@@ -33,10 +33,6 @@ mod pointer_wire {
     pub const MIDDLE_BUTTON_OR_WHEEL: u16 = 0x4000;
     pub const RIGHT_BUTTON: u16 = 0x2000;
     pub const VERTICAL_WHEEL: u16 = 0x0200;
-    pub const HORIZONTAL_WHEEL: u16 = 0x0400;
-    /// Set by `MousePdu::encode` itself when the rotation value is negative;
-    /// never set it in the flags here.
-    pub const WHEEL_NEGATIVE: u16 = 0x0100;
 }
 
 /// One wheel rotation unit on the wire is a 120th of a notch
@@ -55,18 +51,40 @@ fn mouse_event(flags: u16, x: u16, y: u16) -> FastPathInputEvent {
 /// Commands sent from the `DesktopProtocol` trait methods to the session task.
 #[derive(Debug)]
 pub enum InputCommand {
-    Key { scancode: u16, down: bool },
-    Pointer { x: u16, y: u16, mask: u8, prev_mask: u8 },
+    Key {
+        scancode: u16,
+        down: bool,
+    },
+    Pointer {
+        x: u16,
+        y: u16,
+        mask: u8,
+        prev_mask: u8,
+    },
     /// Explicit button transition from the frontend (stateless on the wire —
     /// cannot be corrupted by a dropped event while the socket reconnects).
     /// `button` is already the RDP mask bit (0x01 left / 0x02 right / 0x04 middle).
-    PointerButton { x: u16, y: u16, button: u8, down: bool },
+    PointerButton {
+        x: u16,
+        y: u16,
+        button: u8,
+        down: bool,
+    },
     /// Pointer position as fractions of the window content size (0.0..=1.0).
     /// Used by the native-window input path, whose coordinates only make
     /// sense relative to the window; the session thread scales them to the
     /// current remote desktop size.
-    PointerNorm { xn: f32, yn: f32, mask: u8, prev_mask: u8 },
-    Resize { width: u16, height: u16, scale_factor: Option<u32> },
+    PointerNorm {
+        xn: f32,
+        yn: f32,
+        mask: u8,
+        prev_mask: u8,
+    },
+    Resize {
+        width: u16,
+        height: u16,
+        scale_factor: Option<u32>,
+    },
     FullFrame,
 }
 
@@ -75,7 +93,12 @@ pub enum InputCommand {
 pub fn map_input(cmd: &InputCommand) -> SmallVec<[FastPathInputEvent; 4]> {
     match cmd {
         InputCommand::Key { scancode, down } => map_key(*scancode, *down),
-        InputCommand::Pointer { x, y, mask, prev_mask } => map_pointer(*x, *y, *mask, *prev_mask),
+        InputCommand::Pointer {
+            x,
+            y,
+            mask,
+            prev_mask,
+        } => map_pointer(*x, *y, *mask, *prev_mask),
         InputCommand::PointerButton { x, y, button, down } => {
             map_pointer_button(*x, *y, *button, *down)
         }
@@ -90,12 +113,7 @@ pub fn map_input(cmd: &InputCommand) -> SmallVec<[FastPathInputEvent; 4]> {
 /// preceded by a MOVE-only event to the target position, and the button
 /// events themselves carry ONLY the button bit (+ DOWN on press) — never
 /// the MOVE bit (see the `pointer_wire` module docs for why).
-fn map_pointer_button(
-    x: u16,
-    y: u16,
-    button: u8,
-    down: bool,
-) -> SmallVec<[FastPathInputEvent; 4]> {
+fn map_pointer_button(x: u16, y: u16, button: u8, down: bool) -> SmallVec<[FastPathInputEvent; 4]> {
     let bit = match button {
         0x01 => pointer_wire::LEFT_BUTTON,
         0x02 => pointer_wire::RIGHT_BUTTON,
@@ -135,7 +153,11 @@ fn map_pointer(x: u16, y: u16, mask: u8, prev_mask: u8) -> SmallVec<[FastPathInp
     // Wheel events are stateless. The rotation value is signed; the
     // WHEEL_NEGATIVE bit is derived by `MousePdu::encode` from it.
     if mask & 0x08 != 0 || mask & 0x10 != 0 {
-        let units: i16 = if mask & 0x10 != 0 { -WHEEL_DELTA } else { WHEEL_DELTA };
+        let units: i16 = if mask & 0x10 != 0 {
+            -WHEEL_DELTA
+        } else {
+            WHEEL_DELTA
+        };
         events.push(FastPathInputEvent::MouseEvent(MousePdu {
             flags: PointerFlags::from_bits_retain(pointer_wire::VERTICAL_WHEEL),
             x_position: x,
@@ -279,7 +301,10 @@ mod tests {
 
     #[test]
     fn key_down_maps_to_one_keyboard_event() {
-        let evs = map_input(&InputCommand::Key { scancode: 0x1E, down: true });
+        let evs = map_input(&InputCommand::Key {
+            scancode: 0x1E,
+            down: true,
+        });
         assert_eq!(evs.len(), 1);
         assert!(matches!(evs[0], FastPathInputEvent::KeyboardEvent(_, _)));
     }
@@ -287,7 +312,12 @@ mod tests {
     #[test]
     fn left_button_press_emits_down_event() {
         // prev=0 (up) -> mask=0x01 (left down): MOVE + press event
-        let evs = map_input(&InputCommand::Pointer { x: 10, y: 20, mask: 0x01, prev_mask: 0x00 });
+        let evs = map_input(&InputCommand::Pointer {
+            x: 10,
+            y: 20,
+            mask: 0x01,
+            prev_mask: 0x00,
+        });
         assert_eq!(evs.len(), 2);
         assert!(matches!(evs[0], FastPathInputEvent::MouseEvent(_)));
         assert!(matches!(evs[1], FastPathInputEvent::MouseEvent(_)));
@@ -295,19 +325,34 @@ mod tests {
 
     #[test]
     fn left_button_release_emits_event() {
-        let evs = map_input(&InputCommand::Pointer { x: 10, y: 20, mask: 0x00, prev_mask: 0x01 });
+        let evs = map_input(&InputCommand::Pointer {
+            x: 10,
+            y: 20,
+            mask: 0x00,
+            prev_mask: 0x01,
+        });
         assert_eq!(evs.len(), 1);
     }
 
     #[test]
     fn pure_move_emits_single_move_event() {
-        let evs = map_input(&InputCommand::Pointer { x: 5, y: 5, mask: 0x00, prev_mask: 0x00 });
+        let evs = map_input(&InputCommand::Pointer {
+            x: 5,
+            y: 5,
+            mask: 0x00,
+            prev_mask: 0x00,
+        });
         assert_eq!(evs.len(), 1);
     }
 
     #[test]
     fn wheel_up_emits_vertical_wheel() {
-        let evs = map_input(&InputCommand::Pointer { x: 0, y: 0, mask: 0x08, prev_mask: 0x00 });
+        let evs = map_input(&InputCommand::Pointer {
+            x: 0,
+            y: 0,
+            mask: 0x08,
+            prev_mask: 0x00,
+        });
         assert_eq!(evs.len(), 1);
     }
 
@@ -364,7 +409,12 @@ mod tests {
 
     #[test]
     fn wheel_down_encodes_negative_delta() {
-        let evs = map_input(&InputCommand::Pointer { x: 5, y: 5, mask: 0x10, prev_mask: 0x00 });
+        let evs = map_input(&InputCommand::Pointer {
+            x: 5,
+            y: 5,
+            mask: 0x10,
+            prev_mask: 0x00,
+        });
         let FastPathInputEvent::MouseEvent(pdu) = &evs[0] else {
             panic!("expected a mouse event");
         };
@@ -377,26 +427,47 @@ mod tests {
 
     #[test]
     fn resize_and_fullframe_emit_nothing() {
-        assert!(map_input(&InputCommand::Resize { width: 800, height: 600, scale_factor: None }).is_empty());
+        assert!(map_input(&InputCommand::Resize {
+            width: 800,
+            height: 600,
+            scale_factor: None
+        })
+        .is_empty());
         assert!(map_input(&InputCommand::FullFrame).is_empty());
     }
 
     #[test]
     fn explicit_button_down_emits_down_even_after_desync() {
         // A stale prev-mask state must not swallow an explicit press.
-        let evs = map_input(&InputCommand::PointerButton { x: 10, y: 20, button: 0x01, down: true });
+        let evs = map_input(&InputCommand::PointerButton {
+            x: 10,
+            y: 20,
+            button: 0x01,
+            down: true,
+        });
         assert_eq!(evs.len(), 2, "MOVE + press");
     }
 
     #[test]
     fn explicit_button_release_emits_release() {
-        let evs = map_input(&InputCommand::PointerButton { x: 10, y: 20, button: 0x02, down: false });
+        let evs = map_input(&InputCommand::PointerButton {
+            x: 10,
+            y: 20,
+            button: 0x02,
+            down: false,
+        });
         assert_eq!(evs.len(), 1);
     }
 
     #[test]
     fn explicit_unknown_button_bit_is_ignored() {
-        assert!(map_input(&InputCommand::PointerButton { x: 1, y: 2, button: 0x08, down: true }).is_empty());
+        assert!(map_input(&InputCommand::PointerButton {
+            x: 1,
+            y: 2,
+            button: 0x08,
+            down: true
+        })
+        .is_empty());
     }
 
     /// Locks the full client→server SLOW-PATH input frames for a single
@@ -477,7 +548,10 @@ mod tests {
             1002,
             1003,
             0x5566_7788,
-            &map_input(&InputCommand::Key { scancode: 0x2A, down: true }),
+            &map_input(&InputCommand::Key {
+                scancode: 0x2A,
+                down: true,
+            }),
         );
         assert_eq!(pdus.len(), 1);
         let down = &pdus[0];
@@ -495,7 +569,10 @@ mod tests {
             1002,
             1003,
             0x5566_7788,
-            &map_input(&InputCommand::Key { scancode: 0x2A, down: false }),
+            &map_input(&InputCommand::Key {
+                scancode: 0x2A,
+                down: false,
+            }),
         );
         assert_eq!(pdus.len(), 1);
         let up = &pdus[0];

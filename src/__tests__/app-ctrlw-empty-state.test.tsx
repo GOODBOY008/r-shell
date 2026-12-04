@@ -306,6 +306,18 @@ describe('App tab shortcuts and session quit confirmation', () => {
     hasFocus.mockRestore();
   });
 
+  it.each(['throws', 'rejects'])('handles a native window close that %s', async (failure) => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    lifecycle.closeMainWindow.mockImplementationOnce(() => {
+      const error = new Error('Window unavailable');
+      if (failure === 'throws') throw error;
+      return Promise.reject(error);
+    });
+    render(<App />);
+    lifecycle.eventHandlers.get('menu-action')!('close_connection');
+    await vi.waitFor(() => expect(lifecycle.closeMainWindow).toHaveBeenCalledOnce());
+  });
+
   it('discards the empty split instead of closing the window', async () => {
     mockState = makeSplitState();
     const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);

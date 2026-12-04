@@ -106,9 +106,7 @@ async fn bitwarden_desktop_live_agent() {
         let mut client = SshClient::new();
         let result = client.connect(&cfg).await;
         if scenario == "reject" {
-            let error = result
-                .err()
-                .expect("denying Bitwarden approval must refuse login");
+            let error = result.expect_err("denying Bitwarden approval must refuse login");
             assert!(
                 error
                     .to_string()

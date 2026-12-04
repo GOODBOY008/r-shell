@@ -66,6 +66,9 @@ pub struct FtpClient {
     config: Option<FtpConfig>,
 }
 
+// `new`, `is_connected`, and the transfer helpers form the client's surface
+// and are exercised by the unit tests; they have no non-test caller yet.
+#[cfg_attr(not(test), allow(dead_code))]
 impl FtpClient {
     pub fn new() -> Self {
         Self {
@@ -1277,6 +1280,7 @@ mod tests {
     /// Before the fix, SELinux-context listings produced:
     ///   - name = "12:32 dev", "2000 Pacman", "2000 gamelist.xml"
     ///   - modified = bogus dates parsed from misaligned size/perms tokens
+    ///
     /// After the fix, every field is correctly extracted.
     #[test]
     fn test_parse_ftp_list_line_user_scenario_arcade_box() {

@@ -1,4 +1,5 @@
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use crate::ssh::{AuthMethod, SshClient, SshConfig};
     use std::sync::Arc;
@@ -258,7 +259,7 @@ mod tests {
             require_known_host_key: false,
             connect_timeout: 3,
             tunnel: None,
-                x11: None,
+            x11: None,
         }
     }
 
@@ -384,9 +385,7 @@ mod shell_integration_tests {
     #[test]
     fn prefers_bash_when_both_version_variables_are_set() {
         assert_eq!(
-            remote_shell_from_probe(
-                "__RSHELL_BASH_VERSION__5.2.15__RSHELL_ZSH_VERSION__5.9"
-            ),
+            remote_shell_from_probe("__RSHELL_BASH_VERSION__5.2.15__RSHELL_ZSH_VERSION__5.9"),
             Some(RemoteShell::Bash(BashVersion { major: 5, minor: 2 }))
         );
     }
@@ -562,12 +561,15 @@ mod shell_integration_tests {
                 require_known_host_key: false,
                 connect_timeout: 3,
                 tunnel: None,
-                    x11: None,
+                x11: None,
             })
             .await
             .expect("connect to Docker SSH server");
 
-        let pty = client.create_pty_session(80, 24, "test-conn").await.expect("create PTY");
+        let pty = client
+            .create_pty_session(80, 24, "test-conn")
+            .await
+            .expect("create PTY");
         let _ = read_until(&pty, b"\x1b\\").await; // first prompt is up
 
         pty.resize_tx
@@ -607,12 +609,15 @@ mod shell_integration_tests {
                 require_known_host_key: false,
                 connect_timeout: 3,
                 tunnel: None,
-                    x11: None,
+                x11: None,
             })
             .await
             .expect("connect to Docker SSH server");
 
-        let pty = client.create_pty_session(80, 24, "test-conn").await.expect("create PTY");
+        let pty = client
+            .create_pty_session(80, 24, "test-conn")
+            .await
+            .expect("create PTY");
         let initial_output = read_until(&pty, b"\x1b\\").await;
         assert!(
             String::from_utf8_lossy(&initial_output).contains("/home/testuser"),
@@ -687,7 +692,10 @@ mod shell_integration_tests {
             .expect("connect through SSH tunnel to Docker SSH server");
 
         // The terminal session must work over the tunnel (OSC 7 cwd report).
-        let pty = client.create_pty_session(80, 24, "test-conn").await.expect("create PTY");
+        let pty = client
+            .create_pty_session(80, 24, "test-conn")
+            .await
+            .expect("create PTY");
         let initial_output = read_until(&pty, b"\x1b\\").await;
         assert!(
             String::from_utf8_lossy(&initial_output).contains("/home/testuser"),
@@ -736,10 +744,6 @@ mod shell_integration_tests {
         (host, port)
     }
 
-    /// Serialises ignored docker tests that repoint $HOME — a process-wide env
-    /// var other tests could otherwise observe while running in parallel.
-    static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     // The exact path a user hits when creating a connection with publickey auth
     // and no key path: commands.rs resolves the empty key path to "" and
     // authentication offers id_rsa, id_ecdsa, id_ed25519 in turn. Only the last
@@ -748,28 +752,32 @@ mod shell_integration_tests {
     #[tokio::test]
     #[ignore]
     async fn docker_ssh_default_keypath_fallback() {
-        let _guard = HOME_LOCK.lock().unwrap();
         let home = tempfile::tempdir().expect("tempdir for fake HOME");
         let ssh_dir = home.path().join(".ssh");
         std::fs::create_dir_all(&ssh_dir).expect("create $HOME/.ssh");
         // File names only set the order; the decoder reads the key type from
         // the content. id_rsa: a key the server rejects. id_ecdsa: not a key.
         // id_ed25519: the authorized fixture key.
-        let rejected = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
-            .expect("generate unauthorized key");
+        let rejected =
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .expect("generate unauthorized key");
         let mut pem = Vec::new();
         russh::keys::encode_pkcs8_pem(&rejected, &mut pem).expect("encode unauthorized key");
         std::fs::write(ssh_dir.join("id_rsa"), &pem).expect("write unauthorized key");
         std::fs::write(ssh_dir.join("id_ecdsa"), "not a key").expect("write unreadable key");
         let fixture_key =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docker/default-key-sshd/id_rsa");
-        std::fs::copy(&fixture_key, ssh_dir.join("id_ed25519")).expect("copy fixture key to fake HOME");
+        std::fs::copy(&fixture_key, ssh_dir.join("id_ed25519"))
+            .expect("copy fixture key to fake HOME");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             for name in ["id_rsa", "id_ecdsa", "id_ed25519"] {
-                std::fs::set_permissions(ssh_dir.join(name), std::fs::Permissions::from_mode(0o600))
-                    .expect("chmod 600 the test keys");
+                std::fs::set_permissions(
+                    ssh_dir.join(name),
+                    std::fs::Permissions::from_mode(0o600),
+                )
+                .expect("chmod 600 the test keys");
             }
         }
 
@@ -789,7 +797,10 @@ mod shell_integration_tests {
         // The exact production resolution for an empty key path.
         let resolved =
             crate::os_keypath::resolve_private_key_path(None).expect("default key resolves");
-        assert_eq!(resolved, "", "a blank key path means: offer the default keys");
+        assert_eq!(
+            resolved, "",
+            "a blank key path means: offer the default keys"
+        );
 
         let (host, port) = default_key_endpoint();
         let mut client = SshClient::new();
@@ -810,7 +821,7 @@ mod shell_integration_tests {
                 require_known_host_key: false,
                 connect_timeout: 3,
                 tunnel: None,
-                    x11: None,
+                x11: None,
             })
             .await
             .expect("connect using the default-key fallback");
@@ -886,7 +897,9 @@ mod shell_integration_tests {
         let processes = crate::commands::parse_process_output(&ps_out);
         assert!(!processes.is_empty(), "no usable processes: {ps_out:?}");
         assert_eq!(processes.len(), ps_out.lines().count());
-        assert!(processes.iter().any(|process| process.command.contains("sshd")));
+        assert!(processes
+            .iter()
+            .any(|process| process.command.contains("sshd")));
         for process in &processes {
             assert!(process.pid.parse::<u32>().unwrap() > 0);
             assert!(process.cpu.parse::<f64>().unwrap().is_finite());
@@ -981,7 +994,7 @@ mod shell_integration_tests {
                 require_known_host_key: false,
                 connect_timeout: 3,
                 tunnel: None,
-                    x11: None,
+                x11: None,
             })
             .await
             .expect_err("an unauthorized key must be rejected");
@@ -1041,7 +1054,7 @@ mod shell_integration_tests {
                     require_known_host_key: false,
                     connect_timeout: 3,
                     tunnel: None,
-                        x11: None,
+                    x11: None,
                 })
                 .await
                 .expect("connect to default-key fixture");
@@ -1261,8 +1274,7 @@ mod shell_integration_tests {
                 ),
                 ..russh::client::Config::default()
             };
-            let (handler, _host_key_report) =
-                crate::ssh::Client::new(
+            let (handler, _host_key_report) = crate::ssh::Client::new(
                 &host,
                 port,
                 crate::ssh::HostKeyPolicy::default(),
@@ -1286,12 +1298,6 @@ mod shell_integration_tests {
             .await
             .expect("authenticate to default-key fixture");
             session
-        }
-
-        async fn rekey_fixture_session(
-            rekey_write_limit: usize,
-        ) -> russh::client::Handle<crate::ssh::Client> {
-            rekey_fixture_session_on(None, rekey_write_limit, false).await
         }
 
         /// Same connection as the field: the SERVER decides when to rekey.
@@ -1983,8 +1989,8 @@ mod x11_e2e_tests {
     /// docker-compose, so concurrent fixture runs never collide (2223/2224
     /// are used by other local fixtures).
     fn e2e_endpoint() -> (String, u16) {
-        let host = std::env::var("RSHELL_TEST_X11_SSH_HOST")
-            .unwrap_or_else(|_| "127.0.0.1".to_string());
+        let host =
+            std::env::var("RSHELL_TEST_X11_SSH_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
         let port = std::env::var("RSHELL_TEST_X11_SSH_PORT")
             .ok()
             .and_then(|p| p.parse().ok())
@@ -2244,10 +2250,7 @@ mod x11_e2e_tests {
         // local X server, causing instant EOF.
         let config = x11_config(true, None);
 
-        client
-            .connect(&config)
-            .await
-            .expect("connect");
+        client.connect(&config).await.expect("connect");
         let session = client
             .create_pty_session(80, 24, "x11-e2e-3")
             .await
@@ -2275,7 +2278,10 @@ mod x11_e2e_tests {
         // Read back any error output from xlogo.
         session
             .input_tx
-            .send(b"echo XLOGO_OUT_START; cat /tmp/xlogo.out 2>/dev/null; echo; echo XLOGO_OUT_END\n".to_vec())
+            .send(
+                b"echo XLOGO_OUT_START; cat /tmp/xlogo.out 2>/dev/null; echo; echo XLOGO_OUT_END\n"
+                    .to_vec(),
+            )
             .await
             .ok();
         let out = read_until(&session, "XLOGO_OUT_END", Duration::from_secs(5)).await;

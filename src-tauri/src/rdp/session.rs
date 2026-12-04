@@ -9,7 +9,9 @@ use super::SessionSignal;
 use crate::desktop_protocol::{DesktopEvent, FrameUpdate};
 use crate::rdp::input::{encode_slow_path_input_pdus, map_input, InputCommand};
 use anyhow::Result;
-use ironrdp_connector::connection_activation::{ConnectionActivationSequence, ConnectionActivationState};
+use ironrdp_connector::connection_activation::{
+    ConnectionActivationSequence, ConnectionActivationState,
+};
 use ironrdp_connector::{ConnectionResult, Sequence as _};
 use ironrdp_core::WriteBuf;
 use ironrdp_graphics::image_processing::PixelFormat;
@@ -56,10 +58,12 @@ impl PendingResize {
     const MAX_ATTEMPTS: u8 = 4;
 
     fn request(&mut self, width: u16, height: u16) {
-        self.target = Some(ironrdp_displaycontrol::pdu::MonitorLayoutEntry::adjust_display_size(
-            u32::from(width),
-            u32::from(height),
-        ));
+        self.target = Some(
+            ironrdp_displaycontrol::pdu::MonitorLayoutEntry::adjust_display_size(
+                u32::from(width),
+                u32::from(height),
+            ),
+        );
         self.retry_at = None;
         self.attempts = 0;
     }
@@ -134,11 +138,7 @@ pub(super) async fn rdp_session_loop(
         io_channel_id: connection_result.io_channel_id,
         share_id: connection_result.share_id,
     };
-    let mut image = DecodedImage::new(
-        PixelFormat::RgbA32,
-        desktop_size.width,
-        desktop_size.height,
-    );
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let activation_factory = connection_result.activation_factory.clone();
     let mut reactivation: Option<ConnectionActivationSequence> = None;
     let mut queued_pdus = Vec::new().into_iter();
@@ -151,7 +151,8 @@ pub(super) async fn rdp_session_loop(
         compression_type: connection_result.compression_type,
         enable_server_pointer: connection_result.enable_server_pointer,
         pointer_software_rendering: connection_result.pointer_software_rendering,
-    }.build();
+    }
+    .build();
 
     // Notify the frontend of the actual negotiated size (channel mode only).
     if let RenderMode::Channel(ref tx) = mode {
@@ -176,7 +177,7 @@ pub(super) async fn rdp_session_loop(
     // the slow-path sequence instead.
 
     // ── Main session loop ───────────────────────────────────────────
-    let mut consecutive_errors = 0;
+    let mut consecutive_errors;
     let mut loop_iter: u64 = 0;
     let mut pending_resize = PendingResize::default();
     loop {
@@ -517,9 +518,11 @@ pub(super) async fn rdp_session_loop(
                 ActiveStageOutput::GraphicsUpdate(region) => {
                     use ironrdp_pdu::geometry::Rectangle as _;
 
-                    let w = region.width() as usize;   // right - left + 1
-                    let h = region.height() as usize;  // bottom - top + 1
-                    let Some(frame) = compact_frame(&image, &mut rgba_buf, region.left, region.top, w, h) else {
+                    let w = region.width() as usize; // right - left + 1
+                    let h = region.height() as usize; // bottom - top + 1
+                    let Some(frame) =
+                        compact_frame(&image, &mut rgba_buf, region.left, region.top, w, h)
+                    else {
                         continue;
                     };
 
@@ -557,7 +560,12 @@ pub(super) async fn rdp_session_loop(
         if let Some(result) = pending_resize.encode(Instant::now(), |w, h| {
             let result = active_stage.encode_resize(w, h, Some(desktop_scale_factor), None);
             if matches!(result, Some(Ok(_))) {
-                tracing::info!("RDP resize sent: {}x{} scale={}%", w, h, desktop_scale_factor);
+                tracing::info!(
+                    "RDP resize sent: {}x{} scale={}%",
+                    w,
+                    h,
+                    desktop_scale_factor
+                );
             }
             result
         }) {
@@ -587,7 +595,10 @@ mod resize_tests {
         resize.request(1600, 900);
         for _ in 0..3 {
             assert_eq!(resize.encode(now, |_, _| None::<Result<(), ()>>), None);
-            assert!(resize.retry_at.is_none(), "unsupported channels must not arm retries");
+            assert!(
+                resize.retry_at.is_none(),
+                "unsupported channels must not arm retries"
+            );
         }
         assert_eq!(resize.encode(now, encoded), Some(Ok((1600, 900))));
         resize.acknowledge(1600, 900);
@@ -601,11 +612,18 @@ mod resize_tests {
         let now = Instant::now();
         resize.request(4092, 2580);
         assert_eq!(resize.encode(now, encoded), Some(Ok((4092, 2580))));
-        assert_eq!(resize.encode(now, encoded), None, "do not resend on each frame");
+        assert_eq!(
+            resize.encode(now, encoded),
+            None,
+            "do not resend on each frame"
+        );
         let retry = now + PendingResize::RETRY_DELAY;
         assert_eq!(resize.encode(retry, encoded), Some(Ok((4092, 2580))));
         resize.acknowledge(4092, 2580);
-        assert_eq!(resize.encode(retry + PendingResize::RETRY_DELAY, encoded), None);
+        assert_eq!(
+            resize.encode(retry + PendingResize::RETRY_DELAY, encoded),
+            None
+        );
     }
 
     #[test]
@@ -619,7 +637,10 @@ mod resize_tests {
         }
         assert!(resize.target.is_none());
         assert!(resize.retry_at.is_none());
-        assert_eq!(resize.encode(now + PendingResize::RETRY_DELAY * 10, encoded), None);
+        assert_eq!(
+            resize.encode(now + PendingResize::RETRY_DELAY * 10, encoded),
+            None
+        );
     }
 
     #[test]
@@ -628,7 +649,12 @@ mod resize_tests {
         let now = Instant::now();
         resize.request(1600, 900);
         assert_eq!(resize.encode(now, encoded), Some(Ok((1600, 900))));
-        assert_eq!(resize.encode(now + PendingResize::RETRY_DELAY, |_, _| None::<Result<(), ()>>), None);
+        assert_eq!(
+            resize.encode(now + PendingResize::RETRY_DELAY, |_, _| None::<
+                Result<(), ()>,
+            >),
+            None
+        );
         assert!(resize.retry_at.is_none());
         assert_eq!(resize.target, Some((1600, 900)));
     }
@@ -653,7 +679,10 @@ mod resize_tests {
         let now = Instant::now();
         for (width, height) in [(1600, 900), (2560, 1440), (1600, 900)] {
             resize.request(width, height);
-            assert_eq!(resize.encode(now, encoded), Some(Ok((u32::from(width), u32::from(height)))));
+            assert_eq!(
+                resize.encode(now, encoded),
+                Some(Ok((u32::from(width), u32::from(height))))
+            );
             resize.acknowledge(width, height);
             assert!(resize.target.is_none());
         }
@@ -664,7 +693,10 @@ mod resize_tests {
         let mut resize = PendingResize::default();
         let now = Instant::now();
         resize.request(1600, 900);
-        assert_eq!(resize.encode(now, |_, _| Some(Err::<(), _>("rejected"))), Some(Err("rejected")));
+        assert_eq!(
+            resize.encode(now, |_, _| Some(Err::<(), _>("rejected"))),
+            Some(Err("rejected"))
+        );
         assert_eq!(resize.encode(now, encoded), None);
         assert!(resize.retry_at.is_none());
     }
@@ -673,7 +705,10 @@ mod resize_tests {
     fn acknowledgement_uses_the_protocol_adjusted_dimensions() {
         let mut resize = PendingResize::default();
         resize.request(1601, 100);
-        assert_eq!(resize.encode(Instant::now(), encoded), Some(Ok((1600, 200))));
+        assert_eq!(
+            resize.encode(Instant::now(), encoded),
+            Some(Ok((1600, 200)))
+        );
         resize.acknowledge(1600, 200);
         assert!(resize.target.is_none());
     }
@@ -864,7 +899,7 @@ struct InputRoute {
 /// (via `encode_resize`).
 fn map_input_to_outputs(
     route: InputRoute,
-    enable_server_pointer: bool,
+    _enable_server_pointer: bool,
     active_stage: &mut ActiveStage,
     image: &mut DecodedImage,
     cmd: InputCommand,
@@ -942,11 +977,19 @@ fn split_concatenated_share_control(frame: &[u8]) -> Vec<Vec<u8>> {
     }
 
     // Debug: log first 20 bytes to understand frame structure
-    tracing::debug!("RDP split: frame_len={}, first_bytes={:02x?}", frame.len(), &frame[..20.min(frame.len())]);
+    tracing::debug!(
+        "RDP split: frame_len={}, first_bytes={:02x?}",
+        frame.len(),
+        &frame[..20.min(frame.len())]
+    );
 
     // Verify TPKT version and X.224 Data TPDU
     if frame[0] != 3 || frame[5] != 0xF0 {
-        tracing::debug!("RDP split: not TPKT/X.224 frame, frame[0]={:#04x}, frame[5]={:#04x}", frame[0], frame[5]);
+        tracing::debug!(
+            "RDP split: not TPKT/X.224 frame, frame[0]={:#04x}, frame[5]={:#04x}",
+            frame[0],
+            frame[5]
+        );
         return vec![frame.to_vec()];
     }
 
@@ -1014,7 +1057,10 @@ fn split_concatenated_share_control(frame: &[u8]) -> Vec<Vec<u8>> {
         // VirtualBox VRDP can declare just the headers of a Font Map (18
         // bytes), followed by its 8-byte body. Only split at a real next header.
         let Some(total_length) = share_control_length(remaining).filter(|&len| {
-            remaining.get(len..).and_then(share_control_length).is_some()
+            remaining
+                .get(len..)
+                .and_then(share_control_length)
+                .is_some()
         }) else {
             sub_pdus.push(remaining);
             break;
@@ -1060,7 +1106,7 @@ fn split_concatenated_share_control(frame: &[u8]) -> Vec<Vec<u8>> {
         new_frame.push(frame_header[1]); // reserved
         new_frame.push((tpkt_total >> 8) as u8); // length high
         new_frame.push((tpkt_total & 0xFF) as u8); // length low
-        // X.224 Data TPDU
+                                                   // X.224 Data TPDU
         new_frame.extend_from_slice(&frame_header[4..7]);
         // MCS header (type + initiator + channel + priority)
         new_frame.extend_from_slice(mcs_header);

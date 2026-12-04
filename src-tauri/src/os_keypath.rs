@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 /// Identity files offered, in OpenSSH's order, when no key file is configured.
 /// Security-key (`*_sk`) and DSA keys are left out: russh cannot use them.
@@ -21,7 +23,10 @@ pub fn resolve_private_key_path(key_path: Option<&str>) -> Result<String, String
     resolve_private_key_path_with_home(key_path, &home)
 }
 
-fn resolve_private_key_path_with_home(key_path: Option<&str>, home: &Path) -> Result<String, String> {
+fn resolve_private_key_path_with_home(
+    key_path: Option<&str>,
+    home: &Path,
+) -> Result<String, String> {
     if let Some(path) = key_path.map(str::trim).filter(|path| !path.is_empty()) {
         return Ok(expand_tilde_with_home(path, home));
     }
@@ -78,11 +83,8 @@ mod tests {
 
     /// Fresh temp directory used as a fake `$HOME` (unique per test).
     fn test_home(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "r-shell-keypath-{}-{}",
-            std::process::id(),
-            name
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("r-shell-keypath-{}-{}", std::process::id(), name));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -98,7 +100,10 @@ mod tests {
     #[test]
     fn explicit_path_is_expanded_and_trimmed() {
         let home = test_home("explicit");
-        assert_eq!(resolve_private_key_path_with_home(Some("/abs/key"), &home).unwrap(), "/abs/key");
+        assert_eq!(
+            resolve_private_key_path_with_home(Some("/abs/key"), &home).unwrap(),
+            "/abs/key"
+        );
         assert_eq!(
             resolve_private_key_path_with_home(Some("  ~/keys/k1  "), &home).unwrap(),
             // Tilde expansion is textual (replacen), so the input's own
@@ -154,7 +159,10 @@ mod tests {
     fn no_default_key_returns_error_listing_candidates() {
         let home = test_home("no-default");
         let err = resolve_private_key_path_with_home(None, &home).unwrap_err();
-        assert!(err.contains("No default SSH private key found"), "unexpected error: {err}");
+        assert!(
+            err.contains("No default SSH private key found"),
+            "unexpected error: {err}"
+        );
         assert!(
             DEFAULT_KEY_FILES.iter().all(|name| err.contains(name)),
             "error should list every candidate: {err}"
@@ -167,12 +175,21 @@ mod tests {
         // Tilde expansion is textual (replacen), so the input's separator is
         // kept: assert the exact textual output, not a PathBuf-joined path
         // (on Windows the latter would normalize '/' to '\\').
-        assert_eq!(expand_tilde_with_home("~/foo", &home), format!("{}/foo", home.to_string_lossy()));
-        assert_eq!(expand_tilde_with_home("~\\foo", &home), format!("{}\\foo", home.to_string_lossy()));
+        assert_eq!(
+            expand_tilde_with_home("~/foo", &home),
+            format!("{}/foo", home.to_string_lossy())
+        );
+        assert_eq!(
+            expand_tilde_with_home("~\\foo", &home),
+            format!("{}\\foo", home.to_string_lossy())
+        );
         // Only a leading "~/" or "~\" is expanded — a bare "~" or a mid-path
         // tilde is left untouched (matches the pre-PR behavior).
         assert_eq!(expand_tilde_with_home("~", &home), "~");
         assert_eq!(expand_tilde_with_home("a/~", &home), "a/~");
-        assert_eq!(expand_tilde_with_home("relative/path", &home), "relative/path");
+        assert_eq!(
+            expand_tilde_with_home("relative/path", &home),
+            "relative/path"
+        );
     }
 }

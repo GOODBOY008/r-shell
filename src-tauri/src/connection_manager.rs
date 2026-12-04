@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::Emitter;
+#[cfg(test)]
 use tokio::sync::mpsc;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -164,6 +165,10 @@ pub struct SessionHealth {
     pub connection_type: Option<String>,
 }
 
+/// A desktop (RDP/VNC) connection: write-locked because the protocol state is
+/// mutated for every frame and input event.
+type DesktopConnection = Arc<RwLock<Box<dyn DesktopProtocol>>>;
+
 pub struct ConnectionManager {
     pub(crate) monitor_jobs: Arc<crate::ssh::monitor::MonitorJobs>,
     connections: Arc<RwLock<HashMap<String, Arc<RwLock<SshClient>>>>>,
@@ -182,7 +187,7 @@ pub struct ConnectionManager {
     /// long transfer from blocking every other connection's operations.
     ftp_connections: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<FtpClient>>>>>,
     /// Remote desktop (RDP/VNC) connections
-    desktop_connections: Arc<RwLock<HashMap<String, Arc<RwLock<Box<dyn DesktopProtocol>>>>>>,
+    desktop_connections: Arc<RwLock<HashMap<String, DesktopConnection>>>,
     /// Keep cancelled attempts registered until they finish, so an old
     /// attempt cannot clear a newer attempt's token or resurrect a closed tab.
     pending_desktop_connections: RwLock<HashMap<String, CancellationToken>>,
@@ -579,7 +584,12 @@ impl ConnectionManager {
 
         // Create PTY session. The map lock is released first so a slow or
         // failing handshake can't block unrelated connections.
-        let pty = match client.read().await.create_pty_session(cols, rows, connection_id).await {
+        let pty = match client
+            .read()
+            .await
+            .create_pty_session(cols, rows, connection_id)
+            .await
+        {
             Ok(pty) => pty,
             Err(e) => {
                 if is_session_dead_error(&e) {
@@ -787,8 +797,16 @@ impl ConnectionManager {
     pub async fn session_health(&self, connection_id: &str) -> SessionHealth {
         let ssh_connected = self.connections.read().await.contains_key(connection_id);
         let file_connected = ssh_connected
-            || self.sftp_connections.read().await.contains_key(connection_id)
-            || self.ftp_connections.read().await.contains_key(connection_id);
+            || self
+                .sftp_connections
+                .read()
+                .await
+                .contains_key(connection_id)
+            || self
+                .ftp_connections
+                .read()
+                .await
+                .contains_key(connection_id);
         let has_pty = self
             .pty_sessions
             .read()
@@ -2098,7 +2116,10 @@ mod tests {
         assert!(dashboard_job.cancel.is_cancelled());
         assert!(!terminal_job.cancel.is_cancelled());
         assert!(!transfer.is_cancelled());
-        assert!(Arc::ptr_eq(&client, &mgr.get_connection("terminal").await.unwrap()));
+        assert!(Arc::ptr_eq(
+            &client,
+            &mgr.get_connection("terminal").await.unwrap()
+        ));
         assert!(mgr.get_connection("dashboard").await.is_none());
         mgr.close_connection("terminal").await.unwrap();
         assert!(terminal_job.cancel.is_cancelled());

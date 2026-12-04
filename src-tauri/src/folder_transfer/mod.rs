@@ -153,6 +153,7 @@ async fn archive_transfer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     manager: &Arc<ConnectionManager>,
     connection_id: &str,

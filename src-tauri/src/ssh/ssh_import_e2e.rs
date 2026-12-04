@@ -136,10 +136,7 @@ async fn every_hop_verifies_host_keys_and_trust_is_scoped_to_one_endpoint() {
                     .unwrap()
                     .downcast_ref::<HostKeyChanged>()
                     .is_some());
-                cfg.host_key_policy = HostKeyPolicy::AcceptNew {
-                    host: host.into(),
-                    port,
-                };
+                cfg.host_key_policy = HostKeyPolicy::AcceptNew { host, port };
                 let mut client = connect(&cfg).await.unwrap();
                 assert!(matches!(
                     client.config.as_ref().unwrap().host_key_policy,

@@ -407,7 +407,10 @@ mod tests {
         tokio::spawn(async move {
             let (mut client, _) = socket.accept().await.unwrap();
             let mut buf = [0u8; 4096];
-            client.read(&mut buf).await.unwrap();
+            // Consume the request before replying; a short read is fine, but
+            // ignoring the returned length hides truncated requests.
+            let read = client.read(&mut buf).await.unwrap();
+            assert!(read > 0, "client sent an empty request");
             if !drop_reply {
                 client.write_all(bytes.as_bytes()).await.unwrap();
             }

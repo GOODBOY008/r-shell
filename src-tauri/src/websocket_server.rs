@@ -47,7 +47,10 @@ pub enum WsMessage {
         exit: PtyEnd,
     },
     /// The previous binary input frame has been written to the native PTY.
-    LocalPtyInputAck { connection_id: String, generation: u64 },
+    LocalPtyInputAck {
+        connection_id: String,
+        generation: u64,
+    },
     /// Terminal input (user typing)
     Input {
         connection_id: String,
@@ -127,7 +130,11 @@ pub enum WsMessage {
     },
     /// Sent only after the canvas has painted this frame. At most one frame
     /// per stream is in flight; stale acknowledgements cannot unlock a new stream.
-    DesktopFrameAck { connection_id: String, stream_id: u32, frame_id: u32 },
+    DesktopFrameAck {
+        connection_id: String,
+        stream_id: u32,
+        frame_id: u32,
+    },
     /// Remote desktop size changed (reactivation or resize took effect)
     DesktopResized {
         connection_id: String,
@@ -361,6 +368,7 @@ fn decode_input_frame(data: &[u8]) -> Option<(String, &[u8])> {
 ///   [0x02][id_len: u16 BE][connection_id bytes]
 ///   [stream_id: u32 BE][frame_id: u32 BE]
 ///   [x: u16 BE][y: u16 BE][w: u16 BE][h: u16 BE][rgba bytes]
+#[allow(clippy::too_many_arguments)]
 fn encode_desktop_frame(
     connection_id: &str,
     stream_id: u32,
@@ -406,10 +414,15 @@ async fn forward_desktop_frames(
             _ = forward_cancel.cancelled() => return,
             event = event_rx.recv() => event,
         };
-        let Some(ev) = ev else { break; };
+        let Some(ev) = ev else {
+            break;
+        };
         match ev {
             DesktopEvent::Clipboard(text) => {
-                let msg = WsMessage::ClipboardUpdate { connection_id: cid.clone(), text };
+                let msg = WsMessage::ClipboardUpdate {
+                    connection_id: cid.clone(),
+                    text,
+                };
                 let message = Message::Text(serde_json::to_string(&msg).unwrap().into());
                 tokio::select! {
                     biased;
@@ -418,7 +431,10 @@ async fn forward_desktop_frames(
                 }
             }
             DesktopEvent::SessionInfo(info) => {
-                let msg = WsMessage::DesktopSessionInfo { connection_id: cid.clone(), info };
+                let msg = WsMessage::DesktopSessionInfo {
+                    connection_id: cid.clone(),
+                    info,
+                };
                 let message = Message::Text(serde_json::to_string(&msg).unwrap().into());
                 tokio::select! {
                     biased;
@@ -428,14 +444,24 @@ async fn forward_desktop_frames(
             }
             DesktopEvent::Frame(frame) => {
                 frame_id = frame_id.wrapping_add(1);
-                let binary = encode_desktop_frame(&cid, stream_id, frame_id,
-                    frame.x, frame.y, frame.width, frame.height, &frame.rgba_data);
+                let binary = encode_desktop_frame(
+                    &cid,
+                    stream_id,
+                    frame_id,
+                    frame.x,
+                    frame.y,
+                    frame.width,
+                    frame.height,
+                    &frame.rgba_data,
+                );
                 let delivered = tokio::select! {
                     biased;
                     _ = forward_cancel.cancelled() => return,
                     result = tx_clone.send(Message::Binary(binary.into())) => result.is_ok(),
                 };
-                if !delivered { return; }
+                if !delivered {
+                    return;
+                }
                 drop(frame);
                 // Never queue another image until the browser has painted.
                 // Meanwhile the producer composites into its bounded mailbox.
@@ -463,7 +489,11 @@ async fn forward_desktop_frames(
                 }
             }
             DesktopEvent::Resized { width, height } => {
-                let msg = WsMessage::DesktopResized { connection_id: cid.clone(), width, height };
+                let msg = WsMessage::DesktopResized {
+                    connection_id: cid.clone(),
+                    width,
+                    height,
+                };
                 // Resize ordering is essential: never drop this control message.
                 let message = Message::Text(serde_json::to_string(&msg).unwrap().into());
                 tokio::select! {
@@ -475,7 +505,8 @@ async fn forward_desktop_frames(
         }
     }
     let ended = WsMessage::Error {
-        message: format!("desktop_session_ended: {cid}"), code: None,
+        message: format!("desktop_session_ended: {cid}"),
+        code: None,
     };
     let _ = send_control(&tx_clone, &ended).await;
 }
@@ -604,7 +635,10 @@ impl WebSocketServer {
         connection_manager: Arc<ConnectionManager>,
         local_shells: Arc<LocalShells>,
     ) -> Self {
-        Self { connection_manager, local_shells }
+        Self {
+            connection_manager,
+            local_shells,
+        }
     }
 
     /// Start the WebSocket server, trying ports 9001-9010 to find an available one
@@ -656,6 +690,9 @@ impl WebSocketServer {
     }
 
     /// Handle a single WebSocket connection
+    // tungstenite's `accept_hdr_async` callback must return its own large
+    // `ErrorResponse` type, so the Err variant cannot be boxed here.
+    #[allow(clippy::result_large_err)]
     async fn handle_connection(&self, stream: TcpStream) -> Result<()> {
         // Authenticate the handshake before any protocol message is read: the
         // listener is on loopback, but loopback is reachable by every local
@@ -807,7 +844,8 @@ impl WebSocketServer {
         }
 
         for (id, attachment) in local_attachments {
-            self.local_shells.release_attachment(id, attachment.generation);
+            self.local_shells
+                .release_attachment(id, attachment.generation);
         }
 
         // A WebSocket drop is usually transient (the frontend reconnects and
@@ -908,9 +946,19 @@ impl WebSocketServer {
         local_attachments: &mut HashMap<String, LocalAttachment>,
     ) -> Result<PtyLifecycleEvent, WsError> {
         match msg {
-            WsMessage::AttachLocalPty { connection_id, cols, rows } => {
+            WsMessage::AttachLocalPty {
+                connection_id,
+                cols,
+                rows,
+            } => {
                 local::attach(
-                    &self.local_shells, connection_id, cols, rows, local_attachments, output_controls, tx,
+                    &self.local_shells,
+                    connection_id,
+                    cols,
+                    rows,
+                    local_attachments,
+                    output_controls,
+                    tx,
                 )
                 .await?;
                 Ok(PtyLifecycleEvent::None)
@@ -986,9 +1034,14 @@ impl WebSocketServer {
                     data.len()
                 );
                 self.write_terminal_input(local_attachments, &tx, &connection_id, data)
-                    .await.map_err(|e| if local_attachments.contains_key(&connection_id) {
-                        WsError::coded("local_pty_input_failed", e.to_string())
-                    } else { e.into() })?;
+                    .await
+                    .map_err(|e| {
+                        if local_attachments.contains_key(&connection_id) {
+                            WsError::coded("local_pty_input_failed", e.to_string())
+                        } else {
+                            e.into()
+                        }
+                    })?;
                 Ok(PtyLifecycleEvent::None)
             }
             WsMessage::Resize {
@@ -1120,33 +1173,53 @@ impl WebSocketServer {
                         let session_cancel = if let Some(old) = streams.remove(&connection_id) {
                             old.forward_cancel.cancel();
                             old.session_cancel
-                        } else { CancellationToken::new() };
-                        streams.insert(connection_id.clone(), DesktopStream {
-                            session_cancel: session_cancel.clone(),
-                            forward_cancel: forward_cancel.clone(),
-                            stream_id,
-                            acknowledged,
-                        });
+                        } else {
+                            CancellationToken::new()
+                        };
+                        streams.insert(
+                            connection_id.clone(),
+                            DesktopStream {
+                                session_cancel: session_cancel.clone(),
+                                forward_cancel: forward_cancel.clone(),
+                                stream_id,
+                                acknowledged,
+                            },
+                        );
                         session_cancel
                     };
                     let started = WsMessage::DesktopStarted {
-                        connection_id: connection_id.clone(), width: w, height: h, stream_id,
+                        connection_id: connection_id.clone(),
+                        width: w,
+                        height: h,
+                        stream_id,
                     };
                     let message = serde_json::to_string(&started).map_err(anyhow::Error::from)?;
-                    tx.send(Message::Text(message.into())).await.map_err(anyhow::Error::from)?;
+                    tx.send(Message::Text(message.into()))
+                        .await
+                        .map_err(anyhow::Error::from)?;
 
                     let (event_tx, event_rx) = crate::desktop_frames::desktop_event_channel();
                     let cm = self.connection_manager.clone();
                     let cid = connection_id.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = cm.start_desktop_stream(&cid, event_tx, desktop_cancel).await {
+                        if let Err(e) = cm
+                            .start_desktop_stream(&cid, event_tx, desktop_cancel)
+                            .await
+                        {
                             tracing::error!("Desktop frame loop error for {}: {}", cid, e);
                         }
                     });
 
                     let tx_clone = tx.clone();
                     let cid = connection_id.clone();
-                    tokio::spawn(forward_desktop_frames(cid, stream_id, event_rx, ack_rx, tx_clone, forward_cancel));
+                    tokio::spawn(forward_desktop_frames(
+                        cid,
+                        stream_id,
+                        event_rx,
+                        ack_rx,
+                        tx_clone,
+                        forward_cancel,
+                    ));
                 } else {
                     let error = WsMessage::Error {
                         message: format!("Desktop connection not found: {}", connection_id),
@@ -1157,7 +1230,11 @@ impl WebSocketServer {
                 Ok(PtyLifecycleEvent::None)
             }
 
-            WsMessage::DesktopFrameAck { connection_id, stream_id, frame_id } => {
+            WsMessage::DesktopFrameAck {
+                connection_id,
+                stream_id,
+                frame_id,
+            } => {
                 if let Some(stream) = desktop_streams.lock().await.get(&connection_id) {
                     if stream.stream_id == stream_id {
                         let previous = *stream.acknowledged.borrow();
@@ -1194,7 +1271,12 @@ impl WebSocketServer {
                 button_mask,
             } => {
                 if button_mask != 0 {
-                    tracing::debug!("WS pointer event: x={} y={} mask={:#04x}", x, y, button_mask);
+                    tracing::debug!(
+                        "WS pointer event: x={} y={} mask={:#04x}",
+                        x,
+                        y,
+                        button_mask
+                    );
                 }
                 if let Some(client) = self
                     .connection_manager
@@ -1227,7 +1309,12 @@ impl WebSocketServer {
                     }
                 };
                 if pressed {
-                    tracing::info!("WS pointer button down: x={} y={} bit={:#04x}", x, y, mask_bit);
+                    tracing::info!(
+                        "WS pointer button down: x={} y={} bit={:#04x}",
+                        x,
+                        y,
+                        mask_bit
+                    );
                 }
                 if let Some(client) = self
                     .connection_manager
@@ -1609,14 +1696,31 @@ mod desktop_delivery_tests {
         let (events, rx) = crate::desktop_frames::desktop_event_channel();
         let (_ack, ack_rx) = watch::channel(0);
         let (tx, mut output) = mpsc::channel(8);
-        let task = tokio::spawn(forward_desktop_frames("conn".into(), 7, rx, ack_rx, tx, CancellationToken::new()));
-        events.send(DesktopEvent::Resized { width: 1, height: 1 }).unwrap();
+        let task = tokio::spawn(forward_desktop_frames(
+            "conn".into(),
+            7,
+            rx,
+            ack_rx,
+            tx,
+            CancellationToken::new(),
+        ));
+        events
+            .send(DesktopEvent::Resized {
+                width: 1,
+                height: 1,
+            })
+            .unwrap();
         events.send(patch(42)).unwrap();
         assert!(matches!(output.recv().await, Some(Message::Text(_))));
         assert!(matches!(output.recv().await, Some(Message::Binary(_))));
         drop(events); // no paint ACK will arrive
-        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
-        assert!(matches!(output.recv().await, Some(Message::Text(message)) if message.contains("desktop_session_ended")));
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(output.recv().await, Some(Message::Text(message)) if message.contains("desktop_session_ended"))
+        );
     }
 
     #[tokio::test]
@@ -1624,23 +1728,41 @@ mod desktop_delivery_tests {
         let (events, rx) = crate::desktop_frames::desktop_event_channel();
         let (_ack, ack_rx) = watch::channel(0);
         let (tx, mut output) = mpsc::channel(8);
-        events.send(DesktopEvent::SessionInfo(crate::rdp::diagnostics::SessionInfo {
-            logon_complete: false, session_id: None,
-            notification: Some(crate::rdp::diagnostics::LogonNotification { code: 0xc000_0234, data: 2 }),
-        })).unwrap();
+        events
+            .send(DesktopEvent::SessionInfo(
+                crate::rdp::diagnostics::SessionInfo {
+                    logon_complete: false,
+                    session_id: None,
+                    notification: Some(crate::rdp::diagnostics::LogonNotification {
+                        code: 0xc000_0234,
+                        data: 2,
+                    }),
+                },
+            ))
+            .unwrap();
         drop(events);
         forward_desktop_frames("conn".into(), 7, rx, ack_rx, tx, CancellationToken::new()).await;
-        let Some(Message::Text(message)) = output.recv().await else { panic!("missing logon info") };
+        let Some(Message::Text(message)) = output.recv().await else {
+            panic!("missing logon info")
+        };
         let message: serde_json::Value = serde_json::from_str(&message).unwrap();
         assert_eq!(message["type"], "DesktopSessionInfo");
         assert_eq!(message["connection_id"], "conn");
         assert_eq!(message["info"]["notification"]["code"], 0xc000_0234u32);
-        let Some(Message::Text(ended)) = output.recv().await else { panic!("missing disconnect") };
+        let Some(Message::Text(ended)) = output.recv().await else {
+            panic!("missing disconnect")
+        };
         assert!(ended.contains("desktop_session_ended"));
     }
 
     fn patch(value: u8) -> DesktopEvent {
-        DesktopEvent::Frame(FrameUpdate { x: 0, y: 0, width: 1, height: 1, rgba_data: vec![value; 4] })
+        DesktopEvent::Frame(FrameUpdate {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            rgba_data: vec![value; 4],
+        })
     }
 
     #[tokio::test]
@@ -1649,32 +1771,65 @@ mod desktop_delivery_tests {
         let (ack, ack_rx) = watch::channel(0);
         let (tx, mut output) = mpsc::channel(8);
         let cancel = CancellationToken::new();
-        let task = tokio::spawn(forward_desktop_frames("conn".into(), 7, rx, ack_rx, tx, cancel.clone()));
-        events.send(DesktopEvent::Resized { width: 2, height: 2 }).unwrap();
+        let task = tokio::spawn(forward_desktop_frames(
+            "conn".into(),
+            7,
+            rx,
+            ack_rx,
+            tx,
+            cancel.clone(),
+        ));
+        events
+            .send(DesktopEvent::Resized {
+                width: 2,
+                height: 2,
+            })
+            .unwrap();
         events.send(patch(1)).unwrap();
         assert!(matches!(output.recv().await, Some(Message::Text(_))));
-        let Some(Message::Binary(first)) = output.recv().await else { panic!("missing first frame") };
+        let Some(Message::Binary(first)) = output.recv().await else {
+            panic!("missing first frame")
+        };
         assert_eq!(&first[7..15], &[0, 0, 0, 7, 0, 0, 0, 1]);
         events.send(patch(2)).unwrap();
         events.send(patch(3)).unwrap();
         tokio::task::yield_now().await;
-        assert!(output.try_recv().is_err(), "must wait for the browser paint");
+        assert!(
+            output.try_recv().is_err(),
+            "must wait for the browser paint"
+        );
         // A logon failure must remain visible even if the canvas is not
         // painting; subsequent pixels still wait for the original ACK.
-        events.send(DesktopEvent::SessionInfo(crate::rdp::diagnostics::SessionInfo::default())).unwrap();
-        let status = tokio::time::timeout(Duration::from_secs(1), output.recv()).await.unwrap();
-        assert!(matches!(status, Some(Message::Text(message)) if message.contains("DesktopSessionInfo")));
+        events
+            .send(DesktopEvent::SessionInfo(
+                crate::rdp::diagnostics::SessionInfo::default(),
+            ))
+            .unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(1), output.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(status, Some(Message::Text(message)) if message.contains("DesktopSessionInfo"))
+        );
         assert!(output.try_recv().is_err());
         ack.send_replace(1);
-        let Some(Message::Binary(second)) = output.recv().await else { panic!("missing second frame") };
-        assert_eq!(&second[second.len()-4..], &[3; 4]);
+        let Some(Message::Binary(second)) = output.recv().await else {
+            panic!("missing second frame")
+        };
+        assert_eq!(&second[second.len() - 4..], &[3; 4]);
         // Repeated old acknowledgements must not release the next frame.
         events.send(patch(4)).unwrap();
         ack.send_replace(1);
         tokio::task::yield_now().await;
         assert!(output.try_recv().is_err());
         cancel.cancel();
-        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
-        assert!(output.recv().await.is_none(), "replaced streams must not send a session-ended error");
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.recv().await.is_none(),
+            "replaced streams must not send a session-ended error"
+        );
     }
 }

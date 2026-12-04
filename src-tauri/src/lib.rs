@@ -1,12 +1,10 @@
-mod desktop_frames;
 #[cfg(test)]
 mod acl_tests;
 mod commands;
-mod managed_backup;
-mod managed_keys;
 mod config_sync;
 mod connection_manager;
 mod cpu_stats;
+mod desktop_frames;
 mod desktop_protocol;
 mod desktop_tcp;
 mod folder_transfer;
@@ -14,13 +12,15 @@ mod ftp_client;
 mod local_pty;
 mod local_shell;
 mod ls_parser;
+mod managed_backup;
+mod managed_keys;
 mod os_detect;
 mod os_keypath;
 mod proxy;
 mod quit_guard;
-mod remote_editor;
 mod rdp;
 mod rdp_keymap;
+mod remote_editor;
 mod sftp_client;
 mod sftp_transfer;
 mod socks_proxy;
@@ -124,7 +124,7 @@ fn build_app_menu<F: Fn(&str) -> String>(
             &MenuItem::with_id(
                 app,
                 "quit_app",
-                &t("menuBar.quit"),
+                t("menuBar.quit"),
                 true,
                 Some("CmdOrCtrl+Q"),
             )?,
@@ -138,13 +138,13 @@ fn build_app_menu<F: Fn(&str) -> String>(
     let file_menu = Submenu::with_id_and_items(
         app,
         "m_file",
-        &t("menuBar.file"),
+        t("menuBar.file"),
         true,
         &[
             &MenuItem::with_id(
                 app,
                 "new_connection",
-                &t("menuBar.newConnection"),
+                t("menuBar.newConnection"),
                 true,
                 None::<&str>,
             )?,
@@ -152,14 +152,14 @@ fn build_app_menu<F: Fn(&str) -> String>(
             &MenuItem::with_id(
                 app,
                 "save_connection",
-                &t("menuBar.saveFile"),
+                t("menuBar.saveFile"),
                 true,
                 None::<&str>,
             )?,
             &MenuItem::with_id(
                 app,
                 "close_connection",
-                &t("menuBar.closeTab"),
+                t("menuBar.closeTab"),
                 true,
                 None::<&str>,
             )?,
@@ -176,7 +176,7 @@ fn build_app_menu<F: Fn(&str) -> String>(
     let edit_menu = Submenu::with_id_and_items(
         app,
         "m_edit",
-        &t("menuBar.edit"),
+        t("menuBar.edit"),
         true,
         &[
             &PredefinedMenuItem::undo(app, Some(&t("menuBar.undo")))?,
@@ -188,11 +188,11 @@ fn build_app_menu<F: Fn(&str) -> String>(
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::select_all(app, Some(&t("menuBar.selectAll")))?,
             &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, "find", &t("menuBar.find"), true, None::<&str>)?,
+            &MenuItem::with_id(app, "find", t("menuBar.find"), true, None::<&str>)?,
             &MenuItem::with_id(
                 app,
                 "clear_screen",
-                &t("menuBar.clearScreen"),
+                t("menuBar.clearScreen"),
                 true,
                 None::<&str>,
             )?,
@@ -203,21 +203,15 @@ fn build_app_menu<F: Fn(&str) -> String>(
     let tools_menu = Submenu::with_id_and_items(
         app,
         "m_tools",
-        &t("menuBar.tools"),
+        t("menuBar.tools"),
         true,
         &[
-            &MenuItem::with_id(
-                app,
-                "settings",
-                &t("menuBar.options"),
-                true,
-                None::<&str>,
-            )?,
+            &MenuItem::with_id(app, "settings", t("menuBar.options"), true, None::<&str>)?,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(
                 app,
                 "check_updates",
-                &t("menuBar.checkForUpdates"),
+                t("menuBar.checkForUpdates"),
                 true,
                 None::<&str>,
             )?,
@@ -228,38 +222,32 @@ fn build_app_menu<F: Fn(&str) -> String>(
     let connection_menu = Submenu::with_id_and_items(
         app,
         "m_connection",
-        &t("menuBar.connection"),
+        t("menuBar.connection"),
         true,
         &[
-            &MenuItem::with_id(
-                app,
-                "new_tab",
-                &t("menuBar.newTab"),
-                true,
-                None::<&str>,
-            )?,
+            &MenuItem::with_id(app, "new_tab", t("menuBar.newTab"), true, None::<&str>)?,
             &MenuItem::with_id(
                 app,
                 "clone_tab",
-                &t("menuBar.duplicateTab"),
+                t("menuBar.duplicateTab"),
                 true,
                 None::<&str>,
             )?,
             &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, "next_tab", &t("menuBar.nextTab"), true, None::<&str>)?,
+            &MenuItem::with_id(app, "next_tab", t("menuBar.nextTab"), true, None::<&str>)?,
             &MenuItem::with_id(
                 app,
                 "prev_tab",
-                &t("menuBar.previousTab"),
+                t("menuBar.previousTab"),
                 true,
                 None::<&str>,
             )?,
             &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, "reconnect", &t("menuBar.reconnect"), true, None::<&str>)?,
+            &MenuItem::with_id(app, "reconnect", t("menuBar.reconnect"), true, None::<&str>)?,
             &MenuItem::with_id(
                 app,
                 "disconnect",
-                &t("menuBar.disconnect"),
+                t("menuBar.disconnect"),
                 true,
                 None::<&str>,
             )?,
@@ -270,7 +258,7 @@ fn build_app_menu<F: Fn(&str) -> String>(
     let window_menu = Submenu::with_id_and_items(
         app,
         "m_window",
-        &t("menuBar.window"),
+        t("menuBar.window"),
         true,
         &[
             &PredefinedMenuItem::minimize(app, Some(&t("menuBar.minimize")))?,
@@ -378,7 +366,7 @@ pub fn run() {
                 // Register native macOS menu and forward item events to the frontend
                 #[cfg(target_os = "macos")]
                 {
-                    match build_app_menu(&app.handle(), default_menu_text) {
+                    match build_app_menu(app.handle(), default_menu_text) {
                         Ok(menu) => {
                             if let Err(e) = app.set_menu(menu) {
                                 tracing::warn!("Failed to set native menu: {}", e);
@@ -397,7 +385,8 @@ pub fn run() {
 
                 // Start WebSocket server for terminal I/O
                 // Try ports 9001-9010 to avoid conflicts with other instances
-                let ws_server = Arc::new(WebSocketServer::new(connection_manager_clone, local_shells));
+                let ws_server =
+                    Arc::new(WebSocketServer::new(connection_manager_clone, local_shells));
                 tauri::async_runtime::spawn(async move {
                     if let Err(e) = ws_server.start().await {
                         tracing::error!("WebSocket server error: {}", e);
@@ -446,7 +435,9 @@ pub fn run() {
                     let app = window.app_handle().clone();
                     let connection_id = connection_id.to_string();
                     tauri::async_runtime::spawn(async move {
-                        let state = app.state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>();
+                        let state = app
+                            .state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>(
+                            );
                         if let Err(e) = state.stop_desktop_native_render(&connection_id).await {
                             tracing::debug!(
                                 "stop_desktop_native_render for {}: {}",
@@ -467,7 +458,10 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main"
-                    && window.state::<Arc<local_shell::LocalShells>>().active_count() > 0
+                    && window
+                        .state::<Arc<local_shell::LocalShells>>()
+                        .active_count()
+                        > 0
                 {
                     api.prevent_close();
                     quit_guard::request_quit(window.app_handle());
@@ -476,7 +470,7 @@ pub fn run() {
             // Keep the quit guard's dirty/pending registries free of stale
             // window labels (also resolves a pending quit when the last
             // dirty editor is discarded during quit confirmation).
-            if matches!(event, tauri::WindowEvent::Destroyed { .. }) {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
                 #[cfg(target_os = "macos")]
                 {
                     let label = window.label().to_string();
@@ -515,7 +509,9 @@ pub fn run() {
                     let app = window.app_handle().clone();
                     let connection_id = connection_id.to_string();
                     tauri::async_runtime::spawn(async move {
-                        let state = app.state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>();
+                        let state = app
+                            .state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>(
+                            );
                         if let Err(e) = state.stop_desktop_native_render(&connection_id).await {
                             tracing::debug!(
                                 "stop_desktop_native_render for {}: {}",
@@ -528,8 +524,6 @@ pub fn run() {
                         }
                     });
                 }
-
-
             }
         })
         .manage(local_shells)
@@ -705,7 +699,7 @@ pub fn run() {
                     let _ = main.set_focus();
                 } else if let Some(window_config) = app.config().app.windows.first() {
                     let builder = tauri::WebviewWindowBuilder::from_config(app, window_config);
-                    if let Err(e) = builder.map_err(tauri::Error::from).and_then(|b| b.build()) {
+                    if let Err(e) = builder.and_then(|b| b.build()) {
                         tracing::warn!("Failed to recreate main window: {e}");
                     }
                 }
