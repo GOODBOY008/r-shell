@@ -3,7 +3,7 @@
     "add": "添加自定义字体…",
     "loadError": "无法加载字体文件",
     "remove": "删除自定义字体 {{name}}",
-    "removeError": "无法删除字体"
+    "removeError": "设置已保存，所选字体未能删除。请再次点击保存以重试。"
   },
   "managedKeys": {
     "missingHere": "此设备缺少密钥 {{id}}。请导入匹配的私钥，或在上方选择替代密钥。",
@@ -364,6 +364,7 @@
     }
   },
   "settings": {
+    "saveError": "无法保存设置",
     "title": "设置与首选项",
     "description": "自定义您的 SSH 客户端体验和首选项",
     "tab": {

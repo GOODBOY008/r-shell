@@ -48,6 +48,7 @@ import {
   saveEditorConfig,
   dispatchEditorConfigChanged,
   EDITOR_CONFIG_CHANGED_EVENT,
+  EDITOR_CONFIG_STORAGE_KEY,
   type EditorConfig,
 } from "@/lib/editor-config";
 import {
@@ -56,6 +57,7 @@ import {
   type EditorLanguageId,
 } from "@/lib/editor-languages";
 import { notify } from "@/lib/notifications";
+import { ensureCustomFont } from "@/lib/custom-fonts";
 import { useCommandShortcuts } from "@/lib/keyboard-shortcuts";
 import { EditorSearchPanel } from "./editor-search-panel";
 import { EditorToolbar, EditorStatusBar } from "./editor-controls";
@@ -174,10 +176,23 @@ export function CodeEditor({
 
   useEffect(() => {
     const handler = () => setEditorConfig(loadEditorConfig());
+    const onStorage = (event: StorageEvent) => {
+      if (event.storageArea === localStorage && (event.key === EDITOR_CONFIG_STORAGE_KEY || event.key === null)) handler();
+    };
     window.addEventListener(EDITOR_CONFIG_CHANGED_EVENT, handler);
-    return () =>
+    window.addEventListener("storage", onStorage);
+    return () => {
       window.removeEventListener(EDITOR_CONFIG_CHANGED_EVENT, handler);
+      window.removeEventListener("storage", onStorage);
+    };
   }, []);
+
+  useEffect(() => {
+    // A detached editor has its own FontFaceSet and text measurements.
+    void ensureCustomFont(editorConfig.fontFamily)
+      .then(() => viewRef.current?.requestMeasure())
+      .catch(() => {});
+  }, [editorConfig.fontFamily]);
 
   useEffect(() => {
     onChangeRef.current = onChange;

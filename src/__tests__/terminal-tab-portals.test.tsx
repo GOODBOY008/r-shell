@@ -284,12 +284,12 @@ describe('TerminalTabPortalProvider', () => {
     expect(lifecycle.reconnect).toHaveBeenCalledWith(tabA.id);
   });
 
-  it('bumps the terminals\' appearanceKey when settings change, without remounting', () => {
+  it('bumps the terminals\' appearanceKey when settings change, without remounting', async () => {
     render(<PortalHosts split={false} />);
     expect(lifecycle.ptyProps).toHaveBeenCalledWith(tabA.id, 0);
     const mountsBefore = lifecycle.mounted.mock.calls.length;
 
-    act(() => {
+    await act(async () => {
       window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
     });
 

@@ -17,6 +17,8 @@ import { Button } from '../ui/button';
 import { useTerminalGroups } from '../../lib/terminal-group-context';
 import { useTerminalCallbacks } from '../../lib/terminal-callbacks-context';
 import { APP_SETTINGS_CHANGED_EVENT } from '../../lib/keyboard-shortcuts';
+import { ensureCustomFont } from '../../lib/custom-fonts';
+import { loadAppearanceSettings } from '../../lib/terminal-config';
 import { isInteractiveTerminalTab, type TerminalTab } from '../../lib/terminal-group-types';
 import { isTerminalTabVisible } from '../../lib/terminal-group-reducer';
 import { ConnectionStorageManager } from '../../lib/connection-storage';
@@ -75,9 +77,19 @@ function useAppearanceKey(): number {
   const [appearanceKey, setAppearanceKey] = useState(0);
 
   useEffect(() => {
-    const onSettingsChanged = () => setAppearanceKey((key) => key + 1);
+    let revision = 0;
+    const onSettingsChanged = () => {
+      // xterm builds its glyph atlas as soon as the font option changes.
+      const current = ++revision;
+      void ensureCustomFont(loadAppearanceSettings().fontFamily).catch(() => {}).then(() => {
+        if (current === revision) setAppearanceKey((key) => key + 1);
+      });
+    };
     window.addEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
-    return () => window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+    return () => {
+      revision++;
+      window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+    };
   }, []);
 
   return appearanceKey;

@@ -3,7 +3,7 @@
     "add": "Adicionar fonte personalizada…",
     "loadError": "Não foi possível carregar o arquivo de fonte",
     "remove": "Remover fonte personalizada {{name}}",
-    "removeError": "Não foi possível remover a fonte"
+    "removeError": "As configurações foram salvas. Não foi possível remover as fontes selecionadas. Salve novamente para tentar de novo."
   },
   "managedKeys": {
     "missingHere": "A chave {{id}} não está neste dispositivo. Importe a chave privada correspondente ou escolha outra acima.",
@@ -365,6 +365,7 @@
     }
   },
   "settings": {
+    "saveError": "Não foi possível salvar as configurações",
     "title": "Configurações e preferências",
     "description": "Personalize o cliente SSH",
     "tab": {

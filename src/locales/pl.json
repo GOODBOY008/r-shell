@@ -3,7 +3,7 @@
     "add": "Dodaj własną czcionkę…",
     "loadError": "Nie udało się wczytać pliku czcionki",
     "remove": "Usuń własną czcionkę {{name}}",
-    "removeError": "Nie udało się usunąć czcionki"
+    "removeError": "Ustawienia zapisano. Nie udało się usunąć wybranych czcionek. Zapisz ponownie, aby spróbować jeszcze raz."
   },
   "managedKeys": {
     "missingHere": "Na tym urządzeniu brakuje klucza {{id}}. Zaimportuj odpowiadający mu klucz prywatny lub wybierz inny powyżej.",
@@ -366,6 +366,7 @@
     }
   },
   "settings": {
+    "saveError": "Nie udało się zapisać ustawień",
     "title": "Ustawienia i preferencje",
     "description": "Dostosuj działanie i wygląd klienta SSH",
     "tab": {

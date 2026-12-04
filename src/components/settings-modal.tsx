@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { notify } from '@/lib/notifications';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from './ui/dialog';
@@ -43,6 +43,8 @@ import {
   DEFAULT_EDITOR_CONFIG,
   type EditorConfig,
 } from '@/lib/editor-config';
+import { getCustomFonts, subscribeCustomFonts, removeCustomFonts, type CustomFont } from '@/lib/custom-fonts';
+import { normalizeFontFamily, EDITOR_FONT_FAMILIES, TERMINAL_FONT_FAMILIES } from '@/lib/font-families';
 import { normalizeUpdateProxy } from '@/lib/update-proxy';
 import { normalizeConnectionListAppearance } from '@/lib/connection-list-appearance';
 import { isTauri, invoke } from '@tauri-apps/api/core';
@@ -110,6 +112,11 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
   const [localShellPath, setLocalShellPath] = useState('');
   const [terminalAppearance, setTerminalAppearance] = useState<TerminalAppearanceSettings>(defaultAppearanceSettings);
   const [editorConfig, setEditorConfig] = useState<EditorConfig>(DEFAULT_EDITOR_CONFIG);
+  const catalog = useSyncExternalStore(subscribeCustomFonts, getCustomFonts);
+  const [removedFonts, setRemovedFonts] = useState<CustomFont[]>([]);
+  const customFonts = catalog.filter(font => !removedFonts.some(removed => removed.id === font.id));
+  const saving = useRef(false);
+  const [isSaving, setIsSaving] = useState(false);
   const [settings, setSettings] = useState<SettingsState>(DEFAULT_SETTINGS);
   const [shortcutOverrides, setShortcutOverrides] = useState<ShortcutOverrides>({});
   const [searchQuery, setSearchQuery] = useState('');
@@ -146,6 +153,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
       setLocalShellPath(readLocalShellPath() ?? '');
       if (showLocalShell) setActiveSection('terminal');
       setEditorConfig(loadEditorConfig());
+      setRemovedFonts([]);
       setShortcutOverrides(loadShortcutOverrides());
       setSearchQuery('');
 
@@ -206,7 +214,18 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
     });
   };
 
+  const stageFontRemoval = (font: CustomFont) => {
+    setRemovedFonts(prev => [...prev, font]);
+    const terminalValue = normalizeFontFamily(font.value, TERMINAL_FONT_FAMILIES);
+    const editorValue = normalizeFontFamily(font.value, EDITOR_FONT_FAMILIES);
+    setTerminalAppearance(prev => normalizeFontFamily(prev.fontFamily, TERMINAL_FONT_FAMILIES) === terminalValue
+      ? { ...prev, fontFamily: defaultAppearanceSettings.fontFamily } : prev);
+    setEditorConfig(prev => normalizeFontFamily(prev.fontFamily, EDITOR_FONT_FAMILIES) === editorValue
+      ? { ...prev, fontFamily: DEFAULT_EDITOR_CONFIG.fontFamily } : prev);
+  };
+
   const reloadImportedStores = () => {
+    setRemovedFonts([]);
     setTerminalAppearance(loadAppearanceSettings());
     setEditorConfig(loadEditorConfig());
     setShortcutOverrides(loadShortcutOverrides());
@@ -217,21 +236,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
     void applyLanguageFromPreference();
   };
 
-  const handleSave = (): boolean => {
-    // Conflicts are also surfaced by the disabled Save button; keep the
-    // guard here so programmatic callers (Check Now) can't bypass it.
-    if (hasShortcutConflicts) {
-      return false;
-    }
-
-    let updateProxy: string | undefined;
-    try {
-      updateProxy = normalizeUpdateProxy(settings.updateProxy);
-    } catch {
-      notify.error(t('settings.advanced.updateProxyInvalid'));
-      return false;
-    }
-
+  const saveSettings = (updateProxy: string | undefined) => {
     // Apply the launch-at-login preference to the OS (best effort — revert
     // the toggle and warn if the plugin call fails so the UI stays truthful).
     // Skipped in browser dev mode where the Tauri backend is absent.
@@ -279,7 +284,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
     })();
 
     // Save terminal appearance settings
-    saveAppearanceSettings(terminalAppearance);
+    if (!saveAppearanceSettings(terminalAppearance)) return false;
     saveLocalShellPath(localShellPath);
 
     // Save editor config and notify live editors
@@ -302,14 +307,54 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
       shortcutBindingsVersion: SHORTCUT_BINDINGS_VERSION,
     }));
     window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
-    onOpenChange(false);
     return true;
+  };
+
+  const handleSave = async (afterSave?: () => void) => {
+    // Conflicts are also surfaced by the disabled Save button; keep the
+    // guard here so programmatic callers (Check Now) can't bypass it.
+    if (hasShortcutConflicts || saving.current) {
+      return;
+    }
+
+    let updateProxy: string | undefined;
+    try {
+      updateProxy = normalizeUpdateProxy(settings.updateProxy);
+    } catch {
+      notify.error(t('settings.advanced.updateProxyInvalid'));
+      return;
+    }
+
+    saving.current = true;
+    let errorMessage: 'settings.saveError' | 'fontFamilySelect.removeError' = 'settings.saveError';
+    try {
+      // Drop saved references before deleting the underlying files.
+      if (!saveSettings(updateProxy)) {
+        notify.error(t('settings.saveError'));
+        return;
+      }
+      if (removedFonts.length) {
+        setIsSaving(true);
+        errorMessage = 'fontFamilySelect.removeError';
+        await removeCustomFonts(removedFonts.map(font => font.id));
+        setRemovedFonts([]);
+      }
+    } catch (error) {
+      notify.error(t(errorMessage), { description: String(error) });
+      return;
+    } finally {
+      saving.current = false;
+      setIsSaving(false);
+    }
+    onOpenChange(false);
+    afterSave?.();
   };
 
   const handleReset = () => {
     if (confirm(t('settings.resetConfirm'))) {
       // Reset terminal appearance, editor config, and shortcut overrides
       setTerminalAppearance(defaultAppearanceSettings);
+      setRemovedFonts([]);
       setLocalShellPath('');
       setEditorConfig(DEFAULT_EDITOR_CONFIG);
       setShortcutOverrides({});
@@ -331,15 +376,18 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
     switch (section) {
       case 'cloudSync':
         return <CloudSyncSection query={searchQuery} onSync={() => {
-          if (!handleSave()) return;
-          // Let the settings dialog unmount before opening a sync review.
-          setTimeout(() => { if (getSyncView().preview) openSyncReview(); else void prepareSync(true); }, 100);
+          void handleSave(() => {
+            // Let the settings dialog unmount before opening a sync review.
+            setTimeout(() => { if (getSyncView().preview) openSyncReview(); else void prepareSync(true); }, 100);
+          });
         }} />;
       case 'terminal':
         return (
           <>
             <LocalShellSetting path={localShellPath} onChange={setLocalShellPath} query={searchQuery} />
             <TerminalSection
+              customFonts={customFonts}
+              onRemoveFont={stageFontRemoval}
               appearance={terminalAppearance}
               onChange={updateTerminalAppearance}
               query={searchQuery}
@@ -349,6 +397,8 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
       case 'editor':
         return (
           <EditorSection
+            customFonts={customFonts}
+            onRemoveFont={stageFontRemoval}
             config={editorConfig}
             onChange={setEditorConfig}
             query={searchQuery}
@@ -419,11 +469,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
             updateChannel={settings.updateChannel}
             updateProxy={settings.updateProxy}
             onChange={(key, value) => updateSetting(key, value as SettingsState[typeof key])}
-            onSaveAndCheckForUpdates={() => {
-              if (handleSave()) {
-                onCheckForUpdates?.();
-              }
-            }}
+            onSaveAndCheckForUpdates={() => { void handleSave(onCheckForUpdates); }}
             onConfigImported={reloadImportedStores}
             query={searchQuery}
           />
@@ -432,8 +478,8 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="inset-0! m-auto! translate-x-0! translate-y-0! w-[min(960px,calc(100vw-2rem))] max-w-none h-[min(760px,calc(100dvh-2rem))] flex flex-col overflow-hidden p-0 gap-0">
+    <Dialog open={open} onOpenChange={next => { if (!saving.current) onOpenChange(next); }}>
+      <DialogContent inert={isSaving} aria-busy={isSaving} className="inset-0! m-auto! translate-x-0! translate-y-0! w-[min(960px,calc(100vw-2rem))] max-w-none h-[min(760px,calc(100dvh-2rem))] flex flex-col overflow-hidden p-0 gap-0">
         <DialogHeader className="px-5 py-5 pr-14 border-b border-border bg-sidebar/50">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-start gap-3">
@@ -526,8 +572,8 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
               {t('common.cancel')}
             </Button>
             <Button
-              onClick={handleSave}
-              disabled={hasShortcutConflicts}
+              onClick={() => { void handleSave(); }}
+              disabled={hasShortcutConflicts || isSaving}
               title={hasShortcutConflicts ? t('settings.shortcuts.conflictSaveBlocked') : undefined}
               className="min-w-[120px]"
             >

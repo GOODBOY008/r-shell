@@ -3,7 +3,7 @@
     "add": "Add custom font…",
     "loadError": "Could not load the font file",
     "remove": "Remove custom font {{name}}",
-    "removeError": "Could not remove the font"
+    "removeError": "Settings saved. Could not remove the selected fonts. Save again to retry."
   },
   "managedKeys": {
     "missingHere": "This device is missing {{id}}. Import its matching private key, or select a replacement above.",
@@ -364,6 +364,7 @@
     }
   },
   "settings": {
+    "saveError": "Could not save settings",
     "title": "Settings & Preferences",
     "description": "Customize your SSH client experience and preferences",
     "tab": {
