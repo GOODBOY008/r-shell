@@ -8,6 +8,7 @@ import { ConfigSyncRuntime } from './components/config-sync-review';
 import { isTauri } from '@tauri-apps/api/core';
 import { recoverManagedBackup } from './lib/config-export-import';
 import { recoverConfigSync } from './lib/config-sync/controller';
+import { loadCustomFonts } from './lib/custom-fonts';
 
 const mode = new URLSearchParams(window.location.search).get("mode");
 async function bootstrap() {
@@ -17,6 +18,8 @@ async function bootstrap() {
       if (isTauri()) await recoverManagedBackup();
       await recoverConfigSync();
     }
+    // Register uploaded fonts before terminals measure glyphs; a broken font store must not block startup.
+    await loadCustomFonts().catch(() => {});
     initializeTheme();
     void applyLanguageFromPreference();
     const root = createRoot(target);

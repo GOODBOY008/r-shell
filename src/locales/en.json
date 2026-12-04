@@ -1,4 +1,10 @@
 {
+  "fontFamilySelect": {
+    "add": "Add custom font…",
+    "loadError": "Could not load the font file",
+    "remove": "Remove custom font {{name}}",
+    "removeError": "Could not remove the font"
+  },
   "managedKeys": {
     "missingHere": "This device is missing {{id}}. Import its matching private key, or select a replacement above.",
     "manageNamed": "Manage {{name}}",

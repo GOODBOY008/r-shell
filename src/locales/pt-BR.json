@@ -1,4 +1,10 @@
 {
+  "fontFamilySelect": {
+    "add": "Adicionar fonte personalizada…",
+    "loadError": "Não foi possível carregar o arquivo de fonte",
+    "remove": "Remover fonte personalizada {{name}}",
+    "removeError": "Não foi possível remover a fonte"
+  },
   "managedKeys": {
     "missingHere": "A chave {{id}} não está neste dispositivo. Importe a chave privada correspondente ou escolha outra acima.",
     "manageNamed": "Gerenciar {{name}}",

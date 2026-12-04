@@ -1,4 +1,10 @@
 {
+  "fontFamilySelect": {
+    "add": "Dodaj własną czcionkę…",
+    "loadError": "Nie udało się wczytać pliku czcionki",
+    "remove": "Usuń własną czcionkę {{name}}",
+    "removeError": "Nie udało się usunąć czcionki"
+  },
   "managedKeys": {
     "missingHere": "Na tym urządzeniu brakuje klucza {{id}}. Zaimportuj odpowiadający mu klucz prywatny lub wybierz inny powyżej.",
     "manageNamed": "Zarządzaj kluczem {{name}}",
