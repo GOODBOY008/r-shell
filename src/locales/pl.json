@@ -1,4 +1,16 @@
 {
+  "fontFamilySelect": {
+    "fileFilter": "Czcionki",
+    "defaultLabel": "Własna czcionka",
+    "upgradeBlocked": "Zamknij pozostałe okna R-Shell, aby zaktualizować bazę własnych czcionek.",
+    "storageUnavailable": "Nie można otworzyć bazy własnych czcionek.",
+    "transactionAborted": "Przerwano operację w bazie czcionek.",
+    "dataMissing": "Brakuje danych własnej czcionki.",
+    "add": "Dodaj własną czcionkę…",
+    "loadError": "Nie udało się wczytać pliku czcionki",
+    "remove": "Usuń własną czcionkę {{name}}",
+    "removeError": "Ustawienia zapisano. Nie udało się usunąć wybranych czcionek. Zapisz ponownie, aby spróbować jeszcze raz."
+  },
   "managedKeys": {
     "missingHere": "Na tym urządzeniu brakuje klucza {{id}}. Zaimportuj odpowiadający mu klucz prywatny lub wybierz inny powyżej.",
     "manageNamed": "Zarządzaj kluczem {{name}}",
@@ -360,6 +372,7 @@
     }
   },
   "settings": {
+    "saveError": "Nie udało się zapisać ustawień",
     "title": "Ustawienia i preferencje",
     "description": "Dostosuj działanie i wygląd klienta SSH",
     "tab": {

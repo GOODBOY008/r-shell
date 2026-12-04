@@ -23,6 +23,7 @@ import type { Extension } from "@codemirror/state";
 import { CodeEditor } from "../components/code-editor";
 import {
   DEFAULT_EDITOR_CONFIG,
+  EDITOR_CONFIG_STORAGE_KEY,
   dispatchEditorConfigChanged,
   saveEditorConfig,
 } from "@/lib/editor-config";
@@ -188,6 +189,20 @@ describe("CodeEditor", () => {
     const reopened = render(<CodeEditor value="hello" />);
     await act(async () => {});
     expect(viewIn(reopened.container).dom.parentElement!.style.fontSize).toBe("32px");
+  });
+
+  it("applies a font saved in another window without replacing the live editor", async () => {
+    const { container } = render(<ControlledEditor />);
+    const view = viewIn(container);
+    const fontFamily = "'rshell-font-test', monospace";
+    await act(async () => {
+      view.dispatch({ changes: { from: 0, insert: "# unsaved\n" } });
+      saveEditorConfig({ ...DEFAULT_EDITOR_CONFIG, fontFamily });
+      window.dispatchEvent(new StorageEvent("storage", { key: EDITOR_CONFIG_STORAGE_KEY, storageArea: localStorage }));
+    });
+    expect(viewIn(container)).toBe(view);
+    expect(view.state.doc.toString()).toContain("# unsaved");
+    expect(view.dom.parentElement!.style.fontFamily).toContain("rshell-font-test");
   });
 
   it("preserves CRLF when the user edits a Windows file", async () => {

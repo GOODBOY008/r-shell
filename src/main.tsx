@@ -8,6 +8,9 @@ import { ConfigSyncRuntime } from './components/config-sync-review';
 import { isTauri } from '@tauri-apps/api/core';
 import { recoverManagedBackup } from './lib/config-export-import';
 import { recoverConfigSync } from './lib/config-sync/controller';
+import { loadCustomFonts } from './lib/custom-fonts';
+import { loadAppearanceSettings } from './lib/terminal-config';
+import { loadEditorConfig } from './lib/editor-config';
 
 const mode = new URLSearchParams(window.location.search).get("mode");
 async function bootstrap() {
@@ -20,6 +23,10 @@ async function bootstrap() {
       if (isTauri()) await recoverManagedBackup();
       await recoverConfigSync();
     }
+    // Load the selected faces before xterm and CodeMirror measure text.
+    const selectedFonts = [loadEditorConfig().fontFamily];
+    if (mode !== 'file-viewer') selectedFonts.push(loadAppearanceSettings().fontFamily);
+    await loadCustomFonts(selectedFonts).catch(() => {});
     initializeTheme();
     await initialLanguage;
     // Apply the OS preference last so a slow WebView locale cannot override it.

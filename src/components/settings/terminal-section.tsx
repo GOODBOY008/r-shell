@@ -19,7 +19,7 @@ import {
   MAX_TERMINAL_SCROLLBACK,
 } from '../../lib/terminal-config';
 import { englishText, settingMatchesQuery } from './shared';
-import { FontFamilySelect } from '../font-family-select';
+import { FontFamilySelect, type CustomFontPickerProps } from '../font-family-select';
 import { TERMINAL_FONT_FAMILIES } from '@/lib/font-families';
 
 // Background image picker: MIME type for the data URL derived from the file extension.
@@ -43,7 +43,7 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-interface TerminalSectionProps {
+interface TerminalSectionProps extends CustomFontPickerProps {
   appearance: TerminalAppearanceSettings;
   onChange: <K extends keyof TerminalAppearanceSettings>(
     key: K,
@@ -52,7 +52,7 @@ interface TerminalSectionProps {
   query: string;
 }
 
-export function TerminalSection({ appearance, onChange, query }: TerminalSectionProps) {
+export function TerminalSection({ appearance, onChange, query, customFonts, onRemoveFont }: TerminalSectionProps) {
   const { t } = useTranslation();
   const previewTheme = getThemeAwareTerminalTheme(appearance);
 
@@ -137,6 +137,8 @@ export function TerminalSection({ appearance, onChange, query }: TerminalSection
               <div className="space-y-2">
                 <Label>{t('settings.terminal.fontFamily')}</Label>
                 <FontFamilySelect
+                  customFonts={customFonts}
+                  onRemoveFont={onRemoveFont}
                   value={appearance.fontFamily}
                   options={TERMINAL_FONT_FAMILIES}
                   onValueChange={(value) => onChange('fontFamily', value)}

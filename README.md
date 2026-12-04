@@ -151,6 +151,7 @@ Save an SSH connection, then open **Dashboards → Browse templates** to create 
 - **10 terminal color themes** — VS Code Dark, Monokai, Solarized Dark/Light, Dracula, One Dark, Nord, Gruvbox Dark, Tokyo Night, Matrix
 - **Dark / Light / Auto** — Application theme follows system preference
 - **7 font families** — Menlo, JetBrains Mono, Fira Code, Source Code Pro, Consolas, Monaco, Courier New
+- **Custom fonts** — Upload a .ttf/.otf/.woff/.woff2 file (e.g. a Nerd Font for Powerlevel10k prompts) and use it in the terminal and editor
 - **Configurable** — Font size, line height, letter spacing, cursor style (block/underline/bar), scrollback (1K–100K lines)
 - **Background images** — Custom image with opacity, blur, and position controls
 - **Terminal transparency** — Configurable opacity

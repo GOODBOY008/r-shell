@@ -53,7 +53,7 @@ export const DEFAULT_EDITOR_CONFIG: EditorConfig = {
 
 // ---------- Storage ----------
 
-const STORAGE_KEY = "rshell-editor-config";
+export const EDITOR_CONFIG_STORAGE_KEY = "rshell-editor-config";
 
 export function normalizeEditorConfig(value: unknown): EditorConfig {
   const config = withSettingDefaults(value, DEFAULT_EDITOR_CONFIG);
@@ -68,7 +68,7 @@ export function normalizeEditorConfig(value: unknown): EditorConfig {
 
 export function loadEditorConfig(): EditorConfig {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(EDITOR_CONFIG_STORAGE_KEY);
     if (raw) {
       return normalizeEditorConfig(JSON.parse(raw));
     }
@@ -79,7 +79,7 @@ export function loadEditorConfig(): EditorConfig {
 }
 
 export function saveEditorConfig(config: EditorConfig): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(normalizeEditorConfig(config)));
+  localStorage.setItem(EDITOR_CONFIG_STORAGE_KEY, JSON.stringify(normalizeEditorConfig(config)));
 }
 
 // ---------- Event ----------

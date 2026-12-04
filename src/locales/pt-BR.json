@@ -1,4 +1,16 @@
 {
+  "fontFamilySelect": {
+    "fileFilter": "Fontes",
+    "defaultLabel": "Fonte personalizada",
+    "upgradeBlocked": "Feche as outras janelas do R-Shell para atualizar o banco de dados de fontes personalizadas.",
+    "storageUnavailable": "Não foi possível abrir o banco de dados de fontes personalizadas.",
+    "transactionAborted": "A operação no banco de dados de fontes foi interrompida.",
+    "dataMissing": "Os dados da fonte personalizada não foram encontrados.",
+    "add": "Adicionar fonte personalizada…",
+    "loadError": "Não foi possível carregar o arquivo de fonte",
+    "remove": "Remover fonte personalizada {{name}}",
+    "removeError": "As configurações foram salvas. Não foi possível remover as fontes selecionadas. Salve novamente para tentar de novo."
+  },
   "managedKeys": {
     "missingHere": "A chave {{id}} não está neste dispositivo. Importe a chave privada correspondente ou escolha outra acima.",
     "manageNamed": "Gerenciar {{name}}",
@@ -359,6 +371,7 @@
     }
   },
   "settings": {
+    "saveError": "Não foi possível salvar as configurações",
     "title": "Configurações e preferências",
     "description": "Personalize o cliente SSH",
     "tab": {

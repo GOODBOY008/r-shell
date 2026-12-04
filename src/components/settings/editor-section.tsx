@@ -13,16 +13,16 @@ import {
   type EditorConfig,
 } from '@/lib/editor-config';
 import { englishText, settingMatchesQuery } from './shared';
-import { FontFamilySelect } from '../font-family-select';
+import { FontFamilySelect, type CustomFontPickerProps } from '../font-family-select';
 import { EDITOR_FONT_FAMILIES } from '@/lib/font-families';
 
-interface EditorSectionProps {
+interface EditorSectionProps extends CustomFontPickerProps {
   config: EditorConfig;
   onChange: (updater: (prev: EditorConfig) => EditorConfig) => void;
   query: string;
 }
 
-export function EditorSection({ config, onChange, query }: EditorSectionProps) {
+export function EditorSection({ config, onChange, query, customFonts, onRemoveFont }: EditorSectionProps) {
   const { t } = useTranslation();
 
   // t() is strictly keyed off en.json; the search helper takes dynamic keys,
@@ -83,6 +83,8 @@ export function EditorSection({ config, onChange, query }: EditorSectionProps) {
               <div className="space-y-2">
                 <Label>{t('settings.editor.fontFamily')}</Label>
                 <FontFamilySelect
+                  customFonts={customFonts}
+                  onRemoveFont={onRemoveFont}
                   value={config.fontFamily}
                   options={EDITOR_FONT_FAMILIES}
                   onValueChange={(value) => onChange(prev => ({ ...prev, fontFamily: value }))}

@@ -270,7 +270,13 @@ describe('PtyTerminal workspace background', () => {
     };
     const { container: terminal } = renderTerminal();
     const { container: preview, getByText } = render(
-      <TerminalSection appearance={loadAppearanceSettings()} onChange={vi.fn()} query="" />,
+      <TerminalSection
+        appearance={loadAppearanceSettings()}
+        onChange={vi.fn()}
+        customFonts={[]}
+        onRemoveFont={vi.fn()}
+        query=""
+      />,
     );
     const sample = getByText('$ ls -la');
     const previewGroup = sample.closest<HTMLElement>('div[style*="opacity:"]');

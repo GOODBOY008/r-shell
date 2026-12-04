@@ -394,11 +394,13 @@ export function loadAppearanceSettings(): TerminalAppearanceSettings {
   return { ...defaultAppearanceSettings };
 }
 
-export function saveAppearanceSettings(settings: TerminalAppearanceSettings): void {
+export function saveAppearanceSettings(settings: TerminalAppearanceSettings): boolean {
   try {
     localStorage.setItem('terminalAppearance', JSON.stringify(normalizeAppearanceSettings(settings)));
+    return true;
   } catch (e) {
     console.error('Failed to save terminal appearance settings:', e);
+    return false;
   }
 }
 
