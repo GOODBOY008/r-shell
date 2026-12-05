@@ -76,6 +76,7 @@ export interface FilePanelProps {
   label: string;
   isActive: boolean;
   initialPath?: string;
+  homePath?: string;
 
   // Data operations (provided by parent)
   onLoadDirectory: (path: string) => Promise<FileEntry[]>;
@@ -129,6 +130,7 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
       label,
       isActive,
       initialPath,
+      homePath = initialPath,
       onLoadDirectory,
       onDelete,
       onRename,
@@ -581,7 +583,7 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
               <DropdownMenuCheckboxItem checked={modifiedVisible} onCheckedChange={setModifiedVisible}>{t('filePanel.column.modified')}</DropdownMenuCheckboxItem>
               {showPermissions && <DropdownMenuCheckboxItem checked={permissionsVisible} onCheckedChange={setPermissionsVisible}>{t('fileBrowser.column.permissions')}</DropdownMenuCheckboxItem>}
               <DropdownMenuSeparator />
-              <DropdownMenuItem disabled={disabled} onSelect={() => { void loadDirectory(initialPath ?? '/'); }}><Home className="size-3.5 mr-2" />{t('filePanel.toolbar.home')}</DropdownMenuItem>
+              <DropdownMenuItem disabled={disabled} onSelect={() => { void loadDirectory(homePath ?? '/'); }}><Home className="size-3.5 mr-2" />{t('filePanel.toolbar.home')}</DropdownMenuItem>
               <DropdownMenuItem onSelect={() => copyPath(currentPath)}>
                 <Copy className="size-3.5 mr-2" />{t('filePanel.contextMenu.copyPath')}
               </DropdownMenuItem>

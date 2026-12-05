@@ -76,7 +76,8 @@ function FileBrowserSession({
     undefined,
   );
 
-  const [sftpHomePath, setSftpHomePath] = useState<string>();
+  const [sftpHome, setSftpHome] = useState<{ initialPath: string; resolvedPath?: string }>();
+  const resolvedHome = sftpHome?.resolvedPath;
 
   const rootRef = useRef<HTMLDivElement>(null);
   const [localPath, setLocalPath] = useState<string>();
@@ -128,21 +129,26 @@ function FileBrowserSession({
   }, []);
 
   useEffect(() => {
-    if (!isConnected || protocol !== 'SFTP' || sftpHomePath !== undefined) return;
+    if (!isConnected || protocol !== 'SFTP' || resolvedHome !== undefined) return;
     let cancelled = false;
     async function resolveHome() {
-      let path = '/';
+      let resolvedPath: string | undefined;
       try {
         const home = await invoke<string>('get_remote_home_dir', { connectionId });
-        if (home.startsWith('/')) path = home;
+        if (home.startsWith('/')) resolvedPath = home;
       } catch {
         // Servers without REALPATH support can still list an absolute directory.
       }
-      if (!cancelled) setSftpHomePath(path);
+      if (cancelled) return;
+      // A retry updates Home without restarting the pane at a new initial path.
+      setSftpHome(previous => ({
+        initialPath: previous?.initialPath ?? resolvedPath ?? '/',
+        resolvedPath,
+      }));
     }
     void resolveHome();
     return () => { cancelled = true; };
-  }, [connectionId, isConnected, protocol, sftpHomePath]);
+  }, [connectionId, isConnected, protocol, resolvedHome]);
 
   // ------ Local panel callbacks ------
   const loadLocalDirectory = useCallback(async (path: string) => {
@@ -413,7 +419,8 @@ function FileBrowserSession({
               mode="remote"
               label={host ?? connectionName}
               isActive={isActive && activePanel === "remote"}
-              initialPath={protocol === 'SFTP' ? sftpHomePath : '/'}
+              initialPath={protocol === 'SFTP' ? sftpHome?.initialPath : '/'}
+              homePath={protocol === 'SFTP' ? resolvedHome : undefined}
               onLoadDirectory={loadRemoteDirectory}
               onOpenFile={onOpenInEditor}
               editorStates={editorStates}

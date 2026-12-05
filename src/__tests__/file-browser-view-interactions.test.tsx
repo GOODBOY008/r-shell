@@ -117,6 +117,47 @@ describe('SFTP and FTP workspace interactions', () => {
     expect(mocks.invoke).toHaveBeenCalledWith('list_remote_files', { connectionId: 'one', path: '/' });
   });
 
+  it('recovers Home on same-tab reconnect without navigating away from the current directory', async () => {
+    let recoverHome!: (path: string) => void;
+    const recovered = new Promise<string>(resolve => { recoverHome = resolve; });
+    const lookup = vi.fn().mockRejectedValueOnce(Error('REALPATH unavailable')).mockReturnValueOnce(recovered);
+    mocks.invoke.mockImplementation(async (command: string) =>
+      command === 'get_remote_home_dir' ? lookup() : defaultInvoke(command));
+
+    const view = render(<FileBrowserView {...props} />);
+    const remote = within(screen.getByLabelText('one.example'));
+    await remote.findByRole('table', { name: 'one.example — /' });
+    fireEvent.doubleClick(remote.getByText('config'));
+    await remote.findByRole('table', { name: 'one.example — /config' });
+    expect(lookup).toHaveBeenCalledTimes(1);
+
+    view.rerender(<FileBrowserView {...props} isConnected={false} />);
+    mocks.invoke.mockClear();
+    view.rerender(<FileBrowserView {...props} />);
+    expect(lookup).toHaveBeenCalledTimes(2);
+    await act(async () => { recoverHome('/home/testuser'); });
+    expect(remote.getByRole('table', { name: 'one.example — /config' })).toBeVisible();
+    expect(mocks.invoke.mock.calls.filter(([command]) => command === 'list_remote_files')).toEqual([
+      ['list_remote_files', { connectionId: 'one', path: '/config' }],
+    ]);
+
+    fireEvent.keyDown(remote.getByRole('button', { name: 'View options' }), { key: 'ArrowDown' });
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Home' }));
+    await remote.findByRole('table', { name: 'one.example — /home/testuser' });
+  });
+
+  it.each(['/', '/home/testuser'])('reuses a successfully resolved home %s on same-tab reconnect', async home => {
+    const lookup = vi.fn().mockResolvedValue(home);
+    mocks.invoke.mockImplementation(async (command: string) =>
+      command === 'get_remote_home_dir' ? lookup() : defaultInvoke(command));
+    const view = render(<FileBrowserView {...props} />);
+    const remote = within(screen.getByLabelText('one.example'));
+    await remote.findByRole('table', { name: `one.example — ${home}` });
+    view.rerender(<FileBrowserView {...props} isConnected={false} />);
+    await act(async () => { view.rerender(<FileBrowserView {...props} />); });
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
   it('restores the selected pane after tab navigation and routes menu Find to the active tab', async () => {
     render(<FileTabs />);
     const first = within(screen.getByTestId('one'));
