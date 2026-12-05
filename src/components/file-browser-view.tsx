@@ -48,7 +48,11 @@ export interface FileBrowserViewProps {
 
 // ---------- Component ----------
 
-export function FileBrowserView({
+export function FileBrowserView(props: FileBrowserViewProps) {
+  return <FileBrowserSession key={props.connectionId} {...props} />;
+}
+
+function FileBrowserSession({
   connectionId,
   connectionName,
   host,
@@ -71,6 +75,9 @@ export function FileBrowserView({
   const [localHomePath, setLocalHomePath] = useState<string | undefined>(
     undefined,
   );
+
+  const [sftpHome, setSftpHome] = useState<{ initialPath: string; resolvedPath?: string }>();
+  const resolvedHome = sftpHome?.resolvedPath;
 
   const rootRef = useRef<HTMLDivElement>(null);
   const [localPath, setLocalPath] = useState<string>();
@@ -120,6 +127,28 @@ export function FileBrowserView({
       .then((home) => setLocalHomePath(home))
       .catch(() => setLocalHomePath("/"));
   }, []);
+
+  useEffect(() => {
+    if (!isConnected || protocol !== 'SFTP' || resolvedHome !== undefined) return;
+    let cancelled = false;
+    async function resolveHome() {
+      let resolvedPath: string | undefined;
+      try {
+        const home = await invoke<string>('get_remote_home_dir', { connectionId });
+        if (home.startsWith('/')) resolvedPath = home;
+      } catch {
+        // Servers without REALPATH support can still list an absolute directory.
+      }
+      if (cancelled) return;
+      // A retry updates Home without restarting the pane at a new initial path.
+      setSftpHome(previous => ({
+        initialPath: previous?.initialPath ?? resolvedPath ?? '/',
+        resolvedPath,
+      }));
+    }
+    void resolveHome();
+    return () => { cancelled = true; };
+  }, [connectionId, isConnected, protocol, resolvedHome]);
 
   // ------ Local panel callbacks ------
   const loadLocalDirectory = useCallback(async (path: string) => {
@@ -390,7 +419,8 @@ export function FileBrowserView({
               mode="remote"
               label={host ?? connectionName}
               isActive={isActive && activePanel === "remote"}
-              initialPath="/"
+              initialPath={protocol === 'SFTP' ? sftpHome?.initialPath : '/'}
+              homePath={protocol === 'SFTP' ? resolvedHome : undefined}
               onLoadDirectory={loadRemoteDirectory}
               onOpenFile={onOpenInEditor}
               editorStates={editorStates}

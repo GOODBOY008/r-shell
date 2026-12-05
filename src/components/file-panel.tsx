@@ -76,6 +76,7 @@ export interface FilePanelProps {
   label: string;
   isActive: boolean;
   initialPath?: string;
+  homePath?: string;
 
   // Data operations (provided by parent)
   onLoadDirectory: (path: string) => Promise<FileEntry[]>;
@@ -129,6 +130,7 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
       label,
       isActive,
       initialPath,
+      homePath = initialPath,
       onLoadDirectory,
       onDelete,
       onRename,
@@ -143,13 +145,14 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
       onFocus,
       onPathChange,
       showPermissions = false,
-      disabled = false,
+      disabled: offline = false,
       onOsFilesDropped,
     },
     ref,
   ) {
     const { t } = useTranslation();
     const panelId = useId();
+    const disabled = offline || initialPath === undefined;
     const [currentPath, setCurrentPath] = useState(initialPath ?? "/");
     const [entries, setEntries] = useState<FileEntry[]>([]);
     const [loading, setLoading] = useState(false);
@@ -552,7 +555,7 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
         onClick={onFocus}
         onFocusCapture={onFocus}
         aria-label={label}
-        aria-busy={loading}
+        aria-busy={loading || (!offline && initialPath === undefined)}
         onKeyDown={handleKeyDown}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
@@ -564,7 +567,7 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
         <div className="file-pane-heading flex items-center gap-2 px-3 border-b border-border bg-muted/30 shrink-0">
           {mode === 'local' ? <Laptop className="size-3.5 shrink-0 text-muted-foreground" /> : <Server className="size-3.5 shrink-0 text-muted-foreground" />}
           <h3 className="text-xs font-medium shrink-0">{t(`filePanel.panel.${mode}`)}</h3>
-          <span className="text-xs text-muted-foreground truncate flex-1">{disabled && hasListing
+          <span className="text-xs text-muted-foreground truncate flex-1">{offline && hasListing
             ? t('filePanel.offlineListing')
             : label !== t(`filePanel.panel.${mode}`) ? label : ''}</span>
           <Button variant="ghost" size="icon" className="size-7 shrink-0" title={t('filePanel.toolbar.newFolder')}
@@ -580,7 +583,7 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
               <DropdownMenuCheckboxItem checked={modifiedVisible} onCheckedChange={setModifiedVisible}>{t('filePanel.column.modified')}</DropdownMenuCheckboxItem>
               {showPermissions && <DropdownMenuCheckboxItem checked={permissionsVisible} onCheckedChange={setPermissionsVisible}>{t('fileBrowser.column.permissions')}</DropdownMenuCheckboxItem>}
               <DropdownMenuSeparator />
-              <DropdownMenuItem disabled={disabled} onSelect={() => { void loadDirectory(initialPath ?? '/'); }}><Home className="size-3.5 mr-2" />{t('filePanel.toolbar.home')}</DropdownMenuItem>
+              <DropdownMenuItem disabled={disabled} onSelect={() => { void loadDirectory(homePath ?? '/'); }}><Home className="size-3.5 mr-2" />{t('filePanel.toolbar.home')}</DropdownMenuItem>
               <DropdownMenuItem onSelect={() => copyPath(currentPath)}>
                 <Copy className="size-3.5 mr-2" />{t('filePanel.contextMenu.copyPath')}
               </DropdownMenuItem>
@@ -642,7 +645,7 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
         <ContextMenu>
           <ContextMenuTrigger asChild>
             <div ref={listRef} className={`file-pane-list flex-1 min-h-0 overflow-auto transition-opacity duration-150 ${disabled || (loading && entries.length > 0) ? "opacity-50" : ""}`}>
-              {disabled && !hasListing ? (
+              {offline && !hasListing ? (
                 <p className="p-6 text-center text-xs text-muted-foreground">{t('fileBrowser.notConnected')}</p>
               ) : loadError && !hasListing ? null : (!hasListing || loading) && entries.length === 0 ? (
                 <div className="flex flex-col items-center justify-center h-40 gap-2">

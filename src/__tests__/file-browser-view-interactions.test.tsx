@@ -37,12 +37,18 @@ const files = [
   { name: 'config', file_type: 'Directory', size: 0 },
   { name: 'app.conf', file_type: 'File', size: 42 },
 ];
+function defaultInvoke(command: string) {
+  if (command === 'get_home_directory') return '/home/local';
+  if (command === 'get_remote_home_dir') return '/';
+  return files;
+}
+
 const props = { connectionId: 'one', connectionName: 'One', host: 'one.example', protocol: 'SFTP', isConnected: true };
 beforeEach(() => {
   vi.clearAllMocks(); mocks.listeners.clear();
   localStorage.clear();
   vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32');
-  mocks.invoke.mockImplementation(async (command: string) => command === 'get_home_directory' ? '/home/local' : files);
+  mocks.invoke.mockImplementation(async (command: string) => defaultInvoke(command));
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
@@ -58,6 +64,100 @@ function FileTabs({ isConnected = true }: { isConnected?: boolean }) {
 }
 
 describe('SFTP and FTP workspace interactions', () => {
+  it('waits for the SFTP login directory before listing files or enabling uploads', async () => {
+    let resolveHome!: (path: string) => void;
+    const home = new Promise<string>(resolve => { resolveHome = resolve; });
+    mocks.invoke.mockImplementation(async (command: string) =>
+      command === 'get_remote_home_dir' ? home : defaultInvoke(command));
+    render(<FileBrowserView {...props} />);
+    const local = within(screen.getByLabelText('Local'));
+    const remote = within(screen.getByLabelText('one.example'));
+    fireEvent.click(await local.findByText('app.conf'));
+    expect(mocks.invoke).toHaveBeenCalledWith('get_remote_home_dir', { connectionId: 'one' });
+    expect(remote.getByRole('button', { name: 'Refresh' })).toBeDisabled();
+    expect(local.getByRole('button', { name: /^Upload/ })).toBeDisabled();
+    expect(mocks.invoke.mock.calls.filter(([command]) => command === 'list_remote_files')).toEqual([]);
+
+    await act(async () => { resolveHome('/srv/accounts/alice'); });
+    await remote.findByText('app.conf');
+    expect(mocks.invoke.mock.calls.filter(([command]) => command === 'list_remote_files')).toEqual([
+      ['list_remote_files', { connectionId: 'one', path: '/srv/accounts/alice' }],
+    ]);
+    fireEvent.click(local.getByRole('button', { name: /^Upload/ }));
+    expect(mocks.enqueue).toHaveBeenCalledWith([expect.objectContaining({
+      destinationPath: '/srv/accounts/alice/app.conf',
+    })]);
+  });
+
+  it('ignores a home lookup that finishes after switching connections', async () => {
+    let resolveFirst!: (path: string) => void;
+    const firstHome = new Promise<string>(resolve => { resolveFirst = resolve; });
+    mocks.invoke.mockImplementation(async (command: string, args?: { connectionId: string }) => {
+      if (command !== 'get_remote_home_dir') return defaultInvoke(command);
+      return args?.connectionId === 'one' ? firstHome : '/srv/two';
+    });
+    const view = render(<FileBrowserView {...props} />);
+    view.rerender(<FileBrowserView {...props} connectionId="two" />);
+    await within(screen.getByLabelText('one.example')).findByText('app.conf');
+    await act(async () => { resolveFirst('/srv/one'); });
+    expect(mocks.invoke.mock.calls.filter(([command]) => command === 'list_remote_files')).toEqual([
+      ['list_remote_files', { connectionId: 'two', path: '/srv/two' }],
+    ]);
+  });
+
+  it.each(['rejected', 'relative'])('falls back to root for a %s SFTP home lookup', async result => {
+    mocks.invoke.mockImplementation(async (command: string) => {
+      if (command !== 'get_remote_home_dir') return defaultInvoke(command);
+      if (result === 'rejected') throw Error('REALPATH unsupported');
+      return '.';
+    });
+    render(<FileBrowserView {...props} />);
+    await within(screen.getByLabelText('one.example')).findByText('app.conf');
+    expect(mocks.invoke).toHaveBeenCalledWith('get_remote_home_dir', { connectionId: 'one' });
+    expect(mocks.invoke).toHaveBeenCalledWith('list_remote_files', { connectionId: 'one', path: '/' });
+  });
+
+  it('recovers Home on same-tab reconnect without navigating away from the current directory', async () => {
+    let recoverHome!: (path: string) => void;
+    const recovered = new Promise<string>(resolve => { recoverHome = resolve; });
+    const lookup = vi.fn().mockRejectedValueOnce(Error('REALPATH unavailable')).mockReturnValueOnce(recovered);
+    mocks.invoke.mockImplementation(async (command: string) =>
+      command === 'get_remote_home_dir' ? lookup() : defaultInvoke(command));
+
+    const view = render(<FileBrowserView {...props} />);
+    const remote = within(screen.getByLabelText('one.example'));
+    await remote.findByRole('table', { name: 'one.example — /' });
+    fireEvent.doubleClick(remote.getByText('config'));
+    await remote.findByRole('table', { name: 'one.example — /config' });
+    expect(lookup).toHaveBeenCalledTimes(1);
+
+    view.rerender(<FileBrowserView {...props} isConnected={false} />);
+    mocks.invoke.mockClear();
+    view.rerender(<FileBrowserView {...props} />);
+    expect(lookup).toHaveBeenCalledTimes(2);
+    await act(async () => { recoverHome('/home/testuser'); });
+    expect(remote.getByRole('table', { name: 'one.example — /config' })).toBeVisible();
+    expect(mocks.invoke.mock.calls.filter(([command]) => command === 'list_remote_files')).toEqual([
+      ['list_remote_files', { connectionId: 'one', path: '/config' }],
+    ]);
+
+    fireEvent.keyDown(remote.getByRole('button', { name: 'View options' }), { key: 'ArrowDown' });
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Home' }));
+    await remote.findByRole('table', { name: 'one.example — /home/testuser' });
+  });
+
+  it.each(['/', '/home/testuser'])('reuses a successfully resolved home %s on same-tab reconnect', async home => {
+    const lookup = vi.fn().mockResolvedValue(home);
+    mocks.invoke.mockImplementation(async (command: string) =>
+      command === 'get_remote_home_dir' ? lookup() : defaultInvoke(command));
+    const view = render(<FileBrowserView {...props} />);
+    const remote = within(screen.getByLabelText('one.example'));
+    await remote.findByRole('table', { name: `one.example — ${home}` });
+    view.rerender(<FileBrowserView {...props} isConnected={false} />);
+    await act(async () => { view.rerender(<FileBrowserView {...props} />); });
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
   it('restores the selected pane after tab navigation and routes menu Find to the active tab', async () => {
     render(<FileTabs />);
     const first = within(screen.getByTestId('one'));
@@ -107,6 +207,7 @@ describe('SFTP and FTP workspace interactions', () => {
   it.each(['SFTP', 'FTP', 'FTPS'])('shows current selections and enqueues %s files with the displayed destinations', async protocol => {
     const open = vi.fn();
     render(<FileBrowserView {...props} protocol={protocol} onOpenInEditor={open} />);
+    if (protocol !== 'SFTP') expect(mocks.invoke).not.toHaveBeenCalledWith('get_remote_home_dir', expect.anything());
     const local = within(screen.getByLabelText('Local'));
     const remote = within(screen.getByLabelText('one.example'));
     fireEvent.click(await local.findByText('app.conf'));
@@ -167,7 +268,7 @@ describe('SFTP and FTP workspace interactions', () => {
     let allowRemote = false;
     mocks.invoke.mockImplementation(async (command: string) => {
       if (command === 'list_remote_files' && !allowRemote) throw Error('Permission denied');
-      return command === 'get_home_directory' ? '/home/local' : files;
+      return defaultInvoke(command);
     });
     render(<FileBrowserView {...props} />);
     const local = within(screen.getByLabelText('Local'));
