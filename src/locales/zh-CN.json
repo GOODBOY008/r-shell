@@ -6,6 +6,7 @@
     "storageUnavailable": "无法打开自定义字体数据库。",
     "transactionAborted": "字体数据库操作已中止。",
     "dataMissing": "缺少自定义字体数据。",
+    "fileTooLarge": "字体文件不能超过 {{limit}}。",
     "add": "添加自定义字体…",
     "loadError": "无法加载字体文件",
     "remove": "删除自定义字体 {{name}}",

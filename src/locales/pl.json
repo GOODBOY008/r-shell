@@ -6,6 +6,7 @@
     "storageUnavailable": "Nie można otworzyć bazy własnych czcionek.",
     "transactionAborted": "Przerwano operację w bazie czcionek.",
     "dataMissing": "Brakuje danych własnej czcionki.",
+    "fileTooLarge": "Pliki czcionek mogą mieć maksymalnie {{limit}}.",
     "add": "Dodaj własną czcionkę…",
     "loadError": "Nie udało się wczytać pliku czcionki",
     "remove": "Usuń własną czcionkę {{name}}",

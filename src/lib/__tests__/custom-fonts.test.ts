@@ -1,4 +1,5 @@
 import { IDBDatabase as FakeDatabase, IDBFactory } from 'fake-indexeddb';
+import { webcrypto } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TERMINAL_FONT_FAMILIES } from '../font-families';
 
@@ -24,6 +25,7 @@ beforeEach(() => {
   const additions = vi.spyOn(window, 'addEventListener');
   vi.stubGlobal('indexedDB', new IDBFactory());
   vi.stubGlobal('FontFace', TestFontFace);
+  vi.stubGlobal('crypto', webcrypto);
   Object.defineProperty(document, 'fonts', { configurable: true, value: faces });
   return () => {
     for (const [type, listener, options] of additions.mock.calls) {
@@ -101,6 +103,41 @@ describe('custom font storage', () => {
     expect(faces.size).toBe(0);
     await reopened.ensureCustomFont(second.value);
     expect([...faces].map(face => new Uint8Array(face.data)[0])).toEqual([2]);
+  });
+
+  it('rejects font files larger than 5 MB before touching storage', async () => {
+    const store = await freshWindow();
+    const oversized = new ArrayBuffer(5 * 1024 * 1024 + 1);
+
+    await expect(store.addCustomFont('TooBig.ttf', oversized)).rejects.toThrow('5 MB');
+    expect(store.getCustomFonts()).toHaveLength(0);
+    expect(faces.size).toBe(0);
+  });
+
+  it('reuses one entry when the same font content is uploaded again', async () => {
+    const store = await freshWindow();
+    const data = bytes(7);
+
+    const first = await store.addCustomFont('First.ttf', data);
+    const second = await store.addCustomFont('Renamed.ttf', data);
+
+    expect(second.id).toBe(first.id);
+    expect(second.label).toBe('First');
+    expect(store.getCustomFonts()).toHaveLength(1);
+    expect(faces.size).toBe(1);
+  });
+
+  it('deduplicates against fonts persisted by a previous session', async () => {
+    const store = await freshWindow();
+    const data = bytes(8);
+    const first = await store.addCustomFont('Persisted.ttf', data);
+
+    const reopened = await freshWindow();
+    await reopened.loadCustomFonts([]);
+    const again = await reopened.addCustomFont('Renamed.ttf', data);
+
+    expect(again.id).toBe(first.id);
+    expect(reopened.getCustomFonts()).toHaveLength(1);
   });
 
   it('retains both live faces and persistent records when batch removal aborts', async () => {

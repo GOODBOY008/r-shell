@@ -59,7 +59,9 @@ export function FontFamilySelect({ value, options, customFonts, onRemoveFont, on
       if (request === selection.current) onValueChange(next);
     } catch (error) {
       if (request === selection.current) {
-        notify.error(t('fontFamilySelect.loadError'), { description: String(error) });
+        notify.error(t('fontFamilySelect.loadError'), {
+          description: error instanceof Error ? error.message : String(error),
+        });
       }
     }
   };
