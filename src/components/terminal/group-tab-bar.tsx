@@ -5,6 +5,7 @@ import { isInteractiveTerminalTab, type TerminalTab, type SplitDirection } from 
 import { isSshTerminalTab } from '../../lib/session-health';
 import { getTabDisplayName } from '../../lib/terminal-group-utils';
 import { useTerminalGroups } from '../../lib/terminal-group-context';
+import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { useEditorTabs } from '../../lib/editor-tabs-context';
 import { Button } from '../ui/button';
 import {
@@ -119,7 +120,7 @@ export function GroupTabBar({
   // Tooltips follow the customizable bindings (shortcut registry), not
   // fixed chords — the same source the engine registers from.
   const shortcutBindings = useShortcutBindings();
-  const isMac = navigator.platform.toUpperCase().includes('MAC');
+  const isMac = currentPlatformIsMac();
   const duplicateTabShortcut = formatKeyboardShortcut(shortcutBindings.duplicateSession, isMac);
   const tabLabels = React.useMemo(() => tabs.map(tab => {
     if (tab.tabType !== 'local-terminal') return getTabDisplayName(tab, tabs);

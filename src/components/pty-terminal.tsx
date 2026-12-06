@@ -6,6 +6,7 @@ import { openLocalShellSettings } from '../lib/app-events';
 import { LocalShellInput } from '../lib/local-shell-input';
 import { startLocalShell } from '../lib/local-shell-runtime';
 import { useCommandShortcuts } from '@/lib/keyboard-shortcuts';
+import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -503,7 +504,7 @@ export function PtyTerminal({
         return true;
       }
 
-      const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
+      const isMac = currentPlatformIsMac();
       const modKey = isMac ? event.metaKey : event.ctrlKey;
       const key = event.key.toLowerCase();
 

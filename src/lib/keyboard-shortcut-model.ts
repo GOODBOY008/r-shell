@@ -56,7 +56,12 @@ function eventCodeKey(event: Pick<KeyboardEvent, 'key' | 'code' | 'shiftKey'>): 
 }
 
 export function currentPlatformIsMac(): boolean {
-  return typeof navigator !== 'undefined' && navigator.platform.toUpperCase().includes('MAC');
+  if (typeof navigator === 'undefined') return false;
+  // Chromium exposes the platform without user-agent string parsing.
+  const modern = (navigator as Navigator & { userAgentData?: { platform: string } }).userAgentData?.platform;
+  if (modern) return modern === 'macOS';
+  if (navigator.platform?.toUpperCase().includes('MAC')) return true;
+  return /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
 }
 
 export function parseKeyboardShortcut(shortcut: string): ParsedKeyboardShortcut | null {

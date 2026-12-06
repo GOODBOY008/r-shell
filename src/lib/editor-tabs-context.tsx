@@ -6,6 +6,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Button } from '@/components/ui/button';
 import { AlertDialog, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { useTerminalGroups } from './terminal-group-context';
+import { currentPlatformIsMac } from './keyboard-shortcut-model';
 import type { TerminalTab } from './terminal-group-types';
 import type { SessionHealth } from './session-health';
 
@@ -164,7 +165,7 @@ export function EditorTabsProvider({ children }: { children: React.ReactNode }) 
   // macOS hides the main window and preserves all buffers. On other platforms
   // closing main destroys its webview, so route a dirty close through quit.
   useEffect(() => {
-    if (navigator.platform.toUpperCase().includes('MAC')) return;
+    if (currentPlatformIsMac()) return;
     let disposed = false;
     try {
       const unlisten = getCurrentWindow().onCloseRequested(event => {
