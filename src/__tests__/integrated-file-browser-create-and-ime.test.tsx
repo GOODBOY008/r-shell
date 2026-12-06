@@ -37,11 +37,19 @@ vi.mock('../components/ui/resizable', () => ({
   ResizablePanelGroup: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
 
+// Most tests exercise dialogs and IME handling from the login directory. Keep
+// the resolved home stable unless a test opts into the raw invoke mock.
+function mockInvoke(impl: (command: string, args: any) => unknown) {
+  mocks.invoke.mockImplementation((command: string, args: any) =>
+    command === 'get_remote_home_dir' ? Promise.resolve('/home') : impl(command, args));
+}
+
 beforeEach(() => {
   localStorage.clear();
   mocks.events.clear();
   mocks.invoke.mockReset();
-  mocks.invoke.mockResolvedValue([]);
+  mocks.invoke.mockImplementation(async (command: string) =>
+    command === 'get_remote_home_dir' ? '/home' : []);
 });
 
 afterEach(cleanup);
@@ -68,7 +76,7 @@ describe('IntegratedFileBrowser IME handling', () => {
 
   it('renames a remote item only after a non-composing Enter', async () => {
     const connectionId = 'ime-rename';
-    mocks.invoke.mockImplementation(async (command) => command === 'list_files'
+    mockInvoke(async (command) => command === 'list_files'
       ? [{ name: 'old.txt', size: 1, modified: null, permissions: null, file_type: 'File' }]
       : true);
     render(<IntegratedFileBrowser connectionId={connectionId} isConnected onClose={vi.fn()} />);
@@ -90,10 +98,34 @@ describe('IntegratedFileBrowser IME handling', () => {
   });
 });
 
+describe('IntegratedFileBrowser remote home', () => {
+  it('falls back to / when the home lookup fails', async () => {
+    const connectionId = 'home-rejected';
+    mocks.invoke.mockImplementation(async command =>
+      command === 'get_remote_home_dir' ? Promise.reject(new Error('REALPATH unsupported')) : []);
+
+    render(<IntegratedFileBrowser connectionId={connectionId} isConnected onClose={vi.fn()} />);
+
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('list_files', { connectionId, path: '/' }));
+    expect(mocks.invoke).not.toHaveBeenCalledWith('list_files', { connectionId, path: '/home' });
+  });
+
+  it('falls back to / when the home lookup returns a relative path', async () => {
+    const connectionId = 'home-relative';
+    mocks.invoke.mockImplementation(async command =>
+      command === 'get_remote_home_dir' ? 'relative/path' : []);
+
+    render(<IntegratedFileBrowser connectionId={connectionId} isConnected onClose={vi.fn()} />);
+
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('list_files', { connectionId, path: '/' }));
+    expect(mocks.invoke).not.toHaveBeenCalledWith('list_files', { connectionId, path: '/home' });
+  });
+});
+
 describe('IntegratedFileBrowser remote create dialogs', () => {
   it('creates an empty Unicode-named file from the list menu and refreshes the same directory', async () => {
     const connectionId = 'create-remote-file';
-    mocks.invoke.mockImplementation(async (command) => command === 'create_file' ? true : []);
+    mockInvoke(async (command) => command === 'create_file' ? true : []);
     const { container } = render(<IntegratedFileBrowser connectionId={connectionId} isConnected onClose={vi.fn()}
       terminalWorkingDirectory={{ path: '/', sequence: 1 }} />);
     await screen.findByTitle('/');
@@ -126,7 +158,7 @@ describe('IntegratedFileBrowser remote create dialogs', () => {
     const create = vi.fn()
       .mockImplementationOnce(() => new Promise<boolean>((_resolve, reject) => { fail = reject; }))
       .mockResolvedValue(true);
-    mocks.invoke.mockImplementation(async (command) => command === 'create_directory' ? create() : []);
+    mockInvoke(async (command) => command === 'create_directory' ? create() : []);
     render(<IntegratedFileBrowser connectionId={connectionId} isConnected onClose={vi.fn()} />);
     await screen.findByText('..', { exact: true });
     const trigger = screen.getByRole('button', { name: 'New Folder' });
@@ -158,7 +190,7 @@ describe('IntegratedFileBrowser remote create dialogs', () => {
     let finishCreate!: (created: boolean) => void;
     let finishListing!: (entries: unknown[]) => void;
     const listFiles = vi.fn<() => Promise<unknown[]>>().mockResolvedValue([]);
-    mocks.invoke.mockImplementation(async (command) => {
+    mockInvoke(async (command) => {
       if (command === 'create_directory') return new Promise<boolean>(resolve => { finishCreate = resolve; });
       return command === 'list_files' ? listFiles() : [];
     });
@@ -182,7 +214,7 @@ describe('IntegratedFileBrowser remote create dialogs', () => {
 
   it('discards a canceled draft and creates in the directory shown when the next dialog opened', async () => {
     const props = { connectionId: 'create-captured-directory', isConnected: true, onClose: vi.fn() };
-    mocks.invoke.mockImplementation(async (command) => command === 'create_directory' ? true : []);
+    mockInvoke(async (command) => command === 'create_directory' ? true : []);
     const { rerender } = render(<IntegratedFileBrowser {...props} terminalWorkingDirectory={{ path: '/srv/first', sequence: 1 }} />);
     await screen.findByTitle('/srv/first');
     const trigger = screen.getByRole('button', { name: 'New Folder' });

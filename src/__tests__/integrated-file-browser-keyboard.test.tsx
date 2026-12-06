@@ -72,10 +72,18 @@ vi.mock('../components/ui/resizable', () => ({
   ResizablePanelGroup: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
 
+// Most tests exercise keyboard/file behavior from the login directory. Keep
+// the resolved home stable unless a test opts into the raw invoke mock.
+function mockInvoke(impl: (command: string, args: any) => unknown) {
+  mocks.invoke.mockImplementation((command: string, args: any) =>
+    command === 'get_remote_home_dir' ? Promise.resolve('/home') : impl(command, args));
+}
+
 beforeEach(() => {
   localStorage.clear();
   mocks.invoke.mockReset();
-  mocks.invoke.mockResolvedValue([]);
+  mocks.invoke.mockImplementation(async (command: string) =>
+    command === 'get_remote_home_dir' ? '/home' : []);
   mocks.open.mockReset();
   mocks.error.mockReset();
   mocks.warning.mockReset();
@@ -91,7 +99,7 @@ describe('IntegratedFileBrowser loading cleanup', () => {
   it.each([false, true])('leaves no overlay timer after unmount (load completed: %s)', async completed => {
     vi.useFakeTimers();
     let finish!: (entries: unknown[]) => void;
-    mocks.invoke.mockImplementation(command => command === 'list_files' ? new Promise(resolve => { finish = resolve; }) : Promise.resolve([]));
+    mockInvoke(command => command === 'list_files' ? new Promise(resolve => { finish = resolve; }) : Promise.resolve([]));
     const view = render(<IntegratedFileBrowser connectionId={`cleanup-${completed}`} isConnected onClose={vi.fn()} />);
     if (completed) await act(async () => { finish([]); });
     view.unmount();
@@ -102,7 +110,7 @@ describe('IntegratedFileBrowser loading cleanup', () => {
 
 describe('IntegratedFileBrowser remote home and session restore', () => {
   it('restores the directory of the selected host when switching back to a cached tab', async () => {
-    mocks.invoke.mockImplementation(async (command, { connectionId, path }) => {
+    mockInvoke(async (command, { connectionId, path }) => {
       if (command === 'get_remote_home_dir') return '/home';
       if (command !== 'list_files') return [];
       const name = connectionId + path.split('/').join('-') + '.txt';
@@ -299,7 +307,7 @@ describe('IntegratedFileBrowser terminal directory following', () => {
   });
 
   it('keeps the last good directory and warns once when a terminal path is inaccessible', async () => {
-    mocks.invoke.mockImplementation(async (_command: string, args: { path: string }) => {
+    mockInvoke(async (_command: string, args: { path: string }) => {
       if (args.path === '/root/private') throw new Error('permission denied');
       return [];
     });
@@ -336,7 +344,7 @@ describe('IntegratedFileBrowser terminal directory following', () => {
 
 describe('IntegratedFileBrowser directory download', () => {
   it('opens the recursive transfer dialog for a remote directory', async () => {
-    mocks.invoke.mockImplementation(async (command: string) => {
+    mockInvoke(async (command: string) => {
       if (command === 'list_files') {
         return [{
           name: 'release files',
@@ -372,7 +380,7 @@ describe('IntegratedFileBrowser folder upload', () => {
   it('refreshes the visible destination after a queued folder finishes', async () => {
     const parent = '/home/work';
     let uploaded = false;
-    mocks.invoke.mockImplementation(async (cmd, args) => {
+    mockInvoke(async (cmd, args) => {
       if (cmd === 'transfer_directory') {
         uploaded = true;
         return { success: true };
@@ -399,7 +407,7 @@ describe('IntegratedFileBrowser copy and paste menus', () => {
   const dist = { name: 'dist', file_type: 'Directory', size: 0 };
 
   beforeEach(() => {
-    mocks.invoke.mockImplementation(async (command: string, { path }: { path?: string }) => {
+    mockInvoke(async (command: string, { path }: { path?: string }) => {
       if (command !== 'list_files') return true;
       if (path === '/') return [{ name: 'home', file_type: 'Directory', size: 0 }];
       if (path === '/home') return [source, dist];
@@ -417,7 +425,7 @@ describe('IntegratedFileBrowser copy and paste menus', () => {
     const connectionId = 'duplicate-pdf';
     const name = "O'Brien  采购.pdf";
     const diagnostic = 'cp: Permission denied';
-    mocks.invoke.mockImplementation(async (command: string, { path }: { path?: string }) => {
+    mockInvoke(async (command: string, { path }: { path?: string }) => {
       if (command === 'copy_file') throw diagnostic;
       return command === 'list_files' && path === '/home'
         ? [{ ...source, name }, { ...source, name: "O'Brien  采购_copy.pdf" }]
@@ -476,7 +484,7 @@ describe('IntegratedFileBrowser copy and paste menus', () => {
     const folder = { ...dist, name: 'release' };
     const existing = { ...dist, name: 'existing' };
     let moved = false;
-    mocks.invoke.mockImplementation(async (command: string, { path }: { path?: string }) => {
+    mockInvoke(async (command: string, { path }: { path?: string }) => {
       if (command === 'rename_file') {
         moved = true;
         return true;
@@ -504,7 +512,7 @@ describe('IntegratedFileBrowser copy and paste menus', () => {
   it.each(['/home/dist', '/home//dist/'])('refreshes %s when it is opened before a paste completes', async destination => {
     let completeCopy!: () => void;
     let copied = false;
-    mocks.invoke.mockImplementation(async (command: string, { path }: { path?: string }) => {
+    mockInvoke(async (command: string, { path }: { path?: string }) => {
       if (command === 'copy_file') {
         return new Promise<boolean>(resolve => {
           completeCopy = () => { copied = true; resolve(true); };
@@ -554,7 +562,7 @@ describe('IntegratedFileBrowser multi-select and batch delete', () => {
   ];
 
   beforeEach(() => {
-    mocks.invoke.mockImplementation(async (command: string) => {
+    mockInvoke(async (command: string) => {
       if (command === 'list_files') return listFilesResponse;
       if (command === 'delete_file') return true;
       return undefined;
@@ -717,7 +725,7 @@ describe('IntegratedFileBrowser multi-select and batch delete', () => {
 describe('file list to editor workflow', () => {
   const entry = {name:'app.conf',size:12,modified:'2026-11-04 10:00',permissions:'-rw-r--r--',file_type:'File',owner:'app',group:'app'};
   it('opens from the row action and Enter, and prevents duplicate pending requests', async () => {
-    mocks.invoke.mockImplementation(async command => command === 'list_files' ? [entry] : []);
+    mockInvoke(async command => command === 'list_files' ? [entry] : []);
     let finish!: () => void;
     const open = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
     const {container} = render(<IntegratedFileBrowser connectionId="flow-entry" isConnected onClose={() => {}} onOpenInEditor={open} />);
@@ -733,7 +741,7 @@ describe('file list to editor workflow', () => {
     expect(open).toHaveBeenLastCalledWith('/home/app.conf','app.conf');
   });
   it('shows editor changes and refreshes saved metadata for the matching session', async () => {
-    mocks.invoke.mockImplementation(async command => command === 'list_files' ? [entry] : []);
+    mockInvoke(async command => command === 'list_files' ? [entry] : []);
     render(<IntegratedFileBrowser connectionId="flow-save" isConnected onClose={() => {}} />);
     await screen.findByRole('button',{name:'Edit: app.conf'});
     await act(async () => { mocks.events.get('editor-file-state')!({payload:{connectionId:'flow-save',filePath:'/home/app.conf',state:'modified'}}); });
@@ -746,12 +754,12 @@ describe('file list to editor workflow', () => {
     expect(screen.getByText('Saved to server: app.conf')).toBeDefined();
   });
   it('keeps the directory and selection when metadata refresh fails after a save', async () => {
-    mocks.invoke.mockImplementation(async command => command === 'list_files' ? [entry] : []);
+    mockInvoke(async command => command === 'list_files' ? [entry] : []);
     const {container} = render(<IntegratedFileBrowser connectionId="flow-refresh-error" isConnected onClose={() => {}} terminalWorkingDirectory={{path:'/etc/app',sequence:1}} />);
     await screen.findByRole('button',{name:'Edit: app.conf'});
     const row = container.querySelector('[data-file-path="/etc/app/app.conf"]')!;
     fireEvent.click(row);
-    mocks.invoke.mockImplementation(async command => { if (command === 'list_files') throw new Error('temporarily unavailable'); return []; });
+    mockInvoke(async command => { if (command === 'list_files') throw new Error('temporarily unavailable'); return []; });
     await act(async () => { mocks.events.get('editor-file-saved')!({payload:{connectionId:'flow-refresh-error',filePath:'/etc/app/app.conf',fileName:'app.conf'}}); });
     expect(container.querySelector('[data-file-path="/etc/app/app.conf"]')).toBe(row);
     expect(row.className).toContain('bg-accent/80');
@@ -760,7 +768,7 @@ describe('file list to editor workflow', () => {
   });
 
   it('does not delete a directory containing an open editor buffer', async () => {
-    mocks.invoke.mockImplementation(async command => command === 'list_files' ? [{...entry, name:'config', file_type:'Directory'}] : []);
+    mockInvoke(async command => command === 'list_files' ? [{...entry, name:'config', file_type:'Directory'}] : []);
     render(<IntegratedFileBrowser connectionId="flow-protect" isConnected onClose={() => {}} />);
     fireEvent.click(await within(screen.getByRole('region', { name: 'Remote files' })).findByText('config'));
     await act(async () => { mocks.events.get('editor-file-state')!({payload:{connectionId:'flow-protect',filePath:'/home/config/app.conf',state:'modified'}}); });
