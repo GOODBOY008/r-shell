@@ -7,6 +7,7 @@ import { EDITOR_FILE_STATE_EVENT, EDITOR_FILE_SAVED_EVENT, EDITOR_FILE_STATE_REQ
 import { writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-manager';
 import { save, open as tauriOpen } from '@tauri-apps/plugin-dialog';
 import { withRetry, CancelledError } from '@/lib/async-retry';
+import { FALLBACK_REMOTE_HOME, resolveRemoteHome } from '@/lib/remote-home';
 import { Button } from './ui/button';
 import { Toggle } from './ui/toggle';
 import { Input } from './ui/input';
@@ -354,31 +355,26 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   useEffect(() => {
     if (!connectionId || !isConnected) return;
     let cancelled = false;
-    void invoke<string>('get_remote_home_dir', { connectionId })
-      .then((resolved) => {
-        if (cancelled) return;
-        const home = typeof resolved === 'string' && resolved.startsWith('/') ? resolved : '/home';
-        homePathRef.current = home;
-        setHomePath(home);
-        setHomeResolvedFor(connectionId);
-        // Move a fresh connection off the provisional /home once. Cached
-        // connections already restored their own path above.
-        if (
-          freshConnectionRef.current === connectionId
-          && committedPathRef.current === '/home'
-          && home !== '/home'
-        ) {
-          committedPathRef.current = home;
-          setCurrentPath(home);
-          setNavHistory([home]);
-          setNavIndex(0);
-        }
-        freshConnectionRef.current = null;
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setHomeResolvedFor(connectionId);
-      });
+    void resolveRemoteHome(connectionId).then((resolved) => {
+      if (cancelled) return;
+      const home = resolved ?? FALLBACK_REMOTE_HOME;
+      homePathRef.current = home;
+      setHomePath(home);
+      setHomeResolvedFor(connectionId);
+      // Move a fresh connection off the provisional /home once. Cached
+      // connections already restored their own path above.
+      if (
+        freshConnectionRef.current === connectionId
+        && committedPathRef.current === '/home'
+        && home !== '/home'
+      ) {
+        committedPathRef.current = home;
+        setCurrentPath(home);
+        setNavHistory([home]);
+        setNavIndex(0);
+      }
+      freshConnectionRef.current = null;
+    });
     return () => {
       cancelled = true;
     };

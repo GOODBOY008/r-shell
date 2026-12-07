@@ -27,6 +27,7 @@ import { FileWorkspaceQueue } from "./transfer-queue";
 import type { FileEntry } from "@/lib/file-entry-types";
 import { localParentPath, pathJoin } from "@/lib/file-entry-types";
 import { confinedFileDownload } from "@/lib/confined-download";
+import { resolveRemoteHome } from "@/lib/remote-home";
 import {
   enqueue,
   onItemSettled,
@@ -132,13 +133,8 @@ function FileBrowserSession({
     if (!isConnected || protocol !== 'SFTP' || resolvedHome !== undefined) return;
     let cancelled = false;
     async function resolveHome() {
-      let resolvedPath: string | undefined;
-      try {
-        const home = await invoke<string>('get_remote_home_dir', { connectionId });
-        if (home.startsWith('/')) resolvedPath = home;
-      } catch {
-        // Servers without REALPATH support can still list an absolute directory.
-      }
+      // Undefined means "not resolved"; a reconnect retries the lookup.
+      const resolvedPath = (await resolveRemoteHome(connectionId)) ?? undefined;
       if (cancelled) return;
       // A retry updates Home without restarting the pane at a new initial path.
       setSftpHome(previous => ({
