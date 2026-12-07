@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronRight, ChevronDown, Folder, FolderOpen, FolderSync, FolderLock, Monitor, MonitorUp, ScreenShare, Server, HardDrive, Plus, Pencil, Copy, Trash2, FolderPlus, FolderEdit, Zap, Clock, Search, X, ArrowUpRight, FileDown } from 'lucide-react';
 import { Button } from './ui/button';
+import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { Badge } from './ui/badge';
 import { Separator } from './ui/separator';
 import { Input } from './ui/input';
@@ -126,7 +127,7 @@ export function ConnectionManager({
   const shortcutBindings = useShortcutBindings();
   const newConnectionShortcut = formatKeyboardShortcut(
     shortcutBindings.newSession,
-    navigator.platform.toUpperCase().includes('MAC'),
+    currentPlatformIsMac(),
   );
   // Load connections from storage
   // The storage backend returns every folder expanded; reapply the folders

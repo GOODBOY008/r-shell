@@ -1,5 +1,5 @@
 import { useShortcutBindings } from '@/lib/shortcut-registry';
-import { formatKeyboardShortcut } from '@/lib/keyboard-shortcut-model';
+import { currentPlatformIsMac, formatKeyboardShortcut } from '@/lib/keyboard-shortcut-model';
 import React from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -40,15 +40,7 @@ interface TerminalContextMenuProps {
   searchActive?: boolean;
 }
 
-// Detect platform for keyboard shortcuts (using modern userAgentData with fallback)
-const isMac = typeof navigator !== 'undefined' && (
-  // Modern API (Chromium-based browsers)
-  (navigator as Navigator & { userAgentData?: { platform: string } }).userAgentData?.platform === 'macOS' ||
-  // Fallback for other browsers
-  navigator.platform?.toUpperCase().indexOf('MAC') >= 0 ||
-  // Additional fallback using userAgent
-  /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent)
-);
+const isMac = currentPlatformIsMac();
 const modKey = isMac ? '⌘' : 'Ctrl';
 
 export function TerminalContextMenu({

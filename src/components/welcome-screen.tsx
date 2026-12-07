@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowRight, ArrowUpRight, FolderTree, History, Keyboard, LayoutGrid, MonitorDot, Plus, Server, Settings, Terminal } from 'lucide-react';
 import { Button } from './ui/button';
+import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { formatKeyboardShortcut } from '@/lib/keyboard-shortcuts';
 import { useShortcutBindings } from '@/lib/shortcut-registry';
 import { ConnectionStorageManager } from '@/lib/connection-storage';
@@ -20,7 +21,7 @@ export function WelcomeScreen({ onNewConnection, onNewLocalTerminal, onOpenSetti
   const { t } = useTranslation();
   const { layout, toggleLeftSidebar } = useLayout();
   const shortcuts = useShortcutBindings();
-  const isMac = navigator.platform.toUpperCase().includes('MAC');
+  const isMac = currentPlatformIsMac();
   const shortcut = (value: string) => formatKeyboardShortcut(value, isMac);
   const recentConnections = useMemo(() => ConnectionStorageManager.getRecentConnections(5), []);
   const [openedAt] = useState(() => Date.now());

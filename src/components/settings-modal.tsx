@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { notify } from '@/lib/notifications';
+import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from './ui/dialog';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -106,7 +107,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
   const { t } = useTranslation();
   // Mirrors formatKeyboardShortcut's platform check: labels must show the
   // keys this machine actually uses (⌘N vs Ctrl+N, ⌃Tab vs Ctrl+Tab).
-  const isMac = typeof navigator !== 'undefined' && navigator.platform.toUpperCase().includes('MAC');
+  const isMac = currentPlatformIsMac();
 
   const [languagePref, setLanguagePref] = useState<string>(() => getLanguagePreference());
   const [localShellPath, setLocalShellPath] = useState('');

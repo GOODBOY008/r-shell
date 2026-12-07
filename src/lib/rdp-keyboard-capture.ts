@@ -1,4 +1,5 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import { currentPlatformIsMac } from './keyboard-shortcut-model';
 
 // Focus can transfer between mounted RDP tabs while an IPC is in flight.
 // Serialize all leases in this webview so a late acquire cannot revive a
@@ -10,7 +11,7 @@ export function installRdpKeyboardCapture(
   connectionId: string,
   onError: (error: unknown) => void,
 ): () => void {
-  if (!navigator.platform.toUpperCase().includes('MAC') || !isTauri()) return () => {};
+  if (!currentPlatformIsMac() || !isTauri()) return () => {};
 
   const owner = crypto.randomUUID();
   let revision = 0;

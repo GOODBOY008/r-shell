@@ -1,6 +1,7 @@
 import { useTranslation } from 'react-i18next';
 import { X, Plus, XCircle, ArrowRight, ArrowLeft, Copy, RefreshCw } from 'lucide-react';
 import { Button } from './ui/button';
+import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import {
   ContextMenu,
   ContextMenuContent,
@@ -48,7 +49,7 @@ export function ConnectionTabs({
   const { t } = useTranslation();
   // Follows the customizable close binding (shortcut registry).
   const shortcutBindings = useShortcutBindings();
-  const isMac = navigator.platform.toUpperCase().includes('MAC');
+  const isMac = currentPlatformIsMac();
   // Duplicate Tab is a menu action outside the remappable set — literal.
   const duplicateTabShortcut = formatKeyboardShortcut('Ctrl+D', isMac);
   const closeTabShortcut = formatKeyboardShortcut(

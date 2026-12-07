@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { invoke, isTauri } from '@tauri-apps/api/core';
@@ -11,6 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from './ui/dialog';
+import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { Button } from './ui/button';
 import { Separator } from './ui/separator';
 import { 
@@ -145,7 +146,7 @@ export function MenuBar({
   zenMode,
 }: MenuBarProps) {
   const { t } = useTranslation();
-  const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
+  const isMac = useMemo(() => currentPlatformIsMac(), []);
   const formatShortcut = (shortcut: string) => formatKeyboardShortcut(shortcut, isMac);
   // Menu shortcut hints follow the customizable bindings (shortcut registry)
   // so they can never drift from what the engine registers.
