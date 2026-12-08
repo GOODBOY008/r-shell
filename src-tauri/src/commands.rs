@@ -6728,3 +6728,303 @@ tcp 0";
         assert_eq!(parse_active_connections(netstat, false).len(), 1);
     }
 }
+
+// ── Custom font storage ────────────────────────────────────────────────
+//
+// Uploaded fonts live under `<app_data_dir>/custom-fonts/` instead of the
+// webview's IndexedDB, so they survive webview data resets and stay inside the
+// app's private data directory. `catalog.json` maps a content id to its display
+// label; each font body is a raw file named after the same id. Ids are produced
+// by the frontend (SHA-256 of the bytes, or a legacy family name) and stored
+// verbatim, so saved terminal/editor selections keep resolving after the
+// migration off IndexedDB.
+
+const CUSTOM_FONT_DIR: &str = "custom-fonts";
+const CUSTOM_FONT_CATALOG: &str = "catalog.json";
+const CUSTOM_FONT_MAX_ID: usize = 128;
+const CUSTOM_FONT_MAX_LABEL: usize = 512;
+
+// Serializes catalog/file mutations. Commands run in one process; the guard
+// keeps two windows from interleaving a read-modify-write of `catalog.json`.
+static CUSTOM_FONT_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomFontEntry {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct CustomFontCatalog {
+    #[serde(default)]
+    fonts: Vec<CustomFontEntry>,
+}
+
+struct CustomFontStore {
+    root: std::path::PathBuf,
+}
+
+impl CustomFontStore {
+    fn for_app(app: &tauri::AppHandle) -> Result<Self, String> {
+        let dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("Cannot resolve the app data directory: {e}"))?;
+        Ok(Self {
+            root: dir.join(CUSTOM_FONT_DIR),
+        })
+    }
+
+    fn files_dir(&self) -> std::path::PathBuf {
+        self.root.join("fonts")
+    }
+
+    fn catalog_path(&self) -> std::path::PathBuf {
+        self.root.join(CUSTOM_FONT_CATALOG)
+    }
+
+    /// Encode the id before turning it into a file name. Legacy v1 ids are
+    /// sanitized family names and may contain spaces or non-ASCII characters;
+    /// base64 keeps every id a flat, portable file name.
+    fn font_path(&self, id: &str) -> std::path::PathBuf {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let name = URL_SAFE_NO_PAD.encode(id.as_bytes());
+        self.files_dir().join(format!("font-{name}.bin"))
+    }
+
+    /// Ids come from the webview and are stored verbatim, but they must never
+    /// contain a path separator or control character.
+    fn valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= CUSTOM_FONT_MAX_ID
+            && id != "."
+            && id != ".."
+            && id.chars().all(|c| !c.is_control() && c != '/' && c != '\\')
+    }
+
+    fn read_catalog(&self) -> Result<Vec<CustomFontEntry>, String> {
+        match std::fs::read_to_string(self.catalog_path()) {
+            Ok(text) => {
+                let catalog: CustomFontCatalog = serde_json::from_str(&text)
+                    .map_err(|e| format!("Custom font catalog is corrupt: {e}"))?;
+                Ok(catalog.fonts)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(format!("Failed to read the custom font catalog: {e}")),
+        }
+    }
+
+    fn write_catalog(&self, fonts: &[CustomFontEntry]) -> Result<(), String> {
+        let mut fonts = fonts.to_vec();
+        fonts.sort_by(|a, b| a.label.cmp(&b.label).then(a.id.cmp(&b.id)));
+        let text = serde_json::to_string_pretty(&CustomFontCatalog { fonts })
+            .map_err(|e| format!("Failed to encode the custom font catalog: {e}"))?;
+        write_atomic(&self.catalog_path(), text.as_bytes())
+    }
+
+    fn list(&self) -> Result<Vec<CustomFontEntry>, String> {
+        let _guard = CUSTOM_FONT_LOCK
+            .lock()
+            .map_err(|_| "Custom font storage lock is poisoned")?;
+        let mut fonts = self.read_catalog()?;
+        // Drop metadata whose file disappeared (manual cleanup, failed write).
+        fonts.retain(|font| self.font_path(&font.id).is_file());
+        fonts.sort_by(|a, b| a.label.cmp(&b.label).then(a.id.cmp(&b.id)));
+        Ok(fonts)
+    }
+
+    fn store(&self, id: &str, label: &str, data: &[u8]) -> Result<(), String> {
+        if !Self::valid_id(id) {
+            return Err("Invalid custom font id".into());
+        }
+        let label = label.trim();
+        if label.is_empty() || label.len() > CUSTOM_FONT_MAX_LABEL {
+            return Err("Invalid custom font label".into());
+        }
+        let _guard = CUSTOM_FONT_LOCK
+            .lock()
+            .map_err(|_| "Custom font storage lock is poisoned")?;
+        write_atomic(&self.font_path(id), data)?;
+        let mut fonts = self.read_catalog()?;
+        match fonts.iter_mut().find(|font| font.id == id) {
+            Some(font) => font.label = label.to_string(),
+            None => fonts.push(CustomFontEntry {
+                id: id.to_string(),
+                label: label.to_string(),
+            }),
+        }
+        self.write_catalog(&fonts)
+    }
+
+    fn read(&self, id: &str) -> Result<Vec<u8>, String> {
+        if !Self::valid_id(id) {
+            return Err("Invalid custom font id".into());
+        }
+        let _guard = CUSTOM_FONT_LOCK
+            .lock()
+            .map_err(|_| "Custom font storage lock is poisoned")?;
+        std::fs::read(self.font_path(id))
+            .map_err(|e| format!("Custom font {id} is unavailable: {e}"))
+    }
+
+    fn delete(&self, ids: &[String]) -> Result<(), String> {
+        let _guard = CUSTOM_FONT_LOCK
+            .lock()
+            .map_err(|_| "Custom font storage lock is poisoned")?;
+        let mut fonts = self.read_catalog()?;
+        for id in ids {
+            if !Self::valid_id(id) {
+                return Err("Invalid custom font id".into());
+            }
+            match std::fs::remove_file(self.font_path(id)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Failed to delete custom font {id}: {e}")),
+            }
+        }
+        fonts.retain(|font| !ids.iter().any(|id| id == &font.id));
+        self.write_catalog(&fonts)
+    }
+}
+
+/// Write a file atomically: a sibling temp file is renamed over the target so a
+/// crash never leaves a half-written font or catalog behind.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("Invalid custom font storage path")?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create the custom font directory: {e}"))?;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp-{}-{unique}", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    std::fs::write(&tmp, bytes)
+        .map_err(|e| format!("Failed to write the custom font file: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Failed to replace the custom font file: {e}")
+    })
+}
+
+/// List the font catalog stored in the app data directory.
+#[tauri::command]
+pub fn custom_font_list(app: tauri::AppHandle) -> Result<Vec<CustomFontEntry>, String> {
+    CustomFontStore::for_app(&app)?.list()
+}
+
+/// Read one font body as base64 so the webview can register a `FontFace`.
+#[tauri::command]
+pub fn custom_font_read(app: tauri::AppHandle, id: String) -> Result<String, String> {
+    let bytes = CustomFontStore::for_app(&app)?.read(&id)?;
+    Ok(BASE64.encode(bytes))
+}
+
+/// Persist a font body named after its (content or legacy) id.
+#[tauri::command]
+pub fn custom_font_store(
+    app: tauri::AppHandle,
+    id: String,
+    label: String,
+    data: String,
+) -> Result<(), String> {
+    let bytes = BASE64
+        .decode(data.as_bytes())
+        .map_err(|e| format!("Custom font data is not valid base64: {e}"))?;
+    CustomFontStore::for_app(&app)?.store(&id, &label, &bytes)
+}
+
+/// Delete font bodies and their catalog entries.
+#[tauri::command]
+pub fn custom_font_delete(app: tauri::AppHandle, ids: Vec<String>) -> Result<(), String> {
+    CustomFontStore::for_app(&app)?.delete(&ids)
+}
+
+#[cfg(test)]
+mod custom_font_storage_tests {
+    use super::*;
+
+    fn store_at(dir: &std::path::Path) -> CustomFontStore {
+        CustomFontStore {
+            root: dir.join(CUSTOM_FONT_DIR),
+        }
+    }
+
+    #[test]
+    fn rejects_ids_that_could_escape_the_font_directory() {
+        for id in ["", ".", "..", "../escape", "a/b", "a\\b", "a\u{0}b"] {
+            assert!(!CustomFontStore::valid_id(id), "id {id:?} must be rejected");
+        }
+        // Legacy v1 ids are sanitized family names, spaces and all.
+        for id in ["rshell-font-0123abcd", "Legacy Mono", "等宽字体"] {
+            assert!(CustomFontStore::valid_id(id), "id {id:?} must be accepted");
+        }
+    }
+
+    #[test]
+    fn stores_lists_and_reads_font_bytes_with_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store
+            .store("rshell-font-aa", "My Font", &[1, 2, 3])
+            .unwrap();
+        assert_eq!(
+            store.list().unwrap(),
+            vec![CustomFontEntry {
+                id: "rshell-font-aa".into(),
+                label: "My Font".into()
+            }]
+        );
+        assert_eq!(store.read("rshell-font-aa").unwrap(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn storing_the_same_id_twice_updates_the_label_without_duplicating() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.store("id-1", "First", &[1]).unwrap();
+        store.store("id-1", "Renamed", &[2]).unwrap();
+        assert_eq!(
+            store.list().unwrap(),
+            vec![CustomFontEntry {
+                id: "id-1".into(),
+                label: "Renamed".into()
+            }]
+        );
+        assert_eq!(store.read("id-1").unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn catalog_survives_a_new_store_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        store_at(dir.path()).store("id-2", "On Disk", &[9]).unwrap();
+        assert_eq!(store_at(dir.path()).list().unwrap()[0].label, "On Disk");
+    }
+
+    #[test]
+    fn delete_removes_the_file_and_catalog_entry_and_tolerates_missing_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.store("id-a", "A", &[1]).unwrap();
+        store.store("id-b", "B", &[2]).unwrap();
+        store.delete(&["id-a".into(), "missing".into()]).unwrap();
+        assert_eq!(
+            store.list().unwrap(),
+            vec![CustomFontEntry {
+                id: "id-b".into(),
+                label: "B".into()
+            }]
+        );
+        assert!(!store.font_path("id-a").exists());
+    }
+
+    #[test]
+    fn list_hides_metadata_whose_file_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.store("id-c", "C", &[3]).unwrap();
+        std::fs::remove_file(store.font_path("id-c")).unwrap();
+        assert!(store.list().unwrap().is_empty());
+    }
+}

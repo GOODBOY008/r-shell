@@ -1,4 +1,4 @@
-import { isTauri } from '@tauri-apps/api/core';
+import { isTauri, invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import i18n from './i18n';
 import { readLocalBinaryFile } from './local-file-access';
@@ -11,10 +11,22 @@ const FONTS = 'fonts';
 const CATALOG = 'catalog';
 const CHANGED = 'rshell-custom-fonts-changed';
 
+// Where the fonts actually live. Tauri builds keep them in the app data
+// directory; browser dev keeps using IndexedDB. The marker records a completed
+// migration so a stale IndexedDB copy is never re-imported.
+const BACKEND_MARKER = 'rshell-custom-fonts-backend';
+const TAURI_BACKEND = 'tauri';
+
 export interface CustomFont {
   readonly id: string;
   readonly label: string;
   readonly value: string;
+}
+
+interface StoredFont {
+  id: string;
+  label: string;
+  data: ArrayBuffer;
 }
 
 const faces = new Map<string, FontFace>();
@@ -24,6 +36,9 @@ let catalog: readonly CustomFont[] = Object.freeze([]);
 let pending = Promise.resolve();
 let listening = false;
 let initialized = false;
+// null until the first load picks a backend. When the migration fails we stay
+// on IndexedDB for this session and keep the old data intact.
+let tauriBackend: boolean | null = null;
 
 export const getCustomFonts = (): readonly CustomFont[] => catalog;
 
@@ -47,6 +62,11 @@ async function contentId(data: ArrayBuffer): Promise<string> {
   return `rshell-font-${hex}`;
 }
 
+function labelFromFileName(fileName: string): string {
+  const basename = fileName.split(/[\\/]/).pop() || i18n.t('fontFamilySelect.defaultLabel');
+  return basename.replace(/\.[^.]+$/, '') || basename;
+}
+
 function publish(entries: CustomFont[]): void {
   entries.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
   if (entries.length === catalog.length && entries.every((font, i) =>
@@ -61,6 +81,13 @@ function forgetFace(id: string): void {
     document.fonts.delete(face);
     faces.delete(id);
   }
+}
+
+async function loadFace(id: string, data: ArrayBuffer): Promise<void> {
+  if (faces.has(id)) return;
+  const face = await new FontFace(id, data).load();
+  document.fonts.add(face);
+  faces.set(id, face);
 }
 
 function openDatabase(): Promise<IDBDatabase> {
@@ -134,7 +161,133 @@ function requestFamilies(value: string): Set<string> {
   return names;
 }
 
-async function refresh(strictFamilies?: ReadonlySet<string>): Promise<void> {
+// ── Tauri app-data backend ──────────────────────────────────────────────
+
+function toBase64(data: ArrayBuffer): string {
+  const bytes = new Uint8Array(data);
+  let binary = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
+function fromBase64(text: string): ArrayBuffer {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+
+interface CatalogEntry {
+  id: string;
+  label: string;
+}
+
+/** Read every font still stored by an older release, upgrading v1 in place. */
+async function readLegacyFonts(): Promise<StoredFont[]> {
+  const entries = await transaction('readonly', tx => {
+    const rows: { id: string; label: string; bytes: IDBRequest<ArrayBuffer | undefined> }[] = [];
+    const request = tx.objectStore(CATALOG).openCursor();
+    request.onsuccess = () => {
+      const row = request.result;
+      if (!row) return;
+      if (typeof row.key === 'string' && typeof row.value === 'string') {
+        rows.push({
+          id: row.key,
+          label: row.value,
+          bytes: tx.objectStore(FONTS).get(row.key) as IDBRequest<ArrayBuffer | undefined>,
+        });
+      }
+      row.continue();
+    };
+    return rows;
+  });
+  const fonts: StoredFont[] = [];
+  for (const { id, label, bytes } of entries) {
+    const data = bytes.result;
+    if (data) fonts.push({ id, label, data });
+  }
+  return fonts;
+}
+
+function deleteLegacyDatabase(): Promise<void> {
+  return new Promise(resolve => {
+    const request = indexedDB.deleteDatabase(DATABASE);
+    request.onsuccess = () => resolve();
+    // A blocked delete leaves the old copy behind, but the Tauri store is
+    // authoritative from here on — never reject the load for this.
+    request.onerror = () => resolve();
+    request.onblocked = () => resolve();
+  });
+}
+
+/**
+ * Copy legacy IndexedDB fonts into the app data directory exactly once.
+ *
+ * Ids are written verbatim, so the CSS values already saved in terminal and
+ * editor settings keep pointing at the same fonts. The database is removed
+ * only after every write succeeded; a failure mid-way leaves it untouched so
+ * the next launch can retry (writing the same id again is idempotent).
+ */
+async function migrateToTauriBackend(): Promise<boolean> {
+  if (localStorage.getItem(BACKEND_MARKER) === TAURI_BACKEND) return true;
+  // A blocked or unreadable legacy database is not a reason to switch
+  // backends: the fallback uses the same database, so let the error surface.
+  const legacy = await readLegacyFonts();
+  try {
+    for (const font of legacy) {
+      await invoke('custom_font_store', {
+        id: font.id,
+        label: font.label,
+        data: toBase64(font.data),
+      });
+    }
+  } catch {
+    // Keep the legacy data usable (and undeleted) for this session.
+    return false;
+  }
+  localStorage.setItem(BACKEND_MARKER, TAURI_BACKEND);
+  await deleteLegacyDatabase();
+  return true;
+}
+
+/** Pick a backend once per session; fall back to IndexedDB when migration fails. */
+async function resolveTauriBackend(): Promise<boolean> {
+  if (tauriBackend !== null) return tauriBackend;
+  if (!isTauri()) {
+    tauriBackend = false;
+    return false;
+  }
+  tauriBackend = await migrateToTauriBackend();
+  return tauriBackend;
+}
+
+async function refreshTauri(strictFamilies?: ReadonlySet<string>): Promise<void> {
+  const entries = await invoke<CatalogEntry[]>('custom_font_list');
+  const fonts = entries.map(({ id, label }) => fontEntry(id, label));
+  const ids = new Set(fonts.map(font => font.id));
+  for (const id of faces.keys()) {
+    if (!ids.has(id)) forgetFace(id);
+  }
+  const loaded = await Promise.allSettled(fonts.map(async font => {
+    if (!requested.has(font.id.toLowerCase()) || faces.has(font.id)) return;
+    const data = fromBase64(await invoke<string>('custom_font_read', { id: font.id }));
+    await loadFace(font.id, data);
+  }));
+  initialized = true;
+  publish(fonts);
+  for (const [i, result] of loaded.entries()) {
+    if (result.status === 'rejected' && strictFamilies?.has(fonts[i].id.toLowerCase())) {
+      throw result.reason;
+    }
+  }
+}
+
+// ── IndexedDB backend (browser dev and migration fallback) ──────────────
+
+async function refreshIndexedDb(strictFamilies?: ReadonlySet<string>): Promise<void> {
   const entries = await transaction('readonly', tx => {
     const rows: { font: CustomFont; bytes?: IDBRequest<ArrayBuffer | undefined> }[] = [];
     const request = tx.objectStore(CATALOG).openCursor();
@@ -157,9 +310,7 @@ async function refresh(strictFamilies?: ReadonlySet<string>): Promise<void> {
   const loaded = await Promise.allSettled(entries.map(async ({ font, bytes }) => {
     if (!bytes) return;
     if (!bytes.result) throw new Error(i18n.t('fontFamilySelect.dataMissing'));
-    const face = await new FontFace(font.id, bytes.result).load();
-    document.fonts.add(face);
-    faces.set(font.id, face);
+    await loadFace(font.id, bytes.result);
   }));
   initialized = true;
   publish(entries.map(({ font }) => font));
@@ -170,6 +321,11 @@ async function refresh(strictFamilies?: ReadonlySet<string>): Promise<void> {
       throw result.reason;
     }
   }
+}
+
+async function refresh(strictFamilies?: ReadonlySet<string>): Promise<void> {
+  if (await resolveTauriBackend()) return refreshTauri(strictFamilies);
+  return refreshIndexedDb(strictFamilies);
 }
 
 function observeChanges(): void {
@@ -184,7 +340,7 @@ function notifyOtherWindows(): void {
   try {
     localStorage.setItem(CHANGED, crypto.randomUUID());
   } catch {
-    // IndexedDB is authoritative even when localStorage notifications are unavailable.
+    // The font store is authoritative even when localStorage notifications are unavailable.
   }
 }
 
@@ -207,6 +363,53 @@ export function ensureCustomFont(value: string): Promise<void> {
   return enqueue(() => refresh(names));
 }
 
+async function addTauriFont(id: string, fileName: string, data: ArrayBuffer): Promise<CustomFont> {
+  const existing = catalog.find(font => font.id === id);
+  if (existing) {
+    await loadFace(existing.id, data);
+    return existing;
+  }
+  const label = labelFromFileName(fileName);
+  const font = fontEntry(id, label);
+  // Validate the font before persisting so a bad file leaves no trace.
+  const face = await new FontFace(font.id, data).load();
+  await invoke('custom_font_store', { id, label, data: toBase64(data) });
+  document.fonts.add(face);
+  faces.set(font.id, face);
+  publish([...catalog.filter(entry => entry.id !== font.id), font]);
+  notifyOtherWindows();
+  return font;
+}
+
+async function addIndexedDbFont(id: string, fileName: string, data: ArrayBuffer): Promise<CustomFont> {
+  const basename = fileName.split(/[\\/]/).pop() || i18n.t('fontFamilySelect.defaultLabel');
+  const label = basename.replace(/\.[^.]+$/, '') || basename;
+  const existingFace = faces.get(id);
+  const face = existingFace ?? await new FontFace(id, data).load();
+  // Another window may have added or removed this id since our last refresh.
+  // Read and insert in one transaction so the first committed label wins.
+  const storedLabel = await transaction('readwrite', tx => {
+    const labels = tx.objectStore(CATALOG);
+    const lookup: IDBRequest<unknown> = labels.get(id);
+    lookup.onsuccess = () => {
+      if (typeof lookup.result === 'string') return;
+      tx.objectStore(FONTS).put(data, id);
+      labels.put(label, id);
+    };
+    return lookup;
+  });
+  const firstLabel = storedLabel.result;
+  const isNew = typeof firstLabel !== 'string';
+  const font = fontEntry(id, isNew ? label : firstLabel);
+  if (!existingFace) {
+    document.fonts.add(face);
+    faces.set(id, face);
+  }
+  publish([...catalog.filter(entry => entry.id !== id), font]);
+  if (isNew) notifyOtherWindows();
+  return font;
+}
+
 export function addCustomFont(fileName: string, data: ArrayBuffer): Promise<CustomFont> {
   observeChanges();
   return enqueue(async () => {
@@ -214,44 +417,24 @@ export function addCustomFont(fileName: string, data: ArrayBuffer): Promise<Cust
       throw new Error(i18n.t('fontFamilySelect.fileTooLarge', { limit: MAX_FONT_LABEL }));
     }
     const id = await contentId(data);
-    const basename = fileName.split(/[\\/]/).pop() || i18n.t('fontFamilySelect.defaultLabel');
-    const label = basename.replace(/\.[^.]+$/, '') || basename;
-    const existingFace = faces.get(id);
-    const face = existingFace ?? await new FontFace(id, data).load();
-    // Another window may have added or removed this id since our last refresh.
-    // Read and insert in one transaction so the first committed label wins.
-    const storedLabel = await transaction('readwrite', tx => {
-      const labels = tx.objectStore(CATALOG);
-      const lookup: IDBRequest<unknown> = labels.get(id);
-      lookup.onsuccess = () => {
-        if (typeof lookup.result === 'string') return;
-        tx.objectStore(FONTS).put(data, id);
-        labels.put(label, id);
-      };
-      return lookup;
-    });
-    const firstLabel = storedLabel.result;
-    const isNew = typeof firstLabel !== 'string';
-    const font = fontEntry(id, isNew ? label : firstLabel);
-    if (!existingFace) {
-      document.fonts.add(face);
-      faces.set(id, face);
-    }
-    publish([...catalog.filter(entry => entry.id !== id), font]);
-    if (isNew) notifyOtherWindows();
-    return font;
+    if (await resolveTauriBackend()) return addTauriFont(id, fileName, data);
+    return addIndexedDbFont(id, fileName, data);
   });
 }
 
 export function removeCustomFonts(ids: readonly string[]): Promise<void> {
   if (ids.length === 0) return Promise.resolve();
   return enqueue(async () => {
-    await transaction('readwrite', tx => {
-      for (const id of ids) {
-        tx.objectStore(CATALOG).delete(id);
-        tx.objectStore(FONTS).delete(id);
-      }
-    });
+    if (await resolveTauriBackend()) {
+      await invoke('custom_font_delete', { ids });
+    } else {
+      await transaction('readwrite', tx => {
+        for (const id of ids) {
+          tx.objectStore(CATALOG).delete(id);
+          tx.objectStore(FONTS).delete(id);
+        }
+      });
+    }
     for (const id of ids) forgetFace(id);
     publish(catalog.filter(font => !ids.includes(font.id)));
     notifyOtherWindows();
