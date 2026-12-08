@@ -137,6 +137,25 @@ describe('custom fonts in settings', () => {
     expect(screen.getByRole('button', { name: `Remove custom font ${meslo.label}` })).toBeTruthy();
   });
 
+  it('cancels a staged removal when the same content is uploaded again', async () => {
+    // Content dedupe returns the same id for a re-import. If the pending
+    // removal survived, Save would delete the family the user just selected.
+    seedSharedFont();
+    const onClose = vi.fn();
+    render(<SettingsModal open onOpenChange={onClose} />);
+    clickButton(`Remove custom font ${meslo.label}`);
+    expectSelection('Menlo');
+
+    selectFontOption(/Add custom font/);
+    await waitFor(() => expectSelection(meslo.label));
+    expect(addCustomFont).toHaveBeenCalledWith(file.name, file.data);
+
+    clickButton('Save Settings');
+    await waitFor(() => expect(onClose).toHaveBeenCalledWith(false));
+    expect(removeCustomFonts).not.toHaveBeenCalled();
+    expect(loadAppearanceSettings().fontFamily).toBe(meslo.value);
+  });
+
   it('keeps a font while a saved preference still references it after a write failure', async () => {
     seedSharedFont();
     const write = Storage.prototype.setItem;

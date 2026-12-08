@@ -10,6 +10,8 @@ import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, Sele
 export interface CustomFontPickerProps {
   customFonts: readonly CustomFont[];
   onRemoveFont: (font: CustomFont) => void;
+  /** Called after an upload resolves, including a deduplicated re-import. */
+  onFontAdded?: (font: CustomFont) => void;
 }
 
 interface FontFamilySelectProps extends CustomFontPickerProps {
@@ -21,7 +23,7 @@ interface FontFamilySelectProps extends CustomFontPickerProps {
 
 const ADD_FONT = '__add-custom-font__';
 
-export function FontFamilySelect({ value, options, customFonts, onRemoveFont, onValueChange, 'aria-label': label }: FontFamilySelectProps) {
+export function FontFamilySelect({ value, options, customFonts, onRemoveFont, onFontAdded, onValueChange, 'aria-label': label }: FontFamilySelectProps) {
   const { t } = useTranslation();
   // Old uploads used the same CSS family as installed presets. A saved
   // preference may use the preset's canonical spelling, with different quotes.
@@ -48,6 +50,7 @@ export function FontFamilySelect({ value, options, customFonts, onRemoveFont, on
         const file = await pickFontFile();
         if (!file || request !== selection.current) return;
         const font = await addCustomFont(file.name, file.data);
+        onFontAdded?.(font);
         next = font.value;
       } else {
         const upload = customFonts.find(font => normalizeFontFamily(font.value, options) === next);

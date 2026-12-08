@@ -214,6 +214,12 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
     });
   };
 
+  const stageFontAddition = (font: CustomFont) => {
+    // Re-importing a font that is still queued for deletion must cancel the
+    // removal; otherwise saving would delete the family just selected.
+    setRemovedFonts(prev => prev.filter(removed => removed.id !== font.id));
+  };
+
   const stageFontRemoval = (font: CustomFont) => {
     setRemovedFonts(prev => [...prev, font]);
     const terminalValue = normalizeFontFamily(font.value, TERMINAL_FONT_FAMILIES);
@@ -396,6 +402,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
             <TerminalSection
               customFonts={customFonts}
               onRemoveFont={stageFontRemoval}
+              onFontAdded={stageFontAddition}
               appearance={terminalAppearance}
               onChange={updateTerminalAppearance}
               query={searchQuery}
@@ -407,6 +414,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
           <EditorSection
             customFonts={customFonts}
             onRemoveFont={stageFontRemoval}
+            onFontAdded={stageFontAddition}
             config={editorConfig}
             onChange={setEditorConfig}
             query={searchQuery}
