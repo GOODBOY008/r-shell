@@ -6,6 +6,7 @@
     "storageUnavailable": "Cannot open custom font storage",
     "transactionAborted": "Font transaction aborted",
     "dataMissing": "Custom font data is missing",
+    "fileTooLarge": "Font files must be {{limit}} or smaller",
     "add": "Add custom font…",
     "loadError": "Could not load the font file",
     "remove": "Remove custom font {{name}}",

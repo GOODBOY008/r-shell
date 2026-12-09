@@ -10,6 +10,8 @@ import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, Sele
 export interface CustomFontPickerProps {
   customFonts: readonly CustomFont[];
   onRemoveFont: (font: CustomFont) => void;
+  /** The returned callback accepts a completed upload if it still applies to these settings. */
+  beginFontUpload?: () => (font: CustomFont) => boolean;
 }
 
 interface FontFamilySelectProps extends CustomFontPickerProps {
@@ -21,7 +23,7 @@ interface FontFamilySelectProps extends CustomFontPickerProps {
 
 const ADD_FONT = '__add-custom-font__';
 
-export function FontFamilySelect({ value, options, customFonts, onRemoveFont, onValueChange, 'aria-label': label }: FontFamilySelectProps) {
+export function FontFamilySelect({ value, options, customFonts, onRemoveFont, beginFontUpload, onValueChange, 'aria-label': label }: FontFamilySelectProps) {
   const { t } = useTranslation();
   // Old uploads used the same CSS family as installed presets. A saved
   // preference may use the preset's canonical spelling, with different quotes.
@@ -45,9 +47,11 @@ export function FontFamilySelect({ value, options, customFonts, onRemoveFont, on
     const request = ++selection.current;
     try {
       if (next === ADD_FONT) {
+        const acceptUpload = beginFontUpload?.();
         const file = await pickFontFile();
         if (!file || request !== selection.current) return;
         const font = await addCustomFont(file.name, file.data);
+        if (request !== selection.current || acceptUpload?.(font) === false) return;
         next = font.value;
       } else {
         const upload = customFonts.find(font => normalizeFontFamily(font.value, options) === next);
@@ -59,7 +63,9 @@ export function FontFamilySelect({ value, options, customFonts, onRemoveFont, on
       if (request === selection.current) onValueChange(next);
     } catch (error) {
       if (request === selection.current) {
-        notify.error(t('fontFamilySelect.loadError'), { description: String(error) });
+        notify.error(t('fontFamilySelect.loadError'), {
+          description: error instanceof Error ? error.message : String(error),
+        });
       }
     }
   };

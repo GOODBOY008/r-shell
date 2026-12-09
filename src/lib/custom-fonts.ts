@@ -4,6 +4,8 @@ import i18n from './i18n';
 import { readLocalBinaryFile } from './local-file-access';
 
 const EXTENSIONS = ['ttf', 'otf', 'woff', 'woff2'];
+const MAX_FONT_BYTES = 5 * 1024 * 1024;
+const MAX_FONT_LABEL = '5 MB';
 const DATABASE = 'r-shell-custom-fonts';
 const FONTS = 'fonts';
 const CATALOG = 'catalog';
@@ -36,6 +38,13 @@ export const customFontValue = (id: string): string => `'${id}', monospace`;
 
 function fontEntry(id: string, label: string): CustomFont {
   return Object.freeze({ id, label, value: customFontValue(id) });
+}
+
+/** Content-addressed id so the same file uploaded twice reuses one entry. */
+async function contentId(data: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  const hex = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  return `rshell-font-${hex}`;
 }
 
 function publish(entries: CustomFont[]): void {
@@ -201,18 +210,35 @@ export function ensureCustomFont(value: string): Promise<void> {
 export function addCustomFont(fileName: string, data: ArrayBuffer): Promise<CustomFont> {
   observeChanges();
   return enqueue(async () => {
+    if (data.byteLength > MAX_FONT_BYTES) {
+      throw new Error(i18n.t('fontFamilySelect.fileTooLarge', { limit: MAX_FONT_LABEL }));
+    }
+    const id = await contentId(data);
     const basename = fileName.split(/[\\/]/).pop() || i18n.t('fontFamilySelect.defaultLabel');
     const label = basename.replace(/\.[^.]+$/, '') || basename;
-    const font = fontEntry(`rshell-font-${crypto.randomUUID()}`, label);
-    const face = await new FontFace(font.id, data).load();
-    await transaction('readwrite', tx => {
-      tx.objectStore(FONTS).add(data, font.id);
-      tx.objectStore(CATALOG).add(label, font.id);
+    const existingFace = faces.get(id);
+    const face = existingFace ?? await new FontFace(id, data).load();
+    // Another window may have added or removed this id since our last refresh.
+    // Read and insert in one transaction so the first committed label wins.
+    const storedLabel = await transaction('readwrite', tx => {
+      const labels = tx.objectStore(CATALOG);
+      const lookup: IDBRequest<unknown> = labels.get(id);
+      lookup.onsuccess = () => {
+        if (typeof lookup.result === 'string') return;
+        tx.objectStore(FONTS).put(data, id);
+        labels.put(label, id);
+      };
+      return lookup;
     });
-    document.fonts.add(face);
-    faces.set(font.id, face);
-    publish([...catalog, font]);
-    notifyOtherWindows();
+    const firstLabel = storedLabel.result;
+    const isNew = typeof firstLabel !== 'string';
+    const font = fontEntry(id, isNew ? label : firstLabel);
+    if (!existingFace) {
+      document.fonts.add(face);
+      faces.set(id, face);
+    }
+    publish([...catalog.filter(entry => entry.id !== id), font]);
+    if (isNew) notifyOtherWindows();
     return font;
   });
 }

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { SettingsModal } from '../settings-modal';
 import { addCustomFont, customFontValue, ensureCustomFont, pickFontFile, removeCustomFonts, type CustomFont } from '@/lib/custom-fonts';
 import { DEFAULT_EDITOR_CONFIG, loadEditorConfig } from '@/lib/editor-config';
@@ -28,8 +28,8 @@ const id = 'rshell-font-meslo';
 const meslo: CustomFont = { id, label: 'MesloLGS NF Regular', value: customFontValue(id) };
 const file = { name: 'MesloLGS NF Regular.ttf', data: new ArrayBuffer(8) };
 
-function selectFontOption(name: string | RegExp) {
-  fireEvent.keyDown(screen.getByRole('combobox', { name: 'Font Family' }), { key: 'ArrowDown' });
+function selectFontOption(name: string | RegExp, picker = screen.getByRole('combobox', { name: 'Font Family' })) {
+  fireEvent.keyDown(picker, { key: 'ArrowDown' });
   fireEvent.click(screen.getByRole('option', { name }));
 }
 
@@ -135,6 +135,52 @@ describe('custom fonts in settings', () => {
     clickButton('Terminal');
     expectSelection(meslo.label);
     expect(screen.getByRole('button', { name: `Remove custom font ${meslo.label}` })).toBeTruthy();
+  });
+
+  it('cancels a staged removal when the same content is uploaded again', async () => {
+    // Content dedupe returns the same id for a re-import. If the pending
+    // removal survived, Save would delete the family the user just selected.
+    seedSharedFont();
+    const onClose = vi.fn();
+    render(<SettingsModal open onOpenChange={onClose} />);
+    clickButton(`Remove custom font ${meslo.label}`);
+    expectSelection('Menlo');
+
+    selectFontOption(/Add custom font/);
+    await waitFor(() => expectSelection(meslo.label));
+    expect(addCustomFont).toHaveBeenCalledWith(file.name, file.data);
+
+    clickButton('Save Settings');
+    await waitFor(() => expect(onClose).toHaveBeenCalledWith(false));
+    expect(removeCustomFonts).not.toHaveBeenCalled();
+    expect(loadAppearanceSettings().fontFamily).toBe(meslo.value);
+  });
+
+  it.each(['Terminal', 'Editor', 'search results'])('honors a later removal in %s while a re-import is pending', async section => {
+    seedSharedFont();
+    let finishUpload!: (font: CustomFont) => void;
+    vi.mocked(addCustomFont).mockReturnValueOnce(new Promise(resolve => { finishUpload = resolve; }));
+    const onClose = vi.fn();
+    render(<SettingsModal open onOpenChange={onClose} />);
+
+    // Search shows both pickers at once. Start in the terminal picker and
+    // remove from the editor picker while the terminal picker is still mounted.
+    if (section === 'search results') {
+      fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Font Family' } });
+    }
+    const pickers = screen.getAllByRole('combobox', { name: 'Font Family' });
+    selectFontOption(/Add custom font/, pickers[0]);
+    await waitFor(() => expect(addCustomFont).toHaveBeenCalled());
+    if (section === 'Editor') clickButton('Editor');
+    const removeButtons = screen.getAllByRole('button', { name: `Remove custom font ${meslo.label}` });
+    fireEvent.click(removeButtons[section === 'search results' ? 1 : 0]);
+    await act(async () => { finishUpload(meslo); });
+
+    clickButton('Save Settings');
+    await waitFor(() => expect(onClose).toHaveBeenCalledWith(false));
+    expect(removeCustomFonts).toHaveBeenCalledWith([id]);
+    expect(loadAppearanceSettings().fontFamily).toBe(defaultAppearanceSettings.fontFamily);
+    expect(loadEditorConfig().fontFamily).toBe(DEFAULT_EDITOR_CONFIG.fontFamily);
   });
 
   it('keeps a font while a saved preference still references it after a write failure', async () => {

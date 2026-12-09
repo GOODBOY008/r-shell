@@ -22,7 +22,7 @@ interface EditorSectionProps extends CustomFontPickerProps {
   query: string;
 }
 
-export function EditorSection({ config, onChange, query, customFonts, onRemoveFont }: EditorSectionProps) {
+export function EditorSection({ config, onChange, query, customFonts, onRemoveFont, beginFontUpload }: EditorSectionProps) {
   const { t } = useTranslation();
 
   // t() is strictly keyed off en.json; the search helper takes dynamic keys,
@@ -85,6 +85,7 @@ export function EditorSection({ config, onChange, query, customFonts, onRemoveFo
                 <FontFamilySelect
                   customFonts={customFonts}
                   onRemoveFont={onRemoveFont}
+                  beginFontUpload={beginFontUpload}
                   value={config.fontFamily}
                   options={EDITOR_FONT_FAMILIES}
                   onValueChange={(value) => onChange(prev => ({ ...prev, fontFamily: value }))}

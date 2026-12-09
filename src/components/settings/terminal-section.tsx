@@ -52,7 +52,7 @@ interface TerminalSectionProps extends CustomFontPickerProps {
   query: string;
 }
 
-export function TerminalSection({ appearance, onChange, query, customFonts, onRemoveFont }: TerminalSectionProps) {
+export function TerminalSection({ appearance, onChange, query, customFonts, onRemoveFont, beginFontUpload }: TerminalSectionProps) {
   const { t } = useTranslation();
   const previewTheme = getThemeAwareTerminalTheme(appearance);
 
@@ -139,6 +139,7 @@ export function TerminalSection({ appearance, onChange, query, customFonts, onRe
                 <FontFamilySelect
                   customFonts={customFonts}
                   onRemoveFont={onRemoveFont}
+                  beginFontUpload={beginFontUpload}
                   value={appearance.fontFamily}
                   options={TERMINAL_FONT_FAMILIES}
                   onValueChange={(value) => onChange('fontFamily', value)}
