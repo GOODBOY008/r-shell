@@ -214,27 +214,31 @@ export function addCustomFont(fileName: string, data: ArrayBuffer): Promise<Cust
       throw new Error(i18n.t('fontFamilySelect.fileTooLarge', { limit: MAX_FONT_LABEL }));
     }
     const id = await contentId(data);
-    const existing = catalog.find(font => font.id === id);
-    if (existing) {
-      if (!faces.has(id)) {
-        const face = await new FontFace(id, data).load();
-        document.fonts.add(face);
-        faces.set(id, face);
-      }
-      return existing;
-    }
     const basename = fileName.split(/[\\/]/).pop() || i18n.t('fontFamilySelect.defaultLabel');
     const label = basename.replace(/\.[^.]+$/, '') || basename;
-    const font = fontEntry(id, label);
-    const face = await new FontFace(font.id, data).load();
-    await transaction('readwrite', tx => {
-      tx.objectStore(FONTS).put(data, font.id);
-      tx.objectStore(CATALOG).put(label, font.id);
+    const existingFace = faces.get(id);
+    const face = existingFace ?? await new FontFace(id, data).load();
+    // Another window may have added or removed this id since our last refresh.
+    // Read and insert in one transaction so the first committed label wins.
+    const storedLabel = await transaction('readwrite', tx => {
+      const labels = tx.objectStore(CATALOG);
+      const lookup: IDBRequest<unknown> = labels.get(id);
+      lookup.onsuccess = () => {
+        if (typeof lookup.result === 'string') return;
+        tx.objectStore(FONTS).put(data, id);
+        labels.put(label, id);
+      };
+      return lookup;
     });
-    document.fonts.add(face);
-    faces.set(font.id, face);
-    publish([...catalog.filter(entry => entry.id !== font.id), font]);
-    notifyOtherWindows();
+    const firstLabel = storedLabel.result;
+    const isNew = typeof firstLabel !== 'string';
+    const font = fontEntry(id, isNew ? label : firstLabel);
+    if (!existingFace) {
+      document.fonts.add(face);
+      faces.set(id, face);
+    }
+    publish([...catalog.filter(entry => entry.id !== id), font]);
+    if (isNew) notifyOtherWindows();
     return font;
   });
 }

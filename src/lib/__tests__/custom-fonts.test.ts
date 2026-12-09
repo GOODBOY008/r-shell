@@ -140,6 +140,37 @@ describe('custom font storage', () => {
     expect(reopened.getCustomFonts()).toHaveLength(1);
   });
 
+  it('keeps the first stored label when another window imports the same bytes before refreshing', async () => {
+    const firstWindow = await freshWindow();
+    const otherWindow = await freshWindow();
+    await otherWindow.loadCustomFonts();
+    const data = bytes(9);
+
+    const first = await firstWindow.addCustomFont('Original.ttf', data);
+    const duplicate = await otherWindow.addCustomFont('Renamed.ttf', data);
+
+    expect(duplicate).toEqual(first);
+    const reopened = await freshWindow();
+    await reopened.loadCustomFonts();
+    expect(reopened.getCustomFonts()).toEqual([first]);
+  });
+
+  it('restores the stored font on re-import after another window deleted it', async () => {
+    const firstWindow = await freshWindow();
+    const data = bytes(10);
+    const first = await firstWindow.addCustomFont('Original.ttf', data);
+    const otherWindow = await freshWindow();
+    await otherWindow.loadCustomFonts();
+
+    await firstWindow.removeCustomFonts([first.id]);
+    const reimported = await otherWindow.addCustomFont('Reimported.ttf', data);
+
+    const reopened = await freshWindow();
+    await reopened.loadCustomFonts([reimported.value]);
+    expect(reopened.getCustomFonts()).toEqual([reimported]);
+    expect([...faces].map(face => new Uint8Array(face.data)[0])).toEqual([10]);
+  });
+
   it('retains both live faces and persistent records when batch removal aborts', async () => {
     const store = await freshWindow();
     const a = await store.addCustomFont('First.ttf', bytes(4));
