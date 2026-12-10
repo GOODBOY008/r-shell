@@ -255,11 +255,18 @@ async function migrateToTauriBackend(): Promise<boolean> {
 
 /** Pick a backend once per session; fall back to IndexedDB when migration fails. */
 async function resolveTauriBackend(): Promise<boolean> {
-  if (tauriBackend !== null) return tauriBackend;
+  if (tauriBackend === true) return true;
   if (!isTauri()) {
     tauriBackend = false;
     return false;
   }
+  // Another window may have completed the cutover after our own attempt
+  // failed, so a fallback window must not keep writing to the obsolete store.
+  if (localStorage.getItem(BACKEND_MARKER) === TAURI_BACKEND) {
+    tauriBackend = true;
+    return true;
+  }
+  if (tauriBackend === false) return false;
   tauriBackend = await migrateToTauriBackend();
   return tauriBackend;
 }
@@ -386,6 +393,9 @@ async function addIndexedDbFont(id: string, fileName: string, data: ArrayBuffer)
   const label = basename.replace(/\.[^.]+$/, '') || basename;
   const existingFace = faces.get(id);
   const face = existingFace ?? await new FontFace(id, data).load();
+  // Another window may complete the migration while this font is loading;
+  // route the import to the app data store instead of the obsolete one.
+  if (await resolveTauriBackend()) return addTauriFont(id, fileName, data);
   // Another window may have added or removed this id since our last refresh.
   // Read and insert in one transaction so the first committed label wins.
   const storedLabel = await transaction('readwrite', tx => {
