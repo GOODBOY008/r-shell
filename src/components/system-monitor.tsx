@@ -134,7 +134,7 @@ function MonitorDashboard({
   </DropdownMenu>;
   return <div className="@container/monitor h-full min-h-0 min-w-0 flex flex-col">
     <Activity mode={viewMode}>
-      <div className="shrink-0 mb-2 px-1 space-y-1">
+      <div className="shrink-0 mb-2 space-y-1">
         <div className="flex flex-wrap items-center justify-between gap-1">
           <span className="text-[11px] text-muted-foreground" role="status">{scopeLabel}</span>
           <div className="flex min-w-0 flex-wrap gap-1">
@@ -156,7 +156,7 @@ function MonitorDashboard({
     </Activity>
     <ScrollArea className="flex-1 min-h-0 min-w-0 [&_[data-radix-scroll-area-viewport]>div]:!block">
       <BuiltinMonitorModules connectionId={connectionId} active={canCollect} visible={visible} enabled={enabled} emptyMessage={emptyMessage}>
-        {builtins => <div data-monitor-columns={config.columns} className={`grid grid-cols-1 items-start gap-4 pb-2 tabular-nums ${GRID_COLUMNS[config.columns]}`}>
+        {builtins => <div data-monitor-columns={config.columns} className={`grid grid-cols-1 items-start gap-4 tabular-nums ${GRID_COLUMNS[config.columns]}`}>
           {/* A layer per card prevents stale text in WKWebView after moving grid items. */}
           {config.modules.map((module, index) => <div key={module.id} data-monitor-id={module.id} hidden={!module.enabled && !editing}
             className={`min-w-0 transform-gpu ${dropTarget === module.id ? 'rounded-md outline-2 outline-primary -outline-offset-2' : ''}`}>

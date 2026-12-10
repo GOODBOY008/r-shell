@@ -44,8 +44,11 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
   const showWelcome = group.tabs.length === 0 && isLastGroup;
 
   // Keep the terminal's dimensions stable when focus moves between groups.
-  const containerClass = `h-full w-full min-w-0 flex flex-col border ${
-    isActive && !isLastGroup ? 'border-primary/60' : 'border-transparent'
+  // The active-group marker is drawn with an inset ring (box-shadow) instead of
+  // a border: a border would consume 1px around the section, leaving a hairline
+  // gap above the tab bar and misaligning the terminal with the file browser.
+  const containerClass = `h-full w-full min-w-0 flex flex-col ${
+    isActive && !isLastGroup ? 'ring-1 ring-inset ring-primary/60' : ''
   }`;
 
   return (

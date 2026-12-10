@@ -2435,11 +2435,11 @@ function AppContent() {
                       </TabsList>
 
                       <div className="flex-1 mt-0 overflow-hidden relative">
-                        <TabsContent value="monitor" forceMount className="absolute inset-0 mt-0 data-[state=inactive]:hidden">
-                          <div ref={attachMonitorHost} className="h-full overflow-hidden px-1 py-2" />
+                        <TabsContent value="monitor" forceMount className="absolute inset-0 mt-0 p-2 data-[state=inactive]:hidden">
+                          <div ref={attachMonitorHost} className="h-full overflow-hidden" />
                         </TabsContent>
 
-                        <TabsContent value="logs" forceMount className="absolute inset-0 mt-0 data-[state=inactive]:hidden">
+                        <TabsContent value="logs" forceMount className="absolute inset-0 mt-0 p-2 data-[state=inactive]:hidden">
                           {activeConnection && rightSidebar.mounted.has('logs') ? (
                             <ErrorBoundary label={t('app.logMonitor')}>
                               <LogMonitor
@@ -2453,8 +2453,8 @@ function AppContent() {
                           ) : null}
                         </TabsContent>
 
-                        <TabsContent value="commands" forceMount className="absolute inset-0 mt-0 data-[state=inactive]:hidden">
-                          <div className="h-full overflow-hidden px-1 py-2">
+                        <TabsContent value="commands" forceMount className="absolute inset-0 mt-0 p-2 data-[state=inactive]:hidden">
+                          <div className="h-full overflow-hidden">
                             {rightSidebar.mounted.has('commands') ? (
                               <ErrorBoundary label={t('app.quickCommands')}>
                                 <QuickCommandsPanel activeTerminalId={activeTerminalId} />
@@ -2463,7 +2463,7 @@ function AppContent() {
                           </div>
                         </TabsContent>
 
-                        <TabsContent value="port-forwarding" forceMount className="absolute inset-0 mt-0 data-[state=inactive]:hidden">
+                        <TabsContent value="port-forwarding" forceMount className="absolute inset-0 mt-0 p-2 data-[state=inactive]:hidden">
                           {rightSidebar.mounted.has('port-forwarding') ? (
                             <ErrorBoundary label={t('portForwarding.title')}>
                               <PortForwardingPanel
