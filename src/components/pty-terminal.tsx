@@ -1885,10 +1885,11 @@ export function PtyTerminal({
         />
       )}
       
-      {/* Terminal wrapper — inset-0 fills the entire container so the terminal
-           occupies all available space. The container background matches the
-           terminal theme so any partial-row gap at the bottom is invisible. */}
-      <div className="absolute inset-0 z-10 flex flex-col">
+      {/* Terminal wrapper — inset-0 fills the container; p-2 keeps the
+           terminal content from sitting flush against the group edges. The
+           container background matches the terminal theme so any partial-row
+           gap at the bottom is invisible. */}
+      <div className="absolute inset-0 z-10 flex flex-col p-2">
         <div ref={terminalRef} className="min-h-0 w-full flex-1" />
         {(localShell || terminalEnd) && (
           <div className={terminalEnd ? 'flex shrink-0 flex-wrap items-center gap-2 border-t bg-background px-3 py-2 text-sm text-foreground' : 'sr-only'}>

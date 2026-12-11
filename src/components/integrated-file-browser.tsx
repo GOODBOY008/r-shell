@@ -1529,9 +1529,9 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   }
 
   return (
-    <div ref={browserRef} data-shortcut-scope="files" className={`h-full flex flex-col bg-background border-t border-border ${resizingColumn ? 'cursor-col-resize select-none' : ''}`}>
+    <div ref={browserRef} data-shortcut-scope="files" className={`h-full flex flex-col bg-background ${resizingColumn ? 'cursor-col-resize select-none' : ''}`}>
       {/* File Browser Toolbar */}
-      <div className="relative z-10 py-2">
+      <div className="relative z-10">
         <div className="flex flex-wrap items-center gap-1 border-b border-border bg-sidebar px-2 py-1.5 text-xs">
           {/* Back */}
           <Button
@@ -1708,7 +1708,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       </div>
 
       {/* File List + Directory Tree */}
-      <div className="min-h-0 flex-1 pb-2">
+      <div className="min-h-0 flex-1">
         <ResizablePanelGroup
           direction="horizontal"
           autoSaveId="integrated-file-browser-split"
@@ -1751,7 +1751,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
           <ResizablePanel id="ssh-file-list" order={2} defaultSize={78} minSize={40}>
             <div
               ref={dropZoneRef}
-              className="relative flex flex-col h-full overflow-hidden rounded-md border border-border bg-card"
+              className="relative flex flex-col h-full overflow-hidden rounded-md ring-1 ring-inset ring-border bg-card"
               // Required on Linux/WebKit2GTK: without preventDefault the browser
               // never signals "drop accepted", so Tauri's native drop signal
               // never fires. Also suppresses the browser's default file-open

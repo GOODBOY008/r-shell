@@ -463,7 +463,7 @@ export function GroupTabBar({
 
   return (
     <>
-      <div className="bg-sidebar border-b border-border flex min-h-10 items-center">
+      <div className="bg-sidebar border-b border-border flex h-10 items-center">
         <div
           ref={tabBarRef}
           data-tab-bar-group={groupId}
@@ -485,7 +485,7 @@ export function GroupTabBar({
                   <div
                     ref={tab.id === activeTabId ? activeHeaderRef : undefined}
                     data-tab-id={tab.id}
-                    className={`relative flex items-center gap-2 px-3 py-2.5 border-r border-border/60 cursor-pointer group min-w-[clamp(3.75rem,48%,7rem)] max-w-[min(16rem,100%)] @max-sm:gap-1 @max-sm:px-1.5 @max-[10rem]:gap-0.5 @max-[10rem]:px-0.5 select-none transition-colors ${
+                    className={`relative flex items-center gap-2 self-stretch px-3 border-r border-border/60 cursor-pointer group min-w-[clamp(3.75rem,48%,7rem)] max-w-[min(16rem,100%)] @max-sm:gap-1 @max-sm:px-1.5 @max-[10rem]:gap-0.5 @max-[10rem]:px-0.5 select-none transition-colors ${
                       tab.id === activeTabId ? 'bg-background text-foreground shadow-[inset_0_2px_0_var(--primary)]' : 'text-muted-foreground hover:bg-background/60'
                     } ${dragGhost?.tabId === tab.id ? 'opacity-40' : ''}`}
                     onPointerDown={(e) => handlePointerDown(e, tab.id, tabLabels[index])}

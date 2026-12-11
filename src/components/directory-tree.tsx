@@ -359,7 +359,7 @@ export function DirectoryTree({
   const selectedPath = normalizePath(currentPath);
 
   return (
-    <div className="h-full w-full flex flex-col overflow-hidden rounded-lg border border-border bg-background/80 shadow-xs">
+    <div className="h-full w-full flex flex-col overflow-hidden rounded-lg ring-1 ring-inset ring-border bg-background/80 shadow-xs">
       <div className="px-2 py-1 flex items-center border-b border-border bg-muted/30 text-xs font-medium text-muted-foreground backdrop-blur-xs supports-backdrop-filter:bg-background/55">
         {t('directoryTree.directories')}
       </div>

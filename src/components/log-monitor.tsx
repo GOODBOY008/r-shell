@@ -782,7 +782,7 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
     <TooltipProvider delayDuration={300}>
       <div className="log-panel h-full min-w-0 flex flex-col text-foreground">
         {/* ── Row 1: Source selector ── */}
-        <div className="flex flex-wrap items-center gap-1 px-3 py-2 border-b border-border bg-sidebar/40 shrink-0">
+        <div className="flex flex-wrap items-center gap-1 py-2 border-b border-border bg-sidebar/40 shrink-0">
           <Select value={selectedSourceId} onValueChange={handleSourceChange}>
             <SelectTrigger aria-label={t('logMonitor.selectLogSource')} className="log-source-selector h-8! text-xs min-w-0">
               <SelectValue placeholder={t('logMonitor.selectLogSource')} />
@@ -959,7 +959,7 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
         </div>
 
         {selectedSource && (
-          <div className="truncate border-b border-border px-3 py-1.5 font-mono text-[11px] text-muted-foreground" title={selectedSource.path ?? selectedSource.name}>
+          <div className="truncate border-b border-border py-1.5 font-mono text-[11px] text-muted-foreground" title={selectedSource.path ?? selectedSource.name}>
             {selectedSource.path ?? selectedSource.name}
           </div>
         )}
@@ -967,7 +967,7 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
         {/* ── Optional: Custom path input ── */}
         {showCustomInput && (
           <form
-            className="flex items-center gap-1.5 px-2 py-1 border-b border-border bg-muted/20 shrink-0"
+            className="flex items-center gap-1.5 py-1 border-b border-border bg-muted/20 shrink-0"
             onSubmit={(event) => { event.preventDefault(); handleAddCustomPath(); }}
           >
             <Input
@@ -1001,7 +1001,7 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
         )}
 
         {/* ── Row 2: Filters ── */}
-        <div className="flex flex-wrap items-center gap-1.5 px-3 py-2 border-b border-border shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 py-2 border-b border-border shrink-0">
           {/* Search input */}
           <div className="log-search relative min-w-0">
             <Search className="absolute left-2 top-1/2 -translate-y-1/2 h-3 w-3 text-muted-foreground pointer-events-none" />
@@ -1110,7 +1110,7 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
         </div>
 
         {invalidRegex && (
-          <p id="log-regex-error" role="alert" className="border-b border-border bg-destructive/5 px-3 py-2 text-xs text-destructive">
+          <p id="log-regex-error" role="alert" className="border-b border-border bg-destructive/5 py-2 text-xs text-destructive">
             {t('logMonitor.invalidRegex')}
           </p>
         )}
@@ -1157,7 +1157,7 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
                 <div
                   key={`${line.lineNumber}-${line.raw.substring(0, 20)}`}
                   className={cn(
-                    "flex items-start gap-2 px-2 py-1.5 hover:bg-muted/40 transition-colors group",
+                    "flex items-start gap-2 py-1.5 hover:bg-muted/40 transition-colors group",
                     line.level !== "unknown" && LEVEL_COLORS[line.level].bg
                   )}
                 >
@@ -1203,7 +1203,7 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
         </div>
 
         {/* ── Status bar ── */}
-        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-1.5 text-[11px] text-muted-foreground border-t border-border bg-muted/30 shrink-0">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-1.5 text-[11px] text-muted-foreground border-t border-border bg-muted/30 shrink-0">
           {/* Line counts */}
           <span>
             {filteredLines.length === parsedLines.length
