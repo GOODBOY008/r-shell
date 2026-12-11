@@ -6758,6 +6758,17 @@ pub struct CustomFontEntry {
 struct CustomFontCatalog {
     #[serde(default)]
     fonts: Vec<CustomFontEntry>,
+    // Committed with the catalog so a delayed migration from another webview
+    // cannot overwrite a native change, even before localStorage catches up.
+    #[serde(default)]
+    legacy_migrated: bool,
+}
+
+#[derive(Deserialize)]
+pub struct LegacyCustomFont {
+    id: String,
+    label: String,
+    data: String,
 }
 
 struct CustomFontStore {
@@ -6802,22 +6813,20 @@ impl CustomFontStore {
             && id.chars().all(|c| !c.is_control() && c != '/' && c != '\\')
     }
 
-    fn read_catalog(&self) -> Result<Vec<CustomFontEntry>, String> {
+    fn read_catalog(&self) -> Result<CustomFontCatalog, String> {
         match std::fs::read_to_string(self.catalog_path()) {
-            Ok(text) => {
-                let catalog: CustomFontCatalog = serde_json::from_str(&text)
-                    .map_err(|e| format!("Custom font catalog is corrupt: {e}"))?;
-                Ok(catalog.fonts)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|e| format!("Custom font catalog is corrupt: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CustomFontCatalog::default()),
             Err(e) => Err(format!("Failed to read the custom font catalog: {e}")),
         }
     }
 
-    fn write_catalog(&self, fonts: &[CustomFontEntry]) -> Result<(), String> {
-        let mut fonts = fonts.to_vec();
-        fonts.sort_by(|a, b| a.label.cmp(&b.label).then(a.id.cmp(&b.id)));
-        let text = serde_json::to_string_pretty(&CustomFontCatalog { fonts })
+    fn write_catalog(&self, catalog: &mut CustomFontCatalog) -> Result<(), String> {
+        catalog
+            .fonts
+            .sort_by(|a, b| a.label.cmp(&b.label).then(a.id.cmp(&b.id)));
+        let text = serde_json::to_string_pretty(catalog)
             .map_err(|e| format!("Failed to encode the custom font catalog: {e}"))?;
         write_atomic(&self.catalog_path(), text.as_bytes())
     }
@@ -6826,34 +6835,63 @@ impl CustomFontStore {
         let _guard = CUSTOM_FONT_LOCK
             .lock()
             .map_err(|_| "Custom font storage lock is poisoned")?;
-        let mut fonts = self.read_catalog()?;
+        let mut fonts = self.read_catalog()?.fonts;
         // Drop metadata whose file disappeared (manual cleanup, failed write).
         fonts.retain(|font| self.font_path(&font.id).is_file());
         fonts.sort_by(|a, b| a.label.cmp(&b.label).then(a.id.cmp(&b.id)));
         Ok(fonts)
     }
 
-    fn store(&self, id: &str, label: &str, data: &[u8]) -> Result<(), String> {
+    fn write_font(
+        &self,
+        catalog: &mut CustomFontCatalog,
+        id: &str,
+        label: &str,
+        data: &[u8],
+    ) -> Result<(), String> {
         if !Self::valid_id(id) {
             return Err("Invalid custom font id".into());
         }
-        let label = label.trim();
-        if label.is_empty() || label.len() > CUSTOM_FONT_MAX_LABEL {
+        let trimmed_label = label.trim();
+        if trimmed_label.is_empty() || trimmed_label.len() > CUSTOM_FONT_MAX_LABEL {
             return Err("Invalid custom font label".into());
         }
-        let _guard = CUSTOM_FONT_LOCK
-            .lock()
-            .map_err(|_| "Custom font storage lock is poisoned")?;
         write_atomic(&self.font_path(id), data)?;
-        let mut fonts = self.read_catalog()?;
-        match fonts.iter_mut().find(|font| font.id == id) {
+        match catalog.fonts.iter_mut().find(|font| font.id == id) {
             Some(font) => font.label = label.to_string(),
-            None => fonts.push(CustomFontEntry {
+            None => catalog.fonts.push(CustomFontEntry {
                 id: id.to_string(),
                 label: label.to_string(),
             }),
         }
-        self.write_catalog(&fonts)
+        Ok(())
+    }
+
+    fn store(&self, id: &str, label: &str, data: &[u8]) -> Result<(), String> {
+        let _guard = CUSTOM_FONT_LOCK
+            .lock()
+            .map_err(|_| "Custom font storage lock is poisoned")?;
+        let mut catalog = self.read_catalog()?;
+        self.write_font(&mut catalog, id, label.trim(), data)?;
+        self.write_catalog(&mut catalog)
+    }
+
+    fn migrate(&self, fonts: Vec<LegacyCustomFont>) -> Result<(), String> {
+        let _guard = CUSTOM_FONT_LOCK
+            .lock()
+            .map_err(|_| "Custom font storage lock is poisoned")?;
+        let mut catalog = self.read_catalog()?;
+        if catalog.legacy_migrated {
+            return Ok(());
+        }
+        for font in fonts {
+            let bytes = BASE64
+                .decode(font.data.as_bytes())
+                .map_err(|e| format!("Custom font data is not valid base64: {e}"))?;
+            self.write_font(&mut catalog, &font.id, &font.label, &bytes)?;
+        }
+        catalog.legacy_migrated = true;
+        self.write_catalog(&mut catalog)
     }
 
     fn read(&self, id: &str) -> Result<Vec<u8>, String> {
@@ -6871,7 +6909,7 @@ impl CustomFontStore {
         let _guard = CUSTOM_FONT_LOCK
             .lock()
             .map_err(|_| "Custom font storage lock is poisoned")?;
-        let mut fonts = self.read_catalog()?;
+        let mut catalog = self.read_catalog()?;
         for id in ids {
             if !Self::valid_id(id) {
                 return Err("Invalid custom font id".into());
@@ -6882,8 +6920,10 @@ impl CustomFontStore {
                 Err(e) => return Err(format!("Failed to delete custom font {id}: {e}")),
             }
         }
-        fonts.retain(|font| !ids.iter().any(|id| id == &font.id));
-        self.write_catalog(&fonts)
+        catalog
+            .fonts
+            .retain(|font| !ids.iter().any(|id| id == &font.id));
+        self.write_catalog(&mut catalog)
     }
 }
 
@@ -6933,6 +6973,18 @@ pub fn custom_font_store(
         .decode(data.as_bytes())
         .map_err(|e| format!("Custom font data is not valid base64: {e}"))?;
     CustomFontStore::for_app(&app)?.store(&id, &label, &bytes)
+}
+
+/// Commit one legacy snapshot before any other webview can replay it.
+#[tauri::command]
+pub async fn custom_font_migrate(
+    app: tauri::AppHandle,
+    fonts: Vec<LegacyCustomFont>,
+) -> Result<(), String> {
+    let store = CustomFontStore::for_app(&app)?;
+    tauri::async_runtime::spawn_blocking(move || store.migrate(fonts))
+        .await
+        .map_err(|e| format!("Custom font migration could not complete: {e}"))?
 }
 
 /// Delete font bodies and their catalog entries.
@@ -7017,6 +7069,188 @@ mod custom_font_storage_tests {
             }]
         );
         assert!(!store.font_path("id-a").exists());
+    }
+
+    fn legacy_font(id: &str, byte: u8) -> LegacyCustomFont {
+        LegacyCustomFont {
+            id: id.into(),
+            label: id.into(),
+            data: BASE64.encode([byte]),
+        }
+    }
+
+    #[test]
+    fn late_migration_cannot_restore_a_native_deletion_or_replace_a_native_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store
+            .migrate(vec![legacy_font("deleted", 1), legacy_font("replaced", 2)])
+            .unwrap();
+        store
+            .delete(&["deleted".into(), "replaced".into()])
+            .unwrap();
+        store.store("replaced", "New import", &[3]).unwrap();
+
+        let reopened = store_at(dir.path());
+        reopened
+            .migrate(vec![legacy_font("deleted", 1), legacy_font("replaced", 2)])
+            .unwrap();
+
+        assert!(!reopened.font_path("deleted").exists());
+        assert_eq!(reopened.list().unwrap()[0].label, "New import");
+        assert_eq!(reopened.read("replaced").unwrap(), vec![3]);
+    }
+
+    #[test]
+    fn unsuccessful_migration_does_not_commit_the_cutover() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        let mut malformed = legacy_font("second", 2);
+        malformed.data = "! not base64".into();
+
+        assert!(store
+            .migrate(vec![legacy_font("first", 1), malformed])
+            .is_err());
+        assert!(!store.read_catalog().unwrap().legacy_migrated);
+        assert!(store.list().unwrap().is_empty());
+
+        store
+            .migrate(vec![legacy_font("first", 1), legacy_font("second", 2)])
+            .unwrap();
+        assert!(store.read_catalog().unwrap().legacy_migrated);
+        assert_eq!(store.read("second").unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn failed_font_write_keeps_the_published_catalog_and_can_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.store("existing", "Existing", &[9]).unwrap();
+        let published = std::fs::read(store.catalog_path()).unwrap();
+        // A directory at the second destination fails the actual rename after
+        // the first file was copied, without depending on OS permission rules.
+        std::fs::create_dir(store.font_path("second")).unwrap();
+
+        assert!(store
+            .migrate(vec![legacy_font("first", 1), legacy_font("second", 2)])
+            .is_err());
+        assert_eq!(std::fs::read(store.catalog_path()).unwrap(), published);
+        assert!(!store.read_catalog().unwrap().legacy_migrated);
+        assert_eq!(store.list().unwrap()[0].id, "existing");
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        std::fs::remove_dir(store.font_path("second")).unwrap();
+        let reopened = store_at(dir.path());
+        reopened
+            .migrate(vec![legacy_font("first", 1), legacy_font("second", 2)])
+            .unwrap();
+        assert!(reopened.read_catalog().unwrap().legacy_migrated);
+        assert_eq!(reopened.list().unwrap().len(), 3);
+        assert_eq!(reopened.read("first").unwrap(), vec![1]);
+        assert_eq!(reopened.read("second").unwrap(), vec![2]);
+        assert_eq!(reopened.read("existing").unwrap(), vec![9]);
+    }
+
+    #[test]
+    fn migration_preserves_legacy_uuid_and_exact_bytes_with_a_localized_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        let id = "rshell-font-12345678-1234-4abc-8def-123456789abc";
+        let bytes = [0, 1, 127, 128, 254, 255];
+        // The frontend supplies its existing localized default for a legacy
+        // whitespace-only label; the original key and body must stay intact.
+        store
+            .migrate(vec![LegacyCustomFont {
+                id: id.into(),
+                label: "自定义字体".into(),
+                data: BASE64.encode(bytes),
+            }])
+            .unwrap();
+
+        let reopened = store_at(dir.path());
+        assert_eq!(
+            reopened.list().unwrap(),
+            vec![CustomFontEntry {
+                id: id.into(),
+                label: "自定义字体".into(),
+            }]
+        );
+        assert_eq!(reopened.read(id).unwrap(), bytes);
+        assert!(reopened.read_catalog().unwrap().legacy_migrated);
+    }
+
+    #[test]
+    fn migration_preserves_nonblank_legacy_labels_but_new_imports_still_trim() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store
+            .migrate(vec![LegacyCustomFont {
+                id: "legacy".into(),
+                label: "  Ordinary  ".into(),
+                data: BASE64.encode([1]),
+            }])
+            .unwrap();
+        assert_eq!(store.list().unwrap()[0].label, "  Ordinary  ");
+
+        store.store("new", "  New import  ", &[2]).unwrap();
+        assert_eq!(
+            store
+                .list()
+                .unwrap()
+                .into_iter()
+                .find(|font| font.id == "new")
+                .unwrap()
+                .label,
+            "New import"
+        );
+    }
+
+    #[test]
+    fn another_windows_delayed_snapshot_is_ignored_after_cutover_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let window_a = store_at(dir.path());
+        let window_b = store_at(dir.path());
+        let (snapshot_taken, snapshot_ready) = std::sync::mpsc::channel();
+        let (resume, proceed) = std::sync::mpsc::channel();
+        let delayed = std::thread::spawn(move || {
+            let snapshot = vec![legacy_font("old", 1)];
+            snapshot_taken.send(()).unwrap();
+            proceed.recv().unwrap();
+            window_b.migrate(snapshot)
+        });
+        snapshot_ready.recv().unwrap();
+
+        window_a.migrate(vec![legacy_font("old", 1)]).unwrap();
+        window_a.delete(&["old".into()]).unwrap();
+        window_a.store("new", "New import", &[2]).unwrap();
+        resume.send(()).unwrap();
+        delayed.join().unwrap().unwrap();
+
+        let reopened = store_at(dir.path());
+        assert!(reopened.read("old").is_err());
+        assert_eq!(reopened.list().unwrap().len(), 1);
+        assert_eq!(reopened.list().unwrap()[0].id, "new");
+        assert_eq!(reopened.read("new").unwrap(), vec![2]);
+        assert!(reopened.read_catalog().unwrap().legacy_migrated);
+    }
+
+    #[test]
+    fn reads_catalogs_written_before_the_native_migration_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        write_atomic(&store.font_path("existing"), &[1]).unwrap();
+        write_atomic(
+            &store.catalog_path(),
+            br#"{"fonts":[{"id":"existing","label":"Existing"}]}"#,
+        )
+        .unwrap();
+
+        store.migrate(Vec::new()).unwrap();
+
+        let catalog = store.read_catalog().unwrap();
+        assert!(catalog.legacy_migrated);
+        assert_eq!(catalog.fonts[0].id, "existing");
+        assert_eq!(store.read("existing").unwrap(), vec![1]);
     }
 
     #[test]

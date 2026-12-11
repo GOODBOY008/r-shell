@@ -4,6 +4,7 @@
     "defaultLabel": "Custom Font",
     "upgradeBlocked": "Close other R-Shell windows to upgrade custom font storage",
     "storageUnavailable": "Cannot open custom font storage",
+    "migrationReadOnly": "Custom fonts are read-only until migration finishes. If it does not finish, restart R-Shell and try again.",
     "transactionAborted": "Font transaction aborted",
     "dataMissing": "Custom font data is missing",
     "fileTooLarge": "Font files must be {{limit}} or smaller",

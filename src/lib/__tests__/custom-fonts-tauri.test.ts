@@ -1,6 +1,7 @@
 import { IDBDatabase as FakeDatabase, IDBFactory } from 'fake-indexeddb';
 import { webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import zhCN from '@/locales/zh-CN.json';
 
 const tauri = vi.hoisted(() => ({
   isTauri: true,
@@ -57,8 +58,8 @@ function seedLegacyFonts(fonts: { id: string; label: string; data: ArrayBuffer }
   });
 }
 
-function storeCalls() {
-  return tauri.invoke.mock.calls.filter(([command]) => command === 'custom_font_store').length;
+function migrationCalls() {
+  return tauri.invoke.mock.calls.filter(([command]) => command === 'custom_font_migrate').length;
 }
 
 beforeEach(() => {
@@ -71,8 +72,17 @@ beforeEach(() => {
   tauri.isTauri = true;
   tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
     switch (command) {
+      case 'custom_font_migrate': {
+        const { fonts } = args as { fonts: { id: string; label: string; data: string }[] };
+        for (const font of fonts) {
+          if (!font.label.trim()) throw new Error('Invalid custom font label');
+          backend.set(font.id, font);
+        }
+        return null;
+      }
       case 'custom_font_store': {
         const { id, label, data } = args as { id: string; label: string; data: string };
+        if (!label.trim()) throw new Error('Invalid custom font label');
         backend.set(id, { id, label, data });
         return null;
       }
@@ -121,24 +131,24 @@ describe('custom font storage in the Tauri app data directory', () => {
     await seedLegacyFonts([{ id, label: 'Persisted', data: bytes(8) }]);
     const first = await freshWindow();
     await first.loadCustomFonts([savedValue(id)]);
-    const migrations = storeCalls();
+    const migrations = migrationCalls();
     expect(migrations).toBe(1);
 
     const reopened = await freshWindow();
     await reopened.loadCustomFonts([savedValue(id)]);
 
-    expect(storeCalls()).toBe(migrations);
+    expect(migrationCalls()).toBe(migrations);
     expect(reopened.getCustomFonts()).toEqual([
       { id, label: 'Persisted', value: savedValue(id) },
     ]);
     expect([...faces].map(face => new Uint8Array(face.data)[0])).toEqual([8]);
   });
 
-  it('keeps using IndexedDB and preserves its data when the migration write fails', async () => {
+  it('keeps legacy fonts readable when the migration write fails', async () => {
     const id = 'rshell-font-ghi';
     await seedLegacyFonts([{ id, label: 'Fallback', data: bytes(9) }]);
     tauri.invoke.mockImplementation(async (command: string) => {
-      if (command === 'custom_font_store') throw new Error('disk unavailable');
+      if (command === 'custom_font_migrate') throw new Error('disk unavailable');
       throw new Error(`unexpected command ${command}`);
     });
 
@@ -151,6 +161,88 @@ describe('custom font storage in the Tauri app data directory', () => {
     expect([...faces].map(face => new Uint8Array(face.data)[0])).toEqual([9]);
     expect(localStorage.getItem('rshell-custom-fonts-backend')).toBeNull();
     expect(await databaseNames()).toContain('r-shell-custom-fonts');
+  });
+
+  it('keeps the legacy database until migration commits and retries a failed attempt on restart', async () => {
+    const id = 'rshell-font-retry';
+    await seedLegacyFonts([{ id, label: 'Retry', data: bytes(6) }]);
+    const normalInvoke = tauri.invoke.getMockImplementation()!;
+    let fail = true;
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'custom_font_migrate' || command === 'custom_font_store') {
+        expect(await databaseNames()).toContain('r-shell-custom-fonts');
+        expect(localStorage.getItem('rshell-custom-fonts-backend')).toBeNull();
+        if (fail) throw new Error('disk unavailable');
+      }
+      return normalInvoke(command, args);
+    });
+    const first = await freshWindow();
+    await first.loadCustomFonts([savedValue(id)]);
+    expect(backend.size).toBe(0);
+    expect(await databaseNames()).toContain('r-shell-custom-fonts');
+    expect(localStorage.getItem('rshell-custom-fonts-backend')).toBeNull();
+    expect([...faces].map(face => [...new Uint8Array(face.data)])).toEqual([[6]]);
+
+    fail = false;
+    const restarted = await freshWindow();
+    await restarted.loadCustomFonts([savedValue(id)]);
+    expect(backend.get(id)).toEqual({ id, label: 'Retry', data: btoa('\x06') });
+    expect(restarted.getCustomFonts()).toEqual([{ id, label: 'Retry', value: savedValue(id) }]);
+    expect(await databaseNames()).not.toContain('r-shell-custom-fonts');
+    expect(localStorage.getItem('rshell-custom-fonts-backend')).toBe('tauri');
+  });
+
+  it('keeps browser development imports and deletes writable in IndexedDB', async () => {
+    tauri.isTauri = false;
+    const store = await freshWindow();
+    await store.loadCustomFonts();
+    const font = await store.addCustomFont('Browser.ttf', bytes(5));
+    expect(store.getCustomFonts()).toEqual([font]);
+    expect(backend.size).toBe(0);
+    expect(localStorage.getItem('rshell-custom-fonts-backend')).toBeNull();
+    expect(await databaseNames()).toContain('r-shell-custom-fonts');
+
+    const restarted = await freshWindow();
+    await restarted.loadCustomFonts([font.value]);
+    expect(restarted.getCustomFonts()).toEqual([font]);
+    expect([...faces].map(face => [...new Uint8Array(face.data)])).toEqual([[5]]);
+    await restarted.removeCustomFonts([font.id]);
+    const afterDelete = await freshWindow();
+    await afterDelete.loadCustomFonts();
+    expect(afterDelete.getCustomFonts()).toEqual([]);
+    expect(tauri.invoke.mock.calls.filter(([command]) => command.startsWith('custom_font_'))).toEqual([]);
+  });
+
+  it.each(['   ', '\t\r\n\u00a0', ''])('migrates a blank legacy label %j using the localized default without changing ids or bytes', async label => {
+    const ordinary = 'rshell-font-6cee98c0-1bce-4aeb-9cb5-805cabb820b2';
+    const whitespace = 'rshell-font-5051c1db-16ab-4fc5-b4f9-7cc4b82ef550';
+    await seedLegacyFonts([
+      { id: ordinary, label: '  Ordinary  ', data: bytes(7) },
+      { id: whitespace, label, data: bytes(8) },
+    ]);
+    const first = await freshWindow();
+    const { changeLanguage } = await import('../i18n');
+    await changeLanguage('zh-CN');
+    await first.loadCustomFonts([savedValue(ordinary), savedValue(whitespace)]);
+
+    expect(localStorage.getItem('rshell-custom-fonts-backend')).toBe('tauri');
+    expect(await databaseNames()).not.toContain('r-shell-custom-fonts');
+    expect(backend.get(ordinary)).toEqual({ id: ordinary, label: '  Ordinary  ', data: btoa('\x07') });
+    expect(backend.get(whitespace)).toEqual({
+      id: whitespace, label: zhCN.fontFamilySelect.defaultLabel, data: btoa('\x08'),
+    });
+    expect(first.getCustomFonts().find(font => font.id === whitespace)?.value).toBe(savedValue(whitespace));
+    expect([...faces].map(face => [face.family, [...new Uint8Array(face.data)]]).sort()).toEqual(
+      [[ordinary, [7]], [whitespace, [8]]].sort(),
+    );
+    await changeLanguage('en');
+
+    const reopened = await freshWindow();
+    await reopened.loadCustomFonts([savedValue(ordinary), savedValue(whitespace)]);
+    expect([...faces].map(face => face.family).sort()).toEqual([whitespace, ordinary]);
+    const added = await reopened.addCustomFont('New.ttf', bytes(9));
+    await reopened.removeCustomFonts([added.id]);
+    expect(backend.has(added.id)).toBe(false);
   });
 
   it('stores uploads and removes fonts through the app data commands', async () => {

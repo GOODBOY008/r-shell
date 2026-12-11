@@ -643,6 +643,7 @@ pub fn run() {
             commands::custom_font_list,
             commands::custom_font_read,
             commands::custom_font_store,
+            commands::custom_font_migrate,
             commands::custom_font_delete,
             managed_keys::managed_key_list,
             managed_keys::managed_key_inspect,

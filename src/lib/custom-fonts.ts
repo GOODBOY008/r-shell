@@ -237,13 +237,15 @@ async function migrateToTauriBackend(): Promise<boolean> {
   // backends: the fallback uses the same database, so let the error surface.
   const legacy = await readLegacyFonts();
   try {
-    for (const font of legacy) {
-      await invoke('custom_font_store', {
-        id: font.id,
-        label: font.label,
-        data: toBase64(font.data),
-      });
-    }
+    await invoke('custom_font_migrate', {
+      fonts: legacy.map(({ id, label, data }) => ({
+        id,
+        // v3.4.4 accepted filenames such as "   .ttf". A missing display
+        // label must not block migration of this font or the rest of the catalog.
+        label: label.trim() ? label : i18n.t('fontFamilySelect.defaultLabel'),
+        data: toBase64(data),
+      })),
+    });
   } catch {
     // Keep the legacy data usable (and undeleted) for this session.
     return false;
@@ -339,7 +341,9 @@ function observeChanges(): void {
   if (listening) return;
   listening = true;
   window.addEventListener('storage', event => {
-    if (event.key === CHANGED) void enqueue(() => refresh()).catch(() => {});
+    if (event.key === CHANGED || event.key === BACKEND_MARKER) {
+      void enqueue(() => refresh()).catch(() => {});
+    }
   });
 }
 
@@ -393,9 +397,6 @@ async function addIndexedDbFont(id: string, fileName: string, data: ArrayBuffer)
   const label = basename.replace(/\.[^.]+$/, '') || basename;
   const existingFace = faces.get(id);
   const face = existingFace ?? await new FontFace(id, data).load();
-  // Another window may complete the migration while this font is loading;
-  // route the import to the app data store instead of the obsolete one.
-  if (await resolveTauriBackend()) return addTauriFont(id, fileName, data);
   // Another window may have added or removed this id since our last refresh.
   // Read and insert in one transaction so the first committed label wins.
   const storedLabel = await transaction('readwrite', tx => {
@@ -428,6 +429,9 @@ export function addCustomFont(fileName: string, data: ArrayBuffer): Promise<Cust
     }
     const id = await contentId(data);
     if (await resolveTauriBackend()) return addTauriFont(id, fileName, data);
+    // Desktop fallback is read-only: another window may already have taken
+    // the legacy snapshot without publishing the completed migration yet.
+    if (isTauri()) throw new Error(i18n.t('fontFamilySelect.migrationReadOnly'));
     return addIndexedDbFont(id, fileName, data);
   });
 }
@@ -438,6 +442,7 @@ export function removeCustomFonts(ids: readonly string[]): Promise<void> {
     if (await resolveTauriBackend()) {
       await invoke('custom_font_delete', { ids });
     } else {
+      if (isTauri()) throw new Error(i18n.t('fontFamilySelect.migrationReadOnly'));
       await transaction('readwrite', tx => {
         for (const id of ids) {
           tx.objectStore(CATALOG).delete(id);

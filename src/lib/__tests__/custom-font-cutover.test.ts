@@ -22,7 +22,10 @@ const oldId = 'legacy-fixture';
 const newData = () => data(2);
 const wantedId = `rshell-font-${createHash('sha256').update(new Uint8Array(newData())).digest('hex')}`;
 type NativeEntry = { id: string; label: string; data: string };
+type NativeArgs = NativeEntry & { fonts: NativeEntry[]; ids: string[] };
 let native: Map<string, NativeEntry>;
+let nativeMigrated: boolean;
+let beforeMigrationCommit: (() => Promise<void>) | undefined;
 let loaded: Set<string>;
 let beforeFontLoad: ((family: string) => Promise<void>) | undefined;
 
@@ -40,6 +43,9 @@ async function openWindow() {
 
 beforeEach(async () => {
   native = new Map();
+  isTauri.mockReturnValue(true);
+  nativeMigrated = false;
+  beforeMigrationCommit = undefined;
   loaded = new Set();
   beforeFontLoad = undefined;
   vi.stubGlobal('indexedDB', new IDBFactory());
@@ -54,12 +60,36 @@ beforeEach(async () => {
     async load() { await beforeFontLoad?.(this.family); return this; }
   });
   let failOnce = true;
-  invoke.mockReset().mockImplementation(async (command: string, args?: NativeEntry) => {
+  invoke.mockReset().mockImplementation(async (command: string, args?: NativeArgs) => {
     if (command === 'custom_font_list') return [...native.values()].map(({ id, label }) => ({ id, label }));
     if (command === 'custom_font_read') return native.get(args!.id)!.data;
+    if (command === 'custom_font_migrate') {
+      if (failOnce && args!.fonts.some(font => font.id === oldId)) {
+        failOnce = false;
+        throw new Error('fixture: migration store failed');
+      }
+      await beforeMigrationCommit?.();
+      if (!nativeMigrated) {
+        for (const font of args!.fonts) native.set(font.id, font);
+        nativeMigrated = true;
+      }
+      return;
+    }
     if (command === 'custom_font_store') {
-      if (failOnce && args!.id === oldId) { failOnce = false; throw new Error('fixture: migration store failed'); }
+      // Also model the old per-font migration command so these schedules
+      // exercise the regression on the original PR, rather than timing out.
+      if (args!.id === oldId) {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error('fixture: migration store failed');
+        }
+        await beforeMigrationCommit?.();
+      }
       native.set(args!.id, args!);
+      return;
+    }
+    if (command === 'custom_font_delete') {
+      for (const id of args!.ids) native.delete(id);
       return;
     }
     throw new Error(`Unexpected IPC: ${command}`);
@@ -104,6 +134,86 @@ describe('desktop custom font migration across windows', () => {
     expect(native.has(oldId)).toBe(true);
     const [result] = await Promise.allSettled([a.addCustomFont('new.ttf', newData())]);
     await assertImportOutcome(result);
+  });
+
+  it.each(['import', 'delete'] as const)('refuses an IndexedDB %s while another window is copying a legacy snapshot', async operation => {
+    const a = await openWindow();
+    await a.loadCustomFonts([a.customFontValue(oldId)]);
+    expect(a.getCustomFonts().map(font => font.id)).toEqual([oldId]);
+    const copiedSnapshot = deferred();
+    const resume = deferred();
+    beforeMigrationCommit = async () => {
+      copiedSnapshot.release();
+      await resume.promise;
+    };
+    const b = await openWindow();
+    const migration = b.loadCustomFonts();
+    await copiedSnapshot.promise;
+
+    const mutate = () => operation === 'import'
+      ? a.addCustomFont('racing.ttf', newData())
+      : a.removeCustomFonts([oldId]);
+    let result!: PromiseSettledResult<unknown>;
+    try {
+      expect(localStorage.getItem('rshell-custom-fonts-backend')).toBeNull();
+      [result] = await Promise.allSettled([mutate()]);
+    } finally {
+      resume.release();
+      await migration;
+    }
+    // If an implementation acknowledges the operation, a restart must retain
+    // it. On the old implementation this exposes lost imports and revived deletes.
+    const afterMigration = await openWindow();
+    await afterMigration.loadCustomFonts();
+    if (result.status === 'fulfilled') {
+      const ids = afterMigration.getCustomFonts().map(font => font.id);
+      if (operation === 'import') expect(ids).toContain(wantedId);
+      else expect(ids).not.toContain(oldId);
+    }
+    expect(result.status).toBe('rejected');
+    if (result.status === 'rejected') {
+      expect(result.reason.message).toBe('fontFamilySelect.migrationReadOnly');
+    }
+    await mutate();
+
+    const restarted = await openWindow();
+    await restarted.loadCustomFonts();
+    expect(restarted.getCustomFonts().map(font => font.id).sort()).toEqual(
+      operation === 'import' ? [oldId, wantedId] : [],
+    );
+  });
+
+  it('does not replay a delayed legacy snapshot after another window migrates and deletes a font', async () => {
+    const a = await openWindow();
+    await a.loadCustomFonts(); // Keep A on the readable fallback after the fixture failure.
+    const snapshotTaken = deferred();
+    const resume = deferred();
+    let attempts = 0;
+    beforeMigrationCommit = async () => {
+      if (++attempts === 1) {
+        snapshotTaken.release();
+        await resume.promise;
+      }
+    };
+    const b = await openWindow();
+    const delayedMigration = b.loadCustomFonts();
+    await snapshotTaken.promise;
+    try {
+      const c = await openWindow();
+      await c.loadCustomFonts();
+      expect(native.has(oldId)).toBe(true);
+      await a.removeCustomFonts([oldId]);
+      expect(native.has(oldId)).toBe(false);
+    } finally {
+      resume.release();
+      await delayedMigration;
+    }
+
+    expect(b.getCustomFonts()).toEqual([]);
+    const restarted = await openWindow();
+    await restarted.loadCustomFonts([restarted.customFontValue(oldId)]);
+    expect(restarted.getCustomFonts()).toEqual([]);
+    expect(native.has(oldId)).toBe(false);
   });
 
   it('does not strand a legacy import already in flight when another window cuts over', async () => {
@@ -178,6 +288,7 @@ describe('Cloud Sync with file-backed custom fonts', () => {
     await syncA.prepareSync();
     await syncA.commitSync({});
     expect(syncA.getSyncView()).toMatchObject({ phase: 'synced', error: null });
+    expect(uploaded.id).toMatch(/^rshell-font-[0-9a-f]{64}$/);
     expect(remote!.records).toMatchObject({
       'terminal/fontFamily': uploaded.value,
       'editor/fontFamily': uploaded.value,
@@ -192,6 +303,7 @@ describe('Cloud Sync with file-backed custom fonts', () => {
     localStorage.clear();
     vi.stubGlobal('indexedDB', new IDBFactory());
     native = new Map();
+    nativeMigrated = false;
     loaded.clear();
     const destination = await openWindow();
     const syncB = await import('../config-sync/controller');

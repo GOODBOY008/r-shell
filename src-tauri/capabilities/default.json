@@ -28,6 +28,7 @@
     "allow-credential-seal",
     "allow-custom-font-delete",
     "allow-custom-font-list",
+    "allow-custom-font-migrate",
     "allow-custom-font-read",
     "allow-custom-font-store",
     "allow-delete-file",
