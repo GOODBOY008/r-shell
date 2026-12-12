@@ -2030,6 +2030,7 @@ mod x11_e2e_tests {
             // port. AcceptNew is the fixture's documented "host-key
             // auto-accepted" contract (tests/x11-e2e/Dockerfile).
             host_key_policy,
+            require_known_host_key: false,
             connect_timeout: 10,
             tunnel: None,
             x11: Some(X11Config {
