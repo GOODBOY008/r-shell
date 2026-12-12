@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.4.5] - 2026-12-12
+
+### 🔖 R-Shell 3.4.5 — Custom Font Storage and SFTP Start Folders
+
+Close older R-Shell windows before upgrading. On first launch, R-Shell moves your imported fonts into the app data directory and keeps your saved terminal and editor selections. Font files stay on this device. If the move fails, your existing fonts remain available in read-only mode and R-Shell retries on the next launch.
+
+Standalone SFTP sessions now open in the remote login directory. If the server cannot provide an absolute home path, both file browsers start at `/`.
+
+### New Features 🎉
+
+- feat(fonts): store desktop fonts in app data and load them in detached editors by @sunxiaobin89 and @GOODBOY008 in #406
+
+### Bug Fixes 🐛
+
+- fix(fonts): limit new imports to 5 MB, reuse identical files, and cancel pending removal when the same font is imported again by @sunxiaobin89 and @GOODBOY008 in #404
+- fix(sftp): open standalone sessions in the remote login directory and retry unresolved paths on reconnect by @GOODBOY008 in #400
+- fix(file-browser): use the filesystem root when remote home lookup fails or returns a relative path by @sunxiaobin89 in #403
+- fix(layout): align terminal, file browser, and sidebar spacing and keep the active split visible by @sunxiaobin89 in #407
+
+### Other Changes
+
+- refactor(shortcuts): use consistent platform detection for keyboard shortcuts by @sunxiaobin89 in #405
+- chore(ui): remove the unused SFTP panel and basic log viewer by @sunxiaobin89 in #401
+
+### Contributors
+
+Thanks to [@sunxiaobin89](https://github.com/sunxiaobin89) and [@GOODBOY008](https://github.com/GOODBOY008) for this release.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.4.4...v3.4.5
+
 ## [3.4.4] - 2026-12-04
 
 ### 🔖 R-Shell 3.4.4 — Custom Fonts and macOS Monitoring
