@@ -69,15 +69,19 @@ beforeEach(() => {
   Object.defineProperty(document, 'fonts', { configurable: true, value: faces });
   localStorage.clear();
   backend.clear();
+  let migrated = false;
   tauri.isTauri = true;
   tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
     switch (command) {
+      case 'custom_font_migration_complete':
+        return migrated;
       case 'custom_font_migrate': {
         const { fonts } = args as { fonts: { id: string; label: string; data: string }[] };
         for (const font of fonts) {
           if (!font.label.trim()) throw new Error('Invalid custom font label');
           backend.set(font.id, font);
         }
+        migrated = true;
         return null;
       }
       case 'custom_font_store': {
@@ -126,6 +130,44 @@ describe('custom font storage in the Tauri app data directory', () => {
     expect([...faces].map(face => new Uint8Array(face.data)[0])).toEqual([7]);
     expect(localStorage.getItem('rshell-custom-fonts-backend')).toBe('tauri');
     expect(await databaseNames()).not.toContain('r-shell-custom-fonts');
+  });
+
+  it('loads committed fonts at quota and reopens without requiring migration permission', async () => {
+    const id = 'rshell-font-quota';
+    await seedLegacyFonts([{ id, label: 'Quota', data: bytes(12) }]);
+    const marker = 'rshell-custom-fonts-backend';
+    const setItem = Storage.prototype.setItem;
+    const writes = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      if (key === marker) throw new DOMException('Storage is full', 'QuotaExceededError');
+      setItem.call(this, key, value);
+    });
+    const main = await freshWindow();
+    await main.loadCustomFonts([savedValue(id)]);
+    expect(writes).toHaveBeenCalledWith(marker, 'tauri');
+    expect(localStorage.getItem(marker)).toBeNull();
+    expect(await databaseNames()).not.toContain('r-shell-custom-fonts');
+    expect([...faces].map(face => new Uint8Array(face.data)[0])).toEqual([12]);
+
+    const invoke = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'custom_font_migrate') throw new Error('read-only viewer');
+      return invoke(command, args);
+    });
+    const viewer = await freshWindow();
+    await viewer.loadCustomFonts([savedValue(id)]);
+    expect(migrationCalls()).toBe(1);
+    expect(viewer.getCustomFonts()).toEqual(main.getCustomFonts());
+    expect([...faces].map(face => new Uint8Array(face.data)[0])).toEqual([12]);
+  });
+
+  it('does not trust a stale localStorage marker for a new native store', async () => {
+    const id = 'rshell-font-new-store';
+    await seedLegacyFonts([{ id, label: 'Legacy', data: bytes(13) }]);
+    localStorage.setItem('rshell-custom-fonts-backend', 'tauri');
+    const main = await freshWindow();
+    await main.loadCustomFonts([savedValue(id)]);
+    expect(backend.get(id)?.data).toBe(btoa('\x0d'));
+    expect([...faces].map(face => new Uint8Array(face.data)[0])).toEqual([13]);
   });
 
   it('does not re-import an already migrated catalog on the next launch', async () => {

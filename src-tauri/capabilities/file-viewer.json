@@ -18,6 +18,7 @@
     "allow-cancel-transfer",
     "allow-create-file",
     "allow-custom-font-list",
+    "allow-custom-font-migration-complete",
     "allow-custom-font-read",
     "allow-download-remote-file",
     "allow-editor-dirty-changed",

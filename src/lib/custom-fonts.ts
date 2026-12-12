@@ -11,9 +11,8 @@ const FONTS = 'fonts';
 const CATALOG = 'catalog';
 const CHANGED = 'rshell-custom-fonts-changed';
 
-// Where the fonts actually live. Tauri builds keep them in the app data
-// directory; browser dev keeps using IndexedDB. The marker records a completed
-// migration so a stale IndexedDB copy is never re-imported.
+// Tell other windows to refresh after cutover. Only the native catalog can
+// confirm that this origin's migration has actually committed.
 const BACKEND_MARKER = 'rshell-custom-fonts-backend';
 const TAURI_BACKEND = 'tauri';
 
@@ -232,7 +231,6 @@ function deleteLegacyDatabase(): Promise<void> {
  * the next launch can retry (writing the same id again is idempotent).
  */
 async function migrateToTauriBackend(): Promise<boolean> {
-  if (localStorage.getItem(BACKEND_MARKER) === TAURI_BACKEND) return true;
   // A blocked or unreadable legacy database is not a reason to switch
   // backends: the fallback uses the same database, so let the error surface.
   const legacy = await readLegacyFonts();
@@ -250,21 +248,25 @@ async function migrateToTauriBackend(): Promise<boolean> {
     // Keep the legacy data usable (and undeleted) for this session.
     return false;
   }
-  localStorage.setItem(BACKEND_MARKER, TAURI_BACKEND);
-  await deleteLegacyDatabase();
+  try {
+    localStorage.setItem(BACKEND_MARKER, TAURI_BACKEND);
+  } catch {
+    // A full or disabled localStorage cannot undo the native commit.
+  }
+  await deleteLegacyDatabase().catch(() => {});
   return true;
 }
 
-/** Pick a backend once per session; fall back to IndexedDB when migration fails. */
+/** Cache a successful cutover; fallback windows recheck it on the next operation. */
 async function resolveTauriBackend(): Promise<boolean> {
   if (tauriBackend === true) return true;
   if (!isTauri()) {
     tauriBackend = false;
     return false;
   }
-  // Another window may have completed the cutover after our own attempt
-  // failed, so a fallback window must not keep writing to the obsolete store.
-  if (localStorage.getItem(BACKEND_MARKER) === TAURI_BACKEND) {
+  // A read-only viewer cannot invoke migration. Consult the same native
+  // marker as the writer, even if the storage notification was lost.
+  if (await invoke<boolean>('custom_font_migration_complete').catch(() => false)) {
     tauriBackend = true;
     return true;
   }

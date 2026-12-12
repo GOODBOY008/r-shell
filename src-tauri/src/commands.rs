@@ -6790,9 +6790,32 @@ impl CustomFontStore {
             .path()
             .app_data_dir()
             .map_err(|e| format!("Cannot resolve the app data directory: {e}"))?;
-        Ok(Self {
-            root: dir.join(CUSTOM_FONT_DIR),
-        })
+        let dev_url = if tauri::is_dev() {
+            app.config().build.dev_url.as_ref()
+        } else {
+            None
+        };
+        Ok(Self::in_app_data(&dir, dev_url))
+    }
+
+    // A dev server and the packaged app share an identifier but have distinct
+    // IndexedDB origins. An empty dev migration must never commit the packaged
+    // origin's marker. Paths and queries (including popups) share one origin.
+    fn in_app_data(dir: &std::path::Path, dev_url: Option<&tauri::Url>) -> Self {
+        let root = match dev_url {
+            Some(url) => dir
+                .join("custom-fonts-dev")
+                .join(Self::digest(&url.origin().ascii_serialization())),
+            None => dir.join(CUSTOM_FONT_DIR),
+        };
+        Self { root }
+    }
+
+    fn digest(value: &str) -> String {
+        openssl::sha::sha256(value.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     fn files_dir(&self) -> std::path::PathBuf {
@@ -6827,11 +6850,7 @@ impl CustomFontStore {
     /// Hash the exact id, not the display label or the font bytes. Lowercase
     /// hex stays distinct on case-insensitive disks and fits even for long v1 ids.
     fn font_path(&self, id: &str) -> std::path::PathBuf {
-        let name: String = openssl::sha::sha256(id.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        self.files_dir().join(format!("{name}.bin"))
+        self.files_dir().join(format!("{}.bin", Self::digest(id)))
     }
 
     /// Ids come from the webview and are stored verbatim, but they must never
@@ -6895,6 +6914,11 @@ impl CustomFontStore {
         let text = serde_json::to_string_pretty(catalog)
             .map_err(|e| format!("Failed to encode the custom font catalog: {e}"))?;
         write_atomic(&self.catalog_path(), text.as_bytes())
+    }
+
+    fn migration_complete(&self) -> Result<bool, String> {
+        let _guard = self.lock()?;
+        Ok(self.read_catalog()?.legacy_migrated)
     }
 
     fn list(&self) -> Result<Vec<CustomFontEntry>, String> {
@@ -7021,6 +7045,12 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+/// Also available to read-only viewers, even when localStorage is full.
+#[tauri::command]
+pub fn custom_font_migration_complete(app: tauri::AppHandle) -> Result<bool, String> {
+    CustomFontStore::for_app(&app)?.migration_complete()
+}
+
 /// List the font catalog stored in the app data directory.
 #[tauri::command]
 pub fn custom_font_list(app: tauri::AppHandle) -> Result<Vec<CustomFontEntry>, String> {
@@ -7071,9 +7101,34 @@ mod custom_font_storage_tests {
     use super::*;
 
     fn store_at(dir: &std::path::Path) -> CustomFontStore {
-        CustomFontStore {
-            root: dir.join(CUSTOM_FONT_DIR),
-        }
+        CustomFontStore::in_app_data(dir, None)
+    }
+
+    #[test]
+    fn empty_dev_migration_cannot_consume_the_packaged_webviews_legacy_fonts() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev_store = |url: &str| {
+            CustomFontStore::in_app_data(dir.path(), Some(&tauri::Url::parse(url).unwrap()))
+        };
+        let dev = dev_store("http://localhost:1420/");
+        let packaged = store_at(dir.path());
+        dev.migrate(Vec::new()).unwrap();
+        assert!(dev_store("http://localhost:1420/?mode=file-viewer")
+            .migration_complete()
+            .unwrap());
+        assert!(!dev_store("http://localhost:1421/")
+            .migration_complete()
+            .unwrap());
+        assert!(!packaged.migration_complete().unwrap());
+
+        packaged.migrate(vec![legacy_font("shared", 1)]).unwrap();
+        assert_eq!(packaged.read("shared").unwrap(), vec![1]);
+        assert!(dev.list().unwrap().is_empty());
+        dev.store("shared", "Dev", &[2]).unwrap();
+        assert_eq!(dev.read("shared").unwrap(), vec![2]);
+        packaged.delete(&["shared".into()]).unwrap();
+        assert_eq!(dev.read("shared").unwrap(), vec![2]);
+        assert_eq!(packaged.root, dir.path().join("custom-fonts"));
     }
 
     struct FontTestProcess(std::process::Child);
@@ -7097,6 +7152,9 @@ mod custom_font_storage_tests {
         let store = store_at(dir);
         std::fs::write(dir.join(format!("ready-{action}")), b"").unwrap();
         match action.as_str() {
+            "status" => {
+                store.migration_complete().unwrap();
+            }
             "list" => {
                 store.list().unwrap();
             }
@@ -7128,7 +7186,7 @@ mod custom_font_storage_tests {
         let guard = store.lock().unwrap();
         let module = module_path!().split_once("::").unwrap().1;
         let worker = format!("{module}::custom_font_process_worker");
-        let actions = ["list", "read", "store", "migrate", "delete"];
+        let actions = ["status", "list", "read", "store", "migrate", "delete"];
         let mut children: Vec<_> = actions
             .iter()
             .map(|action| {

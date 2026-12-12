@@ -61,6 +61,7 @@ beforeEach(async () => {
   });
   let failOnce = true;
   invoke.mockReset().mockImplementation(async (command: string, args?: NativeArgs) => {
+    if (command === 'custom_font_migration_complete') return nativeMigrated;
     if (command === 'custom_font_list') return [...native.values()].map(({ id, label }) => ({ id, label }));
     if (command === 'custom_font_read') return native.get(args!.id)!.data;
     if (command === 'custom_font_migrate') {
@@ -136,6 +137,20 @@ describe('desktop custom font migration across windows', () => {
     expect(native.has(oldId)).toBe(true);
     const [result] = await Promise.allSettled([a.addCustomFont('new.ttf', newData())]);
     await assertImportOutcome(result);
+  });
+
+  it('lets a fallback window retry after another window commits without a localStorage signal', async () => {
+    const a = await openWindow();
+    await a.loadCustomFonts([a.customFontValue(oldId)]);
+    expect(nativeMigrated).toBe(false);
+    const b = await openWindow();
+    await b.loadCustomFonts();
+    localStorage.clear();
+    expect(nativeMigrated).toBe(true);
+    await a.removeCustomFonts([oldId]);
+    const restarted = await openWindow();
+    await restarted.loadCustomFonts();
+    expect(restarted.getCustomFonts()).toEqual([]);
   });
 
   it.each(['import', 'delete'] as const)('refuses an IndexedDB %s while another window is copying a legacy snapshot', async operation => {

@@ -110,6 +110,7 @@ const FILE_VIEWER_REQUIRED: &[&str] = &[
     "cancel_transfer",
     "create_file",
     "custom_font_list",
+    "custom_font_migration_complete",
     "custom_font_read",
     "download_remote_file",
     "editor_dirty_changed",

@@ -641,6 +641,7 @@ pub fn run() {
             managed_backup::managed_backup_finish,
             commands::backup_open,
             commands::custom_font_list,
+            commands::custom_font_migration_complete,
             commands::custom_font_read,
             commands::custom_font_store,
             commands::custom_font_migrate,

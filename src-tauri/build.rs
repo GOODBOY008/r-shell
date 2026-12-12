@@ -40,6 +40,7 @@ fn main() {
             "custom_font_delete",
             "custom_font_list",
             "custom_font_migrate",
+            "custom_font_migration_complete",
             "custom_font_read",
             "custom_font_store",
             "delete_file",
