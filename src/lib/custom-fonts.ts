@@ -66,8 +66,9 @@ function labelFromFileName(fileName: string): string {
   return basename.replace(/\.[^.]+$/, '') || basename;
 }
 
-function publish(entries: CustomFont[]): void {
-  entries.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
+function publish(fonts: readonly CustomFont[]): void {
+  // Keep the caller's indices aligned with its FontFace load results.
+  const entries = [...fonts].sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
   if (entries.length === catalog.length && entries.every((font, i) =>
     font.id === catalog[i].id && font.label === catalog[i].label)) return;
   catalog = Object.freeze(entries);

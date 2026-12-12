@@ -289,6 +289,32 @@ describe('custom font storage in the Tauri app data directory', () => {
     expect(backend.has(added.id)).toBe(false);
   });
 
+  it.each(['broken', 'healthy'])('preserves the load result for a %s selection after locale sorting', async selection => {
+    const broken = 'rshell-font-broken';
+    const healthy = 'rshell-font-healthy';
+    // Rust lists uppercase B before lowercase a. The display order is reversed.
+    await seedLegacyFonts([
+      { id: broken, label: 'B', data: bytes(1) },
+      { id: healthy, label: 'a', data: bytes(2) },
+    ]);
+    vi.stubGlobal('FontFace', class extends TestFontFace {
+      override async load() {
+        if (this.family === broken) throw new Error('Corrupt font');
+        return this;
+      }
+    });
+    const store = await freshWindow();
+    await store.loadCustomFonts([savedValue(broken)]);
+    expect(store.getCustomFonts().map(font => font.id)).toEqual([healthy, broken]);
+
+    if (selection === 'broken') {
+      await expect(store.ensureCustomFont(savedValue(broken))).rejects.toThrow('Corrupt font');
+    } else {
+      await expect(store.ensureCustomFont(savedValue(healthy))).resolves.toBeUndefined();
+      expect([...faces].map(face => face.family)).toEqual([healthy]);
+    }
+  });
+
   it('restores the file when another window deleted a cached font before re-import', async () => {
     const a = await freshWindow();
     const original = await a.addCustomFont('Original.ttf', bytes(10));
