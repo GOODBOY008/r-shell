@@ -6784,6 +6784,42 @@ struct CustomFontStore {
     root: std::path::PathBuf,
 }
 
+// A body is only published once its catalog entry commits. Keep this guard
+// inside the storage lock so a failed attempt cannot delete a later import.
+#[derive(Default)]
+struct PendingFontBodies(Vec<std::path::PathBuf>);
+
+impl PendingFontBodies {
+    fn write(&mut self, path: std::path::PathBuf, data: &[u8]) -> Result<(), String> {
+        let exists = path
+            .try_exists()
+            .map_err(|e| format!("Failed to inspect the custom font file: {e}"))?;
+        write_atomic(&path, data)?;
+        if !exists {
+            self.0.push(path);
+        }
+        Ok(())
+    }
+
+    fn commit(
+        mut self,
+        store: &CustomFontStore,
+        catalog: &mut CustomFontCatalog,
+    ) -> Result<(), String> {
+        store.write_catalog(catalog)?;
+        self.0.clear();
+        Ok(())
+    }
+}
+
+impl Drop for PendingFontBodies {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 impl CustomFontStore {
     fn for_app(app: &tauri::AppHandle) -> Result<Self, String> {
         let dir = app
@@ -6882,6 +6918,7 @@ impl CustomFontStore {
     fn upgrade_filenames(&self, catalog: &mut CustomFontCatalog) -> Result<(), String> {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let mut old_paths = Vec::new();
+        let mut pending = PendingFontBodies::default();
         for font in &catalog.fonts {
             if font.id.len() > CUSTOM_FONT_MAX_UPLOAD_ID {
                 continue; // The previous app-data format rejected these ids.
@@ -6895,11 +6932,11 @@ impl CustomFontStore {
             };
             let dest = self.font_path(&font.id);
             if !dest.is_file() {
-                write_atomic(&dest, &bytes)?;
+                pending.write(dest, &bytes)?;
             }
             old_paths.push(old);
         }
-        self.write_catalog(catalog)?;
+        pending.commit(self, catalog)?;
         for old in old_paths {
             let _ = std::fs::remove_file(old);
         }
@@ -6933,6 +6970,7 @@ impl CustomFontStore {
     fn write_font(
         &self,
         catalog: &mut CustomFontCatalog,
+        pending: &mut PendingFontBodies,
         id: &str,
         label: &str,
         data: &[u8],
@@ -6943,7 +6981,13 @@ impl CustomFontStore {
         if label.trim().is_empty() {
             return Err("Invalid custom font label".into());
         }
-        write_atomic(&self.font_path(id), data)?;
+        let path = self.font_path(id);
+        // A retry may meet an already committed entry from an earlier build.
+        // Never overwrite its body while a later catalog write can still fail.
+        if catalog.fonts.iter().any(|font| font.id == id) && path.is_file() {
+            return Ok(());
+        }
+        pending.write(path, data)?;
         match catalog.fonts.iter_mut().find(|font| font.id == id) {
             Some(font) => font.label = label.to_string(),
             None => catalog.fonts.push(CustomFontEntry {
@@ -6971,8 +7015,9 @@ impl CustomFontStore {
         if label.len() > CUSTOM_FONT_MAX_LABEL {
             return Err("Invalid custom font label".into());
         }
-        self.write_font(&mut catalog, id, label, data)?;
-        self.write_catalog(&mut catalog)?;
+        let mut pending = PendingFontBodies::default();
+        self.write_font(&mut catalog, &mut pending, id, label, data)?;
+        pending.commit(self, &mut catalog)?;
         Ok(label.to_owned())
     }
 
@@ -6982,14 +7027,15 @@ impl CustomFontStore {
         if catalog.legacy_migrated {
             return Ok(());
         }
+        let mut pending = PendingFontBodies::default();
         for font in fonts {
             let bytes = BASE64
                 .decode(font.data.as_bytes())
                 .map_err(|e| format!("Custom font data is not valid base64: {e}"))?;
-            self.write_font(&mut catalog, &font.id, &font.label, &bytes)?;
+            self.write_font(&mut catalog, &mut pending, &font.id, &font.label, &bytes)?;
         }
         catalog.legacy_migrated = true;
-        self.write_catalog(&mut catalog)
+        pending.commit(self, &mut catalog)
     }
 
     fn read(&self, id: &str) -> Result<Vec<u8>, String> {
@@ -7362,12 +7408,44 @@ mod custom_font_storage_tests {
             .is_err());
         assert!(!store.read_catalog().unwrap().legacy_migrated);
         assert!(store.list().unwrap().is_empty());
+        assert!(!store.font_path("first").exists());
 
         store
             .migrate(vec![legacy_font("first", 1), legacy_font("second", 2)])
             .unwrap();
         assert!(store.read_catalog().unwrap().legacy_migrated);
         assert_eq!(store.read("second").unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn failed_catalog_publish_rolls_back_new_bodies_and_preserves_existing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.store("existing", "Existing", &[1]).unwrap();
+        {
+            let _guard = store.lock().unwrap();
+            let mut catalog = store.read_catalog().unwrap();
+            let mut pending = PendingFontBodies::default();
+            for (id, byte) in [("existing", 9), ("new", 2), ("another", 3)] {
+                store
+                    .write_font(&mut catalog, &mut pending, id, id, &[byte])
+                    .unwrap();
+            }
+            // Fault the actual catalog rename after all body writes succeeded.
+            let saved = store.root.join("saved-catalog");
+            std::fs::rename(store.catalog_path(), &saved).unwrap();
+            std::fs::create_dir(store.catalog_path()).unwrap();
+            assert!(store.font_path("new").is_file());
+            assert!(pending.commit(&store, &mut catalog).is_err());
+            assert!(!store.font_path("new").exists());
+            assert!(!store.font_path("another").exists());
+            std::fs::remove_dir(store.catalog_path()).unwrap();
+            std::fs::rename(saved, store.catalog_path()).unwrap();
+        }
+        assert_eq!(store.read("existing").unwrap(), [1]);
+        assert_eq!(store.list().unwrap().len(), 1);
+        store.store("new", "Retry", &[2]).unwrap();
+        assert_eq!(store.read("new").unwrap(), [2]);
     }
 
     #[test]
@@ -7405,6 +7483,7 @@ mod custom_font_storage_tests {
             .migrate(vec![legacy_font("first", 1), legacy_font("second", 2)])
             .is_err());
         assert_eq!(std::fs::read(store.catalog_path()).unwrap(), published);
+        assert!(!store.font_path("first").exists());
         assert!(!store.read_catalog().unwrap().legacy_migrated);
         assert_eq!(store.list().unwrap()[0].id, "existing");
         assert_eq!(store.list().unwrap().len(), 1);

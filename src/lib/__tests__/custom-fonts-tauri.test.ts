@@ -335,11 +335,11 @@ describe('custom font storage in the Tauri app data directory', () => {
     expect(tauri.invoke.mock.calls.filter(([command]) => command.startsWith('custom_font_'))).toEqual([]);
   });
 
-  it.each(['   ', '\t\r\n\u00a0', ''])('migrates a blank legacy label %j using the localized default without changing ids or bytes', async label => {
+  it.each(['   ', '\t\r\n\u00a0', '\u0085', ' \u0085\u2002', ''])('migrates a blank legacy label %j using the localized default without changing ids or bytes', async label => {
     const ordinary = 'rshell-font-6cee98c0-1bce-4aeb-9cb5-805cabb820b2';
     const whitespace = 'rshell-font-5051c1db-16ab-4fc5-b4f9-7cc4b82ef550';
     await seedLegacyFonts([
-      { id: ordinary, label: '  Ordinary  ', data: bytes(7) },
+      { id: ordinary, label: '  \u0085Ordinary\u0085  ', data: bytes(7) },
       { id: whitespace, label, data: bytes(8) },
     ]);
     const first = await freshWindow();
@@ -349,7 +349,7 @@ describe('custom font storage in the Tauri app data directory', () => {
 
     expect(localStorage.getItem('rshell-custom-fonts-backend')).toBe('tauri');
     expect(await legacyState()).toEqual({ version: 3, labels: 0, bodies: 0 });
-    expect(backend.get(ordinary)).toEqual({ id: ordinary, label: '  Ordinary  ', data: btoa('\x07') });
+    expect(backend.get(ordinary)).toEqual({ id: ordinary, label: '  \u0085Ordinary\u0085  ', data: btoa('\x07') });
     expect(backend.get(whitespace)).toEqual({
       id: whitespace, label: zhCN.fontFamilySelect.defaultLabel, data: btoa('\x08'),
     });

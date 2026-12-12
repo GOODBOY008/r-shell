@@ -255,9 +255,9 @@ async function migrateToTauriBackend(): Promise<boolean> {
     await invoke('custom_font_migrate', {
       fonts: legacy.map(({ id, label, data }) => ({
         id,
-        // v3.4.4 accepted filenames such as "   .ttf". A missing display
-        // label must not block migration of this font or the rest of the catalog.
-        label: label.trim() ? label : i18n.t('fontFamilySelect.defaultLabel'),
+        // Match Rust str::trim (Unicode White_Space, including U+0085).
+        // v3.4.4 accepted blank names such as "   .ttf". Preserve all others.
+        label: /^\p{White_Space}*$/u.test(label) ? i18n.t('fontFamilySelect.defaultLabel') : label,
         data: toBase64(data),
       })),
     });
