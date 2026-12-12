@@ -85,8 +85,10 @@ beforeEach(async () => {
         }
         await beforeMigrationCommit?.();
       }
+      const existing = native.get(args!.id);
+      if (existing) return existing.label;
       native.set(args!.id, args!);
-      return;
+      return args!.label;
     }
     if (command === 'custom_font_delete') {
       for (const id of args!.ids) native.delete(id);

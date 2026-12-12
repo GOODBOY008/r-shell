@@ -82,9 +82,11 @@ beforeEach(() => {
       }
       case 'custom_font_store': {
         const { id, label, data } = args as { id: string; label: string; data: string };
+        const existing = backend.get(id);
+        if (existing) return existing.label;
         if (!label.trim()) throw new Error('Invalid custom font label');
-        backend.set(id, { id, label, data });
-        return null;
+        backend.set(id, { id, label: label.trim(), data });
+        return label.trim();
       }
       case 'custom_font_list':
         return [...backend.values()].map(({ id, label }) => ({ id, label }));
@@ -243,6 +245,36 @@ describe('custom font storage in the Tauri app data directory', () => {
     const added = await reopened.addCustomFont('New.ttf', bytes(9));
     await reopened.removeCustomFonts([added.id]);
     expect(backend.has(added.id)).toBe(false);
+  });
+
+  it('restores the file when another window deleted a cached font before re-import', async () => {
+    const a = await freshWindow();
+    const original = await a.addCustomFont('Original.ttf', bytes(10));
+    const b = await freshWindow();
+    await b.loadCustomFonts([original.value]);
+    await a.removeCustomFonts([original.id]);
+    expect(backend.has(original.id)).toBe(false);
+
+    // B has not received the storage notification yet.
+    const restored = await b.addCustomFont('Restored.ttf', bytes(10));
+    const reopened = await freshWindow();
+    await reopened.loadCustomFonts([original.value]);
+    expect(reopened.getCustomFonts()).toEqual([restored]);
+    expect(restored.label).toBe('Restored');
+    expect([...faces].map(face => new Uint8Array(face.data)[0])).toEqual([10]);
+  });
+
+  it('uses the first committed label when two windows import identical bytes', async () => {
+    const a = await freshWindow();
+    await a.loadCustomFonts();
+    const b = await freshWindow();
+    await b.loadCustomFonts();
+
+    const original = await a.addCustomFont('First.ttf', bytes(11));
+    const duplicate = await b.addCustomFont('Second.ttf', bytes(11));
+    expect(duplicate).toEqual(original);
+    expect(b.getCustomFonts()).toEqual([original]);
+    expect(backend.get(original.id)?.label).toBe('First');
   });
 
   it('stores uploads and removes fonts through the app data commands', async () => {

@@ -6734,19 +6734,26 @@ tcp 0";
 // Uploaded fonts live under `<app_data_dir>/custom-fonts/` instead of the
 // webview's IndexedDB, so they survive webview data resets and stay inside the
 // app's private data directory. `catalog.json` maps a content id to its display
-// label; each font body is a raw file named after the same id. Ids are produced
+// label; each font body is a raw file named by the hash of its id. Ids are produced
 // by the frontend (SHA-256 of the bytes, or a legacy family name) and stored
 // verbatim, so saved terminal/editor selections keep resolving after the
 // migration off IndexedDB.
 
 const CUSTOM_FONT_DIR: &str = "custom-fonts";
 const CUSTOM_FONT_CATALOG: &str = "catalog.json";
-const CUSTOM_FONT_MAX_ID: usize = 128;
+const CUSTOM_FONT_MAX_UPLOAD_ID: usize = 128;
 const CUSTOM_FONT_MAX_LABEL: usize = 512;
 
-// Serializes catalog/file mutations. Commands run in one process; the guard
-// keeps two windows from interleaving a read-modify-write of `catalog.json`.
+// Serialize threads before taking the per-directory OS lock. Separate app
+// processes must also agree on the catalog and migration marker.
 static CUSTOM_FONT_LOCK: Mutex<()> = Mutex::new(());
+
+struct CustomFontStorageGuard {
+    // Closing the file releases its lock. Keep the lockfile itself in place:
+    // unlinking it would let another process lock a different inode.
+    _file: std::fs::File,
+    _thread: std::sync::MutexGuard<'static, ()>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CustomFontEntry {
@@ -6762,6 +6769,8 @@ struct CustomFontCatalog {
     // cannot overwrite a native change, even before localStorage catches up.
     #[serde(default)]
     legacy_migrated: bool,
+    #[serde(default)]
+    hashed_filenames: bool,
 }
 
 #[derive(Deserialize)]
@@ -6794,20 +6803,41 @@ impl CustomFontStore {
         self.root.join(CUSTOM_FONT_CATALOG)
     }
 
-    /// Encode the id before turning it into a file name. Legacy v1 ids are
-    /// sanitized family names and may contain spaces or non-ASCII characters;
-    /// base64 keeps every id a flat, portable file name.
+    fn lock(&self) -> Result<CustomFontStorageGuard, String> {
+        let thread = CUSTOM_FONT_LOCK
+            .lock()
+            .map_err(|_| "Custom font storage lock is poisoned")?;
+        std::fs::create_dir_all(&self.root)
+            .map_err(|e| format!("Failed to create the custom font directory: {e}"))?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join("storage.lock"))
+            .map_err(|e| format!("Failed to open the custom font storage lock: {e}"))?;
+        file.lock()
+            .map_err(|e| format!("Failed to lock custom font storage: {e}"))?;
+        Ok(CustomFontStorageGuard {
+            _file: file,
+            _thread: thread,
+        })
+    }
+
+    /// Hash the exact id, not the display label or the font bytes. Lowercase
+    /// hex stays distinct on case-insensitive disks and fits even for long v1 ids.
     fn font_path(&self, id: &str) -> std::path::PathBuf {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let name = URL_SAFE_NO_PAD.encode(id.as_bytes());
-        self.files_dir().join(format!("font-{name}.bin"))
+        let name: String = openssl::sha::sha256(id.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        self.files_dir().join(format!("{name}.bin"))
     }
 
     /// Ids come from the webview and are stored verbatim, but they must never
     /// contain a path separator or control character.
     fn valid_id(id: &str) -> bool {
         !id.is_empty()
-            && id.len() <= CUSTOM_FONT_MAX_ID
             && id != "."
             && id != ".."
             && id.chars().all(|c| !c.is_control() && c != '/' && c != '\\')
@@ -6815,14 +6845,50 @@ impl CustomFontStore {
 
     fn read_catalog(&self) -> Result<CustomFontCatalog, String> {
         match std::fs::read_to_string(self.catalog_path()) {
-            Ok(text) => serde_json::from_str(&text)
-                .map_err(|e| format!("Custom font catalog is corrupt: {e}")),
+            Ok(text) => {
+                let mut catalog: CustomFontCatalog = serde_json::from_str(&text)
+                    .map_err(|e| format!("Custom font catalog is corrupt: {e}"))?;
+                if !catalog.hashed_filenames {
+                    self.upgrade_filenames(&mut catalog)?;
+                }
+                Ok(catalog)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CustomFontCatalog::default()),
             Err(e) => Err(format!("Failed to read the custom font catalog: {e}")),
         }
     }
 
+    // Early app-data builds used base64 names. Two of those names may alias
+    // on disk, so copy every referenced body before removing any old name.
+    fn upgrade_filenames(&self, catalog: &mut CustomFontCatalog) -> Result<(), String> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut old_paths = Vec::new();
+        for font in &catalog.fonts {
+            if font.id.len() > CUSTOM_FONT_MAX_UPLOAD_ID {
+                continue; // The previous app-data format rejected these ids.
+            }
+            let name = URL_SAFE_NO_PAD.encode(font.id.as_bytes());
+            let old = self.files_dir().join(format!("font-{name}.bin"));
+            let bytes = match std::fs::read(&old) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("Failed to read the previous custom font: {e}")),
+            };
+            let dest = self.font_path(&font.id);
+            if !dest.is_file() {
+                write_atomic(&dest, &bytes)?;
+            }
+            old_paths.push(old);
+        }
+        self.write_catalog(catalog)?;
+        for old in old_paths {
+            let _ = std::fs::remove_file(old);
+        }
+        Ok(())
+    }
+
     fn write_catalog(&self, catalog: &mut CustomFontCatalog) -> Result<(), String> {
+        catalog.hashed_filenames = true;
         catalog
             .fonts
             .sort_by(|a, b| a.label.cmp(&b.label).then(a.id.cmp(&b.id)));
@@ -6832,9 +6898,7 @@ impl CustomFontStore {
     }
 
     fn list(&self) -> Result<Vec<CustomFontEntry>, String> {
-        let _guard = CUSTOM_FONT_LOCK
-            .lock()
-            .map_err(|_| "Custom font storage lock is poisoned")?;
+        let _guard = self.lock()?;
         let mut fonts = self.read_catalog()?.fonts;
         // Drop metadata whose file disappeared (manual cleanup, failed write).
         fonts.retain(|font| self.font_path(&font.id).is_file());
@@ -6852,8 +6916,7 @@ impl CustomFontStore {
         if !Self::valid_id(id) {
             return Err("Invalid custom font id".into());
         }
-        let trimmed_label = label.trim();
-        if trimmed_label.is_empty() || trimmed_label.len() > CUSTOM_FONT_MAX_LABEL {
+        if label.trim().is_empty() {
             return Err("Invalid custom font label".into());
         }
         write_atomic(&self.font_path(id), data)?;
@@ -6867,19 +6930,30 @@ impl CustomFontStore {
         Ok(())
     }
 
-    fn store(&self, id: &str, label: &str, data: &[u8]) -> Result<(), String> {
-        let _guard = CUSTOM_FONT_LOCK
-            .lock()
-            .map_err(|_| "Custom font storage lock is poisoned")?;
+    fn store(&self, id: &str, label: &str, data: &[u8]) -> Result<String, String> {
+        if id.len() > CUSTOM_FONT_MAX_UPLOAD_ID || !Self::valid_id(id) {
+            return Err("Invalid custom font id".into());
+        }
+        let _guard = self.lock()?;
         let mut catalog = self.read_catalog()?;
-        self.write_font(&mut catalog, id, label.trim(), data)?;
-        self.write_catalog(&mut catalog)
+        // A different webview may have imported or deleted this content since
+        // the caller last loaded the catalog. The first live entry wins.
+        if let Some(entry) = catalog.fonts.iter().find(|font| font.id == id) {
+            if self.font_path(id).is_file() {
+                return Ok(entry.label.clone());
+            }
+        }
+        let label = label.trim();
+        if label.len() > CUSTOM_FONT_MAX_LABEL {
+            return Err("Invalid custom font label".into());
+        }
+        self.write_font(&mut catalog, id, label, data)?;
+        self.write_catalog(&mut catalog)?;
+        Ok(label.to_owned())
     }
 
     fn migrate(&self, fonts: Vec<LegacyCustomFont>) -> Result<(), String> {
-        let _guard = CUSTOM_FONT_LOCK
-            .lock()
-            .map_err(|_| "Custom font storage lock is poisoned")?;
+        let _guard = self.lock()?;
         let mut catalog = self.read_catalog()?;
         if catalog.legacy_migrated {
             return Ok(());
@@ -6898,17 +6972,16 @@ impl CustomFontStore {
         if !Self::valid_id(id) {
             return Err("Invalid custom font id".into());
         }
-        let _guard = CUSTOM_FONT_LOCK
-            .lock()
-            .map_err(|_| "Custom font storage lock is poisoned")?;
+        let _guard = self.lock()?;
+        if !self.read_catalog()?.fonts.iter().any(|font| font.id == id) {
+            return Err(format!("Custom font {id} is unavailable"));
+        }
         std::fs::read(self.font_path(id))
             .map_err(|e| format!("Custom font {id} is unavailable: {e}"))
     }
 
     fn delete(&self, ids: &[String]) -> Result<(), String> {
-        let _guard = CUSTOM_FONT_LOCK
-            .lock()
-            .map_err(|_| "Custom font storage lock is poisoned")?;
+        let _guard = self.lock()?;
         let mut catalog = self.read_catalog()?;
         for id in ids {
             if !Self::valid_id(id) {
@@ -6961,14 +7034,14 @@ pub fn custom_font_read(app: tauri::AppHandle, id: String) -> Result<String, Str
     Ok(BASE64.encode(bytes))
 }
 
-/// Persist a font body named after its (content or legacy) id.
+/// Import a font by content id and return the label committed on disk.
 #[tauri::command]
 pub fn custom_font_store(
     app: tauri::AppHandle,
     id: String,
     label: String,
     data: String,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let bytes = BASE64
         .decode(data.as_bytes())
         .map_err(|e| format!("Custom font data is not valid base64: {e}"))?;
@@ -7003,6 +7076,116 @@ mod custom_font_storage_tests {
         }
     }
 
+    struct FontTestProcess(std::process::Child);
+
+    impl Drop for FontTestProcess {
+        fn drop(&mut self) {
+            // A failed assertion must not leave a worker blocked on the lock.
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    #[ignore = "subprocess entry point for all_font_operations_share_an_interprocess_lock"]
+    fn custom_font_process_worker() {
+        let Ok(root) = std::env::var("RSHELL_CUSTOM_FONT_TEST_ROOT") else {
+            return;
+        };
+        let action = std::env::var("RSHELL_CUSTOM_FONT_TEST_ACTION").unwrap();
+        let dir = std::path::Path::new(&root);
+        let store = store_at(dir);
+        std::fs::write(dir.join(format!("ready-{action}")), b"").unwrap();
+        match action.as_str() {
+            "list" => {
+                store.list().unwrap();
+            }
+            "read" => {
+                assert_eq!(store.read("readable").unwrap(), vec![1]);
+            }
+            "store" => {
+                store.store("new", "New", &[2]).unwrap();
+            }
+            "migrate" => {
+                store.migrate(vec![legacy_font("legacy", 3)]).unwrap();
+            }
+            "delete" => {
+                store.delete(&["deleted".into()]).unwrap();
+            }
+            _ => panic!("Unknown font test action: {action}"),
+        }
+        std::fs::write(dir.join(format!("finished-{action}")), b"").unwrap();
+    }
+
+    #[test]
+    fn all_font_operations_share_an_interprocess_lock() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.store("readable", "Readable", &[1]).unwrap();
+        store.store("deleted", "Deleted", &[9]).unwrap();
+        let guard = store.lock().unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let worker = format!("{module}::custom_font_process_worker");
+        let actions = ["list", "read", "store", "migrate", "delete"];
+        let mut children: Vec<_> = actions
+            .iter()
+            .map(|action| {
+                FontTestProcess(
+                    std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", &worker, "--ignored", "--nocapture"])
+                        .env("RSHELL_CUSTOM_FONT_TEST_ROOT", dir.path())
+                        .env("RSHELL_CUSTOM_FONT_TEST_ACTION", action)
+                        .stdout(std::process::Stdio::null())
+                        .spawn()
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for (action, child) in actions.iter().zip(&mut children) {
+            while !dir.path().join(format!("ready-{action}")).exists() {
+                assert!(
+                    child.0.try_wait().unwrap().is_none(),
+                    "{action} exited early"
+                );
+                assert!(Instant::now() < deadline, "{action} did not become ready");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // Each worker has reached its actual storage operation in a separate
+        // process. None may return while this process owns the storage lock.
+        std::thread::sleep(Duration::from_millis(250));
+        let returned_while_locked: Vec<_> = actions
+            .iter()
+            .filter(|action| dir.path().join(format!("finished-{action}")).exists())
+            .copied()
+            .collect();
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for (action, child) in actions.iter().zip(&mut children) {
+            loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    assert!(status.success(), "{action} worker failed: {status}");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{action} worker did not finish");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(
+            returned_while_locked.is_empty(),
+            "operations bypassed the interprocess lock: {returned_while_locked:?}"
+        );
+        assert_eq!(store.read("readable").unwrap(), vec![1]);
+        assert_eq!(store.read("new").unwrap(), vec![2]);
+        assert_eq!(store.read("legacy").unwrap(), vec![3]);
+        assert!(store.read("deleted").is_err());
+        assert_eq!(store.list().unwrap().len(), 3);
+        assert!(store.read_catalog().unwrap().legacy_migrated);
+    }
+
     #[test]
     fn rejects_ids_that_could_escape_the_font_directory() {
         for id in ["", ".", "..", "../escape", "a/b", "a\\b", "a\u{0}b"] {
@@ -7032,19 +7215,23 @@ mod custom_font_storage_tests {
     }
 
     #[test]
-    fn storing_the_same_id_twice_updates_the_label_without_duplicating() {
+    fn duplicate_import_returns_the_first_label_until_the_font_is_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let store = store_at(dir.path());
-        store.store("id-1", "First", &[1]).unwrap();
-        store.store("id-1", "Renamed", &[2]).unwrap();
+        let other = store_at(dir.path());
+        assert_eq!(store.store("id-1", "First", &[1]).unwrap(), "First");
+        assert_eq!(other.store("id-1", "Renamed", &[1]).unwrap(), "First");
         assert_eq!(
             store.list().unwrap(),
             vec![CustomFontEntry {
                 id: "id-1".into(),
-                label: "Renamed".into()
+                label: "First".into()
             }]
         );
-        assert_eq!(store.read("id-1").unwrap(), vec![2]);
+        other.delete(&["id-1".into()]).unwrap();
+        assert_eq!(store.store("id-1", "Restored", &[1]).unwrap(), "Restored");
+        assert_eq!(other.read("id-1").unwrap(), vec![1]);
+        assert_eq!(other.list().unwrap()[0].label, "Restored");
     }
 
     #[test]
@@ -7235,20 +7422,59 @@ mod custom_font_storage_tests {
     }
 
     #[test]
+    fn migration_keeps_case_fold_collisions_and_long_legacy_ids_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        // "AAG" and "AAa" previously used QUFH and QUFh on disk. Even on a
+        // case-sensitive test machine the two paths must differ after folding.
+        assert!(!store
+            .font_path("AAG")
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&store.font_path("AAa").to_string_lossy()));
+        let long = "A".repeat(240);
+        store
+            .migrate(vec![
+                legacy_font("AAG", 1),
+                legacy_font("AAa", 2),
+                legacy_font(&long, 3),
+            ])
+            .unwrap();
+        let reopened = store_at(dir.path());
+        assert_eq!(reopened.read("AAG").unwrap(), [1]);
+        assert_eq!(reopened.read("AAa").unwrap(), [2]);
+        assert_eq!(reopened.read(&long).unwrap(), [3]);
+        assert!(reopened
+            .list()
+            .unwrap()
+            .iter()
+            .any(|f| f.id == long && f.label == long));
+        reopened.delete(&["AAG".into(), long.clone()]).unwrap();
+        assert_eq!(reopened.read("AAa").unwrap(), [2]);
+        assert!(reopened.read(&long).is_err());
+        assert_eq!(reopened.list().unwrap().len(), 1);
+    }
+
+    #[test]
     fn reads_catalogs_written_before_the_native_migration_marker() {
         let dir = tempfile::tempdir().unwrap();
         let store = store_at(dir.path());
-        write_atomic(&store.font_path("existing"), &[1]).unwrap();
+        // The first app-data implementation used base64url("existing").
+        let old = store.files_dir().join("font-ZXhpc3Rpbmc.bin");
+        write_atomic(&old, &[1]).unwrap();
         write_atomic(
             &store.catalog_path(),
             br#"{"fonts":[{"id":"existing","label":"Existing"}]}"#,
         )
         .unwrap();
 
+        assert_eq!(store.read("existing").unwrap(), vec![1]);
+        assert!(!old.exists());
+        assert!(!store.read_catalog().unwrap().legacy_migrated);
         store.migrate(Vec::new()).unwrap();
 
         let catalog = store.read_catalog().unwrap();
         assert!(catalog.legacy_migrated);
+        assert!(catalog.hashed_filenames);
         assert_eq!(catalog.fonts[0].id, "existing");
         assert_eq!(store.read("existing").unwrap(), vec![1]);
     }

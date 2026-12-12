@@ -375,18 +375,18 @@ export function ensureCustomFont(value: string): Promise<void> {
 }
 
 async function addTauriFont(id: string, fileName: string, data: ArrayBuffer): Promise<CustomFont> {
-  const existing = catalog.find(font => font.id === id);
-  if (existing) {
-    await loadFace(existing.id, data);
-    return existing;
-  }
-  const label = labelFromFileName(fileName);
+  // A loaded face can outlive its file. Let the native store deduplicate
+  // under its lock even if this window already knows the content id.
+  const existingFace = faces.get(id);
+  const face = existingFace ?? await new FontFace(id, data).load();
+  const label = await invoke<string>('custom_font_store', {
+    id, label: labelFromFileName(fileName), data: toBase64(data),
+  });
   const font = fontEntry(id, label);
-  // Validate the font before persisting so a bad file leaves no trace.
-  const face = await new FontFace(font.id, data).load();
-  await invoke('custom_font_store', { id, label, data: toBase64(data) });
-  document.fonts.add(face);
-  faces.set(font.id, face);
+  if (!existingFace) {
+    document.fonts.add(face);
+    faces.set(id, face);
+  }
   publish([...catalog.filter(entry => entry.id !== font.id), font]);
   notifyOtherWindows();
   return font;
