@@ -4,6 +4,7 @@
     "defaultLabel": "自定义字体",
     "upgradeBlocked": "请关闭其他 R-Shell 窗口，以便升级自定义字体数据库。",
     "storageUnavailable": "无法打开自定义字体数据库。",
+    "migrationReadOnly": "迁移完成前，自定义字体为只读。如果迁移未完成，请重启 R-Shell 后重试。",
     "transactionAborted": "字体数据库操作已中止。",
     "dataMissing": "缺少自定义字体数据。",
     "fileTooLarge": "字体文件不能超过 {{limit}}。",

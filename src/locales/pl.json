@@ -4,6 +4,7 @@
     "defaultLabel": "Własna czcionka",
     "upgradeBlocked": "Zamknij pozostałe okna R-Shell, aby zaktualizować bazę własnych czcionek.",
     "storageUnavailable": "Nie można otworzyć bazy własnych czcionek.",
+    "migrationReadOnly": "Do zakończenia migracji czcionki niestandardowe są dostępne tylko do odczytu. Jeśli migracja się nie zakończy, uruchom ponownie R-Shell i spróbuj jeszcze raz.",
     "transactionAborted": "Przerwano operację w bazie czcionek.",
     "dataMissing": "Brakuje danych własnej czcionki.",
     "fileTooLarge": "Pliki czcionek mogą mieć maksymalnie {{limit}}.",

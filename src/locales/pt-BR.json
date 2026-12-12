@@ -4,6 +4,7 @@
     "defaultLabel": "Fonte personalizada",
     "upgradeBlocked": "Feche as outras janelas do R-Shell para atualizar o banco de dados de fontes personalizadas.",
     "storageUnavailable": "Não foi possível abrir o banco de dados de fontes personalizadas.",
+    "migrationReadOnly": "As fontes personalizadas ficam disponíveis somente para leitura até o fim da migração. Se ela não terminar, reinicie o R-Shell e tente novamente.",
     "transactionAborted": "A operação no banco de dados de fontes foi interrompida.",
     "dataMissing": "Os dados da fonte personalizada não foram encontrados.",
     "fileTooLarge": "Arquivos de fonte devem ter no máximo {{limit}}.",

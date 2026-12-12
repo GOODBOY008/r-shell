@@ -6728,3 +6728,958 @@ tcp 0";
         assert_eq!(parse_active_connections(netstat, false).len(), 1);
     }
 }
+
+// ── Custom font storage ────────────────────────────────────────────────
+//
+// Uploaded fonts live under `<app_data_dir>/custom-fonts/` instead of the
+// webview's IndexedDB, so they survive webview data resets and stay inside the
+// app's private data directory. `catalog.json` maps a content id to its display
+// label; each font body is a raw file named by the hash of its id. Ids are produced
+// by the frontend (SHA-256 of the bytes, or a legacy family name) and stored
+// verbatim, so saved terminal/editor selections keep resolving after the
+// migration off IndexedDB.
+
+const CUSTOM_FONT_DIR: &str = "custom-fonts";
+const CUSTOM_FONT_CATALOG: &str = "catalog.json";
+const CUSTOM_FONT_MAX_UPLOAD_ID: usize = 128;
+const CUSTOM_FONT_MAX_LABEL: usize = 512;
+
+// Serialize threads before taking the per-directory OS lock. Separate app
+// processes must also agree on the catalog and migration marker.
+static CUSTOM_FONT_LOCK: Mutex<()> = Mutex::new(());
+
+struct CustomFontStorageGuard {
+    // Closing the file releases its lock. Keep the lockfile itself in place:
+    // unlinking it would let another process lock a different inode.
+    _file: std::fs::File,
+    _thread: std::sync::MutexGuard<'static, ()>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomFontEntry {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct CustomFontCatalog {
+    #[serde(default)]
+    fonts: Vec<CustomFontEntry>,
+    // Committed with the catalog so a delayed migration from another webview
+    // cannot overwrite a native change, even before localStorage catches up.
+    #[serde(default)]
+    legacy_migrated: bool,
+    #[serde(default)]
+    hashed_filenames: bool,
+}
+
+#[derive(Deserialize)]
+pub struct LegacyCustomFont {
+    id: String,
+    label: String,
+    data: String,
+}
+
+struct CustomFontStore {
+    root: std::path::PathBuf,
+}
+
+// A body is only published once its catalog entry commits. Keep this guard
+// inside the storage lock so a failed attempt cannot delete a later import.
+#[derive(Default)]
+struct PendingFontBodies(Vec<std::path::PathBuf>);
+
+impl PendingFontBodies {
+    fn write(&mut self, path: std::path::PathBuf, data: &[u8]) -> Result<(), String> {
+        let exists = path
+            .try_exists()
+            .map_err(|e| format!("Failed to inspect the custom font file: {e}"))?;
+        write_atomic(&path, data)?;
+        if !exists {
+            self.0.push(path);
+        }
+        Ok(())
+    }
+
+    fn commit(
+        mut self,
+        store: &CustomFontStore,
+        catalog: &mut CustomFontCatalog,
+    ) -> Result<(), String> {
+        store.write_catalog(catalog)?;
+        self.0.clear();
+        Ok(())
+    }
+}
+
+impl Drop for PendingFontBodies {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl CustomFontStore {
+    fn for_app(app: &tauri::AppHandle) -> Result<Self, String> {
+        let dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("Cannot resolve the app data directory: {e}"))?;
+        let dev_url = if tauri::is_dev() {
+            app.config().build.dev_url.as_ref()
+        } else {
+            None
+        };
+        Ok(Self::in_app_data(&dir, dev_url))
+    }
+
+    // Even a status query can wait for another process to finish a migration.
+    // Keep the OS lock, file I/O and base64 conversion off the window thread.
+    async fn run<T: Send + 'static>(
+        self,
+        operation: impl FnOnce(&Self) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        tauri::async_runtime::spawn_blocking(move || operation(&self))
+            .await
+            .map_err(|e| format!("Custom font operation could not complete: {e}"))?
+    }
+
+    // A dev server and the packaged app share an identifier but have distinct
+    // IndexedDB origins. An empty dev migration must never commit the packaged
+    // origin's marker. Paths and queries (including popups) share one origin.
+    fn in_app_data(dir: &std::path::Path, dev_url: Option<&tauri::Url>) -> Self {
+        let root = match dev_url {
+            Some(url) => dir
+                .join("custom-fonts-dev")
+                .join(Self::digest(&url.origin().ascii_serialization())),
+            None => dir.join(CUSTOM_FONT_DIR),
+        };
+        Self { root }
+    }
+
+    fn digest(value: &str) -> String {
+        openssl::sha::sha256(value.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn files_dir(&self) -> std::path::PathBuf {
+        self.root.join("fonts")
+    }
+
+    fn catalog_path(&self) -> std::path::PathBuf {
+        self.root.join(CUSTOM_FONT_CATALOG)
+    }
+
+    fn lock(&self) -> Result<CustomFontStorageGuard, String> {
+        let thread = CUSTOM_FONT_LOCK
+            .lock()
+            .map_err(|_| "Custom font storage lock is poisoned")?;
+        std::fs::create_dir_all(&self.root)
+            .map_err(|e| format!("Failed to create the custom font directory: {e}"))?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join("storage.lock"))
+            .map_err(|e| format!("Failed to open the custom font storage lock: {e}"))?;
+        file.lock()
+            .map_err(|e| format!("Failed to lock custom font storage: {e}"))?;
+        Ok(CustomFontStorageGuard {
+            _file: file,
+            _thread: thread,
+        })
+    }
+
+    /// Hash the exact id, not the display label or the font bytes. Lowercase
+    /// hex stays distinct on case-insensitive disks and fits even for long v1 ids.
+    fn font_path(&self, id: &str) -> std::path::PathBuf {
+        self.files_dir().join(format!("{}.bin", Self::digest(id)))
+    }
+
+    /// Ids come from the webview and are stored verbatim, but they must never
+    /// contain a path separator or control character.
+    fn valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id != "."
+            && id != ".."
+            && id.chars().all(|c| !c.is_control() && c != '/' && c != '\\')
+    }
+
+    fn read_catalog(&self) -> Result<CustomFontCatalog, String> {
+        match std::fs::read_to_string(self.catalog_path()) {
+            Ok(text) => {
+                let mut catalog: CustomFontCatalog = serde_json::from_str(&text)
+                    .map_err(|e| format!("Custom font catalog is corrupt: {e}"))?;
+                if !catalog.hashed_filenames {
+                    self.upgrade_filenames(&mut catalog)?;
+                }
+                Ok(catalog)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CustomFontCatalog::default()),
+            Err(e) => Err(format!("Failed to read the custom font catalog: {e}")),
+        }
+    }
+
+    // Early app-data builds used base64 names. Two of those names may alias
+    // on disk, so copy every referenced body before removing any old name.
+    fn upgrade_filenames(&self, catalog: &mut CustomFontCatalog) -> Result<(), String> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut old_paths = Vec::new();
+        let mut pending = PendingFontBodies::default();
+        for font in &catalog.fonts {
+            if font.id.len() > CUSTOM_FONT_MAX_UPLOAD_ID {
+                continue; // The previous app-data format rejected these ids.
+            }
+            let name = URL_SAFE_NO_PAD.encode(font.id.as_bytes());
+            let old = self.files_dir().join(format!("font-{name}.bin"));
+            let bytes = match std::fs::read(&old) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("Failed to read the previous custom font: {e}")),
+            };
+            let dest = self.font_path(&font.id);
+            if !dest.is_file() {
+                pending.write(dest, &bytes)?;
+            }
+            old_paths.push(old);
+        }
+        pending.commit(self, catalog)?;
+        for old in old_paths {
+            let _ = std::fs::remove_file(old);
+        }
+        Ok(())
+    }
+
+    fn write_catalog(&self, catalog: &mut CustomFontCatalog) -> Result<(), String> {
+        catalog.hashed_filenames = true;
+        catalog
+            .fonts
+            .sort_by(|a, b| a.label.cmp(&b.label).then(a.id.cmp(&b.id)));
+        let text = serde_json::to_string_pretty(catalog)
+            .map_err(|e| format!("Failed to encode the custom font catalog: {e}"))?;
+        write_atomic(&self.catalog_path(), text.as_bytes())
+    }
+
+    fn migration_complete(&self) -> Result<bool, String> {
+        let _guard = self.lock()?;
+        Ok(self.read_catalog()?.legacy_migrated)
+    }
+
+    fn list(&self) -> Result<Vec<CustomFontEntry>, String> {
+        let _guard = self.lock()?;
+        let mut fonts = self.read_catalog()?.fonts;
+        // Drop metadata whose file disappeared (manual cleanup, failed write).
+        fonts.retain(|font| self.font_path(&font.id).is_file());
+        fonts.sort_by(|a, b| a.label.cmp(&b.label).then(a.id.cmp(&b.id)));
+        Ok(fonts)
+    }
+
+    fn write_font(
+        &self,
+        catalog: &mut CustomFontCatalog,
+        pending: &mut PendingFontBodies,
+        id: &str,
+        label: &str,
+        data: &[u8],
+    ) -> Result<(), String> {
+        if !Self::valid_id(id) {
+            return Err("Invalid custom font id".into());
+        }
+        if label.trim().is_empty() {
+            return Err("Invalid custom font label".into());
+        }
+        let path = self.font_path(id);
+        // A retry may meet an already committed entry from an earlier build.
+        // Never overwrite its body while a later catalog write can still fail.
+        if catalog.fonts.iter().any(|font| font.id == id) && path.is_file() {
+            return Ok(());
+        }
+        pending.write(path, data)?;
+        match catalog.fonts.iter_mut().find(|font| font.id == id) {
+            Some(font) => font.label = label.to_string(),
+            None => catalog.fonts.push(CustomFontEntry {
+                id: id.to_string(),
+                label: label.to_string(),
+            }),
+        }
+        Ok(())
+    }
+
+    fn store(&self, id: &str, label: &str, data: &[u8]) -> Result<String, String> {
+        if id.len() > CUSTOM_FONT_MAX_UPLOAD_ID || !Self::valid_id(id) {
+            return Err("Invalid custom font id".into());
+        }
+        let _guard = self.lock()?;
+        let mut catalog = self.read_catalog()?;
+        // A different webview may have imported or deleted this content since
+        // the caller last loaded the catalog. The first live entry wins.
+        if let Some(entry) = catalog.fonts.iter().find(|font| font.id == id) {
+            if self.font_path(id).is_file() {
+                return Ok(entry.label.clone());
+            }
+        }
+        let label = label.trim();
+        if label.len() > CUSTOM_FONT_MAX_LABEL {
+            return Err("Invalid custom font label".into());
+        }
+        let mut pending = PendingFontBodies::default();
+        self.write_font(&mut catalog, &mut pending, id, label, data)?;
+        pending.commit(self, &mut catalog)?;
+        Ok(label.to_owned())
+    }
+
+    fn migrate(&self, fonts: Vec<LegacyCustomFont>) -> Result<(), String> {
+        let _guard = self.lock()?;
+        let mut catalog = self.read_catalog()?;
+        if catalog.legacy_migrated {
+            return Ok(());
+        }
+        let mut pending = PendingFontBodies::default();
+        for font in fonts {
+            let bytes = BASE64
+                .decode(font.data.as_bytes())
+                .map_err(|e| format!("Custom font data is not valid base64: {e}"))?;
+            self.write_font(&mut catalog, &mut pending, &font.id, &font.label, &bytes)?;
+        }
+        catalog.legacy_migrated = true;
+        pending.commit(self, &mut catalog)
+    }
+
+    fn read(&self, id: &str) -> Result<Vec<u8>, String> {
+        if !Self::valid_id(id) {
+            return Err("Invalid custom font id".into());
+        }
+        let _guard = self.lock()?;
+        if !self.read_catalog()?.fonts.iter().any(|font| font.id == id) {
+            return Err(format!("Custom font {id} is unavailable"));
+        }
+        std::fs::read(self.font_path(id))
+            .map_err(|e| format!("Custom font {id} is unavailable: {e}"))
+    }
+
+    fn delete(&self, ids: &[String]) -> Result<(), String> {
+        let _guard = self.lock()?;
+        let mut catalog = self.read_catalog()?;
+        for id in ids {
+            if !Self::valid_id(id) {
+                return Err("Invalid custom font id".into());
+            }
+            match std::fs::remove_file(self.font_path(id)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Failed to delete custom font {id}: {e}")),
+            }
+        }
+        catalog
+            .fonts
+            .retain(|font| !ids.iter().any(|id| id == &font.id));
+        self.write_catalog(&mut catalog)
+    }
+}
+
+/// Write a file atomically: a sibling temp file is renamed over the target so a
+/// crash never leaves a half-written font or catalog behind.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    write_atomic_with(path, |file| file.write_all(bytes))
+}
+
+fn write_atomic_with(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let parent = path.parent().ok_or("Invalid custom font storage path")?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create the custom font directory: {e}"))?;
+    // The guard removes even partially written files on write, sync or persist errors.
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("Failed to create the temporary custom font file: {e}"))?;
+    write(tmp.as_file_mut())
+        .and_then(|()| tmp.as_file().sync_all())
+        .map_err(|e| format!("Failed to write the custom font file: {e}"))?;
+    tmp.persist(path)
+        .map_err(|e| format!("Failed to replace the custom font file: {e}"))?;
+    Ok(())
+}
+
+/// Also available to read-only viewers, even when localStorage is full.
+#[tauri::command]
+pub async fn custom_font_migration_complete(app: tauri::AppHandle) -> Result<bool, String> {
+    CustomFontStore::for_app(&app)?
+        .run(CustomFontStore::migration_complete)
+        .await
+}
+
+/// List the font catalog stored in the app data directory.
+#[tauri::command]
+pub async fn custom_font_list(app: tauri::AppHandle) -> Result<Vec<CustomFontEntry>, String> {
+    CustomFontStore::for_app(&app)?
+        .run(CustomFontStore::list)
+        .await
+}
+
+/// Read one font body as base64 so the webview can register a `FontFace`.
+#[tauri::command]
+pub async fn custom_font_read(app: tauri::AppHandle, id: String) -> Result<String, String> {
+    CustomFontStore::for_app(&app)?
+        .run(move |store| Ok(BASE64.encode(store.read(&id)?)))
+        .await
+}
+
+/// Import a font by content id and return the label committed on disk.
+#[tauri::command]
+pub async fn custom_font_store(
+    app: tauri::AppHandle,
+    id: String,
+    label: String,
+    data: String,
+) -> Result<String, String> {
+    CustomFontStore::for_app(&app)?
+        .run(move |store| {
+            let bytes = BASE64
+                .decode(data.as_bytes())
+                .map_err(|e| format!("Custom font data is not valid base64: {e}"))?;
+            store.store(&id, &label, &bytes)
+        })
+        .await
+}
+
+/// Commit one legacy snapshot before any other webview can replay it.
+#[tauri::command]
+pub async fn custom_font_migrate(
+    app: tauri::AppHandle,
+    fonts: Vec<LegacyCustomFont>,
+) -> Result<(), String> {
+    CustomFontStore::for_app(&app)?
+        .run(move |store| store.migrate(fonts))
+        .await
+}
+
+/// Delete font bodies and their catalog entries.
+#[tauri::command]
+pub async fn custom_font_delete(app: tauri::AppHandle, ids: Vec<String>) -> Result<(), String> {
+    CustomFontStore::for_app(&app)?
+        .run(move |store| store.delete(&ids))
+        .await
+}
+
+#[cfg(test)]
+mod custom_font_storage_tests {
+    use super::*;
+
+    fn store_at(dir: &std::path::Path) -> CustomFontStore {
+        CustomFontStore::in_app_data(dir, None)
+    }
+
+    #[tokio::test]
+    async fn font_operations_wait_for_storage_on_a_blocking_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let caller = std::thread::current().id();
+        let (worker, entries) = store_at(dir.path())
+            .run(|store| Ok((std::thread::current().id(), store.list()?)))
+            .await
+            .unwrap();
+        assert_ne!(worker, caller);
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn empty_dev_migration_cannot_consume_the_packaged_webviews_legacy_fonts() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev_store = |url: &str| {
+            CustomFontStore::in_app_data(dir.path(), Some(&tauri::Url::parse(url).unwrap()))
+        };
+        let dev = dev_store("http://localhost:1420/");
+        let packaged = store_at(dir.path());
+        dev.migrate(Vec::new()).unwrap();
+        assert!(dev_store("http://localhost:1420/?mode=file-viewer")
+            .migration_complete()
+            .unwrap());
+        assert!(!dev_store("http://localhost:1421/")
+            .migration_complete()
+            .unwrap());
+        assert!(!packaged.migration_complete().unwrap());
+
+        packaged.migrate(vec![legacy_font("shared", 1)]).unwrap();
+        assert_eq!(packaged.read("shared").unwrap(), vec![1]);
+        assert!(dev.list().unwrap().is_empty());
+        dev.store("shared", "Dev", &[2]).unwrap();
+        assert_eq!(dev.read("shared").unwrap(), vec![2]);
+        packaged.delete(&["shared".into()]).unwrap();
+        assert_eq!(dev.read("shared").unwrap(), vec![2]);
+        assert_eq!(packaged.root, dir.path().join("custom-fonts"));
+    }
+
+    struct FontTestProcess(std::process::Child);
+
+    impl Drop for FontTestProcess {
+        fn drop(&mut self) {
+            // A failed assertion must not leave a worker blocked on the lock.
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    #[ignore = "subprocess entry point for all_font_operations_share_an_interprocess_lock"]
+    fn custom_font_process_worker() {
+        let Ok(root) = std::env::var("RSHELL_CUSTOM_FONT_TEST_ROOT") else {
+            return;
+        };
+        let action = std::env::var("RSHELL_CUSTOM_FONT_TEST_ACTION").unwrap();
+        let dir = std::path::Path::new(&root);
+        let store = store_at(dir);
+        std::fs::write(dir.join(format!("ready-{action}")), b"").unwrap();
+        match action.as_str() {
+            "status" => {
+                store.migration_complete().unwrap();
+            }
+            "list" => {
+                store.list().unwrap();
+            }
+            "read" => {
+                assert_eq!(store.read("readable").unwrap(), vec![1]);
+            }
+            "store" => {
+                store.store("new", "New", &[2]).unwrap();
+            }
+            "migrate" => {
+                store.migrate(vec![legacy_font("legacy", 3)]).unwrap();
+            }
+            "delete" => {
+                store.delete(&["deleted".into()]).unwrap();
+            }
+            _ => panic!("Unknown font test action: {action}"),
+        }
+        std::fs::write(dir.join(format!("finished-{action}")), b"").unwrap();
+    }
+
+    #[test]
+    fn all_font_operations_share_an_interprocess_lock() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.store("readable", "Readable", &[1]).unwrap();
+        store.store("deleted", "Deleted", &[9]).unwrap();
+        let guard = store.lock().unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let worker = format!("{module}::custom_font_process_worker");
+        let actions = ["status", "list", "read", "store", "migrate", "delete"];
+        let mut children: Vec<_> = actions
+            .iter()
+            .map(|action| {
+                FontTestProcess(
+                    std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", &worker, "--ignored", "--nocapture"])
+                        .env("RSHELL_CUSTOM_FONT_TEST_ROOT", dir.path())
+                        .env("RSHELL_CUSTOM_FONT_TEST_ACTION", action)
+                        .stdout(std::process::Stdio::null())
+                        .spawn()
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for (action, child) in actions.iter().zip(&mut children) {
+            while !dir.path().join(format!("ready-{action}")).exists() {
+                assert!(
+                    child.0.try_wait().unwrap().is_none(),
+                    "{action} exited early"
+                );
+                assert!(Instant::now() < deadline, "{action} did not become ready");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // Each worker has reached its actual storage operation in a separate
+        // process. None may return while this process owns the storage lock.
+        std::thread::sleep(Duration::from_millis(250));
+        let returned_while_locked: Vec<_> = actions
+            .iter()
+            .filter(|action| dir.path().join(format!("finished-{action}")).exists())
+            .copied()
+            .collect();
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for (action, child) in actions.iter().zip(&mut children) {
+            loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    assert!(status.success(), "{action} worker failed: {status}");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{action} worker did not finish");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(
+            returned_while_locked.is_empty(),
+            "operations bypassed the interprocess lock: {returned_while_locked:?}"
+        );
+        assert_eq!(store.read("readable").unwrap(), vec![1]);
+        assert_eq!(store.read("new").unwrap(), vec![2]);
+        assert_eq!(store.read("legacy").unwrap(), vec![3]);
+        assert!(store.read("deleted").is_err());
+        assert_eq!(store.list().unwrap().len(), 3);
+        assert!(store.read_catalog().unwrap().legacy_migrated);
+    }
+
+    #[test]
+    fn rejects_ids_that_could_escape_the_font_directory() {
+        for id in ["", ".", "..", "../escape", "a/b", "a\\b", "a\u{0}b"] {
+            assert!(!CustomFontStore::valid_id(id), "id {id:?} must be rejected");
+        }
+        // Legacy v1 ids are sanitized family names, spaces and all.
+        for id in ["rshell-font-0123abcd", "Legacy Mono", "等宽字体"] {
+            assert!(CustomFontStore::valid_id(id), "id {id:?} must be accepted");
+        }
+    }
+
+    #[test]
+    fn stores_lists_and_reads_font_bytes_with_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store
+            .store("rshell-font-aa", "My Font", &[1, 2, 3])
+            .unwrap();
+        assert_eq!(
+            store.list().unwrap(),
+            vec![CustomFontEntry {
+                id: "rshell-font-aa".into(),
+                label: "My Font".into()
+            }]
+        );
+        assert_eq!(store.read("rshell-font-aa").unwrap(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn duplicate_import_returns_the_first_label_until_the_font_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        let other = store_at(dir.path());
+        assert_eq!(store.store("id-1", "First", &[1]).unwrap(), "First");
+        assert_eq!(other.store("id-1", "Renamed", &[1]).unwrap(), "First");
+        assert_eq!(
+            store.list().unwrap(),
+            vec![CustomFontEntry {
+                id: "id-1".into(),
+                label: "First".into()
+            }]
+        );
+        other.delete(&["id-1".into()]).unwrap();
+        assert_eq!(store.store("id-1", "Restored", &[1]).unwrap(), "Restored");
+        assert_eq!(other.read("id-1").unwrap(), vec![1]);
+        assert_eq!(other.list().unwrap()[0].label, "Restored");
+    }
+
+    #[test]
+    fn catalog_survives_a_new_store_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        store_at(dir.path()).store("id-2", "On Disk", &[9]).unwrap();
+        assert_eq!(store_at(dir.path()).list().unwrap()[0].label, "On Disk");
+    }
+
+    #[test]
+    fn delete_removes_the_file_and_catalog_entry_and_tolerates_missing_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.store("id-a", "A", &[1]).unwrap();
+        store.store("id-b", "B", &[2]).unwrap();
+        store.delete(&["id-a".into(), "missing".into()]).unwrap();
+        assert_eq!(
+            store.list().unwrap(),
+            vec![CustomFontEntry {
+                id: "id-b".into(),
+                label: "B".into()
+            }]
+        );
+        assert!(!store.font_path("id-a").exists());
+    }
+
+    fn legacy_font(id: &str, byte: u8) -> LegacyCustomFont {
+        LegacyCustomFont {
+            id: id.into(),
+            label: id.into(),
+            data: BASE64.encode([byte]),
+        }
+    }
+
+    #[test]
+    fn late_migration_cannot_restore_a_native_deletion_or_replace_a_native_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store
+            .migrate(vec![legacy_font("deleted", 1), legacy_font("replaced", 2)])
+            .unwrap();
+        store
+            .delete(&["deleted".into(), "replaced".into()])
+            .unwrap();
+        store.store("replaced", "New import", &[3]).unwrap();
+
+        let reopened = store_at(dir.path());
+        reopened
+            .migrate(vec![legacy_font("deleted", 1), legacy_font("replaced", 2)])
+            .unwrap();
+
+        assert!(!reopened.font_path("deleted").exists());
+        assert_eq!(reopened.list().unwrap()[0].label, "New import");
+        assert_eq!(reopened.read("replaced").unwrap(), vec![3]);
+    }
+
+    #[test]
+    fn unsuccessful_migration_does_not_commit_the_cutover() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        let mut malformed = legacy_font("second", 2);
+        malformed.data = "! not base64".into();
+
+        assert!(store
+            .migrate(vec![legacy_font("first", 1), malformed])
+            .is_err());
+        assert!(!store.read_catalog().unwrap().legacy_migrated);
+        assert!(store.list().unwrap().is_empty());
+        assert!(!store.font_path("first").exists());
+
+        store
+            .migrate(vec![legacy_font("first", 1), legacy_font("second", 2)])
+            .unwrap();
+        assert!(store.read_catalog().unwrap().legacy_migrated);
+        assert_eq!(store.read("second").unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn failed_catalog_publish_rolls_back_new_bodies_and_preserves_existing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.store("existing", "Existing", &[1]).unwrap();
+        {
+            let _guard = store.lock().unwrap();
+            let mut catalog = store.read_catalog().unwrap();
+            let mut pending = PendingFontBodies::default();
+            for (id, byte) in [("existing", 9), ("new", 2), ("another", 3)] {
+                store
+                    .write_font(&mut catalog, &mut pending, id, id, &[byte])
+                    .unwrap();
+            }
+            // Fault the actual catalog rename after all body writes succeeded.
+            let saved = store.root.join("saved-catalog");
+            std::fs::rename(store.catalog_path(), &saved).unwrap();
+            std::fs::create_dir(store.catalog_path()).unwrap();
+            assert!(store.font_path("new").is_file());
+            assert!(pending.commit(&store, &mut catalog).is_err());
+            assert!(!store.font_path("new").exists());
+            assert!(!store.font_path("another").exists());
+            std::fs::remove_dir(store.catalog_path()).unwrap();
+            std::fs::rename(saved, store.catalog_path()).unwrap();
+        }
+        assert_eq!(store.read("existing").unwrap(), [1]);
+        assert_eq!(store.list().unwrap().len(), 1);
+        store.store("new", "Retry", &[2]).unwrap();
+        assert_eq!(store.read("new").unwrap(), [2]);
+    }
+
+    #[test]
+    fn partial_write_failures_leave_no_temporary_files_and_can_retry() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CUSTOM_FONT_CATALOG);
+        write_atomic(&path, b"previous").unwrap();
+        for _ in 0..2 {
+            let result = write_atomic_with(&path, |file| {
+                file.write_all(b"partial")?;
+                Err(std::io::Error::other("simulated quota exhaustion"))
+            });
+            assert!(result.unwrap_err().contains("simulated quota exhaustion"));
+            assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+        write_atomic(&path, b"updated").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"updated");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_font_write_keeps_the_published_catalog_and_can_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.store("existing", "Existing", &[9]).unwrap();
+        let published = std::fs::read(store.catalog_path()).unwrap();
+        // A directory at the second destination fails the actual rename after
+        // the first file was copied, without depending on OS permission rules.
+        std::fs::create_dir(store.font_path("second")).unwrap();
+
+        assert!(store
+            .migrate(vec![legacy_font("first", 1), legacy_font("second", 2)])
+            .is_err());
+        assert_eq!(std::fs::read(store.catalog_path()).unwrap(), published);
+        assert!(!store.font_path("first").exists());
+        assert!(!store.read_catalog().unwrap().legacy_migrated);
+        assert_eq!(store.list().unwrap()[0].id, "existing");
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        std::fs::remove_dir(store.font_path("second")).unwrap();
+        let reopened = store_at(dir.path());
+        reopened
+            .migrate(vec![legacy_font("first", 1), legacy_font("second", 2)])
+            .unwrap();
+        assert!(reopened.read_catalog().unwrap().legacy_migrated);
+        assert_eq!(reopened.list().unwrap().len(), 3);
+        assert_eq!(reopened.read("first").unwrap(), vec![1]);
+        assert_eq!(reopened.read("second").unwrap(), vec![2]);
+        assert_eq!(reopened.read("existing").unwrap(), vec![9]);
+    }
+
+    #[test]
+    fn migration_preserves_legacy_uuid_and_exact_bytes_with_a_localized_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        let id = "rshell-font-12345678-1234-4abc-8def-123456789abc";
+        let bytes = [0, 1, 127, 128, 254, 255];
+        // The frontend supplies its existing localized default for a legacy
+        // whitespace-only label; the original key and body must stay intact.
+        store
+            .migrate(vec![LegacyCustomFont {
+                id: id.into(),
+                label: "自定义字体".into(),
+                data: BASE64.encode(bytes),
+            }])
+            .unwrap();
+
+        let reopened = store_at(dir.path());
+        assert_eq!(
+            reopened.list().unwrap(),
+            vec![CustomFontEntry {
+                id: id.into(),
+                label: "自定义字体".into(),
+            }]
+        );
+        assert_eq!(reopened.read(id).unwrap(), bytes);
+        assert!(reopened.read_catalog().unwrap().legacy_migrated);
+    }
+
+    #[test]
+    fn migration_preserves_nonblank_legacy_labels_but_new_imports_still_trim() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store
+            .migrate(vec![LegacyCustomFont {
+                id: "legacy".into(),
+                label: "  Ordinary  ".into(),
+                data: BASE64.encode([1]),
+            }])
+            .unwrap();
+        assert_eq!(store.list().unwrap()[0].label, "  Ordinary  ");
+
+        store.store("new", "  New import  ", &[2]).unwrap();
+        assert_eq!(
+            store
+                .list()
+                .unwrap()
+                .into_iter()
+                .find(|font| font.id == "new")
+                .unwrap()
+                .label,
+            "New import"
+        );
+    }
+
+    #[test]
+    fn another_windows_delayed_snapshot_is_ignored_after_cutover_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let window_a = store_at(dir.path());
+        let window_b = store_at(dir.path());
+        let (snapshot_taken, snapshot_ready) = std::sync::mpsc::channel();
+        let (resume, proceed) = std::sync::mpsc::channel();
+        let delayed = std::thread::spawn(move || {
+            let snapshot = vec![legacy_font("old", 1)];
+            snapshot_taken.send(()).unwrap();
+            proceed.recv().unwrap();
+            window_b.migrate(snapshot)
+        });
+        snapshot_ready.recv().unwrap();
+
+        window_a.migrate(vec![legacy_font("old", 1)]).unwrap();
+        window_a.delete(&["old".into()]).unwrap();
+        window_a.store("new", "New import", &[2]).unwrap();
+        resume.send(()).unwrap();
+        delayed.join().unwrap().unwrap();
+
+        let reopened = store_at(dir.path());
+        assert!(reopened.read("old").is_err());
+        assert_eq!(reopened.list().unwrap().len(), 1);
+        assert_eq!(reopened.list().unwrap()[0].id, "new");
+        assert_eq!(reopened.read("new").unwrap(), vec![2]);
+        assert!(reopened.read_catalog().unwrap().legacy_migrated);
+    }
+
+    #[test]
+    fn migration_keeps_case_fold_collisions_and_long_legacy_ids_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        // "AAG" and "AAa" previously used QUFH and QUFh on disk. Even on a
+        // case-sensitive test machine the two paths must differ after folding.
+        assert!(!store
+            .font_path("AAG")
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&store.font_path("AAa").to_string_lossy()));
+        let long = "A".repeat(240);
+        store
+            .migrate(vec![
+                legacy_font("AAG", 1),
+                legacy_font("AAa", 2),
+                legacy_font(&long, 3),
+            ])
+            .unwrap();
+        let reopened = store_at(dir.path());
+        assert_eq!(reopened.read("AAG").unwrap(), [1]);
+        assert_eq!(reopened.read("AAa").unwrap(), [2]);
+        assert_eq!(reopened.read(&long).unwrap(), [3]);
+        assert!(reopened
+            .list()
+            .unwrap()
+            .iter()
+            .any(|f| f.id == long && f.label == long));
+        reopened.delete(&["AAG".into(), long.clone()]).unwrap();
+        assert_eq!(reopened.read("AAa").unwrap(), [2]);
+        assert!(reopened.read(&long).is_err());
+        assert_eq!(reopened.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reads_catalogs_written_before_the_native_migration_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        // The first app-data implementation used base64url("existing").
+        let old = store.files_dir().join("font-ZXhpc3Rpbmc.bin");
+        write_atomic(&old, &[1]).unwrap();
+        write_atomic(
+            &store.catalog_path(),
+            br#"{"fonts":[{"id":"existing","label":"Existing"}]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(store.read("existing").unwrap(), vec![1]);
+        assert!(!old.exists());
+        assert!(!store.read_catalog().unwrap().legacy_migrated);
+        store.migrate(Vec::new()).unwrap();
+
+        let catalog = store.read_catalog().unwrap();
+        assert!(catalog.legacy_migrated);
+        assert!(catalog.hashed_filenames);
+        assert_eq!(catalog.fonts[0].id, "existing");
+        assert_eq!(store.read("existing").unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn list_hides_metadata_whose_file_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.store("id-c", "C", &[3]).unwrap();
+        std::fs::remove_file(store.font_path("id-c")).unwrap();
+        assert!(store.list().unwrap().is_empty());
+    }
+}
