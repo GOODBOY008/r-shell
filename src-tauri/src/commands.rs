@@ -6834,6 +6834,17 @@ impl CustomFontStore {
         Ok(Self::in_app_data(&dir, dev_url))
     }
 
+    // Even a status query can wait for another process to finish a migration.
+    // Keep the OS lock, file I/O and base64 conversion off the window thread.
+    async fn run<T: Send + 'static>(
+        self,
+        operation: impl FnOnce(&Self) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        tauri::async_runtime::spawn_blocking(move || operation(&self))
+            .await
+            .map_err(|e| format!("Custom font operation could not complete: {e}"))?
+    }
+
     // A dev server and the packaged app share an identifier but have distinct
     // IndexedDB origins. An empty dev migration must never commit the packaged
     // origin's marker. Paths and queries (including popups) share one origin.
@@ -7097,35 +7108,44 @@ fn write_atomic_with(
 
 /// Also available to read-only viewers, even when localStorage is full.
 #[tauri::command]
-pub fn custom_font_migration_complete(app: tauri::AppHandle) -> Result<bool, String> {
-    CustomFontStore::for_app(&app)?.migration_complete()
+pub async fn custom_font_migration_complete(app: tauri::AppHandle) -> Result<bool, String> {
+    CustomFontStore::for_app(&app)?
+        .run(CustomFontStore::migration_complete)
+        .await
 }
 
 /// List the font catalog stored in the app data directory.
 #[tauri::command]
-pub fn custom_font_list(app: tauri::AppHandle) -> Result<Vec<CustomFontEntry>, String> {
-    CustomFontStore::for_app(&app)?.list()
+pub async fn custom_font_list(app: tauri::AppHandle) -> Result<Vec<CustomFontEntry>, String> {
+    CustomFontStore::for_app(&app)?
+        .run(CustomFontStore::list)
+        .await
 }
 
 /// Read one font body as base64 so the webview can register a `FontFace`.
 #[tauri::command]
-pub fn custom_font_read(app: tauri::AppHandle, id: String) -> Result<String, String> {
-    let bytes = CustomFontStore::for_app(&app)?.read(&id)?;
-    Ok(BASE64.encode(bytes))
+pub async fn custom_font_read(app: tauri::AppHandle, id: String) -> Result<String, String> {
+    CustomFontStore::for_app(&app)?
+        .run(move |store| Ok(BASE64.encode(store.read(&id)?)))
+        .await
 }
 
 /// Import a font by content id and return the label committed on disk.
 #[tauri::command]
-pub fn custom_font_store(
+pub async fn custom_font_store(
     app: tauri::AppHandle,
     id: String,
     label: String,
     data: String,
 ) -> Result<String, String> {
-    let bytes = BASE64
-        .decode(data.as_bytes())
-        .map_err(|e| format!("Custom font data is not valid base64: {e}"))?;
-    CustomFontStore::for_app(&app)?.store(&id, &label, &bytes)
+    CustomFontStore::for_app(&app)?
+        .run(move |store| {
+            let bytes = BASE64
+                .decode(data.as_bytes())
+                .map_err(|e| format!("Custom font data is not valid base64: {e}"))?;
+            store.store(&id, &label, &bytes)
+        })
+        .await
 }
 
 /// Commit one legacy snapshot before any other webview can replay it.
@@ -7134,16 +7154,17 @@ pub async fn custom_font_migrate(
     app: tauri::AppHandle,
     fonts: Vec<LegacyCustomFont>,
 ) -> Result<(), String> {
-    let store = CustomFontStore::for_app(&app)?;
-    tauri::async_runtime::spawn_blocking(move || store.migrate(fonts))
+    CustomFontStore::for_app(&app)?
+        .run(move |store| store.migrate(fonts))
         .await
-        .map_err(|e| format!("Custom font migration could not complete: {e}"))?
 }
 
 /// Delete font bodies and their catalog entries.
 #[tauri::command]
-pub fn custom_font_delete(app: tauri::AppHandle, ids: Vec<String>) -> Result<(), String> {
-    CustomFontStore::for_app(&app)?.delete(&ids)
+pub async fn custom_font_delete(app: tauri::AppHandle, ids: Vec<String>) -> Result<(), String> {
+    CustomFontStore::for_app(&app)?
+        .run(move |store| store.delete(&ids))
+        .await
 }
 
 #[cfg(test)]
@@ -7152,6 +7173,18 @@ mod custom_font_storage_tests {
 
     fn store_at(dir: &std::path::Path) -> CustomFontStore {
         CustomFontStore::in_app_data(dir, None)
+    }
+
+    #[tokio::test]
+    async fn font_operations_wait_for_storage_on_a_blocking_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let caller = std::thread::current().id();
+        let (worker, entries) = store_at(dir.path())
+            .run(|store| Ok((std::thread::current().id(), store.list()?)))
+            .await
+            .unwrap();
+        assert_ne!(worker, caller);
+        assert!(entries.is_empty());
     }
 
     #[test]
