@@ -7027,22 +7027,26 @@ impl CustomFontStore {
 /// Write a file atomically: a sibling temp file is renamed over the target so a
 /// crash never leaves a half-written font or catalog behind.
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    write_atomic_with(path, |file| file.write_all(bytes))
+}
+
+fn write_atomic_with(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
     let parent = path.parent().ok_or("Invalid custom font storage path")?;
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create the custom font directory: {e}"))?;
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".tmp-{}-{unique}", std::process::id()));
-    let tmp = std::path::PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes)
+    // The guard removes even partially written files on write, sync or persist errors.
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("Failed to create the temporary custom font file: {e}"))?;
+    write(tmp.as_file_mut())
+        .and_then(|()| tmp.as_file().sync_all())
         .map_err(|e| format!("Failed to write the custom font file: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("Failed to replace the custom font file: {e}")
-    })
+    tmp.persist(path)
+        .map_err(|e| format!("Failed to replace the custom font file: {e}"))?;
+    Ok(())
 }
 
 /// Also available to read-only viewers, even when localStorage is full.
@@ -7364,6 +7368,27 @@ mod custom_font_storage_tests {
             .unwrap();
         assert!(store.read_catalog().unwrap().legacy_migrated);
         assert_eq!(store.read("second").unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn partial_write_failures_leave_no_temporary_files_and_can_retry() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CUSTOM_FONT_CATALOG);
+        write_atomic(&path, b"previous").unwrap();
+        for _ in 0..2 {
+            let result = write_atomic_with(&path, |file| {
+                file.write_all(b"partial")?;
+                Err(std::io::Error::other("simulated quota exhaustion"))
+            });
+            assert!(result.unwrap_err().contains("simulated quota exhaustion"));
+            assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+        write_atomic(&path, b"updated").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"updated");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
