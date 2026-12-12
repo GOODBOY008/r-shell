@@ -90,15 +90,20 @@ async function loadFace(id: string, data: ArrayBuffer): Promise<void> {
   faces.set(id, face);
 }
 
-function openDatabase(): Promise<IDBDatabase> {
+function openFontDatabase(name: string, version: number): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const open = indexedDB.open(DATABASE, 2);
+    const open = indexedDB.open(name, version);
     let blocked = false;
     open.onblocked = () => {
       blocked = true;
       reject(new Error(i18n.t('fontFamilySelect.upgradeBlocked')));
     };
     open.onupgradeneeded = event => {
+      if (blocked) {
+        open.transaction!.abort();
+        return;
+      }
+      if (event.oldVersion >= 2) return; // V3 keeps both V2 stores intact.
       const db = open.result;
       const labels = db.createObjectStore(CATALOG);
       if (event.oldVersion === 0) {
@@ -122,6 +127,20 @@ function openDatabase(): Promise<IDBDatabase> {
       else resolve(open.result);
     };
   });
+}
+
+async function openDatabase(): Promise<IDBDatabase> {
+  // An exclusive version upgrade drains all existing transactions before
+  // the snapshot and rejects later opens from v1/v2 desktop writers.
+  if (isTauri()) return openFontDatabase(DATABASE, 3);
+  try {
+    return await openFontDatabase(DATABASE, 2);
+  } catch (error) {
+    if ((error as DOMException)?.name !== 'VersionError') throw error;
+    // Browser development can share the dev webview's origin. Keep new
+    // browser writes separate once desktop has claimed the legacy stores.
+    return openFontDatabase(`${DATABASE}-browser`, 2);
+  }
 }
 
 // Requests can succeed before a write transaction aborts (e.g. at quota).
@@ -212,14 +231,12 @@ async function readLegacyFonts(): Promise<StoredFont[]> {
   return fonts;
 }
 
-function deleteLegacyDatabase(): Promise<void> {
-  return new Promise(resolve => {
-    const request = indexedDB.deleteDatabase(DATABASE);
-    request.onsuccess = () => resolve();
-    // A blocked delete leaves the old copy behind, but the Tauri store is
-    // authoritative from here on — never reject the load for this.
-    request.onerror = () => resolve();
-    request.onblocked = () => resolve();
+function clearLegacyFonts(): Promise<void> {
+  // Keep the empty v3 database. Deleting it would let an older instance
+  // recreate v2 and acknowledge writes the native catalog will never see.
+  return transaction('readwrite', tx => {
+    tx.objectStore(CATALOG).clear();
+    tx.objectStore(FONTS).clear();
   });
 }
 
@@ -227,9 +244,8 @@ function deleteLegacyDatabase(): Promise<void> {
  * Copy legacy IndexedDB fonts into the app data directory exactly once.
  *
  * Ids are written verbatim, so the CSS values already saved in terminal and
- * editor settings keep pointing at the same fonts. The database is removed
- * only after every write succeeded; a failure mid-way leaves it untouched so
- * the next launch can retry (writing the same id again is idempotent).
+ * editor settings keep pointing at the same fonts. Clear the legacy records
+ * only after the native catalog commits so a failed copy can be retried.
  */
 async function migrateToTauriBackend(): Promise<boolean> {
   // A blocked or unreadable legacy database is not a reason to switch
@@ -254,7 +270,7 @@ async function migrateToTauriBackend(): Promise<boolean> {
   } catch {
     // A full or disabled localStorage cannot undo the native commit.
   }
-  await deleteLegacyDatabase().catch(() => {});
+  await clearLegacyFonts().catch(() => {});
   return true;
 }
 
