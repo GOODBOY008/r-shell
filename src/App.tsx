@@ -18,7 +18,7 @@ import { SessionMonitors } from './components/session-monitors';
 import type { MonitorColumns } from './lib/monitor-config';
 import { LogMonitor } from './components/log-monitor';
 import { PortForwardingPanel } from './components/port-forwarding-panel';
-import { initSocksProxyStore, savedProxiesFor, startSocksProxy } from './lib/socks-proxy-store';
+import { initForwardStore } from './lib/port-forwarding';
 import { StatusBar } from './components/status-bar';
 import { ConnectionDialog, ConnectionConfig } from './components/connection-dialog';
 import { HostKeyChangedDialog } from './components/host-key-changed-dialog';
@@ -62,6 +62,7 @@ import { TerminalCallbacksProvider } from './lib/terminal-callbacks-context';
 import { GridRenderer } from './components/terminal/grid-renderer';
 import { ErrorBoundary } from './components/error-boundary';
 import { isInteractiveTerminalTab, type TerminalTab } from './lib/terminal-group-types';
+import { getTabDisplayName } from './lib/terminal-group-utils';
 import { closeLocalShell } from './lib/local-shell-runtime';
 import { Toaster } from './components/ui/sonner';
 import {
@@ -308,12 +309,16 @@ function AppContent() {
     return Object.values(state.groups).flatMap(g => g.tabs);
   }, [state.groups]);
 
-  // tab.id → tab name: the port-forwarding panel labels each proxy's owning
-  // session (a proxy's connection_id is a tab id).
-  const connectionNames = useMemo(
-    () => Object.fromEntries(allTabs.map(tab => [tab.id, tab.name])),
-    [allTabs],
-  );
+  // Forwarding runs belong to terminal sessions. An editor can also point
+  // at a duplicate session, whose saved connection ID differs from its tab ID.
+  const forwardingTab = allTabs.find(tab => tab.id === activeConnection?.connectionId && isSshTerminalTab(tab));
+  const connectionNames = useMemo(() => {
+    const owners = allTabs.filter(isSshTerminalTab);
+    return Object.fromEntries([
+      ...detachedSessions.map(session => [session.connectionId, session.name] as const),
+      ...owners.map(tab => [tab.id, getTabDisplayName(tab, owners)] as const),
+    ]);
+  }, [allTabs, detachedSessions]);
 
   // Memoized set of active connection IDs — stable reference prevents
   // ConnectionManager from rebuilding its tree on every parent render.
@@ -415,9 +420,18 @@ function AppContent() {
     const connectionId = tab.editorConnectionId ?? tab.id;
     if (tab.tabType !== 'editor') cancelPendingTerminalConnect(tab);
     if (released.has(connectionId)
-      || remainingTabs.some(item => item.id === connectionId || item.editorConnectionId === connectionId)
-      || detachedSessions.some(session => session.connectionId === connectionId)
-      || loadOpenEditors().some(editor => editor.connectionId === connectionId)) return;
+      || remainingTabs.some(item => item.id === connectionId)
+      || detachedSessions.some(session => session.connectionId === connectionId)) return;
+    if (remainingTabs.some(item => item.editorConnectionId === connectionId)
+      || loadOpenEditors().some(editor => editor.connectionId === connectionId)) {
+      // An editor may retain the SSH session after its terminal closes, but
+      // must not inherit that terminal's listeners.
+      if (isSshTerminalTab(tab)) {
+        void invoke('stop_forwards_for_session', { sessionId: connectionId }).catch(error =>
+          notify.error(t('portForwarding.stopFailed'), { description: String(error) }));
+      }
+      return;
+    }
     released.add(connectionId);
     const command = tab.protocol === 'SFTP' ? 'sftp_standalone_disconnect'
       : tab.protocol === 'FTP' ? 'ftp_disconnect' : 'ssh_disconnect';
@@ -570,28 +584,9 @@ function AppContent() {
     }
   }, [allTabs]);
 
-  // SOCKS proxy state is event-driven: the backend emits
-  // `socks-proxies-changed` on every start/stop/cleanup, the store persists
-  // exactly on each change, and this init wires the module-level listener
-  // once (it outlives any panel mount, so persistence never gaps while the
-  // right sidebar is hidden).
-  useEffect(() => {
-    void initSocksProxyStore();
-  }, []);
-
-  // Restart the SOCKS proxies a connection had running when the previous
-  // session ended. Called right after its SSH session is re-established;
-  // individual failures warn but never block the restore.
-  const restoreSocksProxies = useCallback(async (connectionId: string, name: string) => {
-    for (const proxy of savedProxiesFor(connectionId)) {
-      const res = await startSocksProxy(connectionId, proxy.bind_address, proxy.bind_port);
-      if (res.ok) {
-        console.log(`[Restore] SOCKS proxy ${proxy.bind_address}:${proxy.bind_port} restored for ${name}`);
-      } else {
-        console.warn(`[Restore] SOCKS proxy ${proxy.bind_address}:${proxy.bind_port} failed for ${name}:`, res.error);
-      }
-    }
-  }, []);
+  // Keep runtime updates available even while the sidebar is unmounted.
+  // Previous live SOCKS listeners do not imply "start on connect".
+  useEffect(() => initForwardStore(), []);
 
   // One-time migration: encrypt any legacy plaintext secrets still sitting in
   // localStorage (from app versions before encrypted-at-rest storage). The
@@ -719,9 +714,6 @@ function AppContent() {
           markFailed();
           return false;
         }
-        // SOCKS proxies ride on the SSH session: restart the ones this
-        // connection had running when the previous session ended.
-        await restoreSocksProxies(tab.id, connectionData.name);
       }
 
       if (!tab.originalConnectionId) {
@@ -741,7 +733,7 @@ function AppContent() {
       markFailed();
       return false;
     }
-  }, [dispatch, restoreSocksProxies]);
+  }, [dispatch]);
 
   // Chrome-style lazy restore: a background tab from the previous session
   // reconnects the first time it becomes the active tab, not at startup.
@@ -2467,8 +2459,13 @@ function AppContent() {
                           {rightSidebar.mounted.has('port-forwarding') ? (
                             <ErrorBoundary label={t('portForwarding.title')}>
                               <PortForwardingPanel
-                                connectionId={activeConnection?.connectionId ?? null}
+                                connectionId={forwardingTab?.connectionStatus === 'connected' ? forwardingTab.id : null}
                                 connectionNames={connectionNames}
+                                onActivateSession={id => {
+                                  const detached = detachedSessions.find(session => session.connectionId === id);
+                                  if (detached) void handleReattachSession(detached);
+                                  else handleTabSelect(id);
+                                }}
                               />
                             </ErrorBoundary>
                           ) : null}

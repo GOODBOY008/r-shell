@@ -161,13 +161,13 @@ vi.mock('../components/pty-terminal', async () => {
 });
 
 // Keep the real ConnectionStorageManager (seeded via localStorage) but neuter
-// ActiveConnectionsManager so the mount-time restore effect stays a no-op.
+// ActiveConnectionsManager writes so only explicit fixtures trigger restore.
 vi.mock('../lib/connection-storage', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../lib/connection-storage')>();
   return {
     ...actual,
     ActiveConnectionsManager: {
-      getActiveConnections: () => [],
+      getActiveConnections: () => actual.ActiveConnectionsManager.getActiveConnections(),
       saveActiveConnections: () => {},
       clearActiveConnections: () => {},
     },
@@ -312,6 +312,30 @@ describe('closing a pending tab while its connect is in flight', () => {
     localStorage.clear();
   });
 
+  it('never restores temporary SOCKS listeners on login or lazy activation', async () => {
+    const [saved] = JSON.parse(localStorage.getItem('r-shell-connections')!);
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...saved, password: '' }]));
+    const tabs: TerminalTab[] = ['session-a', 'session-b'].map(id => ({
+      id, originalConnectionId: 'conn-x', name: 'SSH', protocol: 'SSH', connectionStatus: 'pending', reconnectCount: 0,
+    }));
+    mockState.groups['group-1'] = { id: 'group-1', tabs, activeTabId: tabs[0].id };
+    mockState.tabToGroupMap = Object.fromEntries(tabs.map(tab => [tab.id, 'group-1']));
+    localStorage.setItem('r-shell-active-connections', JSON.stringify(tabs.map(({ id }, order) => ({
+      tabId: id, connectionId: id, originalConnectionId: 'conn-x', order,
+    }))));
+    localStorage.setItem('r-shell-socks-proxy-state', JSON.stringify([
+      { connection_id: tabs[0].id, bind_address: '127.0.0.1', bind_port: 8080 },
+    ]));
+    lifecycle.invoke.mockImplementation(async command => command === 'ssh_connect' ? { success: true } : []);
+    const logins = () => lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'ssh_connect').length;
+    await act(async () => { render(<App />); });
+    expect(logins()).toBe(1);
+    expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'start_socks_proxy')).toBe(false);
+    await act(async () => { await lifecycle.callbacks.onCloseTab?.(tabs[0].id); });
+    expect(logins()).toBe(2);
+    expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'start_forward' || cmd === 'start_socks_proxy')).toBe(false);
+  });
+
   it('opens and duplicates independent local tabs and closes them without SSH teardown', async () => {
     lifecycle.invoke.mockResolvedValue({});
     render(<App />);
@@ -387,6 +411,7 @@ describe('closing a pending tab while its connect is in flight', () => {
     });
 
     expect(handle.disconnects).toContainEqual({ connection_id: handle.sessionId });
+    expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'start_forward')).toBe(false);
     // And no 'connecting' transition for the removed tab (no terminal mount).
     expect(lifecycle.toast.success).not.toHaveBeenCalled();
   });
@@ -615,6 +640,7 @@ describe('closing a pending tab while its connect is in flight', () => {
     });
 
     expect(disconnects).toHaveLength(0);
+    expect(lifecycle.invoke).toHaveBeenCalledWith('stop_forwards_for_session', { sessionId: 'ssh-1' });
     const tabs = Object.values(lifecycle.stateHistory.at(-1)!.groups).flatMap(group => group.tabs);
     expect(tabs).toHaveLength(1);
     expect(tabs[0].tabType).toBe('editor');
