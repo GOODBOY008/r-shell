@@ -102,3 +102,28 @@ fn ipc_admits_frontend_forwarding_and_ssh_teardown_arguments() {
             .unwrap_or_else(|err| panic!("{command}: {err}"));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn late_release_reply_still_completes_the_original_stop() {
+    let (reply, rx) = oneshot::channel();
+    let retry = Notify::new();
+    let timeouts = std::cell::Cell::new(0);
+    let mut release = Box::pin(await_release(
+        async {
+            rx.await?;
+            Ok(())
+        },
+        &retry,
+        || timeouts.set(timeouts.get() + 1),
+        std::future::pending(),
+    ));
+    assert!(futures::poll!(&mut release).is_pending());
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert!(futures::poll!(&mut release).is_pending());
+    assert_eq!(timeouts.get(), 1);
+    retry.notify_one();
+    assert!(futures::poll!(&mut release).is_pending());
+    assert_eq!(timeouts.get(), 2);
+    reply.send(()).unwrap();
+    release.await.unwrap();
+}

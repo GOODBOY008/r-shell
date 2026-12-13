@@ -68,7 +68,7 @@ export function ForwardRuleEditor({ initial, mode, onClose, onSubmit }: ForwardR
         </DialogHeader>
         <form className="grid min-w-0 gap-4" onSubmit={submit} onChange={() => setError('')}>
           <div className="flex flex-wrap gap-1 rounded-lg bg-muted p-1">
-            {(['local', 'dynamic'] as const).map(value => (
+            {(['local', 'remote', 'dynamic'] as const).map(value => (
               <Button
                 key={value}
                 type="button"

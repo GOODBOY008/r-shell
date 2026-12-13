@@ -149,6 +149,34 @@ describe('PortForwardingPanel', () => {
     expect(mocks.invoke.mock.calls.every(([cmd]) => cmd === 'list_forwards')).toBe(true);
   });
 
+  it('saves remote rules with explicit opt-in, then edits and deletes without starting', async () => {
+    await mount();
+    await click('New rule');
+    await click('Remote -R');
+    fill('Rule name (optional)', 'Preview');
+    fill('Listen port', '18080');
+    fill('Destination host from this computer', 'dev.internal');
+    fill('Target port', '3000');
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Save to this connection' }));
+    const auto = screen.getByRole('checkbox', { name: 'Start on connect' });
+    expect(auto.getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(auto);
+    await click('Save');
+    const saved = storage.getConnection(host.id)?.forwardRules?.[0];
+    expect(saved).toEqual({
+      ruleId: expect.any(String), name: 'Preview', kind: 'remote', bindAddress: '127.0.0.1',
+      bindPort: 18080, targetHost: 'dev.internal', targetPort: 3000, startOnConnect: true,
+    });
+    await click('Edit');
+    fill('Target port', '3001');
+    await click('Save');
+    expect(storage.getConnection(host.id)?.forwardRules).toEqual([{ ...saved, targetPort: 3001 }]);
+    await click('Delete');
+    await click('Confirm');
+    expect(storage.getConnection(host.id)?.forwardRules ?? []).toHaveLength(0);
+    expect(mocks.invoke.mock.calls.every(([cmd]) => cmd === 'list_forwards')).toBe(true);
+  });
+
   it('requires separate confirmation before manually starting a saved non-loopback rule', async () => {
     const external = { ...rule, bindAddress: '::' };
     await mount([external]);
@@ -183,6 +211,16 @@ describe('PortForwardingPanel', () => {
     await click('Retry');
     expect(mocks.invoke).toHaveBeenCalledWith('start_forward', { rule, sessionId: session.connectionId, savedConnectionId: host.id });
     expect(notify.error).toHaveBeenCalledWith('Could not start forwarding.', { description: 'Port in use' });
+  });
+
+  it('allows retrying remote cancellation but blocks edit and restart while release is unconfirmed', async () => {
+    const remote = { ...rule, kind: 'remote' as const };
+    runs = [{ ...run, rule: remote, state: 'releaseUnconfirmed' }];
+    await mount([remote]);
+    expect(screen.getByText('Remote release unconfirmed')).toBeDefined();
+    expect(screen.queryByRole('button', { name: /Edit|Start/ })).toBeNull();
+    await click('Retry stop');
+    expect(mocks.invoke).toHaveBeenCalledWith('stop_forward', { runId: run.runId });
   });
 
   it('closes pending edits when the active SSH tab changes', async () => {

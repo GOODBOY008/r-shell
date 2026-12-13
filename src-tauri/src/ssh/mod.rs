@@ -1,6 +1,7 @@
 pub mod auto_auth;
 #[cfg(all(test, unix))]
 mod bitwarden_e2e;
+pub(crate) mod forwarding;
 pub(crate) mod monitor;
 pub(crate) mod passphrase_store;
 #[cfg(test)]
@@ -8,6 +9,7 @@ mod ssh_import_e2e;
 
 use crate::proxy::ProxyConfig;
 use anyhow::Result;
+use forwarding::RemoteForwards;
 use russh::client::{ChannelOpenHandle, Msg, Session};
 use russh::keys::*;
 use russh::*;
@@ -348,6 +350,7 @@ fn summarize_command(command: &str) -> String {
 
 pub struct SshClient {
     session: Option<Arc<client::Handle<Client>>>,
+    remote_forwards: RemoteForwards,
     /// The configuration this client connected with, kept so bulk transfers
     /// can dial additional independent SSH connections (parallel segmented
     /// upload — bbcp/Globus style). `None` until `connect` succeeds.
@@ -603,6 +606,7 @@ pub(crate) fn verify_host_key(
 pub struct Client {
     host: String,
     port: u16,
+    remote_forwards: RemoteForwards,
     /// `None` when the home directory cannot be located; every key is then
     /// refused rather than silently trusted.
     known_hosts: Option<PathBuf>,
@@ -650,6 +654,7 @@ impl Client {
                 policy,
                 report: report.clone(),
                 x11_registry,
+                remote_forwards: RemoteForwards::default(),
             },
             report,
         )
@@ -788,6 +793,22 @@ impl client::Handler for Client {
                 }
             }
         }
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.remote_forwards
+            .dispatch(connected_address, connected_port, channel, reply)
+            .await;
+        Ok(())
     }
 
     /// Inbound X11 channel (server → client, opened when a remote X client
@@ -1104,7 +1125,7 @@ pub async fn connect_via_ssh_tunnel(
         window_size: CHANNEL_WINDOW_SIZE,
         ..client::Config::default()
     };
-    let mut session = Box::pin(dial_ssh(
+    let (mut session, _) = Box::pin(dial_ssh(
         ssh_config,
         &tunnel.host,
         tunnel.port,
@@ -1164,6 +1185,9 @@ pub async fn connect_via_ssh_tunnel(
 }
 
 /// Common transport for terminals, SFTP and additional transfer sessions.
+/// Each handler owns a fresh reverse-forward registry. Only the main SSH
+/// connection retains it, so a jump or transfer session cannot reach a rule
+/// registered on the terminal transport.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dial_ssh(
     config: client::Config,
@@ -1175,13 +1199,14 @@ pub(crate) async fn dial_ssh(
     proxy: Option<&ProxyConfig>,
     registry: Arc<crate::x11::X11DispatcherRegistry>,
     timeout: Duration,
-) -> Result<client::Handle<Client>> {
+) -> Result<(client::Handle<Client>, RemoteForwards)> {
     let endpoint_policy = if require_known_host_key {
         HostKeyPolicy::KnownHostsOnly
     } else {
         policy.clone()
     };
     let (handler, report) = Client::new(host, port, endpoint_policy, registry);
+    let remote_forwards = handler.remote_forwards.clone();
     let config = Arc::new(config);
     let result = if let Some(tunnel) = tunnel {
         let stream = connect_via_ssh_tunnel(tunnel, host, port, timeout, policy).await?;
@@ -1199,6 +1224,7 @@ pub(crate) async fn dial_ssh(
                 timeout.as_secs()
             )
         })?
+        .map(|handle| (handle, remote_forwards))
         .map_err(|e| report.explain_or(anyhow::anyhow!("Failed to connect to {host}:{port}: {e}")))
 }
 
@@ -1206,6 +1232,7 @@ impl SshClient {
     pub fn new() -> Self {
         Self {
             session: None,
+            remote_forwards: RemoteForwards::default(),
             config: None,
             x11_registry: Arc::new(crate::x11::X11DispatcherRegistry::new()),
             x11_config: None,
@@ -1256,7 +1283,7 @@ impl SshClient {
         // zero/garbage value can't time out instantly.
         let connection_timeout = Duration::from_secs(config.connect_timeout.max(1));
 
-        let mut ssh_session = dial_ssh(
+        let (mut ssh_session, remote_forwards) = dial_ssh(
             ssh_config,
             &config.host,
             config.port,
@@ -1278,11 +1305,16 @@ impl SshClient {
         .await?;
 
         self.session = Some(Arc::new(ssh_session));
+        self.remote_forwards = remote_forwards;
         self.config = Some(SshConfig {
             host_key_policy: config.host_key_policy.after_connect(),
             ..config.clone()
         });
         Ok(())
+    }
+
+    pub(crate) fn remote_forwards(&self) -> RemoteForwards {
+        self.remote_forwards.clone()
     }
 
     /// Dial `count` additional, fully independent SSH connections to the
@@ -1320,7 +1352,7 @@ impl SshClient {
             let mut ssh_config = Self::build_russh_client_config(config);
             ssh_config.window_size = window_size;
             async move {
-                let mut session = dial_ssh(
+                let (mut session, _) = dial_ssh(
                     ssh_config,
                     &config.host,
                     config.port,
@@ -1524,14 +1556,22 @@ impl SshClient {
         // token-checked (`remove_if_current`), so a stale task can never
         // unregister a successor's entry even if it lingers briefly.
         self.x11_registry.shutdown().await;
+        self.remote_forwards.shutdown().await;
 
         if let Some(session) = self.session.take() {
             // Try to unwrap Arc, if we're the only owner
             match Arc::try_unwrap(session) {
                 Ok(session) => {
-                    session
+                    // Abrupt loss closes russh's control queue first. There
+                    // is no peer left to notify, but the manager still needs
+                    // to finish local PTY and forwarding cleanup.
+                    match session
                         .disconnect(Disconnect::ByApplication, "", "English")
-                        .await?;
+                        .await
+                    {
+                        Ok(()) | Err(russh::Error::SendError) => {}
+                        Err(error) => return Err(error.into()),
+                    }
                 }
                 Err(arc_session) => {
                     // Other references exist, just drop our reference

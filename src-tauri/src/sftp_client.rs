@@ -199,7 +199,7 @@ impl StandaloneSftpClient {
         // out instantly.
         let connection_timeout = Duration::from_secs(config.connect_timeout.max(1));
 
-        let mut ssh_session = crate::ssh::dial_ssh(
+        let (mut ssh_session, _) = crate::ssh::dial_ssh(
             ssh_config,
             &config.host,
             config.port,
@@ -296,7 +296,7 @@ impl StandaloneSftpClient {
         let dials = (0..count).map(|_| {
             let ssh_config = sftp_transport_config(config, window_size);
             async move {
-                let mut session = crate::ssh::dial_ssh(
+                let (mut session, _) = crate::ssh::dial_ssh(
                     ssh_config,
                     &config.host,
                     config.port,

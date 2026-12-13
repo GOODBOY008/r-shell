@@ -1,7 +1,10 @@
 //! Live port forwarding belongs to an authenticated SSH session. Saved
 //! definitions stay in connection storage, independent of these runs.
 use crate::connection_manager::{emit_forwards_changed, SocksProxyInfo};
-use crate::ssh::Client;
+use crate::ssh::{
+    forwarding::{RegistrationUnconfirmed, RemoteForwards},
+    Client,
+};
 use anyhow::{anyhow, ensure, Result};
 use russh::client::Handle;
 use serde::{Deserialize, Serialize};
@@ -10,10 +13,11 @@ use std::{
     net::IpAddr,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
+    time::Duration,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -72,6 +76,7 @@ pub(crate) enum ForwardState {
     Listening,
     Stopping,
     Failed,
+    ReleaseUnconfirmed,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -91,8 +96,10 @@ pub(crate) struct ForwardRun {
 
 struct Entry {
     run: ForwardRun,
+    transport: Weak<Handle<Client>>,
     legacy_id: Option<String>,
     cancel: CancellationToken,
+    stop: Arc<Notify>,
     waiters: Vec<oneshot::Sender<Result<()>>>,
 }
 
@@ -213,14 +220,11 @@ impl ForwardRegistry {
         saved: Option<String>,
         rule: ForwardRule,
         handle: Arc<Handle<Client>>,
+        remote: RemoteForwards,
         legacy_id: Option<String>,
     ) -> Result<oneshot::Receiver<Result<ForwardRun>>> {
         static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
         rule.validate(legacy_id.is_some())?;
-        ensure!(
-            rule.kind != ForwardKind::Remote,
-            "Unsupported forwarding type"
-        );
         ensure!(!handle.is_closed(), "SSH session closed");
         let (reply, ready) = oneshot::channel();
         let mut entries = self.0.lock().unwrap();
@@ -243,9 +247,20 @@ impl ForwardRegistry {
                 _ => anyhow::bail!("Forward is still stopping"),
             }
         }
+        // OpenSSH may rewrite the requested bind. Never let two routes
+        // compete for the same incoming port on one transport.
+        let transport = Arc::downgrade(&handle);
+        let remote_conflict = rule.kind == ForwardKind::Remote
+            && entries.values().any(|e| {
+                e.run.rule.kind == ForwardKind::Remote
+                    && e.run.rule.bind_port == rule.bind_port
+                    && e.run.state != ForwardState::Failed
+                    && e.transport.ptr_eq(&transport)
+            });
         entries.retain(|_, e| !same_rule(e));
         let run_id = format!("forward-{}", NEXT_RUN.fetch_add(1, Ordering::Relaxed));
         let cancel = CancellationToken::new();
+        let stop = Arc::new(Notify::new());
         let activity = Activity {
             registry: self.clone(),
             run_id: run_id.clone(),
@@ -265,14 +280,21 @@ impl ForwardRegistry {
             run_id,
             Entry {
                 run,
+                transport,
                 legacy_id,
                 cancel,
+                stop: stop.clone(),
                 waiters: vec![],
             },
         );
         drop(entries);
+        if remote_conflict {
+            let error = "Remote port already registered on this SSH connection";
+            fail(&activity, error.into());
+            return Err(anyhow!(error));
+        }
         self.changed(rule.kind);
-        tokio::spawn(supervise(activity, rule, handle, reply));
+        tokio::spawn(supervise(activity, rule, handle, remote, stop, reply));
         Ok(ready)
     }
 
@@ -291,6 +313,7 @@ impl ForwardRegistry {
             if entry.run.state != ForwardState::Stopping {
                 entry.run.state = ForwardState::Stopping;
                 entry.cancel.cancel();
+                entry.stop.notify_one();
             }
         }
         drop(entries);
@@ -306,16 +329,30 @@ impl ForwardRegistry {
             .collect()
     }
 
-    /// Confirm release only after the listener is dropped.
-    fn finish(&self, id: &str) {
-        let Some(entry) = self.0.lock().unwrap().remove(id) else {
+    /// Confirm release only after the local listener is dropped or SSH has
+    /// acknowledged cancellation. Keep an unconfirmed remote port reserved.
+    fn finish(&self, id: &str, error: Option<String>) {
+        let mut entries = self.0.lock().unwrap();
+        let Some(entry) = entries.get_mut(id) else {
             return;
         };
+        let kind = entry.run.rule.kind;
         entry.cancel.cancel();
-        for waiter in entry.waiters {
-            let _ = waiter.send(Ok(()));
+        let waiters = std::mem::take(&mut entry.waiters);
+        if let Some(reason) = &error {
+            entry.run.state = ForwardState::ReleaseUnconfirmed;
+            entry.run.last_error = Some(reason.clone());
+        } else {
+            entries.remove(id);
         }
-        self.changed(entry.run.rule.kind);
+        drop(entries);
+        for waiter in waiters {
+            let _ = waiter.send(match &error {
+                Some(reason) => Err(anyhow!(reason.clone())),
+                None => Ok(()),
+            });
+        }
+        self.changed(kind);
     }
 }
 
@@ -323,20 +360,41 @@ async fn supervise(
     activity: Activity,
     rule: ForwardRule,
     handle: Arc<Handle<Client>>,
+    remote: RemoteForwards,
+    stop: Arc<Notify>,
     reply: StartReply,
 ) {
     let registry = &activity.registry;
     let id = &activity.run_id;
-    let (listener, port) =
-        match crate::socks_proxy::bind_listener(&rule.bind_address, rule.bind_port) {
-            Ok(result) => result,
-            Err(e) => {
-                let message = format!("{e:#}");
-                fail(&activity, message);
-                let _ = reply.send(Err(e));
-                return;
-            }
-        };
+    let started = if rule.kind == ForwardKind::Remote {
+        remote
+            .start(&handle, &rule, activity.clone())
+            .await
+            .map(|_| (None, rule.bind_port))
+    } else {
+        crate::socks_proxy::bind_listener(&rule.bind_address, rule.bind_port)
+            .map(|(listener, port)| (Some(listener), port))
+    };
+    let (listener, port) = match started {
+        Ok(result) => result,
+        Err(e) if e.is::<RegistrationUnconfirmed>() => {
+            // A timed-out request can still have opened the port.
+            activity.cancel.cancel();
+            activity.update(|run| {
+                run.state = ForwardState::Stopping;
+                run.last_error = Some(e.to_string());
+            });
+            let _ = reply.send(Err(e));
+            release_remote(&activity, handle, remote, &rule, stop).await;
+            return;
+        }
+        Err(e) => {
+            let message = format!("{e:#}");
+            fail(&activity, message);
+            let _ = reply.send(Err(e));
+            return;
+        }
+    };
     {
         let mut entries = registry.0.lock().unwrap();
         let entry = entries
@@ -351,14 +409,31 @@ async fn supervise(
         }
     }
     registry.changed(rule.kind);
-    let target = rule.target_host.zip(rule.target_port);
-    if let Err(e) =
-        crate::socks_proxy::run_listener(listener, handle, target, activity.clone()).await
-    {
-        fail(&activity, e.to_string());
-        return;
+    if let Some(listener) = listener {
+        let target = rule.target_host.zip(rule.target_port);
+        if let Err(e) =
+            crate::socks_proxy::run_listener(listener, handle, target, activity.clone()).await
+        {
+            fail(&activity, e.to_string());
+            return;
+        }
+        registry.finish(id, None);
+    } else {
+        let weak = Arc::downgrade(&handle);
+        tokio::select! {
+            _ = stop.notified() => {}
+            _ = remote.closed() => {
+                registry.finish(id, None);
+                return;
+            }
+            _ = transport_gone(&weak) => {
+                remote.shutdown().await;
+                registry.finish(id, None);
+                return;
+            }
+        }
+        release_remote(&activity, handle, remote, &rule, stop).await;
     }
-    registry.finish(id);
 }
 
 fn fail(activity: &Activity, message: String) {
@@ -370,7 +445,7 @@ fn fail(activity: &Activity, message: String) {
     let kind = entry.run.rule.kind;
     if entry.legacy_id.is_some() || entry.run.state == ForwardState::Stopping {
         drop(entries);
-        registry.finish(&activity.run_id);
+        registry.finish(&activity.run_id, None);
     } else {
         entry.cancel.cancel();
         entry.run.state = ForwardState::Failed;
@@ -378,6 +453,77 @@ fn fail(activity: &Activity, message: String) {
         drop(entries);
         registry.changed(kind);
     }
+}
+
+async fn transport_gone(handle: &Weak<Handle<Client>>) {
+    while handle.upgrade().is_some_and(|h| !h.is_closed()) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// The UI deadline must not discard a late server acknowledgement. Until
+/// the request settles, retries observe it instead of sending a second
+/// cancellation that could race a new registration on the same port.
+async fn await_release(
+    request: impl std::future::Future<Output = Result<()>>,
+    stop: &Notify,
+    mut unconfirmed: impl FnMut(),
+    abandoned: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    tokio::pin!(request, abandoned);
+    tokio::select! {
+        result = &mut request => return result,
+        _ = &mut abandoned => return Ok(()),
+        _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+    }
+    loop {
+        unconfirmed();
+        tokio::select! {
+            result = &mut request => return result,
+            _ = &mut abandoned => return Ok(()),
+            _ = stop.notified() => {}
+        }
+    }
+}
+
+async fn release_remote(
+    activity: &Activity,
+    handle: Arc<Handle<Client>>,
+    remote: RemoteForwards,
+    rule: &ForwardRule,
+    stop: Arc<Notify>,
+) {
+    let registry = &activity.registry;
+    let weak = Arc::downgrade(&handle);
+    let mut current = Some(handle);
+    while let Some(transport) = current {
+        if transport.is_closed() {
+            break;
+        }
+        let result = await_release(
+            remote.stop(&transport, rule),
+            &stop,
+            || {
+                registry.finish(
+                    &activity.run_id,
+                    Some("Remote cancellation acknowledgement pending".into()),
+                )
+            },
+            remote.closed(),
+        )
+        .await;
+        let Err(e) = result else { break };
+        drop(transport);
+        registry.finish(&activity.run_id, Some(e.to_string()));
+        // Do not keep a disconnected transport alive just to report a
+        // cancellation error. A surviving dashboard lease can still retry.
+        tokio::select! {
+            _ = stop.notified() => current = weak.upgrade(),
+            _ = remote.closed() => break,
+            _ = transport_gone(&weak) => break,
+        }
+    }
+    registry.finish(&activity.run_id, None);
 }
 
 #[cfg(test)]
