@@ -1250,8 +1250,14 @@ impl ConnectionManager {
             let handle = client
                 .get_session_handle()
                 .ok_or_else(|| anyhow::anyhow!("SSH session not available"))?;
-            self.forwards
-                .start(session_id, saved_connection_id, rule, handle, legacy_id)?
+            self.forwards.start(
+                session_id,
+                saved_connection_id,
+                rule,
+                handle,
+                client.remote_forwards(),
+                legacy_id,
+            )?
         };
         ready.await?
     }
