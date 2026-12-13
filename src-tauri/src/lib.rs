@@ -8,6 +8,7 @@ mod desktop_frames;
 mod desktop_protocol;
 mod desktop_tcp;
 mod folder_transfer;
+mod forwarding;
 mod ftp_client;
 mod local_pty;
 mod local_shell;
@@ -658,6 +659,10 @@ pub fn run() {
             commands::updater_check,
             commands::updater_download_and_install,
             // SOCKS proxy (Dynamic port forwarding) commands
+            commands::start_forward,
+            commands::stop_forward,
+            commands::stop_forwards_for_session,
+            commands::list_forwards,
             commands::start_socks_proxy,
             commands::stop_socks_proxy,
             commands::list_socks_proxies,

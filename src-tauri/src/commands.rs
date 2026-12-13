@@ -526,7 +526,7 @@ fn build_tunnel_config(
     }
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn ssh_cancel_connect(
     connection_id: String,
     state: State<'_, Arc<ConnectionManager>>,
@@ -546,7 +546,7 @@ pub async fn ssh_cancel_connect(
     }
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn ssh_disconnect(
     connection_id: String,
     state: State<'_, Arc<ConnectionManager>>,
@@ -585,7 +585,7 @@ pub async fn list_detached_sessions(
 }
 
 /// Check whether a connection currently has a detached session.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn has_detached_session(
     connection_id: String,
     state: State<'_, Arc<ConnectionManager>>,
@@ -594,7 +594,7 @@ pub async fn has_detached_session(
 }
 
 /// Terminate a detached background session (PTY + SSH connection).
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn close_detached_session(
     connection_id: String,
     state: State<'_, Arc<ConnectionManager>>,
@@ -4730,6 +4730,47 @@ pub async fn desktop_resize(
     c.resize_with_scale(width, height, scale_factor)
         .await
         .map_err(|e| e.to_string())
+}
+
+// ========== Port forwarding ==========
+
+#[tauri::command]
+pub(crate) async fn start_forward(
+    session_id: String,
+    saved_connection_id: Option<String>,
+    rule: crate::forwarding::ForwardRule,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<crate::forwarding::ForwardRun, String> {
+    state
+        .start_forward(&session_id, saved_connection_id, rule)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub(crate) async fn stop_forward(
+    run_id: String,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<(), String> {
+    state.stop_forward(&run_id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn stop_forwards_for_session(
+    session_id: String,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<(), String> {
+    state
+        .stop_forwards_for_session(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn list_forwards(
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<Vec<crate::forwarding::ForwardRun>, String> {
+    Ok(state.list_forwards().await)
 }
 
 // ========== SOCKS Proxy Commands ==========
