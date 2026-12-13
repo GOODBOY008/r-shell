@@ -218,7 +218,7 @@ impl ForwardRegistry {
         static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
         rule.validate(legacy_id.is_some())?;
         ensure!(
-            rule.kind == ForwardKind::Dynamic,
+            rule.kind != ForwardKind::Remote,
             "Unsupported forwarding type"
         );
         ensure!(!handle.is_closed(), "SSH session closed");
@@ -351,7 +351,10 @@ async fn supervise(
         }
     }
     registry.changed(rule.kind);
-    if let Err(e) = crate::socks_proxy::run_listener(listener, handle, activity.clone()).await {
+    let target = rule.target_host.zip(rule.target_port);
+    if let Err(e) =
+        crate::socks_proxy::run_listener(listener, handle, target, activity.clone()).await
+    {
         fail(&activity, e.to_string());
         return;
     }

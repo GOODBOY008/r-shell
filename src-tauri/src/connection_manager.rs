@@ -282,11 +282,19 @@ impl ConnectionManager {
                 }
                 let mut client = SshClient::new();
                 client.connect(&config).await?;
-                Ok((
-                    Arc::new(RwLock::new(client)),
-                    self.connections.write().await,
-                    None,
-                ))
+                // A detached terminal can still own listeners under this ID.
+                // Never replace its transport while the old runs are live.
+                let connections = self.connections.write().await;
+                anyhow::ensure!(
+                    !connections.contains_key(&connection_id)
+                        || !self
+                            .forwards
+                            .list()
+                            .iter()
+                            .any(|run| run.owner_session_id == connection_id),
+                    "SSH connection still owns forwarding rules"
+                );
+                Ok((Arc::new(RwLock::new(client)), connections, None))
             },
             |(client, mut connections, owner)| {
                 if let Some(owner) = owner {

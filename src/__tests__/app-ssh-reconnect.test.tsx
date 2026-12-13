@@ -257,6 +257,7 @@ describe('App connection dialog and reconnect', () => {
           createdAt: '2026-01-01T00:00:00.000Z',
           authMethod: 'password',
           password: 'secret',
+          forwardRules: [{ ruleId: 'proxy', name: 'Proxy', kind: 'dynamic', bindAddress: '127.0.0.1', bindPort: 1080, startOnConnect: true }],
         },
       ]),
     );
@@ -291,6 +292,7 @@ describe('App connection dialog and reconnect', () => {
     expect(lifecycle.ptyMounts).toEqual(['conn-1']);
 
     // Drive the existing-tab branch: onConnect with the existing tab's id.
+    expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'start_forward')).toHaveLength(0);
     fireEvent.click(screen.getByTestId('trigger-onconnect'));
 
     // ssh_connect resolves success → onConnect → existing-tab branch.
@@ -299,6 +301,7 @@ describe('App connection dialog and reconnect', () => {
       expect(lifecycle.ptyMounts.length).toBe(2);
     });
     expect(lifecycle.ptyMounts).toEqual(['conn-1', 'conn-1']);
+    expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'start_forward')).toHaveLength(1);
 
     // Reducer-level effect: RECONNECT_TAB bumped reconnectCount on the
     // existing tab (the mechanism that changes PtyTerminal's key and forces
@@ -397,6 +400,10 @@ describe('App connection dialog and reconnect', () => {
     });
     expect(lifecycle.toast.info).not.toHaveBeenCalled();
     expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'ssh_connect')).toHaveLength(1);
+    const sessionId = lifecycle.stateHistory.at(-1)!.groups['group-1'].activeTabId;
+    expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'start_forward')).toEqual([
+      ['start_forward', expect.objectContaining({ sessionId, savedConnectionId: 'conn-1' })],
+    ]);
   });
 
   it.each(['retina', '2560x1440'])('keeps an unsaved %s RDP mode through the real tab reducer and portal', async (rdpResolution) => {

@@ -19,6 +19,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/
 import { Separator } from './ui/separator';
 import { ConnectionProfileManager, type ConnectionProfile } from '../lib/connection-profiles';
 import { ConnectionStorageManager, type X11Config } from '../lib/connection-storage';
+import { getForwards, type ForwardRule } from '../lib/port-forwarding';
+import { ForwardRuleList } from './forward-rule-list';
 import { SECRET_FIELDS, CONNECT_SECRET_FIELDS, isSealed, sealSecret, openSecret, openConnectionSecrets, sealJumpHosts, isPasswordSavingAllowed, type SecretField } from '../lib/credential-crypto';
 import { buildSshConnectRequest } from '../lib/ssh-connect-request';
 import { editedKeyRequirements } from '../lib/config-sync/key-bindings';
@@ -36,6 +38,7 @@ import {
   Terminal as TerminalIcon,
   Monitor,
   Waypoints,
+  ArrowLeftRight,
 } from 'lucide-react';
 import { getDefaultPort, getAuthMethods, getHiddenFields, isDesktopProtocol } from '@/lib/protocol-config';
 import { normalizeRdpScalingPreference, type DesktopScalingMode, type RdpScalingPreference } from '@/lib/desktop-utils';
@@ -95,6 +98,7 @@ export interface ConnectionConfig extends SshExtendedOptions {
 
   // X11 forwarding (SSH specific)
   x11?: X11Config;
+  forwardRules?: ForwardRule[];
 
   // RDP specific
   domain?: string;
@@ -347,6 +351,7 @@ export function ConnectionDialog({
   const [availableFolders, setAvailableFolders] = useState<string[]>([]);
   const connectionIdRef = useRef<string | null>(null);
   const cancelRequestedRef = useRef(false);
+  const originalRules = useRef<ForwardRule[]>([]);
 
   // Reset connection state and load saved profiles when dialog opens/closes
   useEffect(() => {
@@ -392,6 +397,11 @@ export function ConnectionDialog({
         });
         setRemovedSecrets([]);
         const merged = mergeWithDefaults(defaultConfig, editingConnection);
+        // Failed-login dialogs can arrive with a pre-login snapshot. Never
+        // bring back an old listener when the user only corrects credentials.
+        const latest = editingConnection.id ? ConnectionStorageManager.getConnection(editingConnection.id) : undefined;
+        merged.forwardRules = (latest ?? editingConnection).forwardRules;
+        originalRules.current = merged.forwardRules ?? [];
         // Stored secrets are never echoed back into the form: the values stay
         // empty and StoredSecretInput shows a fixed mask with Change / Remove.
         merged.password = '';
@@ -571,6 +581,28 @@ export function ConnectionDialog({
     };
   };
 
+  // Save only deliberate edits. Reject a stale editor rather than overwriting
+  // changes made in another window or changing a rule that is now running.
+  function forwardingEdits(id: string) {
+    if (config.protocol !== 'SSH') return { forwardRules: undefined };
+    const draft = config.forwardRules ?? [];
+    const original = originalRules.current;
+    if (JSON.stringify(draft) === JSON.stringify(original)) return {};
+    const current = ConnectionStorageManager.getConnection(id)?.forwardRules ?? [];
+    if (JSON.stringify(current) !== JSON.stringify(original)) {
+      notify.error(t('portForwarding.saveFailed'));
+      return null;
+    }
+    const changed = original.filter(rule => JSON.stringify(rule) !==
+      JSON.stringify(draft.find(next => next.ruleId === rule.ruleId)));
+    if (getForwards().some(run => run.savedConnectionId === id &&
+      changed.some(rule => rule.ruleId === run.rule.ruleId))) {
+      notify.error(t('portForwarding.stopFirst'));
+      return null;
+    }
+    return { forwardRules: draft };
+  }
+
   const handleConnect = async () => {
     if (isConnecting) {
       return;
@@ -747,6 +779,11 @@ export function ConnectionDialog({
     // Save connection config FIRST (consistent with SFTP/FTP/Desktop),
     // so the config is preserved even if the remote server is temporarily unreachable.
     if (editingConnection?.id) {
+      const changes = forwardingEdits(editingConnection.id);
+      if (!changes) {
+        resetConnectionState();
+        return;
+      }
       ConnectionStorageManager.updateConnection(editingConnection.id, {
         name: config.name,
         host: config.host,
@@ -778,7 +815,8 @@ export function ConnectionDialog({
         keepAlive: config.keepAlive,
         keepAliveInterval: config.keepAliveInterval,
         serverAliveCountMax: config.serverAliveCountMax,
-            x11: config.x11,
+        x11: config.x11,
+        ...changes,
         lastConnected: new Date().toISOString(),
       });
     } else if (saveAsConnection) {
@@ -814,7 +852,8 @@ export function ConnectionDialog({
         keepAlive: config.keepAlive,
         keepAliveInterval: config.keepAliveInterval,
         serverAliveCountMax: config.serverAliveCountMax,
-            x11: config.x11,
+        x11: config.x11,
+        forwardRules: config.protocol === 'SSH' ? config.forwardRules : undefined,
       });
     }
 
@@ -916,6 +955,8 @@ const handleCancelConnectionAttempt = async () => {
       return;
     }
 
+    const changes = forwardingEdits(editingConnection.id);
+    if (!changes) return;
     // Save updated connection to storage
     ConnectionStorageManager.updateConnection(editingConnection.id, {
       name: config.name,
@@ -950,7 +991,8 @@ const handleCancelConnectionAttempt = async () => {
       keepAlive: config.keepAlive,
       keepAliveInterval: config.keepAliveInterval,
       serverAliveCountMax: config.serverAliveCountMax,
-            x11: config.x11,
+      x11: config.x11,
+      ...changes,
       domain: config.domain,
       rdpResolution: config.rdpResolution,
       rdpScalingMode: config.rdpScalingMode,
@@ -1032,6 +1074,15 @@ const handleCancelConnectionAttempt = async () => {
               <Waypoints className="h-3.5 w-3.5" />
               <span>{t('connectionDialog.tab.tunnel')}</span>
             </TabsTrigger>
+            {config.protocol === 'SSH' && (
+              <TabsTrigger
+                value="forwarding"
+                className="flex-none items-center gap-2 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:shadow-none px-2.5 py-2.5 text-sm whitespace-nowrap"
+              >
+                <ArrowLeftRight className="h-3.5 w-3.5" />
+                <span>{t('portForwarding.title')}</span>
+              </TabsTrigger>
+            )}
             <TabsTrigger
               value="advanced"
               className="flex-none items-center gap-2 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:shadow-none px-2.5 py-2.5 text-sm whitespace-nowrap"
@@ -1634,6 +1685,20 @@ const handleCancelConnectionAttempt = async () => {
               );
             })()}
           </TabsContent>
+
+          {config.protocol === 'SSH' && (
+            <TabsContent value="forwarding" className="configuration-content min-h-0 flex-1 overflow-y-auto px-4 sm:px-6 py-5 mt-0 bg-background/50">
+              {editingConnection || saveAsConnection ? (
+                <ForwardRuleList
+                  savedConnectionId={editingConnection?.id}
+                  rules={config.forwardRules ?? []}
+                  onChange={forwardRules => updateConfig({ forwardRules })}
+                />
+              ) : (
+                <p className="text-sm text-muted-foreground">{t('portForwarding.requiresSavedConnection')}</p>
+              )}
+            </TabsContent>
+          )}
 
           <TabsContent value="advanced" className="configuration-content min-h-0 flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-4 mt-0 bg-background/50">
             {(config.protocol === 'SSH' || config.protocol === 'SFTP') && (

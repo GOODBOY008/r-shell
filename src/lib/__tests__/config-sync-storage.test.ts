@@ -12,6 +12,22 @@ const snapshot = (records: SyncRecords): SyncSnapshot => ({ version: 1, vaultId:
 beforeEach(() => localStorage.clear());
 
 describe('portable configuration projection', () => {
+  it('keeps rules device-local and retains opt-in only for the same SSH route', () => {
+    const forwardRules = [{ ruleId: 'proxy', name: 'Proxy', kind: 'dynamic', bindAddress: '127.0.0.1', bindPort: 1080, startOnConnect: true }];
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...conn(), forwardRules }]));
+    const before = readStorageImage();
+    const records = captureConfig(before);
+    const row = records['connections/a'] as Record<string, unknown>;
+    expect(row).not.toHaveProperty('forwardRules');
+    const apply = () => JSON.parse(buildStorageImage(snapshot(records), before, false)['r-shell-connections']!)[0];
+    row.name = 'Renamed';
+    expect(apply().forwardRules).toEqual(forwardRules);
+    row.host = 'new-host';
+    expect(apply().forwardRules).toEqual([{ ...forwardRules[0], startOnConnect: false }]);
+    row.forwardRules = forwardRules;
+    expect(apply).toThrow('SYNC_VERSION');
+  });
+
   it('carries managed key references on targets, hops and tunnel without requiring local paths', () => {
     const key = 'SHA256:' + 'A'.repeat(43);
     const hop = { host: 'jump', port: 22, username: 'admin', authMethod: 'publickey', managedKeyId: key };
