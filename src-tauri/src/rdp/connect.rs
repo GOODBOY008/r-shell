@@ -520,14 +520,112 @@ mod tests {
     }
 
     fn server_indication(payload: Vec<u8>) -> Vec<u8> {
+        server_indication_on(1003, payload)
+    }
+
+    fn server_indication_on(channel_id: u16, payload: Vec<u8>) -> Vec<u8> {
         use ironrdp_core::encode_vec;
         use ironrdp_pdu::{mcs::SendDataIndication, x224::X224};
         encode_vec(&X224(SendDataIndication {
             initiator_id: 1002,
-            channel_id: 1003,
+            channel_id,
             user_data: payload.into(),
         }))
         .unwrap()
+    }
+
+    const MESSAGE_CHANNEL: u16 = 1004;
+    // Reliable UDP Bandwidth Measure Start from Devolutions/IronRDP#1629.
+    const RDS_PROBE: [u8; 10] = [0, 0x10, 0, 0, 6, 0, 0, 0, 0x14, 0];
+
+    fn pending_license_upgrade() -> ClientConnector {
+        use ironrdp_connector::{ClientConnectorState, LicenseExchangeState, Sequence};
+
+        let mut connector = ClientConnector::new(mock_config(), "127.0.0.1:3389".parse().unwrap());
+        // Let IronRDP construct its normal licensing sequence and cache, then
+        // resume at the point just after the platform challenge response.
+        connector.state = ClientConnectorState::ConnectTimeAutoDetection {
+            io_channel_id: 1003,
+            user_channel_id: 1001,
+        };
+        connector
+            .step_no_input(&mut ironrdp_core::WriteBuf::new())
+            .unwrap();
+        connector.message_channel_id = Some(MESSAGE_CHANNEL);
+        let ClientConnectorState::LicensingExchange {
+            license_exchange, ..
+        } = &mut connector.state
+        else {
+            panic!("expected licensing exchange");
+        };
+        license_exchange.state = LicenseExchangeState::UpgradeLicense {
+            encryption_data: Default::default(),
+        };
+        connector
+    }
+
+    #[test]
+    fn rds_autodetect_probes_preserve_the_pending_license_upgrade() {
+        use ironrdp_connector::{ClientConnectorState, LicenseExchangeState, Sequence, Written};
+        use ironrdp_core::{decode, encode_vec, WriteBuf};
+        use ironrdp_pdu::rdp::autodetect::{
+            AutoDetectReqPdu, AutoDetectRequest, AutoDetectResponse, AutoDetectRspPdu,
+        };
+        use ironrdp_pdu::rdp::server_license::{LicensePdu, LicensingErrorMessage};
+        use ironrdp_pdu::{mcs::SendDataRequest, x224::X224};
+
+        let mut connector = pending_license_upgrade();
+        let mut output = WriteBuf::new();
+        // This request needs no reply, but it used to fail LicenseHeader::decode.
+        let start = server_indication_on(MESSAGE_CHANNEL, RDS_PROBE.to_vec());
+        assert_eq!(
+            connector.step(&start, None, &mut output).unwrap(),
+            Written::Nothing
+        );
+
+        let rtt = AutoDetectReqPdu::new(AutoDetectRequest::rtt_connect_time(42));
+        let request = server_indication_on(MESSAGE_CHANNEL, encode_vec(&rtt).unwrap());
+        connector.step(&request, None, &mut output).unwrap();
+        let X224(reply) = decode::<X224<SendDataRequest<'_>>>(output.filled()).unwrap();
+        assert_eq!(reply.channel_id, MESSAGE_CHANNEL);
+        assert_eq!(
+            decode::<AutoDetectRspPdu>(&reply.user_data)
+                .unwrap()
+                .response,
+            AutoDetectResponse::RttResponse {
+                sequence_number: 42
+            }
+        );
+        assert!(matches!(
+            &connector.state,
+            ClientConnectorState::LicensingExchange { license_exchange, .. }
+                if matches!(license_exchange.state, LicenseExchangeState::UpgradeLicense { .. })
+        ));
+
+        output.clear();
+        let valid =
+            LicensePdu::LicensingErrorMessage(LicensingErrorMessage::new_valid_client().unwrap());
+        let license = server_indication(encode_vec(&valid).unwrap());
+        connector.step(&license, None, &mut output).unwrap();
+        assert!(matches!(
+            connector.state,
+            ClientConnectorState::MultitransportBootstrapping { .. }
+        ));
+    }
+
+    #[test]
+    fn rds_probe_on_the_io_channel_is_still_an_invalid_license() {
+        use ironrdp_connector::Sequence;
+
+        let mut connector = pending_license_upgrade();
+        let invalid = server_indication(RDS_PROBE.to_vec());
+        let error = connector
+            .step(&invalid, None, &mut ironrdp_core::WriteBuf::new())
+            .unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            ironrdp_connector::ConnectorErrorKind::Decode(_)
+        ));
     }
 
     fn share_data_bytes(share_id: u32, pdu: ironrdp_pdu::rdp::headers::ShareDataPdu) -> Vec<u8> {

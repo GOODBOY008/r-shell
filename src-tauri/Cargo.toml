@@ -89,6 +89,12 @@ softbuffer = "0.4"
 raw-window-handle = "0.6"
 portable-pty = "0.9.0"
 
+[patch.crates-io]
+# RDS can interleave network probes with licensing (#410). This is the
+# published 0.12.0 connector plus Devolutions/IronRDP#2128 (905c28b3).
+# Remove the override and vendor copy once a release includes that fix.
+ironrdp-connector = { path = "vendor/ironrdp-connector" }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSEvent"] }
