@@ -1,7 +1,10 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ForwardRuleList } from '../components/forward-rule-list';
 import { PortForwardingPanel } from '../components/port-forwarding-panel';
+import { ConnectionStorageManager as storage } from '../lib/connection-storage';
 import { refreshForwards, type ForwardRule, type ForwardRun } from '../lib/port-forwarding';
+import { notify } from '../lib/notifications';
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
@@ -9,14 +12,16 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: mocks.listen }));
 vi.mock('../lib/notifications', () => ({ notify: { error: vi.fn() } }));
 
 const rule: ForwardRule = {
-  ruleId: 'dev', name: 'SOCKS', kind: 'dynamic', bindAddress: '127.0.0.1', bindPort: 1080, startOnConnect: false,
+  ruleId: 'dev', name: 'Database', kind: 'local', bindAddress: '127.0.0.1', bindPort: 15432,
+  targetHost: 'db.internal', targetPort: 5432, startOnConnect: false,
 };
 const run: ForwardRun = {
   rule, runId: 'run-1', ownerSessionId: 'tab-1', savedConnectionId: 'gateway',
   actualPort: rule.bindPort, state: 'listening', activeStreams: 0,
 };
+const host = { id: 'gateway', protocol: 'SSH', host: 'example.test', port: 22, username: 'dev', name: 'Gateway' };
 const session = {
-  connectionId: 'tab-1',
+  connectionId: 'tab-1', savedConnectionId: host.id,
   connectionNames: { 'tab-1': 'Gateway A', 'tab-2': 'Gateway B' },
   onActivateSession: vi.fn(),
 };
@@ -24,9 +29,11 @@ let runs: ForwardRun[];
 let invalidate: () => void;
 
 const button = (name: string) => screen.getByRole('button', { name });
+const fill = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
 const click = async (name: string) => { await act(async () => { fireEvent.click(button(name)); }); };
-async function mount() {
-  const view = render(<PortForwardingPanel {...session} />);
+async function mount(rules: ForwardRule[] = [], props = session) {
+  storage.saveConnectionWithId(host.id, { ...host, forwardRules: rules });
+  const view = render(<PortForwardingPanel {...props} />);
   await act(async () => { await refreshForwards(); });
   return view;
 }
@@ -49,7 +56,7 @@ describe('PortForwardingPanel', () => {
   it('starts a temporary SOCKS listener, restores the active list on remount and stops by run id', async () => {
     const view = await mount();
     await click('New rule');
-    expect(button('Dynamic -D').getAttribute('aria-pressed')).toBe('true');
+    await click('Dynamic -D');
     expect(screen.queryByLabelText('Target port')).toBeNull();
     expect((screen.getByLabelText('Listen port') as HTMLInputElement).value).toBe('1080');
     await click('Start');
@@ -59,6 +66,7 @@ describe('PortForwardingPanel', () => {
       rule: { kind: 'dynamic', bindAddress: '127.0.0.1', bindPort: 1080, startOnConnect: false,
         ruleId: expect.any(String), name: expect.any(String) },
     });
+    expect(storage.getConnection(host.id)?.forwardRules ?? []).toHaveLength(0);
     runs = [{ ...run, rule: call![1].rule, savedConnectionId: undefined, actualPort: 1080 }];
     await act(async () => { invalidate(); });
     expect(screen.getByText('127.0.0.1:1080')).toBeDefined();
@@ -78,4 +86,138 @@ describe('PortForwardingPanel', () => {
     expect(button('other')).toBeDefined();
   });
 
+  it('shows one saved rule with its real owner, and only lists other temporary rules in All running', async () => {
+    runs = [{ ...run, ownerSessionId: 'tab-2' }, {
+      ...run, runId: 'temp', savedConnectionId: undefined, ownerSessionId: 'tab-2',
+      rule: { ...rule, name: 'Other service' },
+    }];
+    await mount([rule]);
+    expect(screen.getAllByText('Database')).toHaveLength(1);
+    expect(screen.queryByText('Other service')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Stop|Start|Edit|Delete/ })).toBeNull();
+    await click('Gateway B');
+    expect(session.onActivateSession).toHaveBeenCalledWith('tab-2');
+    await click('All running');
+    expect(screen.getByText('Other service')).toBeDefined();
+  });
+
+  it('displays the live destination until the owner stops a changed definition', async () => {
+    runs = [run];
+    await mount([{ ...rule, targetHost: 'changed.internal' }]);
+    expect(screen.getByText('db.internal:5432')).toBeDefined();
+    runs = [];
+    await act(async () => { invalidate(); });
+    expect(screen.getByText('changed.internal:5432')).toBeDefined();
+    expect(button('Start')).toBeDefined();
+  });
+
+  it('deletes only the selected rule if another rule is added during confirmation', async () => {
+    await mount([rule]);
+    await click('Delete');
+    const added = { ...rule, ruleId: 'newer', name: 'Added elsewhere' };
+    act(() => { storage.updateConnection(host.id, { forwardRules: [rule, added] }); });
+    await click('Confirm');
+    expect(storage.getConnection(host.id)?.forwardRules).toEqual([added]);
+  });
+
+  it('keeps the draft available when saving fails', async () => {
+    await act(async () => { render(<ForwardRuleList rules={[rule]} onChange={() => false} />); });
+    await click('Edit');
+    fill('Rule name (optional)', 'Do not lose');
+    await click('Save');
+    expect(screen.getByDisplayValue('Do not lose')).toBeDefined();
+    expect(notify.error).toHaveBeenCalledWith('Could not save forwarding rules.');
+  });
+
+  it('validates address, raw port values and fixed targets before any start', async () => {
+    await mount();
+    await click('New rule');
+    fill('Listen on this computer', 'localhost');
+    await click('Start');
+    expect(screen.getByRole('alert').textContent).toMatch(/IPv4/);
+    fill('Listen on this computer', '127.0.0.1');
+    for (const value of ['0', '65536', '5555x', '2.5']) {
+      fill('Listen port', value);
+      fill('Target port', '22');
+      await click('Start');
+      expect(screen.getByRole('alert').textContent).toMatch(/65535/);
+    }
+    fill('Listen port', '5555');
+    fill('Destination host from SSH server', '   ');
+    await click('Start');
+    expect(screen.getByRole('alert').textContent).toMatch(/hostname/);
+    expect(mocks.invoke.mock.calls.every(([cmd]) => cmd === 'list_forwards')).toBe(true);
+  });
+
+  it('requires separate confirmation before manually starting a saved non-loopback rule', async () => {
+    const external = { ...rule, bindAddress: '::' };
+    await mount([external]);
+    await click('Start');
+    expect(screen.getByRole('alertdialog').textContent).toMatch(/external access/);
+    expect(mocks.invoke).not.toHaveBeenCalledWith('start_forward', expect.anything());
+    await click('Confirm');
+    expect(mocks.invoke).toHaveBeenCalledWith('start_forward', {
+      rule: external, sessionId: session.connectionId, savedConnectionId: host.id,
+    });
+  });
+
+  it('keeps a listener available after a destination error and confirms closing active streams', async () => {
+    runs = [{ ...run, activeStreams: 2, lastError: 'Connection refused' }];
+    await mount([rule]);
+    expect(screen.getByText('Listening')).toBeDefined();
+    expect(screen.getByText(/Connection refused/)).toBeDefined();
+    await click('Stop');
+    expect(screen.getByRole('alertdialog').textContent).toMatch(/2 active connections/);
+    await click('Cancel');
+    expect(mocks.invoke).not.toHaveBeenCalledWith('stop_forward', expect.anything());
+    await click('Stop');
+    await click('Confirm');
+    expect(mocks.invoke).toHaveBeenCalledWith('stop_forward', { runId: run.runId });
+  });
+
+  it('retries a failed rule in the same session and surfaces the backend conflict', async () => {
+    runs = [{ ...run, state: 'failed', lastError: 'Port in use' }];
+    await mount([rule]);
+    expect(screen.getByText(/Port in use/)).toBeDefined();
+    mocks.invoke.mockRejectedValueOnce('Port in use');
+    await click('Retry');
+    expect(mocks.invoke).toHaveBeenCalledWith('start_forward', { rule, sessionId: session.connectionId, savedConnectionId: host.id });
+    expect(notify.error).toHaveBeenCalledWith('Could not start forwarding.', { description: 'Port in use' });
+  });
+
+  it('closes pending edits when the active SSH tab changes', async () => {
+    const view = await mount([rule]);
+    await click('Edit');
+    expect(screen.getByRole('dialog')).toBeDefined();
+    await act(async () => { view.rerender(<PortForwardingPanel {...session} connectionId="tab-2" />); });
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('requires explicit approval for an external binding when saving offline', async () => {
+    const onChange = vi.fn();
+    await act(async () => { render(<ForwardRuleList rules={[]} onChange={onChange} />); });
+    await click('New rule');
+    await click('Dynamic -D');
+    fill('Listen on this computer', '0.0.0.0');
+    expect(button('Save').hasAttribute('disabled')).toBe(true);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Allow external access' }));
+    fill('Listen on this computer', '192.0.2.2');
+    expect(button('Save').hasAttribute('disabled')).toBe(true);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Allow external access' }));
+    await click('Save');
+    expect(onChange).toHaveBeenCalledWith([expect.objectContaining({ bindAddress: '192.0.2.2', startOnConnect: false })]);
+  });
+
+  it('prevents an offline editor overwriting a rule that started while editing', async () => {
+    const onChange = vi.fn();
+    await act(async () => { render(<ForwardRuleList rules={[rule]} savedConnectionId={host.id} onChange={onChange} />); });
+    await click('Edit');
+    runs = [run];
+    await act(async () => { invalidate(); });
+    await click('Save');
+    expect(onChange).not.toHaveBeenCalled();
+    expect(notify.error).toHaveBeenCalledWith(expect.stringContaining('Stop the rule'));
+    await click('Cancel');
+    expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
+  });
 });

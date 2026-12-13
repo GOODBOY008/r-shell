@@ -19,6 +19,7 @@ import type { MonitorColumns } from './lib/monitor-config';
 import { LogMonitor } from './components/log-monitor';
 import { PortForwardingPanel } from './components/port-forwarding-panel';
 import { initForwardStore } from './lib/port-forwarding';
+import { forgetForwardSession, startSavedForwards } from './lib/forwarding-storage';
 import { StatusBar } from './components/status-bar';
 import { ConnectionDialog, ConnectionConfig } from './components/connection-dialog';
 import { HostKeyChangedDialog } from './components/host-key-changed-dialog';
@@ -422,6 +423,7 @@ function AppContent() {
     if (released.has(connectionId)
       || remainingTabs.some(item => item.id === connectionId)
       || detachedSessions.some(session => session.connectionId === connectionId)) return;
+    if (isSshTerminalTab(tab)) forgetForwardSession(connectionId);
     if (remainingTabs.some(item => item.editorConnectionId === connectionId)
       || loadOpenEditors().some(editor => editor.connectionId === connectionId)) {
       // An editor may retain the SSH session after its terminal closes, but
@@ -714,6 +716,7 @@ function AppContent() {
           markFailed();
           return false;
         }
+        if (liveTabIdsRef.current.has(tab.id)) startSavedForwards(tab.id, connectionData);
       }
 
       if (!tab.originalConnectionId) {
@@ -1075,6 +1078,7 @@ function AppContent() {
               void invoke('ssh_disconnect', { connection_id: sessionId }).catch(() => {});
               return;
             }
+            startSavedForwards(sessionId, connectionData);
             ConnectionStorageManager.updateLastConnected(connection.id);
             // Switch to 'connecting' — this mounts PtyTerminal which opens WebSocket
             // and sends StartPty. The backend SSH session is ready by now.
@@ -1226,6 +1230,12 @@ function AppContent() {
         const result = await sshConnect(buildSshConnectRequest(duplicateId, connectionData));
 
         if (result.success) {
+          // A slow duplicate can finish after the source split was closed.
+          if (!stateRef.current.tabToGroupMap[tabId]) {
+            await invoke('ssh_disconnect', { connection_id: duplicateId });
+            return;
+          }
+          startSavedForwards(duplicateId, connectionData);
           const duplicatedTab: TerminalTab = {
             id: duplicateId,
             name: tabToDuplicate.name,
@@ -1237,7 +1247,7 @@ function AppContent() {
             reconnectCount: 0,
           };
 
-          dispatch({ type: 'ADD_TAB', groupId: state.activeGroupId, tab: duplicatedTab });
+          dispatch({ type: 'ADD_TAB', groupId: stateRef.current.tabToGroupMap[tabId], tab: duplicatedTab });
 
           notify.success(t('app.tabDuplicated'), {
             description: t('app.tabDuplicatedDesc', { name: tabToDuplicate.name }),
@@ -1430,6 +1440,7 @@ function AppContent() {
         const result = await sshConnect(buildSshConnectRequest(tabId, connectionData), { interactive: !automatic });
 
         if (result.success) {
+          if (liveTabIdsRef.current.has(tabId)) startSavedForwards(tabId, connectionData);
           clearReconnectRetry(tabId);
           if (!tabToReconnect.originalConnectionId) {
             ConnectionStorageManager.updateLastConnected(originalConnectionId);
@@ -1569,6 +1580,7 @@ function AppContent() {
         connection_id: session.connectionId,
       });
       if (!alive) {
+        forgetForwardSession(session.connectionId);
         setDetachedSessions(prev => prev.filter(s => s.connectionId !== session.connectionId));
         notify.error(t('app.detachedSessionExpired'), {
           description: t('app.detachedSessionExpiredDesc', { name: session.name }),
@@ -1610,6 +1622,7 @@ function AppContent() {
     setDetachedSessions(prev => prev.filter(s => s.connectionId !== connectionId));
     try {
       await invoke('close_detached_session', { connection_id: connectionId });
+      forgetForwardSession(connectionId);
       notify.success(t('app.detachedSessionClosed'));
     } catch (error) {
       notify.error(t('app.detachedSessionCloseFailed'), {
@@ -1692,17 +1705,21 @@ function AppContent() {
 
   const handleConnectionDialogConnect = useCallback(async (config: ConnectionConfig) => {
     const tabId = config.id || `connection-${Date.now()}`;
+    // Both the new-connection dialog and quick connect arrive here after
+    // authenticating. Existing-tab activation alone bypasses this callback.
+    startSavedForwards(tabId, config);
     const isSftp = config.protocol === 'SFTP';
     const isFtp = config.protocol === 'FTP';
     const isFileBrowser = isSftp || isFtp;
     const isDesktop = isDesktopProtocol(config.protocol);
 
     // Check if a tab with this ID already exists in any group
-    const existingTab = allTabs.find(tab => tab.id === tabId);
+    const current = stateRef.current;
+    const existingTab = current.tabToGroupMap[tabId];
 
     if (existingTab) {
       // Tab exists - activate it and update status
-      for (const group of Object.values(state.groups)) {
+      for (const group of Object.values(current.groups)) {
         if (group.tabs.some(t => t.id === tabId)) {
           dispatch({ type: 'ACTIVATE_GROUP', groupId: group.id });
           dispatch({ type: 'ACTIVATE_TAB', groupId: group.id, tabId });
@@ -1763,7 +1780,7 @@ function AppContent() {
           connectionStatus: 'connecting',
           reconnectCount: 0,
         };
-        dispatch({ type: 'ADD_TAB', groupId: state.activeGroupId, tab: newTab });
+        dispatch({ type: 'ADD_TAB', groupId: current.activeGroupId, tab: newTab });
 
         try {
           await desktopConnect({ connectionId: tabId, request: buildDesktopConnectRequest(config) });
@@ -1788,7 +1805,7 @@ function AppContent() {
           connectionStatus: 'connecting',
           reconnectCount: 0,
         };
-        dispatch({ type: 'ADD_TAB', groupId: state.activeGroupId, tab: newTab });
+        dispatch({ type: 'ADD_TAB', groupId: current.activeGroupId, tab: newTab });
 
         try {
           if (isSftp) {
@@ -1817,10 +1834,10 @@ function AppContent() {
           connectionStatus: 'connecting',
           reconnectCount: 0,
         };
-        dispatch({ type: 'ADD_TAB', groupId: state.activeGroupId, tab: newTab });
+        dispatch({ type: 'ADD_TAB', groupId: current.activeGroupId, tab: newTab });
       }
     }
-  }, [allTabs, state.groups, state.activeGroupId, dispatch, t]);
+  }, [dispatch, t]);
 
   const handleOpenSettings = useCallback(() => {
     setShowLocalShellSettings(false);
@@ -2052,6 +2069,11 @@ function AppContent() {
           const result = await sshConnect(buildSshConnectRequest(sessionId, config));
 
           if (result.success) {
+            if (pendingTab && !liveTabIdsRef.current.has(sessionId)) {
+              await invoke('ssh_disconnect', { connection_id: sessionId });
+              return;
+            }
+            startSavedForwards(sessionId, config);
             ConnectionStorageManager.updateLastConnected(config.id);
             if (pendingTab) {
               // Reuse existing tab — RECONNECT_TAB increments reconnectCount so
@@ -2079,7 +2101,7 @@ function AppContent() {
                 connectionStatus: 'connecting',
                 reconnectCount: 0,
               };
-              dispatch({ type: 'ADD_TAB', groupId: state.activeGroupId, tab: newTab });
+              dispatch({ type: 'ADD_TAB', groupId: stateRef.current.activeGroupId, tab: newTab });
             }
           } else if (!result.cancelled) {
             notify.error(t('app.connectionFailed'), {
@@ -2124,6 +2146,14 @@ function AppContent() {
       notify.info(t('app.alreadyConnected'), {
         description: t('app.alreadyConnectedDesc', { name: existingTab.name }),
       });
+      return;
+    }
+
+    // A detached quick-connect terminal still owns its backend ID and
+    // listeners. Reattach it instead of replacing the live transport.
+    const detached = detachedSessions.find(session => session.connectionId === connectionId);
+    if (detached) {
+      await runReattachSession(detached);
       return;
     }
 
@@ -2196,7 +2226,7 @@ function AppContent() {
         });
       }
     }
-  }, [allTabs, handleTabSelect, handleConnectionDialogConnect, t]);
+  }, [allTabs, detachedSessions, runReattachSession, handleTabSelect, handleConnectionDialogConnect, t]);
 
   const handleQuickConnect = useCallback(async (connectionId: string) => {
     if (!beginConnect(connectionId)) return;
@@ -2460,6 +2490,7 @@ function AppContent() {
                             <ErrorBoundary label={t('portForwarding.title')}>
                               <PortForwardingPanel
                                 connectionId={forwardingTab?.connectionStatus === 'connected' ? forwardingTab.id : null}
+                                savedConnectionId={forwardingTab?.originalConnectionId ?? forwardingTab?.id ?? null}
                                 connectionNames={connectionNames}
                                 onActivateSession={id => {
                                   const detached = detachedSessions.find(session => session.connectionId === id);

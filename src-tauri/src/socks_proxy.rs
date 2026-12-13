@@ -66,6 +66,7 @@ fn accept_retry_delay(kind: std::io::ErrorKind) -> Option<std::time::Duration> {
 pub(crate) async fn run_listener(
     listener: tokio::net::TcpListener,
     handle: Arc<russh::client::Handle<Client>>,
+    target: Option<(String, u16)>,
     activity: Activity,
 ) -> Result<()> {
     let cancel = activity.cancellation();
@@ -81,7 +82,7 @@ pub(crate) async fn run_listener(
                 }
             }
             accept = listener.accept() => {
-                let (stream, _) = match accept {
+                let (stream, peer) = match accept {
                     Ok(pair) => pair,
                     Err(error) => {
                         let Some(delay) = accept_retry_delay(error.kind()) else {
@@ -99,10 +100,18 @@ pub(crate) async fn run_listener(
                 };
                 let handle = handle.clone();
                 let activity = activity.clone();
+                let target = target.clone();
                 let cancel = cancel.clone();
                 tokio::spawn(async move {
                     let _stream = activity.stream();
-                    let connect = socks_handshake(stream, handle);
+                    let connect = async {
+                        if let Some((host, port)) = target {
+                            let channel = PendingChannel::open(handle, host, port, peer).await?;
+                            Ok((stream, channel.into_channel()))
+                        } else {
+                            socks_handshake(stream, handle).await
+                        }
+                    };
                     let handshake = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return,
@@ -605,6 +614,7 @@ mod tests {
         tokio::spawn(run_listener(
             listener,
             handle,
+            None,
             Activity::for_test(cancel.clone()),
         ));
         (port, cancel)

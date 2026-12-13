@@ -236,6 +236,8 @@ export function ConnectionManager({
         const { id: _id, createdAt: _createdAt, sshConfigSource: _source, ...rest } = connectionData;
         const duplicated = ConnectionStorageManager.saveConnection({
           ...rest,
+          // Duplicating the definition does not opt a second host into listening.
+          forwardRules: rest.forwardRules?.map(rule => ({ ...rule, ruleId: crypto.randomUUID(), startOnConnect: false })),
           name: `${connectionData.name}${t('connectionManager.copySuffix')}`,
         });
         setConnections(loadConnections());

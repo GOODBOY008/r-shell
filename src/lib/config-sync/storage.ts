@@ -312,6 +312,12 @@ export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, 
     const merged: Row = { ...shared, ...(keyRequirements ? { syncKeyRequirements: keyRequirements } : {}), id: identity, createdAt: previous?.createdAt ?? new Date().toISOString(),
       ...(prefix === 'connections' ? { folder: folderPath(records, text(row.folderId)) } : { updatedAt: previous?.updatedAt ?? new Date().toISOString() }),
       ...(previous ? pick(previous, ['lastConnected', 'rdpLastScalingMode']) : {}), ...(same ? device(previous, ended.target) : {}) };
+    // A synchronized server change must not give the new server access to
+    // local services. Retain this device's definitions for manual review.
+    if (prefix === 'connections' && previous?.forwardRules !== undefined) {
+      merged.forwardRules = same ? previous.forwardRules
+        : array(previous.forwardRules).map(rule => ({ ...rule, startOnConnect: false }));
+    }
     if (ended.tunnel) delete merged.tunnelKeyPath;
     if (row.jumpHosts !== undefined) merged.jumpHosts = array(row.jumpHosts).map((hop, index) => ({ ...hop,
       ...(same ? device(array(previous.jumpHosts ?? [])[index] ?? {}, ended.hops[index] === true) : {}) }));

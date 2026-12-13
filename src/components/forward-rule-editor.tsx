@@ -22,10 +22,10 @@ function validPort(value: string) {
 export function ForwardRuleEditor({ initial, mode, onClose, onSubmit }: ForwardRuleEditorProps) {
   const { t } = useTranslation();
   const id = useId();
-  const [kind, setKind] = useState<ForwardRule['kind']>(initial?.kind ?? 'dynamic');
+  const [kind, setKind] = useState<ForwardRule['kind']>(initial?.kind ?? 'local');
   const [name, setName] = useState(initial?.name ?? '');
   const [address, setAddress] = useState(initial?.bindAddress ?? '127.0.0.1');
-  const [port, setPort] = useState(initial?.bindPort.toString() ?? '1080');
+  const [port, setPort] = useState(initial?.bindPort.toString() ?? '');
   const [host, setHost] = useState(initial?.targetHost ?? '127.0.0.1');
   const [targetPort, setTargetPort] = useState(initial?.targetPort?.toString() ?? '');
   const [save, setSave] = useState(mode === 'saved');
@@ -68,7 +68,7 @@ export function ForwardRuleEditor({ initial, mode, onClose, onSubmit }: ForwardR
         </DialogHeader>
         <form className="grid min-w-0 gap-4" onSubmit={submit} onChange={() => setError('')}>
           <div className="flex flex-wrap gap-1 rounded-lg bg-muted p-1">
-            {(['dynamic'] as const).map(value => (
+            {(['local', 'dynamic'] as const).map(value => (
               <Button
                 key={value}
                 type="button"

@@ -1,5 +1,6 @@
 import { mergeSshImport, SshImportError, type SshImportPreview, type ImportSelection } from './ssh-config-import';
 import type { SshExtendedOptions } from '@/lib/ssh-options';
+import type { ForwardRule } from './port-forwarding';
 import { normalizeRdpScalingPreference, type DesktopScalingMode, type RdpScalingPreference } from './desktop-utils';
 /**
  * Connection Storage Management
@@ -81,6 +82,8 @@ export interface ConnectionData extends SshExtendedOptions {
   serverAliveCountMax?: number;
   /** SSH X11 forwarding options. Absent => X11 disabled. */
   x11?: X11Config;
+  /** Explicit preferences only. Listener state and ownership live in Rust. */
+  forwardRules?: ForwardRule[];
   // Ordering
   sortOrder?: number;
 }
@@ -335,6 +338,45 @@ function persistConnections(connections: ConnectionData[]): void {
   window.dispatchEvent(new Event('rshell-connections-changed'));
 }
 
+/** SSH endpoint and route only. Never retain secrets in session snapshots. */
+export type ForwardRoute = Pick<ConnectionData,
+  'protocol' | 'host' | 'port' | 'username' | 'jumpHosts' |
+  'tunnelEnabled' | 'tunnelHost' | 'tunnelPort' | 'tunnelUsername' |
+  'proxyType' | 'proxyHost' | 'proxyPort' | 'proxyUsername'>;
+
+export function forwardingRouteKey(source: ForwardRoute): string {
+  const hops = source.jumpHosts?.map(hop => [hop.host, hop.port, hop.username])
+    ?? (source.tunnelEnabled ? [[source.tunnelHost, source.tunnelPort ?? 22, source.tunnelUsername]] : []);
+  const proxy = source.proxyType && source.proxyType !== 'none'
+    ? [source.proxyType, source.proxyHost, source.proxyPort, source.proxyUsername || ''] : null;
+  return JSON.stringify([source.protocol, source.host, source.port || 22, source.username, hops, proxy]);
+}
+
+// Stored JSON is untyped. Project only definition fields, and never coerce a
+// string such as "false" to an instruction to start a listener.
+function readForwardRules(value: unknown): ForwardRule[] {
+  if (!Array.isArray(value)) return [];
+  const rules: ForwardRule[] = [];
+  const seen = new Set<string>();
+  const port = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= 65535;
+  for (const item of value as unknown[]) {
+    if (!item || typeof item !== 'object') continue;
+    const { ruleId, kind, name, bindAddress, bindPort, targetHost, targetPort, startOnConnect } = item as Partial<ForwardRule>;
+    if (typeof ruleId !== 'string' || !ruleId || seen.has(ruleId) ||
+        typeof name !== 'string' || typeof bindAddress !== 'string' || !bindAddress || !port(bindPort) ||
+        (kind !== 'local' && kind !== 'remote' && kind !== 'dynamic')) continue;
+    const rule: ForwardRule = { ruleId, name, kind, bindAddress, bindPort, startOnConnect: startOnConnect === true };
+    if (kind !== 'dynamic') {
+      if (typeof targetHost !== 'string' || !targetHost || !port(targetPort)) continue;
+      rule.targetHost = targetHost;
+      rule.targetPort = targetPort;
+    }
+    seen.add(ruleId);
+    rules.push(rule);
+  }
+  return rules;
+}
+
 export class ConnectionStorageManager {
   static importSshConfig(preview: SshImportPreview, selections: ImportSelection[], folder: string): number {
     const connections = this.getConnections();
@@ -425,7 +467,13 @@ export class ConnectionStorageManager {
    * Get all saved connections
    */
   static getConnections(): ConnectionData[] {
-    return readStoredArray<ConnectionData>(CONNECTIONS_STORAGE_KEY, 'Saved connections');
+    const connections = readStoredArray<ConnectionData>(CONNECTIONS_STORAGE_KEY, 'Saved connections');
+    for (const connection of connections) {
+      if (connection?.forwardRules !== undefined) {
+        connection.forwardRules = readForwardRules(connection.forwardRules);
+      }
+    }
+    return connections;
   }
 
   /**
@@ -519,10 +567,15 @@ export class ConnectionStorageManager {
 
     if (index === -1) return null;
 
-    connections[index] = {
-      ...connections[index],
-      ...updates,
-    };
+    const previous = connections[index];
+    const next = { ...previous, ...updates };
+    // A new SSH route must not inherit permission to open listeners for
+    // the previous target, including during a save-and-reconnect.
+    if (previous.forwardRules?.length && next.forwardRules && forwardingRouteKey(previous) !== forwardingRouteKey(next)) {
+      const inherited = new Set(previous.forwardRules.map(rule => rule.ruleId));
+      next.forwardRules = next.forwardRules.map(rule => inherited.has(rule.ruleId) ? { ...rule, startOnConnect: false } : rule);
+    }
+    connections[index] = next;
 
     persistConnections(connections);
     return connections[index];
@@ -942,6 +995,11 @@ export class ConnectionStorageManager {
       // Import connections with new IDs
       imported.connections.forEach(connection => {
         const importedConnection = withoutSecrets(connection);
+        // A backup may describe a listener but cannot authorize it on this machine.
+        if (importedConnection.forwardRules !== undefined) {
+          importedConnection.forwardRules = readForwardRules(importedConnection.forwardRules)
+            .map(rule => ({ ...rule, startOnConnect: false }));
+        }
         const localSecrets = locallySealedCredentials?.get(connection.id);
         for (const field of SECRET_FIELDS) {
           const value = localSecrets?.[field];

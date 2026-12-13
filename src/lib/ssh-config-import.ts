@@ -191,6 +191,10 @@ export function mergeSshImport(
     const updated = { ...existing, sshConfigSource: source };
     for (const change of comparison.changes) {
       if (change.conflict && !selection.useSource?.includes(change.field)) continue;
+      if (updated.forwardRules && ['host', 'port', 'username', 'jumpHosts'].includes(change.field)) {
+        // Re-import can point the alias at a different SSH server.
+        updated.forwardRules = updated.forwardRules.map(rule => ({ ...rule, startOnConnect: false }));
+      }
       if (change.field === 'jumpHosts')
         updated.jumpHosts = preserveHopSecrets(snapshot.jumpHosts, existing.jumpHosts);
       else if (change.incoming === undefined) delete updated[change.field];
