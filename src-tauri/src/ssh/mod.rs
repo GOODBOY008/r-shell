@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 mod pty;
 pub use pty::{PtyEnd, PtyRead, PtySession};
 pub(crate) mod auth_prompt;
+mod auth_transport;
 pub(crate) mod remote_shell;
 
 /// Preferred host-key algorithms advertised to the server, ordered from most to
@@ -278,6 +279,7 @@ pub enum AuthMethod {
 #[derive(Clone)]
 pub(crate) struct AuthPromptContext {
     pub(super) sink: auth_prompt::PromptSink,
+    watch: Option<auth_transport::Watch>,
     pub(super) host: String,
     pub(super) port: u16,
 }
@@ -1181,7 +1183,20 @@ async fn keyboard_interactive_login(
                             echo: field.echo,
                         })
                         .collect();
-                    auth_prompt::request(context, username, name, instructions, fields).await?
+                    // Drop the request (and its dialog guard) if the server
+                    // closes the transport before the user answers.
+                    let closed = std::future::poll_fn(|cx| match &context.watch {
+                        Some(watch) => watch(cx),
+                        None => Poll::Pending,
+                    });
+                    tokio::select! {
+                        biased;
+                        result = closed => {
+                            result?;
+                            anyhow::bail!("SSH connection closed during keyboard-interactive authentication");
+                        }
+                        answers = auth_prompt::request(context, username, name, instructions, fields) => answers?,
+                    }
                 };
                 reply = auth_exchange(
                     timeout,
@@ -1262,10 +1277,11 @@ async fn connect_via_ssh_tunnel(
     // A prompt from this hop is about the hop, not the target: label the
     // dialog with the endpoint that is actually asking, while the answer
     // stays addressed to the original connection attempt.
-    let hop_prompt = prompt.map(|prompt| AuthPromptContext {
+    let mut hop_prompt = prompt.map(|prompt| AuthPromptContext {
+        watch: None,
         host: tunnel.host.clone(),
         port: tunnel.port,
-        ..prompt.clone()
+        sink: prompt.sink.clone(),
     });
     let (mut session, _) = Box::pin(dial_ssh(
         ssh_config,
@@ -1277,7 +1293,7 @@ async fn connect_via_ssh_tunnel(
         None,
         fresh_x11_registry(),
         timeout,
-        hop_prompt.as_ref(),
+        hop_prompt.as_mut(),
     ))
     .await?;
 
@@ -1343,7 +1359,7 @@ pub(crate) async fn dial_ssh(
     proxy: Option<&ProxyConfig>,
     registry: Arc<crate::x11::X11DispatcherRegistry>,
     timeout: Duration,
-    prompt: Option<&AuthPromptContext>,
+    prompt: Option<&mut AuthPromptContext>,
 ) -> Result<(client::Handle<Client>, RemoteForwards)> {
     let endpoint_policy = if require_known_host_key {
         HostKeyPolicy::KnownHostsOnly
@@ -1354,13 +1370,31 @@ pub(crate) async fn dial_ssh(
     let remote_forwards = handler.remote_forwards.clone();
     let config = Arc::new(config);
     let result = if let Some(tunnel) = tunnel {
-        let stream = connect_via_ssh_tunnel(tunnel, host, port, timeout, policy, prompt).await?;
-        tokio::time::timeout(timeout, client::connect_stream(config, stream, handler)).await
+        let stream =
+            connect_via_ssh_tunnel(tunnel, host, port, timeout, policy, prompt.as_deref()).await?;
+        tokio::time::timeout(
+            timeout,
+            auth_transport::connect(config, stream, handler, prompt),
+        )
+        .await
     } else if let Some(proxy) = proxy {
         let stream = crate::proxy::connect_via_proxy(proxy, host, port, timeout).await?;
-        tokio::time::timeout(timeout, client::connect_stream(config, stream, handler)).await
+        tokio::time::timeout(
+            timeout,
+            auth_transport::connect(config, stream, handler, prompt),
+        )
+        .await
     } else {
-        tokio::time::timeout(timeout, client::connect(config, (host, port), handler)).await
+        tokio::time::timeout(timeout, async {
+            let stream = tokio::net::TcpStream::connect((host, port)).await?;
+            if config.nodelay {
+                if let Err(error) = stream.set_nodelay(true) {
+                    tracing::warn!("Failed to set TCP_NODELAY: {error}");
+                }
+            }
+            auth_transport::connect(config, stream, handler, prompt).await
+        })
+        .await
     };
     result
         .map_err(|_| {
@@ -1436,7 +1470,8 @@ impl SshClient {
         // zero/garbage value can't time out instantly.
         let connection_timeout = Duration::from_secs(config.connect_timeout.max(1));
 
-        let prompt = sink.map(|sink| AuthPromptContext {
+        let mut prompt = sink.map(|sink| AuthPromptContext {
+            watch: None,
             sink,
             host: config.host.clone(),
             port: config.port,
@@ -1451,7 +1486,7 @@ impl SshClient {
             config.proxy.as_ref(),
             self.x11_registry.clone(),
             connection_timeout,
-            prompt.as_ref(),
+            prompt.as_mut(),
         )
         .await?;
 

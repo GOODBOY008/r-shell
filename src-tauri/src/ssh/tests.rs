@@ -2601,21 +2601,25 @@ mod keyboard_interactive_tests {
         }
     }
 
-    async fn connect(port: u16) -> russh::client::Handle<Client> {
-        let (handler, _report) = Client::with_known_hosts(
+    async fn connect(
+        port: u16,
+        prompt: Option<&mut crate::ssh::AuthPromptContext>,
+    ) -> russh::client::Handle<Client> {
+        crate::ssh::dial_ssh(
+            russh::client::Config::default(),
             "127.0.0.1",
             port,
-            None,
             HostKeyPolicy::Off,
+            false,
+            None,
+            None,
             crate::ssh::fresh_x11_registry(),
-        );
-        russh::client::connect(
-            Arc::new(russh::client::Config::default()),
-            ("127.0.0.1", port),
-            handler,
+            Duration::from_secs(5),
+            prompt,
         )
         .await
         .expect("handshake against the in-process server")
+        .0
     }
 
     pub(super) async fn spawn_key_server() -> u16 {
@@ -2623,6 +2627,13 @@ mod keyboard_interactive_tests {
     }
 
     async fn spawn_server(flow: Flow) -> u16 {
+        spawn_server_with_handle(flow).await.0
+    }
+
+    async fn spawn_server_with_handle(
+        flow: Flow,
+    ) -> (u16, tokio::sync::oneshot::Receiver<russh::server::Handle>) {
+        let (tx, handle) = tokio::sync::oneshot::channel();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let config = Arc::new(russh::server::Config {
@@ -2635,9 +2646,10 @@ mod keyboard_interactive_tests {
             let connection = russh::server::run_stream(config, stream, InteractiveAuth(flow))
                 .await
                 .unwrap();
+            let _ = tx.send(connection.handle());
             let _ = connection.await;
         });
-        port
+        (port, handle)
     }
 
     fn password() -> AuthMethod {
@@ -2650,8 +2662,8 @@ mod keyboard_interactive_tests {
     /// to one round must never be delivered to the next round.
     async fn login(flow: Flow, method: AuthMethod, dialogs: usize) -> anyhow::Result<()> {
         let port = spawn_server(flow).await;
-        let mut session = connect(port).await;
-        let (prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+        let (mut prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+        let mut session = connect(port, Some(&mut prompt)).await;
         let login = authenticate_session(
             &mut session,
             "user",
@@ -2695,6 +2707,56 @@ mod keyboard_interactive_tests {
         })
         .await
         .expect("the login must finish")
+    }
+
+    #[tokio::test]
+    async fn server_disconnect_closes_pending_challenge_and_rejects_late_answers() {
+        use auth_prompt::PromptEvent;
+
+        let (port, server) = spawn_server_with_handle(Flow::Rounds(1)).await;
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut prompt = crate::ssh::AuthPromptContext {
+            watch: None,
+            host: "127.0.0.1".into(),
+            port,
+            sink: Arc::new(move |event| tx.send(event).map_err(|_| anyhow::anyhow!("UI dropped"))),
+        };
+        let mut session = connect(port, Some(&mut prompt)).await;
+        let login = authenticate_session(
+            &mut session,
+            "user",
+            &AuthMethod::KeyboardInteractive,
+            Duration::from_secs(5),
+            Some(&prompt),
+        );
+        let disconnect = async {
+            let Some(PromptEvent::Ask(request)) = events.recv().await else {
+                panic!("expected a challenge")
+            };
+            server
+                .await
+                .unwrap()
+                .disconnect(
+                    russh::Disconnect::ByApplication,
+                    "Login expired".into(),
+                    String::new(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(events.recv().await, Some(PromptEvent::Closed(id)) if id == request.id)
+            );
+            assert!(!auth_prompt::respond(
+                &request.id,
+                Some(vec!["123456".into()])
+            ));
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(login, disconnect)
+        })
+        .await
+        .expect("server disconnect must release the login and close the prompt");
+        assert!(result.is_err());
     }
 
     #[tokio::test]
@@ -2812,8 +2874,8 @@ mod keyboard_interactive_tests {
     #[tokio::test]
     async fn waiting_for_the_user_pauses_only_the_network_deadline() {
         let port = spawn_server(Flow::SilentAfterReply).await;
-        let mut session = connect(port).await;
-        let (prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+        let (mut prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+        let mut session = connect(port, Some(&mut prompt)).await;
         let budget = Duration::from_millis(500);
         let login = authenticate_session(
             &mut session,
@@ -2849,7 +2911,7 @@ mod keyboard_interactive_tests {
             (Flow::FirstFactor(MethodKind::Password), password()),
         ] {
             let port = spawn_server(flow).await;
-            let mut session = connect(port).await;
+            let mut session = connect(port, None).await;
             let error = timeout(
                 Duration::from_secs(2),
                 authenticate_session(&mut session, "user", &method, Duration::from_secs(5), None),

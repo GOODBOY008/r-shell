@@ -131,6 +131,7 @@ pub(super) fn test_context(
     });
     (
         AuthPromptContext {
+            watch: None,
             host: host.into(),
             port,
             sink,
@@ -147,6 +148,7 @@ mod tests {
     async fn dropping_a_round_rejects_late_answers_and_closes_only_its_dialog() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = AuthPromptContext {
+            watch: None,
             sink: Arc::new(move |event| tx.send(event).map_err(|_| anyhow!("test UI dropped"))),
             host: "target".into(),
             port: 22,
