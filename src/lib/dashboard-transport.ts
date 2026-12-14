@@ -13,14 +13,23 @@ import i18n from './i18n';
 const pending = new Map<string, AbortController>();
 
 export const dashboardTransport: DashboardRuntimeDependencies = {
-  fingerprint: connection => JSON.stringify(buildSshConnectRequest('', connection)),
+  // Reassigning an account invalidates a cached login. Rotating its
+  // password alone leaves an authenticated transport undisturbed.
+  fingerprint: connection => JSON.stringify([
+    buildSshConnectRequest('', connection), connection.credentialId, connection.askForPassword,
+    connection.proxyCredentialId, connection.tunnelCredentialId,
+  ]),
   async connect(saved, runtimeId, interactive) {
     const controller = new AbortController();
     pending.set(runtimeId, controller);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const connection = structuredClone(saved);
-      await openConnectionSecrets(connection as unknown as Record<string, unknown>);
+      try {
+        if (!connection.askForPassword) await openConnectionSecrets(connection as unknown as Record<string, unknown>);
+      } catch {
+        return { success: false, needsInput: true, error: i18n.t('dashboard.credentialsRequired') };
+      }
       if (controller.signal.aborted) return { success: false, needsInput: true, error: i18n.t('connectionDialog.toast.connectionCancelled') };
       if (!connectionHasCredentials(connection)) return { success: false, needsInput: true, error: i18n.t('dashboard.credentialsRequired') };
       const request = buildSshConnectRequest(runtimeId, connection);

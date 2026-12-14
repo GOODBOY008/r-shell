@@ -296,3 +296,82 @@ describe('portable configuration projection', () => {
     expect(() => buildStorageImage(snapshot(records), before, false)).toThrow(); expect(readStorageImage()).toEqual(before);
   });
 });
+
+describe('shared credential sync projection', () => {
+  const store = 'r-shell-shared-credentials';
+  const account = { id: 'account-id', name: 'Fleet account', username: 'user', domain: 'corp', updatedAt: '2026-01-01', password: 'v1:device:sealed' };
+  const vnc = { id: 'vnc-id', name: 'Screen', updatedAt: '2026-01-01', password: 'v1:device:screen' };
+  const hop = { host: 'jump', port: 22, username: 'user', authMethod: 'password', credentialId: account.id };
+  const connection = { ...conn(), credentialId: account.id, sudoCredentialId: account.id,
+    proxyCredentialId: account.id, tunnelCredentialId: account.id, jumpHosts: [hop] };
+  beforeEach(() => {
+    localStorage.setItem(store, JSON.stringify([account, vnc]));
+    localStorage.setItem('r-shell-connections', JSON.stringify([connection,
+      { ...conn('vnc'), protocol: 'VNC', vncCredentialId: vnc.id }]));
+    localStorage.setItem('r-shell-connection-profiles', JSON.stringify([{ ...conn('profile'), credentialId: account.id }]));
+  });
+
+  it('transfers each account once and binds references to its authenticated owner', () => {
+    const records = captureConfig(undefined, true);
+    expect(stable(records).match(/v1:device:sealed/g)).toHaveLength(1);
+    expect(records['credentials/connections/a']).toMatchObject({ values: {
+      credentialId: account.id, sudoCredentialId: account.id, proxyCredentialId: account.id,
+      tunnelCredentialId: account.id, jumpHosts: [{ credentialId: account.id }],
+    } });
+    expect(records['credentials/profiles/profile']).toEqual({ values: { credentialId: account.id } });
+    expect(stable(records['connections/a'])).not.toContain(account.id);
+    localStorage.clear();
+    const after = buildStorageImage({ ...snapshot(records), version: 3 }, readStorageImage(), true);
+    expect(JSON.parse(after[store]!)).toEqual([account, vnc]);
+    const [target, screen] = JSON.parse(after['r-shell-connections']!);
+    expect(target).toMatchObject({ credentialId: account.id, jumpHosts: [hop] });
+    expect(screen.vncCredentialId).toBe(vnc.id);
+    expect(screen.askForPassword).toBeUndefined();
+    expect(target.askForPassword).toBeUndefined();
+    expect(JSON.parse(after['r-shell-connection-profiles']!)[0].credentialId).toBe(account.id);
+    expect(captureConfig(after, true)).toEqual(records);
+  });
+
+  it('preserves opted-out device bindings only on unchanged destinations and cannot authorize another local vault', () => {
+    const records = captureConfig();
+    for (const forbidden of [account.id, vnc.id, account.name, vnc.name, 'v1:']) expect(stable(records)).not.toContain(forbidden);
+    const before = readStorageImage();
+    const apply = () => buildStorageImage({ ...snapshot(records), version: 3 }, before, false);
+    expect(apply()[store]).toEqual(before[store]);
+    expect(JSON.parse(apply()['r-shell-connections']!)[0]).toMatchObject({ credentialId: account.id, jumpHosts: [hop] });
+    (records['connections/a'] as Record<string, unknown>).host = 'different';
+    const moved = JSON.parse(apply()['r-shell-connections']!)[0];
+    expect(moved).toMatchObject({ askForPassword: true, proxyCredentialId: '?', tunnelCredentialId: '?', jumpHosts: [{ credentialId: '?' }] });
+    expect(moved.credentialId).toBeUndefined();
+    expect(moved.sudoCredentialId).toBeUndefined();
+    (records['connections/a'] as Record<string, unknown>).proxyCredentialId = account.id;
+    expect(apply).toThrow('SYNC_INVALID_DATA');
+  });
+
+  it('projects the current username into every bound authentication destination on opt-in', () => {
+    localStorage.setItem(store, JSON.stringify([{ ...account, username: 'rotated' }, vnc]));
+    const records = captureConfig(undefined, true);
+    expect(records['connections/a']).toMatchObject({
+      username: 'rotated', proxyUsername: 'rotated', tunnelUsername: 'rotated', jumpHosts: [{ username: 'rotated' }],
+    });
+    expect(records['profiles/profile']).toMatchObject({ username: 'rotated' });
+    expect(captureConfig()['connections/a']).toMatchObject({ username: 'user' });
+  });
+
+  it('rejects corrupt local data, unsealed entries, dangling references and inline fallbacks', () => {
+    const records = captureConfig(undefined, true);
+    const apply = () => buildStorageImage({ ...snapshot(records), version: 3 }, readStorageImage(), true);
+    const key = 'sharedCredentials/' + account.id;
+    const saved = records[key];
+    delete records[key];
+    expect(apply).toThrow('SYNC_REFERENCES');
+    records[key] = { name: 'Broken', username: 'user', updatedAt: 'now', values: { password: 'plain' } };
+    expect(apply).toThrow('SYNC_LOCAL_SECRET');
+    records[key] = saved;
+    records['credentials/connections/a'] = { values: { credentialId: account.id, password: 'v1:n:stale' } };
+    expect(apply).toThrow('SYNC_INVALID_DATA');
+    localStorage.setItem(store, '{corrupt');
+    expect(() => captureConfig(undefined, true)).toThrow('SYNC_LOCAL_SECRET');
+    expect(() => captureConfig(undefined, false)).not.toThrow();
+  });
+});

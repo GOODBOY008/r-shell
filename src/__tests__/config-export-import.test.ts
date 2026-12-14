@@ -670,6 +670,82 @@ describe('credentials block', () => {
     seedSealedConnection();
   });
 
+  describe('shared credential archives', () => {
+    const store = 'r-shell-shared-credentials';
+    const entry = { id: 'live-id', name: 'Fleet login', domain: 'corp', username: 'ops', updatedAt: '2026-01-02',
+      notes: 'Only in encrypted block', password: sealedPassword };
+    beforeEach(() => {
+      localStorage.setItem(store, JSON.stringify([entry]));
+      const target = { ...ConnectionStorageManager.getConnections()[0], id: 'one', name: 'Shared target',
+        authMethod: 'password', credentialId: entry.id, proxyCredentialId: entry.id, sudoCredentialId: entry.id,
+        jumpHosts: [{ host: 'jump', port: 22, username: 'ops', authMethod: 'password', credentialId: entry.id }] };
+      localStorage.setItem('r-shell-connections', JSON.stringify([target, { ...target, id: 'two' }]));
+      localStorage.setItem('r-shell-connection-profiles', JSON.stringify([{ ...target, id: 'p' }]));
+      mockOpen.mockResolvedValue('/tmp/config.json');
+    });
+
+    it('keeps plain exports and skipped imports free of usable links and asks for missing credentials', async () => {
+      const plain = await exportWithPassphrase();
+      for (const secret of [entry.id, entry.notes, entry.name, entry.password]) expect(plain).not.toContain(secret);
+      expect(JSON.parse(plain).configuration.connections.connections[0]).toMatchObject({
+        askForPassword: true, proxyCredentialId: '?', jumpHosts: [{ credentialId: '?' }],
+      });
+      mockWriteTextFile.mockClear();
+      const protectedFile = await exportWithPassphrase('test');
+      mockReadTextFile.mockResolvedValue(protectedFile);
+      const { importAllConfig } = await import('../lib/config-export-import');
+      await importAllConfig(false);
+      const result = ConnectionStorageManager.getConnections()[0];
+      expect(result).toMatchObject({ askForPassword: true, proxyCredentialId: '?' });
+      expect(result.credentialId).toBeUndefined();
+      expect(result.sudoCredentialId).toBeUndefined();
+      expect(JSON.parse(localStorage.getItem(store)!)).toEqual([entry]);
+      expect(ConnectionProfileManager.getProfiles()[0].credentialId).toBeUndefined();
+    });
+
+    it('authenticates references, re-seals one account and remaps every owner without overwriting local entries', async () => {
+      const archive = await exportWithPassphrase('test');
+      const disk = JSON.parse(archive);
+      expect(disk.version).toBe(3);
+      for (const secret of [entry.id, entry.notes, entry.name, entry.password, 'hunter2']) expect(archive).not.toContain(secret);
+      const archiveId = disk.configuration.connections.connections[0].credentialId;
+      const { importAllConfig, WrongPassphraseError } = await import('../lib/config-export-import');
+      const before = { ...localStorage };
+      disk.configuration.connections.connections[0].credentialId = entry.id;
+      mockReadTextFile.mockResolvedValue(JSON.stringify(disk));
+      await expect(importAllConfig(false, 'test')).rejects.toThrow(WrongPassphraseError);
+      expect({ ...localStorage }).toEqual(before);
+      mockReadTextFile.mockResolvedValue(archive);
+      expect((await importAllConfig(false, 'test'))?.credentials).toBe(2);
+      const [old, restored] = JSON.parse(localStorage.getItem(store)!);
+      expect(old).toEqual(entry);
+      expect(restored).toEqual({ ...entry, id: expect.any(String) });
+      expect([entry.id, archiveId]).not.toContain(restored.id);
+      for (const row of [...ConnectionStorageManager.getConnections(), ...ConnectionProfileManager.getProfiles()]) {
+        expect(row).toMatchObject({ credentialId: restored.id, proxyCredentialId: restored.id,
+          sudoCredentialId: restored.id, jumpHosts: [{ credentialId: restored.id }] });
+        expect(row.password).toBeUndefined();
+      }
+      expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === 'credential_seal')).toHaveLength(1);
+      expect(mockInvoke).toHaveBeenCalledWith('managed_backup_stage', expect.objectContaining({
+        before: expect.objectContaining({ [store]: JSON.stringify([entry]) }),
+      }));
+      expect(mockInvoke).toHaveBeenCalledWith('managed_backup_commit', expect.objectContaining({
+        after: expect.objectContaining({ [store]: JSON.stringify([old, restored]) }),
+      }));
+    });
+
+    it('does not authorize a local credential by ID through standalone JSON import', () => {
+      const raw = localStorage.getItem('r-shell-connections')!;
+      ConnectionStorageManager.importConnections('{"connections":' + raw + '}');
+      ConnectionProfileManager.importProfiles(raw);
+      for (const row of [...ConnectionStorageManager.getConnections(), ...ConnectionProfileManager.getProfiles()]) {
+        expect(JSON.stringify(row)).not.toContain(entry.id);
+        expect(row.askForPassword).toBe(true);
+      }
+    });
+  });
+
   it('is absent unless a passphrase was given', async () => {
     const bundle = JSON.parse(await exportWithPassphrase());
     expect(bundle.data.credentials).toBeUndefined();

@@ -25,6 +25,14 @@ describe('dashboard SSH transport', () => {
     expect(sshConnect).toHaveBeenCalledWith(expect.objectContaining({ connection_id: 'runtime', password: 'opened', reuse_existing: true }), { interactive: false });
     expect(profile.password).toBe('v1:sealed:secret');
   });
+  it('distinguishes shared account changes, pauses on missing vault data and honors prompt-only connections', async () => {
+    const linked = { ...profile, password: undefined, credentialId: 'first' };
+    expect(dashboardTransport.fingerprint(linked)).not.toBe(dashboardTransport.fingerprint({ ...linked, credentialId: 'second' }));
+    vi.mocked(openConnectionSecrets).mockRejectedValueOnce(new Error('locked'));
+    expect(await dashboardTransport.connect(linked, 'broken', false)).toMatchObject({ needsInput: true });
+    expect(await dashboardTransport.connect({ ...profile, askForPassword: true }, 'ask', false)).toMatchObject({ needsInput: true });
+    expect(sshConnect).not.toHaveBeenCalled();
+  });
   it('does not start SSH when cancelled while decrypting credentials', async () => {
     let finish!: () => void;
     vi.mocked(openConnectionSecrets).mockImplementation(() => new Promise<void>(resolve => { finish = resolve; }));

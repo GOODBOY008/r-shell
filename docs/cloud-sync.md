@@ -71,11 +71,18 @@ first-merge review after recovering any interrupted local apply.
   Disabling this option stops credential transfers on this device; it does not
   erase credentials previously uploaded by another device.
 
+**Include saved connection credentials** also transfers the full collection of
+[shared credentials](shared-credentials.md) and its links. A new device without
+credential sync must provide the missing login or reconnect the relevant proxy
+and jump-host accounts. Existing local links can survive a sync with this option
+off when the authentication route is unchanged. Folder defaults stay local.
+Shared credentials and prompt requirements use format v3. Review the upgrade
+before applying it. Older devices need a compatible R-Shell to sync again.
+
 Each device can separately enable **Sync managed SSH private keys on this device**.
 Import keys in **Settings → Security → SSH keys** and mark individual keys as
-portable. A new space uses v1 until its first managed key or connection reference
-is published. Confirm that upgrade in the preview; older clients must upgrade
-to keep using that space. A connection reference can travel without the key.
+portable. Managed keys and key references require at least format v2. Confirm
+the upgrade in the preview to continue syncing with compatible devices. A connection reference can travel without the key.
 Import the matching fingerprint on the new device or choose a different key.
 A remembered unlock passphrase also requires **Include saved connection credentials**.
 

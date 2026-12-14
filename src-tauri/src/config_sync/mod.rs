@@ -9,6 +9,7 @@ mod s3;
 #[cfg(test)]
 mod s3_integration;
 mod settings;
+mod shared;
 
 use provider::ObjectStore;
 use settings::{Options, Target};
@@ -48,6 +49,8 @@ struct Stored {
     base: Option<Snapshot>,
     #[serde(default)]
     synced_key_passphrases: bool,
+    #[serde(default)]
+    synced_credentials: bool,
     #[serde(default)]
     managed_spaces: Spaces,
     pending: Option<Pending>,
@@ -362,6 +365,16 @@ fn local_plain(raw: &Records, key: &[u8], enabled: bool) -> Result<Records, Stri
     let mut records = raw.clone();
     records.retain(|k, _| enabled || !model::secret_key(k));
     for (name, value) in records.iter_mut().filter(|(k, _)| model::secret_key(k)) {
+        if name.starts_with(shared::PREFIX) {
+            let sealed = value["values"]["password"]
+                .as_str()
+                .ok_or("SYNC_INVALID_DATA")?;
+            value["values"]["password"] = serde_json::Value::String(
+                crate::commands::open_with_key(key, sealed, b"")
+                    .map_err(|_| "SYNC_LOCAL_SECRET")?,
+            );
+            continue;
+        }
         let owner = name
             .strip_prefix("credentials/")
             .ok_or("SYNC_INVALID_DATA")?;
@@ -373,7 +386,13 @@ fn local_plain(raw: &Records, key: &[u8], enabled: bool) -> Result<Records, Stri
         value["binding"] = model::binding(raw, owner);
     }
     let validation = Snapshot {
-        version: if managed::needs_v2(&records) { 2 } else { 1 },
+        version: if shared::needs_v3(&records) {
+            3
+        } else if managed::needs_v2(&records) {
+            2
+        } else {
+            1
+        },
         vault_id: "local".into(),
         records: records.clone(),
         ..Default::default()
@@ -399,9 +418,10 @@ fn for_device(
     result.records.retain(|name, value| {
         !model::secret_key(name)
             || (enabled
-                && value.get("binding").is_some_and(|binding| {
-                    model::binding_matches(&snapshot.records, &name[12..], binding)
-                }))
+                && (name.starts_with(shared::PREFIX)
+                    || value.get("binding").is_some_and(|binding| {
+                        model::binding_matches(&snapshot.records, &name[12..], binding)
+                    })))
     });
     for (name, value) in result
         .records
@@ -428,7 +448,8 @@ fn for_device(
             for hop in hops {
                 let fields = hop.as_object().ok_or("SYNC_INVALID_DATA")?;
                 if fields.iter().any(|(name, value)| {
-                    !["password", "passphrase"].contains(&name.as_str()) || !value.is_string()
+                    !["password", "passphrase", "credentialId"].contains(&name.as_str())
+                        || !value.is_string()
                 }) {
                     return Err("SYNC_INVALID_DATA".into());
                 }
@@ -436,6 +457,14 @@ fn for_device(
         }
         if plain.get(name) == Some(value) {
             *value = raw.get(name).ok_or("SYNC_INVALID_DATA")?.clone();
+        } else if name.starts_with(shared::PREFIX) {
+            let password = value["values"]["password"]
+                .as_str()
+                .ok_or("SYNC_INVALID_DATA")?;
+            value["values"]["password"] = serde_json::Value::String(
+                crate::commands::seal_with_key(key, password, b"")
+                    .map_err(|_| "SYNC_LOCAL_SECRET")?,
+            );
         } else {
             crypto::transform_secrets(
                 value.get_mut("values").ok_or("SYNC_INVALID_DATA")?,
@@ -448,6 +477,19 @@ fn for_device(
 }
 
 impl Stored {
+    // Secrets observed while opted out were never installed. On rejoining,
+    // compare them as first-time records, so their absence cannot delete
+    // cloud entries or overwrite a rotation made on another device.
+    fn merge_base(&self) -> Option<std::borrow::Cow<'_, Snapshot>> {
+        let base = self.base.as_ref()?;
+        if base.version >= 3 && self.options.credentials && !self.synced_credentials {
+            let mut public = base.clone();
+            public.records.retain(|name, _| !model::secret_key(name));
+            return Some(std::borrow::Cow::Owned(public));
+        }
+        Some(std::borrow::Cow::Borrowed(base))
+    }
+
     fn auth_for(&self, target: &Target, replacement: Option<ProviderAuth>) -> ProviderAuth {
         replacement.unwrap_or_else(|| {
             if self.options.target.same_credential_scope(target) {
@@ -568,6 +610,7 @@ async fn configure(
     if target_changed {
         next.base = None;
         next.synced_key_passphrases = false;
+        next.synced_credentials = false;
         next.pending = None;
         next.last_applied_id = None;
     }
@@ -812,7 +855,7 @@ async fn prepare(
         }
     }
     let (candidate, conflicts) = managed::merge(
-        runtime.stored.base.as_ref(),
+        runtime.stored.merge_base().as_deref(),
         &local,
         &remote,
         &BTreeMap::new(),
@@ -871,7 +914,8 @@ async fn prepare(
         // A conflicting host can introduce the first managed reference only if
         // the user selects its local side. Request consent on that preview too.
         upgrade_required: candidate.version > remote.version
-            || (remote.version == 1 && managed::needs_v2(&local)),
+            || (remote.version == 1 && managed::needs_v2(&local))
+            || (remote.version < 3 && shared::needs_v3(&local)),
         snapshot: for_device(
             &candidate,
             &records,
@@ -950,7 +994,7 @@ async fn commit(
         return Err("SYNC_STALE".into());
     }
     let (mut candidate, conflicts) = managed::merge(
-        runtime.stored.base.as_ref(),
+        runtime.stored.merge_base().as_deref(),
         &plan.local,
         &plan.remote,
         choices,
@@ -1094,6 +1138,7 @@ fn acknowledge(runtime: &mut Runtime, path: &Path, key: &[u8], id: String) -> Re
         vault.apply(batch.revision, &id, &batch.patch)?;
     }
     next.base = Some(pending.snapshot.clone());
+    next.synced_credentials = next.options.credentials;
     next.synced_key_passphrases = next.options.credentials && next.options.managed_keys;
     next.pending = None;
     next.last_applied_id = Some(id);

@@ -4,6 +4,7 @@ import { LayoutDashboard, Server } from 'lucide-react';
 import type { PanelImperativeHandle } from 'react-resizable-panels';
 import { useTranslation } from 'react-i18next';
 import { folderPathFromArg } from './lib/connection-folder';
+import { useRecentConnections } from './lib/use-recent-connections';
 import { useLazyTabs } from './lib/use-lazy-tabs';
 import { isSshTerminalTab, reconcileSessionHealth } from './lib/session-health';
 import { invoke } from '@tauri-apps/api/core';
@@ -32,7 +33,7 @@ import { useAppearanceSettings } from './lib/use-appearance-settings';
 import { UpdateChecker, type UpdateAnnouncement } from './components/update-checker';
 import { toConnectionConfig } from './lib/connection-config';
 import { buildFtpConnectRequest } from './lib/ftp-connect-request';
-import { ActiveConnectionsManager, ConnectionStorageManager, connectionHasCredentials, getStorageCorruption, markSealFailed, clearSealFailed } from './lib/connection-storage';
+import { type ConnectionData, ActiveConnectionsManager, ConnectionStorageManager, connectionHasCredentials, getStorageCorruption, markSealFailed, clearSealFailed } from './lib/connection-storage';
 import { beginConnect, endConnect, nextDuplicateId } from './lib/connect-guard';
 import { ConnectionProfileManager } from './lib/connection-profiles';
 import { openConnectionSecrets, sealLegacySecrets, sealSecret, isLegacyPlaintext, CONNECT_SECRET_FIELDS, SECRET_FIELDS } from './lib/credential-crypto';
@@ -137,6 +138,23 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
       },
     );
   });
+}
+
+// A broken or missing reference must take the same repair path as an
+// unconfigured password. Never send a stale inline value or leave plaintext
+// in the edit form when a later hop fails to open.
+async function prepareSavedConnection(connection: ConnectionData, interactive = true) {
+  if (connection.askForPassword) return false;
+  const opened = { ...connection };
+  try {
+    await openConnectionSecrets(opened);
+  } catch (error) {
+    if (interactive && error instanceof Error && error.message) notify.error(error.message);
+    return false;
+  }
+  if (!connectionHasCredentials(opened)) return false;
+  Object.assign(connection, opened);
+  return true;
 }
 
 function AppContent() {
@@ -659,11 +677,7 @@ function AppContent() {
       return false;
     }
 
-    // Decrypt stored secrets for the connect requests below (tunnel
-    // credentials included) so the credential check sees plaintext.
-    await openConnectionSecrets(connectionData as unknown as Record<string, unknown>);
-
-    if (!connectionHasCredentials(connectionData)) {
+    if (!await prepareSavedConnection(connectionData, false)) {
       // Without stored credentials the tab cannot reconnect on its own; the
       // Connect action on its placeholder opens the credentials dialog.
       console.log(`[Restore] Connection ${connectionData.name} has no saved credentials`);
@@ -958,17 +972,12 @@ function AppContent() {
       const connectionData = ConnectionStorageManager.getConnection(connection.id);
       if (!connectionData) return;
 
-      // Decrypt stored secrets for the connect requests below.
-      await openConnectionSecrets(connectionData as unknown as Record<string, unknown>);
+      const hasCredentials = await prepareSavedConnection(connectionData);
 
       const isSftp = connectionData.protocol === 'SFTP';
       const isFtp = connectionData.protocol === 'FTP';
       const isFileBrowser = isSftp || isFtp;
       const isDesktop = connectionData.protocol === 'RDP' || connectionData.protocol === 'VNC';
-
-      // A blank password is still a valid credential — hosts that allow
-      // passwordless login must connect directly instead of opening the dialog.
-      const hasCredentials = connectionHasCredentials(connectionData);
 
       if (!hasCredentials) {
         setEditingConnection(toConnectionConfig(connectionData));
@@ -1171,15 +1180,11 @@ function AppContent() {
       return;
     }
 
-    // Decrypt stored secrets for the connect requests below.
-    await openConnectionSecrets(connectionData as unknown as Record<string, unknown>);
+    const hasCredentials = await prepareSavedConnection(connectionData);
 
     const isSftp = tabToDuplicate.protocol === 'SFTP' || connectionData.protocol === 'SFTP';
     const isFtp = tabToDuplicate.protocol === 'FTP' || connectionData.protocol === 'FTP';
     const isFileBrowser = isSftp || isFtp;
-
-    // A blank password is still a valid credential (passwordless SSH hosts).
-    const hasCredentials = connectionHasCredentials(connectionData);
 
     if (!hasCredentials) {
       notify.error(t('app.cannotDuplicate'), {
@@ -1327,15 +1332,11 @@ function AppContent() {
       return;
     }
 
-    // Decrypt stored secrets for the connect requests below.
-    await openConnectionSecrets(connectionData as unknown as Record<string, unknown>);
+    const hasCredentials = await prepareSavedConnection(connectionData, !automatic);
 
     const isSftp = tabToReconnect.protocol === 'SFTP' || connectionData.protocol === 'SFTP';
     const isFtp = tabToReconnect.protocol === 'FTP' || connectionData.protocol === 'FTP';
     const isFileBrowser = isSftp || isFtp;
-
-    // A blank password is still a valid credential (passwordless SSH hosts).
-    const hasCredentials = connectionHasCredentials(connectionData);
 
     if (!hasCredentials) {
       clearReconnectRetry(tabId);
@@ -1941,27 +1942,6 @@ function AppContent() {
   const handleSaveConnection = useCallback(async (config: ConnectionConfig) => {
     if (!config.id) return;
 
-    // A blank secret on a saved connection means "keep the stored secret" —
-    // decrypt the stored values so the connect requests below carry the real
-    // values (covers the password, tunnel credentials, etc.).
-    if (CONNECT_SECRET_FIELDS.some((f) => !config[f])) {
-      const stored = ConnectionStorageManager.getConnection(config.id);
-      if (stored) {
-        const withSecrets: Record<string, unknown> = { ...stored };
-        await openConnectionSecrets(withSecrets);
-        const previousHops = (withSecrets.jumpHosts as ConnectionConfig['jumpHosts']) ?? [];
-        config.jumpHosts = config.jumpHosts?.map(hop => {
-          const previous = previousHops.find(h => h.host === hop.host && h.port === hop.port && h.username === hop.username);
-          return { ...hop, password: hop.password || previous?.password || (hop.authMethod === 'password' ? '' : undefined), passphrase: hop.passphrase || previous?.passphrase };
-        });
-        for (const f of CONNECT_SECRET_FIELDS) {
-          if (!config[f] && typeof withSecrets[f] === 'string' && withSecrets[f]) {
-            (config as unknown as Record<string, unknown>)[f] = withSecrets[f];
-          }
-        }
-      }
-    }
-
     // Editor tabs share the saved connection identity, but their names are filenames.
     for (const group of Object.values(state.groups)) {
       for (const tab of group.tabs) {
@@ -1976,6 +1956,30 @@ function AppContent() {
       setPendingConnectionId(null);
       const targetTabId = pendingReconnectTabId;
       setPendingReconnectTabId(null);
+
+      // Only a pending login needs secrets. Read the freshly saved links so
+      // a rotation made in the nested manager takes effect immediately. An
+      // ask-every-time password lives only in the submitting form.
+      const stored = ConnectionStorageManager.getConnection(config.id);
+      if (!stored || (config.askForPassword && !config.password)) return;
+      const connect = { ...config };
+      for (const field of CONNECT_SECRET_FIELDS) {
+        if (!connect[field] && stored[field] && !(field === 'password' && config.askForPassword)) {
+          connect[field] = stored[field];
+        }
+      }
+      connect.jumpHosts = config.jumpHosts?.map(hop => {
+        const previous = stored.jumpHosts?.find(h => h.host === hop.host && h.port === hop.port && h.username === hop.username);
+        return { ...hop, password: hop.password || previous?.password || (hop.authMethod === 'password' ? '' : undefined),
+          passphrase: hop.passphrase || previous?.passphrase };
+      });
+      try {
+        await openConnectionSecrets(connect);
+      } catch (error) {
+        notify.error(error instanceof Error ? error.message : t('sharedCredentials.unavailable'));
+        return;
+      }
+      Object.assign(config, connect);
 
       // Reuse the existing disconnected/pending tab (created by the initial failed
       // connection attempt) instead of creating a new one. This avoids leaving a
@@ -2122,8 +2126,9 @@ function AppContent() {
   }, [state.groups, state.activeGroupId, allTabs, dispatch, t, pendingConnectionId, pendingReconnectTabId]);
 
   // Get recent connections for quick connect
+  const recent = useRecentConnections(8);
   const recentConnections = useMemo(() => {
-    return ConnectionStorageManager.getRecentConnections(8).map(connection => ({
+    return recent.map(connection => ({
       id: connection.id,
       name: connection.name,
       host: connection.host,
@@ -2131,7 +2136,7 @@ function AppContent() {
       port: connection.port,
       lastConnected: connection.lastConnected,
     }));
-  }, [allTabs]); // Refresh when tabs change (new connection made)
+  }, [recent]);
 
   // Quick connect handler. Guarded against double triggers (double-click on
   // a Recent Connections row): the existing-tab check below cannot see a
@@ -2165,16 +2170,12 @@ function AppContent() {
       return;
     }
 
-    // Decrypt stored secrets for the connect requests below.
-    await openConnectionSecrets(connectionData as unknown as Record<string, unknown>);
+    const hasCredentials = await prepareSavedConnection(connectionData);
 
     const isSftp = connectionData.protocol === 'SFTP';
     const isFtp = connectionData.protocol === 'FTP';
     const isFileBrowser = isSftp || isFtp;
     const isDesktop = connectionData.protocol === 'RDP' || connectionData.protocol === 'VNC';
-
-    // A blank password is still a valid credential (passwordless SSH hosts).
-    const hasCredentials = connectionHasCredentials(connectionData);
 
     if (!hasCredentials) {
       setEditingConnection(toConnectionConfig(connectionData));
@@ -2535,6 +2536,7 @@ function AppContent() {
         onConnect={handleConnectionDialogConnect}
         onSave={handleSaveConnection}
         editingConnection={editingConnection}
+        pendingLogin={!!editingConnection?.id && pendingConnectionId === editingConnection.id}
         initialFolder={connectionInitialFolder}
       />
 

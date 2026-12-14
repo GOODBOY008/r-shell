@@ -336,6 +336,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_devices_sync_shared_credentials_through_webdav() {
+        let (dav, server) = fixture(false).await;
+        super::super::s3_integration::exercise_shared_credentials(&dav).await;
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn two_devices_sync_managed_keys_through_webdav() {
         let (dav, server) = fixture(false).await;
         super::super::s3_integration::exercise_managed_keys(&dav).await;
@@ -354,6 +361,7 @@ mod tests {
         .unwrap();
         dav.probe().await.unwrap();
         super::super::s3_integration::exercise_managed_keys(&dav).await;
+        super::super::s3_integration::exercise_shared_credentials(&dav).await;
         let name = format!(".rshell-integration-{}", super::super::model::random_id());
         let mut snapshot = super::super::model::Snapshot {
             version: 1,
