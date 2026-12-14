@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
-import { connectionHasCredentials } from './connection-storage';
+import { connectionHasCredentials, connectionRestoresUnattended } from './connection-storage';
+import { isDashboardConnection } from './dashboard-config';
 import { openConnectionSecrets } from './credential-crypto';
 import { buildSshConnectRequest } from './ssh-connect-request';
 import { sshConnect } from './ssh-connect';
@@ -13,16 +14,31 @@ import i18n from './i18n';
 const pending = new Map<string, AbortController>();
 
 export const dashboardTransport: DashboardRuntimeDependencies = {
-  fingerprint: connection => JSON.stringify(buildSshConnectRequest('', connection)),
+  // Reassigning an account invalidates a cached login. Rotating its
+  // password alone leaves an authenticated transport undisturbed.
+  fingerprint: connection => JSON.stringify([
+    buildSshConnectRequest('', connection), connection.credentialId, connection.askForPassword,
+    connection.proxyCredentialId, connection.tunnelCredentialId,
+  ]),
   async connect(saved, runtimeId, interactive) {
+    if (!isDashboardConnection(saved)) {
+      return { success: false, error: i18n.t('dashboard.missingConnection', { name: saved.name }) };
+    }
     const controller = new AbortController();
     pending.set(runtimeId, controller);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const connection = structuredClone(saved);
-      await openConnectionSecrets(connection as unknown as Record<string, unknown>);
+      try {
+        if (!connection.askForPassword || connection.authMethod === 'keyboard-interactive') {
+          await openConnectionSecrets(connection as unknown as Record<string, unknown>);
+        }
+      } catch {
+        return { success: false, needsInput: true, error: i18n.t('dashboard.credentialsRequired') };
+      }
       if (controller.signal.aborted) return { success: false, needsInput: true, error: i18n.t('connectionDialog.toast.connectionCancelled') };
       if (!connectionHasCredentials(connection)) return { success: false, needsInput: true, error: i18n.t('dashboard.credentialsRequired') };
+      if (!interactive && !connectionRestoresUnattended(connection)) return { success: false, needsInput: true };
       const request = buildSshConnectRequest(runtimeId, connection);
       request.reuse_existing = true;
       const connecting = sshConnect(request, { interactive });
@@ -38,7 +54,8 @@ export const dashboardTransport: DashboardRuntimeDependencies = {
         }),
       ]));
       return { success: result.success, error: result.error,
-        needsInput: ('auth_required' in result && !!result.auth_required)
+        needsInput: ('needs_input' in result && result.needs_input === true)
+          || ('auth_required' in result && !!result.auth_required)
           || ('host_key_changed' in result && !!result.host_key_changed)
           || ('cancelled' in result && !!result.cancelled)
           || /auth|password|passphrase|private.key|host.key|credential/i.test(result.error ?? '') };

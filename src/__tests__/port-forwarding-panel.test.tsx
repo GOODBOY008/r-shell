@@ -1,229 +1,261 @@
-import React from 'react';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ForwardRuleList } from '../components/forward-rule-list';
 import { PortForwardingPanel } from '../components/port-forwarding-panel';
-import {
-  initSocksProxyStore,
-  savedProxiesFor,
-  SOCKS_PROXY_STATE_KEY,
-  socksProxyId,
-  type SocksProxyInfo,
-} from '../lib/socks-proxy-store';
+import { ConnectionStorageManager as storage } from '../lib/connection-storage';
+import { refreshForwards, type ForwardRule, type ForwardRun } from '../lib/port-forwarding';
+import { notify } from '../lib/notifications';
 
-const mocks = vi.hoisted(() => ({
-  invoke: vi.fn(),
-  listen: vi.fn(),
-  toastError: vi.fn(),
-  toastSuccess: vi.fn(),
-}));
+const mocks = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: mocks.listen }));
+vi.mock('../lib/notifications', () => ({ notify: { error: vi.fn() } }));
 
-vi.mock('@tauri-apps/api/core', () => ({
-  invoke: mocks.invoke,
-}));
+const rule: ForwardRule = {
+  ruleId: 'dev', name: 'Database', kind: 'local', bindAddress: '127.0.0.1', bindPort: 15432,
+  targetHost: 'db.internal', targetPort: 5432, startOnConnect: false,
+};
+const run: ForwardRun = {
+  rule, runId: 'run-1', ownerSessionId: 'tab-1', savedConnectionId: 'gateway',
+  actualPort: rule.bindPort, state: 'listening', activeStreams: 0,
+};
+const host = { id: 'gateway', protocol: 'SSH', host: 'example.test', port: 22, username: 'dev', name: 'Gateway' };
+const session = {
+  connectionId: 'tab-1', savedConnectionId: host.id,
+  connectionNames: { 'tab-1': 'Gateway A', 'tab-2': 'Gateway B' },
+  onActivateSession: vi.fn(),
+};
+let runs: ForwardRun[];
+let invalidate: () => void;
 
-vi.mock('@tauri-apps/api/event', () => ({
-  listen: mocks.listen,
-}));
+const button = (name: string) => screen.getByRole('button', { name });
+const fill = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+const click = async (name: string) => { await act(async () => { fireEvent.click(button(name)); }); };
+async function mount(rules: ForwardRule[] = [], props = session) {
+  storage.saveConnectionWithId(host.id, { ...host, forwardRules: rules });
+  const view = render(<PortForwardingPanel {...props} />);
+  await act(async () => { await refreshForwards(); });
+  return view;
+}
 
-vi.mock('sonner', () => ({
-  toast: {
-    error: mocks.toastError,
-    info: vi.fn(),
-    success: mocks.toastSuccess,
-    warning: vi.fn(),
-  },
-}));
-
-type ChangeHandler = (event: { payload: SocksProxyInfo[] }) => void;
-// Keep every registered listener. A test resets modules to simulate a fresh
-// boot, which adds a second store's listener; replacing the single handler
-// would leave the original store's subscribers unreachable.
-const changeHandlers = new Set<ChangeHandler>();
-
-function pushList(list: SocksProxyInfo[]) {
-  act(() => {
-    changeHandlers.forEach(handler => handler({ payload: list }));
+beforeEach(async () => {
+  vi.clearAllMocks();
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  localStorage.clear();
+  runs = [];
+  mocks.invoke.mockImplementation(async (cmd: string) => cmd === 'list_forwards' ? runs : undefined);
+  mocks.listen.mockImplementation(async (_event, callback) => {
+    invalidate = callback;
+    return () => {};
   });
-}
-
-function proxy(overrides: Partial<SocksProxyInfo> = {}): SocksProxyInfo {
-  return {
-    proxy_id: 'socks-tab-1:1080',
-    connection_id: 'tab-1',
-    bind_address: '127.0.0.1',
-    bind_port: 1080,
-    ...overrides,
-  };
-}
-
-function renderPanel(connectionId: string | null = 'tab-1') {
-  return render(
-    <PortForwardingPanel
-      connectionId={connectionId}
-      connectionNames={{ 'tab-1': 'web-01', 'tab-2': 'db-01' }}
-    />,
-  );
-}
+  await refreshForwards();
+});
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('PortForwardingPanel', () => {
-  beforeEach(async () => {
-    localStorage.removeItem(SOCKS_PROXY_STATE_KEY);
-    mocks.invoke.mockReset();
-    mocks.toastError.mockReset();
-    mocks.toastSuccess.mockReset();
-    mocks.listen.mockReset().mockImplementation(async (_event, handler) => {
-      const registered = handler as ChangeHandler;
-      changeHandlers.add(registered);
-      return () => {
-        changeHandlers.delete(registered);
-      };
+  it('starts a temporary SOCKS listener, restores the active list on remount and stops by run id', async () => {
+    const view = await mount();
+    await click('New rule');
+    await click('Dynamic -D');
+    expect(screen.queryByLabelText('Target port')).toBeNull();
+    expect((screen.getByLabelText('Listen port') as HTMLInputElement).value).toBe('1080');
+    await click('Start');
+    const call = mocks.invoke.mock.calls.find(([cmd]) => cmd === 'start_forward');
+    expect(call?.[1]).toEqual({
+      sessionId: 'tab-1', savedConnectionId: undefined,
+      rule: { kind: 'dynamic', bindAddress: '127.0.0.1', bindPort: 1080, startOnConnect: false,
+        ruleId: expect.any(String), name: expect.any(String) },
     });
-    mocks.invoke.mockResolvedValue([]);
-    await initSocksProxyStore();
-    pushList([]);
-    // The one-time store init fetches the proxy list; clear it so a test that
-    // asserts "the backend was not invoked" only sees its own call.
-    mocks.invoke.mockClear();
-  });
-
-  afterEach(() => {
-    cleanup();
-  });
-
-  it('shows the empty state when no proxies are running', () => {
-    renderPanel();
-    expect(screen.getByText('No SOCKS proxies running')).toBeDefined();
-  });
-
-  it('renders proxies from the event-driven store with connection labels', () => {
-    renderPanel('tab-1');
-    pushList([
-      proxy(),
-      proxy({ proxy_id: 'socks-tab-2:1081', connection_id: 'tab-2', bind_port: 1081 }),
-    ]);
+    expect(storage.getConnection(host.id)?.forwardRules ?? []).toHaveLength(0);
+    runs = [{ ...run, rule: call![1].rule, savedConnectionId: undefined, actualPort: 1080 }];
+    await act(async () => { invalidate(); });
     expect(screen.getByText('127.0.0.1:1080')).toBeDefined();
-    expect(screen.getByText('127.0.0.1:1081')).toBeDefined();
-    // owning session names come from the connectionNames prop
-    expect(screen.getByText('web-01')).toBeDefined();
-    expect(screen.getByText('db-01')).toBeDefined();
+    view.unmount();
+    await mount();
+    expect(screen.getByText('This session only')).toBeDefined();
+    await click('Stop');
+    expect(mocks.invoke).toHaveBeenCalledWith('stop_forward', { runId: 'run-1' });
   });
 
-  it('falls back to the raw connection id when no name is known', () => {
-    renderPanel(null);
-    pushList([proxy({ connection_id: 'tab-unknown' })]);
-    expect(screen.getByText('tab-unknown')).toBeDefined();
+  it('shows every active session without an SSH tab but disables creating rules', async () => {
+    runs = [run, { ...run, runId: 'run-2', ownerSessionId: 'other' }];
+    render(<PortForwardingPanel {...session} connectionId={null} />);
+    await act(async () => { await refreshForwards(); });
+    expect(button('New rule').hasAttribute('disabled')).toBe(true);
+    expect(button('Gateway A')).toBeDefined();
+    expect(button('other')).toBeDefined();
   });
 
-  it('disables Start without an active connection and hints why', () => {
-    renderPanel(null);
-    const start = screen.getByRole('button', { name: /start/i });
-    expect(start.hasAttribute('disabled')).toBe(true);
-    expect(start.getAttribute('title')).toBe('No active connection');
+  it('shows one saved rule with its real owner, and only lists other temporary rules in All running', async () => {
+    runs = [{ ...run, ownerSessionId: 'tab-2' }, {
+      ...run, runId: 'temp', savedConnectionId: undefined, ownerSessionId: 'tab-2',
+      rule: { ...rule, name: 'Other service' },
+    }];
+    await mount([rule]);
+    expect(screen.getAllByText('Database')).toHaveLength(1);
+    expect(screen.queryByText('Other service')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Stop|Start|Edit|Delete/ })).toBeNull();
+    await click('Gateway B');
+    expect(session.onActivateSession).toHaveBeenCalledWith('tab-2');
+    await click('All running');
+    expect(screen.getByText('Other service')).toBeDefined();
   });
 
-  it('rejects an invalid port without invoking the backend', async () => {
-    renderPanel('tab-1');
-    fireEvent.change(screen.getByPlaceholderText('1080'), { target: { value: 'not-a-port' } });
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /start/i }));
+  it('displays the live destination until the owner stops a changed definition', async () => {
+    runs = [run];
+    await mount([{ ...rule, targetHost: 'changed.internal' }]);
+    expect(screen.getByText('db.internal:5432')).toBeDefined();
+    runs = [];
+    await act(async () => { invalidate(); });
+    expect(screen.getByText('changed.internal:5432')).toBeDefined();
+    expect(button('Start')).toBeDefined();
+  });
+
+  it('deletes only the selected rule if another rule is added during confirmation', async () => {
+    await mount([rule]);
+    await click('Delete');
+    const added = { ...rule, ruleId: 'newer', name: 'Added elsewhere' };
+    act(() => { storage.updateConnection(host.id, { forwardRules: [rule, added] }); });
+    await click('Confirm');
+    expect(storage.getConnection(host.id)?.forwardRules).toEqual([added]);
+  });
+
+  it('keeps the draft available when saving fails', async () => {
+    await act(async () => { render(<ForwardRuleList rules={[rule]} onChange={() => false} />); });
+    await click('Edit');
+    fill('Rule name (optional)', 'Do not lose');
+    await click('Save');
+    expect(screen.getByDisplayValue('Do not lose')).toBeDefined();
+    expect(notify.error).toHaveBeenCalledWith('Could not save forwarding rules.');
+  });
+
+  it('validates address, raw port values and fixed targets before any start', async () => {
+    await mount();
+    await click('New rule');
+    fill('Listen on this computer', 'localhost');
+    await click('Start');
+    expect(screen.getByRole('alert').textContent).toMatch(/IPv4/);
+    fill('Listen on this computer', '127.0.0.1');
+    for (const value of ['0', '65536', '5555x', '2.5']) {
+      fill('Listen port', value);
+      fill('Target port', '22');
+      await click('Start');
+      expect(screen.getByRole('alert').textContent).toMatch(/65535/);
+    }
+    fill('Listen port', '5555');
+    fill('Destination host from SSH server', '   ');
+    await click('Start');
+    expect(screen.getByRole('alert').textContent).toMatch(/hostname/);
+    expect(mocks.invoke.mock.calls.every(([cmd]) => cmd === 'list_forwards')).toBe(true);
+  });
+
+  it('saves remote rules with explicit opt-in, then edits and deletes without starting', async () => {
+    await mount();
+    await click('New rule');
+    await click('Remote -R');
+    fill('Rule name (optional)', 'Preview');
+    fill('Listen port', '18080');
+    fill('Destination host from this computer', 'dev.internal');
+    fill('Target port', '3000');
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Save to this connection' }));
+    const auto = screen.getByRole('checkbox', { name: 'Start on connect' });
+    expect(auto.getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(auto);
+    await click('Save');
+    const saved = storage.getConnection(host.id)?.forwardRules?.[0];
+    expect(saved).toEqual({
+      ruleId: expect.any(String), name: 'Preview', kind: 'remote', bindAddress: '127.0.0.1',
+      bindPort: 18080, targetHost: 'dev.internal', targetPort: 3000, startOnConnect: true,
     });
-    expect(mocks.toastError).toHaveBeenCalledWith('Invalid port number');
-    expect(mocks.invoke).not.toHaveBeenCalled();
+    await click('Edit');
+    fill('Target port', '3001');
+    await click('Save');
+    expect(storage.getConnection(host.id)?.forwardRules).toEqual([{ ...saved, targetPort: 3001 }]);
+    await click('Delete');
+    await click('Confirm');
+    expect(storage.getConnection(host.id)?.forwardRules ?? []).toHaveLength(0);
+    expect(mocks.invoke.mock.calls.every(([cmd]) => cmd === 'list_forwards')).toBe(true);
   });
 
-  it('starts a proxy with a stable id and shows the bound port', async () => {
-    mocks.invoke.mockResolvedValue({ success: true, actual_port: 1080 });
-    renderPanel('tab-1');
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /start/i }));
-    });
-    expect(mocks.invoke).toHaveBeenCalledWith('start_socks_proxy', {
-      request: {
-        proxy_id: 'socks-tab-1:1080',
-        connection_id: 'tab-1',
-        bind_address: '127.0.0.1',
-        bind_port: 1080,
-      },
-    });
-    expect(mocks.toastSuccess).toHaveBeenCalledWith(
-      'SOCKS proxy listening on 127.0.0.1:1080',
-    );
-  });
-
-  it('surfaces a backend start failure', async () => {
-    mocks.invoke.mockResolvedValue({ success: false, error: 'Address already in use' });
-    renderPanel('tab-1');
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /start/i }));
-    });
-    expect(mocks.toastError).toHaveBeenCalledWith('Failed to start proxy', {
-      description: 'Address already in use',
+  it('requires separate confirmation before manually starting a saved non-loopback rule', async () => {
+    const external = { ...rule, bindAddress: '::' };
+    await mount([external]);
+    await click('Start');
+    expect(screen.getByRole('alertdialog').textContent).toMatch(/external access/);
+    expect(mocks.invoke).not.toHaveBeenCalledWith('start_forward', expect.anything());
+    await click('Confirm');
+    expect(mocks.invoke).toHaveBeenCalledWith('start_forward', {
+      rule: external, sessionId: session.connectionId, savedConnectionId: host.id,
     });
   });
 
-  it('stops a proxy through the store', async () => {
-    mocks.invoke.mockResolvedValue({ success: true });
-    renderPanel('tab-1');
-    pushList([proxy()]);
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Stop proxy' }));
-    });
-    expect(mocks.invoke).toHaveBeenCalledWith('stop_socks_proxy', { proxyId: 'socks-tab-1:1080' });
-    expect(mocks.toastSuccess).toHaveBeenCalledWith('Proxy stopped');
-  });
-});
-
-describe('socks-proxy-store persistence', () => {
-  beforeEach(async () => {
-    localStorage.removeItem(SOCKS_PROXY_STATE_KEY);
-    mocks.invoke.mockReset();
-    mocks.listen.mockReset().mockImplementation(async (_event, handler) => {
-      const registered = handler as ChangeHandler;
-      changeHandlers.add(registered);
-      return () => {
-        changeHandlers.delete(registered);
-      };
-    });
-    mocks.invoke.mockResolvedValue([]);
-    await initSocksProxyStore();
+  it('keeps a listener available after a destination error and confirms closing active streams', async () => {
+    runs = [{ ...run, activeStreams: 2, lastError: 'Connection refused' }];
+    await mount([rule]);
+    expect(screen.getByText('Listening')).toBeDefined();
+    expect(screen.getByText(/Connection refused/)).toBeDefined();
+    await click('Stop');
+    expect(screen.getByRole('alertdialog').textContent).toMatch(/2 active connections/);
+    await click('Cancel');
+    expect(mocks.invoke).not.toHaveBeenCalledWith('stop_forward', expect.anything());
+    await click('Stop');
+    await click('Confirm');
+    expect(mocks.invoke).toHaveBeenCalledWith('stop_forward', { runId: run.runId });
   });
 
-  afterEach(() => {
-    cleanup();
+  it('retries a failed rule in the same session and surfaces the backend conflict', async () => {
+    runs = [{ ...run, state: 'failed', lastError: 'Port in use' }];
+    await mount([rule]);
+    expect(screen.getByText(/Port in use/)).toBeDefined();
+    mocks.invoke.mockRejectedValueOnce('Port in use');
+    await click('Retry');
+    expect(mocks.invoke).toHaveBeenCalledWith('start_forward', { rule, sessionId: session.connectionId, savedConnectionId: host.id });
+    expect(notify.error).toHaveBeenCalledWith('Could not start forwarding.', { description: 'Port in use' });
   });
 
-  it('persists exactly on change events, including the empty list', () => {
-    pushList([proxy()]);
-    expect(JSON.parse(localStorage.getItem(SOCKS_PROXY_STATE_KEY)!)).toHaveLength(1);
-
-    pushList([]);
-    expect(JSON.parse(localStorage.getItem(SOCKS_PROXY_STATE_KEY)!)).toHaveLength(0);
+  it('allows retrying remote cancellation but blocks edit and restart while release is unconfirmed', async () => {
+    const remote = { ...rule, kind: 'remote' as const };
+    runs = [{ ...run, rule: remote, state: 'releaseUnconfirmed' }];
+    await mount([remote]);
+    expect(screen.getByText('Remote release unconfirmed')).toBeDefined();
+    expect(screen.queryByRole('button', { name: /Edit|Start/ })).toBeNull();
+    await click('Retry stop');
+    expect(mocks.invoke).toHaveBeenCalledWith('stop_forward', { runId: run.runId });
   });
 
-  it('does not persist the initial backend fetch (restore data survives boot)', async () => {
-    localStorage.setItem(
-      SOCKS_PROXY_STATE_KEY,
-      JSON.stringify([{ connection_id: 'tab-1', bind_address: '127.0.0.1', bind_port: 1080 }]),
-    );
-    // Fresh store init with a backend reporting no proxies must NOT wipe the
-    // saved list before session restore has read it. initSocksProxyStore is
-    // already memoized, so reset modules to simulate a fresh boot.
-    vi.resetModules();
-    const fresh = await import('../lib/socks-proxy-store');
-    await fresh.initSocksProxyStore();
-    expect(JSON.parse(localStorage.getItem(SOCKS_PROXY_STATE_KEY)!)).toHaveLength(1);
-    expect(fresh.savedProxiesFor('tab-1')).toEqual([
-      { connection_id: 'tab-1', bind_address: '127.0.0.1', bind_port: 1080 },
-    ]);
+  it('closes pending edits when the active SSH tab changes', async () => {
+    const view = await mount([rule]);
+    await click('Edit');
+    expect(screen.getByRole('dialog')).toBeDefined();
+    await act(async () => { view.rerender(<PortForwardingPanel {...session} connectionId="tab-2" />); });
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('uses a stable proxy id per connection and port', () => {
-    expect(socksProxyId('tab-1', 1080)).toBe('socks-tab-1:1080');
-    expect(socksProxyId('tab-1', 1080)).toBe(socksProxyId('tab-1', 1080));
+  it('requires explicit approval for an external binding when saving offline', async () => {
+    const onChange = vi.fn();
+    await act(async () => { render(<ForwardRuleList rules={[]} onChange={onChange} />); });
+    await click('New rule');
+    await click('Dynamic -D');
+    fill('Listen on this computer', '0.0.0.0');
+    expect(button('Save').hasAttribute('disabled')).toBe(true);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Allow external access' }));
+    fill('Listen on this computer', '192.0.2.2');
+    expect(button('Save').hasAttribute('disabled')).toBe(true);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Allow external access' }));
+    await click('Save');
+    expect(onChange).toHaveBeenCalledWith([expect.objectContaining({ bindAddress: '192.0.2.2', startOnConnect: false })]);
   });
 
-  it('savedProxiesFor ignores malformed saved data', () => {
-    localStorage.setItem(SOCKS_PROXY_STATE_KEY, 'not-json');
-    expect(savedProxiesFor('tab-1')).toEqual([]);
+  it('prevents an offline editor overwriting a rule that started while editing', async () => {
+    const onChange = vi.fn();
+    await act(async () => { render(<ForwardRuleList rules={[rule]} savedConnectionId={host.id} onChange={onChange} />); });
+    await click('Edit');
+    runs = [run];
+    await act(async () => { invalidate(); });
+    await click('Save');
+    expect(onChange).not.toHaveBeenCalled();
+    expect(notify.error).toHaveBeenCalledWith(expect.stringContaining('Stop the rule'));
+    await click('Cancel');
+    expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
   });
 });

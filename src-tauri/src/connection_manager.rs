@@ -1,6 +1,7 @@
 use crate::desktop_protocol::{
     ConnectProgress, DesktopConnectRequest, DesktopProtocol, SendableHandles,
 };
+use crate::forwarding::{ForwardKind, ForwardRegistry, ForwardRule, ForwardRun};
 use crate::ftp_client::FtpClient;
 use crate::os_detect::OsInfoCache;
 use crate::rdp::RdpClient;
@@ -12,8 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
 #[cfg(test)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::Emitter;
@@ -34,17 +34,16 @@ pub struct SocksProxyInfo {
     pub bind_port: u16,
 }
 
-/// A tracked SOCKS proxy: its public state, the cancel token that stops the
-/// accept loop, the supervisor task's join handle (awaited on same-port
-/// restart so the old socket is closed before rebinding — backfilled after
-/// spawn), and the generation that guards the restart race (an old
-/// supervisor exiting must not remove a newer same-id entry that replaced
-/// it).
-struct SocksProxyEntry {
-    info: SocksProxyInfo,
-    cancel: CancellationToken,
-    exited: Option<tokio::task::JoinHandle<()>>,
-    generation: u64,
+/// The new store refetches the current snapshot on invalidation, so events
+/// from concurrent listeners cannot overwrite newer data with an old list.
+/// Keep emitting the original SOCKS payload for legacy consumers.
+pub(crate) fn emit_forwards_changed(socks: Option<Vec<SocksProxyInfo>>) {
+    if let Some(app) = APP_HANDLE.get() {
+        let _ = app.emit("forwards-changed", ());
+        if let Some(list) = socks {
+            let _ = app.emit(SOCKS_PROXIES_CHANGED_EVENT, list);
+        }
+    }
 }
 
 /// Tauri event emitted on every SOCKS proxy list change, carrying the full
@@ -193,11 +192,7 @@ pub struct ConnectionManager {
     transfer_jobs: Arc<RwLock<HashMap<(String, String), CancellationToken>>>,
     /// Cached OS info per SSH connection (auto-detected on first monitoring call)
     os_info_cache: OsInfoCache,
-    /// Active SOCKS proxy sessions (proxy_id → entry)
-    socks_proxies: Arc<RwLock<HashMap<String, SocksProxyEntry>>>,
-    /// Monotonic id for each started proxy listener, so a supervisor task
-    /// never removes a newer same-id entry that replaced its own.
-    socks_generation: AtomicU64,
+    forwards: ForwardRegistry,
 }
 
 impl ConnectionManager {
@@ -216,33 +211,39 @@ impl ConnectionManager {
             connection_types: Arc::new(RwLock::new(HashMap::new())),
             transfer_jobs: Arc::new(RwLock::new(HashMap::new())),
             os_info_cache: OsInfoCache::new(),
-            socks_proxies: Arc::new(RwLock::new(HashMap::new())),
-            socks_generation: AtomicU64::new(0),
+            forwards: ForwardRegistry::default(),
         }
     }
 
+    #[cfg(test)]
     pub async fn create_connection(&self, connection_id: String, config: SshConfig) -> Result<()> {
-        self.create_ssh_connection(connection_id, config, false)
+        self.create_ssh_connection(connection_id, config, false, None)
             .await
     }
 
     /// Dashboard aliases own their jobs independently, but can lease an existing
     /// authenticated transport instead of paying for another TCP/SSH handshake.
+    #[cfg(test)]
     pub async fn create_reusable_connection(
         &self,
         connection_id: String,
         config: SshConfig,
     ) -> Result<()> {
-        self.create_ssh_connection(connection_id, config, true)
+        self.create_ssh_connection(connection_id, config, true, None)
             .await
     }
 
-    async fn create_ssh_connection(
+    pub(crate) async fn create_ssh_connection(
         &self,
         connection_id: String,
         config: SshConfig,
         reuse: bool,
+        prompt: Option<crate::ssh::auth_prompt::PromptSink>,
     ) -> Result<()> {
+        anyhow::ensure!(
+            !(reuse && config.terminal_only),
+            "Terminal-only connections cannot be used for dashboards"
+        );
         // Two concurrent connects for one id race at the insert below: the
         // second silently replaces the first client, tearing down the live
         // PTY riding on it. No legitimate flow starts two connects for the
@@ -287,12 +288,20 @@ impl ConnectionManager {
                     }
                 }
                 let mut client = SshClient::new();
-                client.connect(&config).await?;
-                Ok((
-                    Arc::new(RwLock::new(client)),
-                    self.connections.write().await,
-                    None,
-                ))
+                client.connect_with_prompt(&config, prompt).await?;
+                // A detached terminal can still own listeners under this ID.
+                // Never replace its transport while the old runs are live.
+                let connections = self.connections.write().await;
+                anyhow::ensure!(
+                    !connections.contains_key(&connection_id)
+                        || !self
+                            .forwards
+                            .list()
+                            .iter()
+                            .any(|run| run.owner_session_id == connection_id),
+                    "SSH connection still owns forwarding rules"
+                );
+                Ok((Arc::new(RwLock::new(client)), connections, None))
             },
             |(client, mut connections, owner)| {
                 if let Some(owner) = owner {
@@ -390,6 +399,7 @@ impl ConnectionManager {
 
         let mut connections = self.connections.write().await;
         self.monitor_jobs.cancel_connection(connection_id);
+        let stops = self.forwards.stop_owned(connection_id);
         if let Some(client) = connections.remove(connection_id) {
             let last_owner = !connections
                 .values()
@@ -412,8 +422,10 @@ impl ConnectionManager {
         }
         // Clean up cached OS info for this connection
         self.os_info_cache.remove(connection_id).await;
-        // Clean up SOCKS proxies for this connection
-        self.cleanup_socks_proxies(connection_id).await;
+        // Cancel while the owner is removed, but never wait for a server
+        // reply under the connections lock. Other tabs can share this SSH.
+        drop(connections);
+        futures::future::join_all(stops).await;
         Ok(())
     }
 
@@ -584,6 +596,7 @@ impl ConnectionManager {
         {
             Ok(pty) => pty,
             Err(e) => {
+                tracing::warn!("PTY start failed for {}: {}", connection_id, e);
                 if is_session_dead_error(&e) {
                     self.evict_dead_connection(connection_id, &client).await;
                     return Err(PtyStartError::SshSessionDead(format!(
@@ -634,6 +647,7 @@ impl ConnectionManager {
             }
             self.monitor_jobs.cancel_connection(connection_id);
             connections.remove(connection_id);
+            self.forwards.stop_owned(connection_id);
         }
         tracing::info!("Evicted dead SSH session for {}", connection_id);
 
@@ -1208,7 +1222,7 @@ impl ConnectionManager {
         client.resize_native_surface(width, height).await
     }
 
-    // ===== SOCKS Proxy Management =====
+    // ===== Port forwarding =====
 
     /// Inject the app handle so proxy-list changes can be emitted as Tauri
     /// events. Called once from lib.rs setup; without it (unit tests) emits
@@ -1217,24 +1231,64 @@ impl ConnectionManager {
         let _ = APP_HANDLE.set(handle);
     }
 
-    /// Emit [`SOCKS_PROXIES_CHANGED_EVENT`] with the current proxy list.
-    /// Best-effort: no-op without an app handle, errors only logged.
-    /// Callers must NOT hold the `socks_proxies` lock (this reads it).
-    async fn emit_socks_proxies_changed(&self) {
-        if let Some(app) = APP_HANDLE.get() {
-            let list = self.list_socks_proxies().await;
-            if let Err(e) = app.emit(SOCKS_PROXIES_CHANGED_EVENT, &list) {
-                tracing::warn!("failed to emit {SOCKS_PROXIES_CHANGED_EVENT}: {e}");
-            }
-        }
+    pub(crate) async fn start_forward(
+        &self,
+        session_id: &str,
+        saved_connection_id: Option<String>,
+        rule: ForwardRule,
+    ) -> Result<ForwardRun> {
+        self.start_forward_inner(session_id, saved_connection_id, rule, None)
+            .await
     }
 
-    /// Start a SOCKS4/5 proxy through the given SSH `connection_id`.
-    ///
-    /// Returns the actual port the proxy is listening on. Restarting with
-    /// the same `proxy_id` fully stops the old listener first (and waits for
-    /// its socket to close), so rebinding the same port is deterministic —
-    /// a failed restart leaves no proxy running, like any service restart.
+    async fn start_forward_inner(
+        &self,
+        session_id: &str,
+        saved_connection_id: Option<String>,
+        rule: ForwardRule,
+        legacy_id: Option<String>,
+    ) -> Result<ForwardRun> {
+        let ready = {
+            let connections = self.connections.read().await;
+            let client = connections
+                .get(session_id)
+                .ok_or_else(|| anyhow::anyhow!("Connection not found: {session_id}"))?
+                .read()
+                .await;
+            let handle = client
+                .get_session_handle()
+                .ok_or_else(|| anyhow::anyhow!("SSH session not available"))?;
+            self.forwards.start(
+                session_id,
+                saved_connection_id,
+                rule,
+                handle,
+                client.remote_forwards(),
+                legacy_id,
+            )?
+        };
+        ready.await?
+    }
+
+    pub(crate) async fn stop_forward(&self, run_id: &str) -> Result<()> {
+        self.forwards.stop(run_id)?.await?
+    }
+
+    /// The terminal owner is closing but an editor still needs its SSH session.
+    pub(crate) async fn stop_forwards_for_session(&self, session_id: &str) -> Result<()> {
+        let stops = self.forwards.stop_owned(session_id);
+        for result in futures::future::join_all(stops).await {
+            result??;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn list_forwards(&self) -> Vec<ForwardRun> {
+        self.forwards.list()
+    }
+
+    // The old IPC uses a caller-provided proxy ID, allows port 0, and
+    // treats repeated starts as explicit restarts on the requested port.
     pub async fn start_socks_proxy(
         &self,
         proxy_id: String,
@@ -1242,155 +1296,43 @@ impl ConnectionManager {
         bind_address: String,
         bind_port: u16,
     ) -> Result<u16> {
-        // Get the SSH session handle
-        let connections = self.connections.read().await;
-        let client = connections
-            .get(connection_id)
-            .ok_or_else(|| anyhow::anyhow!("Connection not found: {connection_id}"))?;
-        let handle = {
-            let client = client.read().await;
-            client
-                .get_session_handle()
-                .ok_or_else(|| anyhow::anyhow!("SSH session not available"))?
+        // The old command assembled a SocketAddr string and accepted
+        // bracketed IPv6 literals. Normalize only that legacy representation.
+        let bind_address = bind_address
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .and_then(|value| value.parse::<std::net::Ipv6Addr>().ok())
+            .map(|address| address.to_string())
+            .unwrap_or(bind_address);
+        if let Some(id) = self.forwards.socks_run(&proxy_id) {
+            self.stop_forward(&id).await?;
+        }
+        let rule = ForwardRule {
+            rule_id: proxy_id.clone(),
+            name: "SOCKS".into(),
+            kind: ForwardKind::Dynamic,
+            bind_address,
+            bind_port,
+            target_host: None,
+            target_port: None,
+            start_on_connect: false,
         };
-        drop(connections);
-
-        // Restart semantics: stop an existing proxy with the same id and wait
-        // for its supervisor (accept loop + cleanup) to finish before
-        // binding, so the same port can be rebound without an EADDRINUSE
-        // race. The await happens OUTSIDE the proxies lock — the supervisor's
-        // cleanup needs that lock.
-        let old = {
-            let mut proxies = self.socks_proxies.write().await;
-            proxies.remove(&proxy_id)
-        };
-        if let Some(old) = old {
-            old.cancel.cancel();
-            if let Some(exited) = old.exited {
-                let _ = tokio::time::timeout(Duration::from_secs(1), exited).await;
-            }
-        }
-
-        let (listener, actual_port) =
-            crate::socks_proxy::bind_socks_listener(&bind_address, bind_port)?;
-
-        let generation = self.socks_generation.fetch_add(1, Ordering::Relaxed);
-        let cancel = CancellationToken::new();
-
-        // Insert the entry BEFORE spawning the supervisor: if the session is
-        // already dead the supervisor can exit immediately, and its
-        // remove-if-generation-matches cleanup must find this entry.
-        {
-            let mut proxies = self.socks_proxies.write().await;
-            proxies.insert(
-                proxy_id.clone(),
-                SocksProxyEntry {
-                    info: SocksProxyInfo {
-                        proxy_id: proxy_id.clone(),
-                        connection_id: connection_id.to_string(),
-                        bind_address: bind_address.clone(),
-                        bind_port: actual_port,
-                    },
-                    cancel: cancel.clone(),
-                    exited: None,
-                    generation,
-                },
-            );
-        }
-
-        // Supervisor: run the accept loop, then drop the entry when it exits
-        // (explicit stop, cancel, or SSH session death) — unless a newer
-        // generation already replaced it.
-        let proxies_map = self.socks_proxies.clone();
-        let supervisor_proxy_id = proxy_id.clone();
-        let supervisor = tokio::spawn(async move {
-            crate::socks_proxy::run_socks_proxy(listener, handle, cancel).await;
-
-            let mut proxies = proxies_map.write().await;
-            let superseded = match proxies.get(&supervisor_proxy_id) {
-                Some(entry) => entry.generation != generation,
-                None => true,
-            };
-            if !superseded {
-                proxies.remove(&supervisor_proxy_id);
-            }
-            drop(proxies);
-
-            if let Some(app) = APP_HANDLE.get() {
-                let list: Vec<SocksProxyInfo> = proxies_map
-                    .read()
-                    .await
-                    .values()
-                    .map(|e| e.info.clone())
-                    .collect();
-                if let Err(e) = app.emit(SOCKS_PROXIES_CHANGED_EVENT, &list) {
-                    tracing::warn!("failed to emit {SOCKS_PROXIES_CHANGED_EVENT}: {e}");
-                }
-            }
-        });
-
-        // Backfill the join handle for the next same-id restart. If the
-        // supervisor already exited (and removed the entry), there is
-        // nothing to wait on next time — correct, since the proxy is gone.
-        {
-            let mut proxies = self.socks_proxies.write().await;
-            if let Some(entry) = proxies.get_mut(&proxy_id) {
-                if entry.generation == generation {
-                    entry.exited = Some(supervisor);
-                }
-            }
-        }
-
-        self.emit_socks_proxies_changed().await;
-
-        Ok(actual_port)
+        Ok(self
+            .start_forward_inner(connection_id, None, rule, Some(proxy_id))
+            .await?
+            .actual_port)
     }
 
-    /// Stop a SOCKS proxy by ID.
     pub async fn stop_socks_proxy(&self, proxy_id: &str) -> Result<()> {
-        let stopped = {
-            let mut proxies = self.socks_proxies.write().await;
-            match proxies.remove(proxy_id) {
-                Some(entry) => {
-                    entry.cancel.cancel();
-                    true
-                }
-                None => false,
-            }
-        };
-        if stopped {
-            self.emit_socks_proxies_changed().await;
-            Ok(())
-        } else {
-            Err(anyhow::anyhow!("SOCKS proxy not found: {proxy_id}"))
-        }
+        let id = self
+            .forwards
+            .socks_run(proxy_id)
+            .ok_or_else(|| anyhow::anyhow!("SOCKS proxy not found: {proxy_id}"))?;
+        self.stop_forward(&id).await
     }
 
-    /// List all active SOCKS proxies.
     pub async fn list_socks_proxies(&self) -> Vec<SocksProxyInfo> {
-        let proxies = self.socks_proxies.read().await;
-        proxies.values().map(|e| e.info.clone()).collect()
-    }
-
-    /// Clean up all SOCKS proxies for a given connection (called on disconnect).
-    pub async fn cleanup_socks_proxies(&self, connection_id: &str) {
-        let victim_ids: Vec<String> = {
-            let proxies = self.socks_proxies.read().await;
-            proxies
-                .iter()
-                .filter(|(_, entry)| entry.info.connection_id == connection_id)
-                .map(|(id, _)| id.clone())
-                .collect()
-        };
-        if victim_ids.is_empty() {
-            return;
-        }
-        for id in &victim_ids {
-            if let Some(entry) = self.socks_proxies.write().await.remove(id) {
-                entry.cancel.cancel();
-            }
-        }
-        self.emit_socks_proxies_changed().await;
+        self.forwards.socks()
     }
 }
 
@@ -2444,6 +2386,7 @@ mod tests {
                 require_known_host_key: false,
                 tunnel: None,
                 x11: None,
+                terminal_only: false,
             })
             .await
             .expect("SSH connect to fixture");
@@ -2499,8 +2442,17 @@ mod tests {
             "old supervisor must not remove the replacement entry"
         );
 
+        let ipv6 = mgr
+            .start_socks_proxy("ipv6".into(), "c-restart", "[::1]".into(), 0)
+            .await
+            .expect("legacy bracketed IPv6 bind");
+        assert!(mgr
+            .list_socks_proxies()
+            .await
+            .iter()
+            .any(|p| p.bind_address == "::1" && p.bind_port == ipv6));
         // Full teardown: connection cleanup removes the proxy.
-        mgr.cleanup_socks_proxies("c-restart").await;
+        mgr.close_connection("c-restart").await.unwrap();
         assert!(mgr.list_socks_proxies().await.is_empty());
     }
 }

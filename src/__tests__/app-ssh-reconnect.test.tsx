@@ -174,7 +174,7 @@ vi.mock('@/components/connection-dialog', async () => {
 
 vi.mock('@/components/system-monitor', async () => {
   const ReactModule = await import('react');
-  return { SystemMonitor: () => ReactModule.createElement('div') };
+  return { SystemMonitor: () => ReactModule.createElement('div', { 'data-testid': 'session-monitor' }) };
 });
 vi.mock('@/components/log-monitor', async () => {
   const ReactModule = await import('react');
@@ -190,7 +190,7 @@ vi.mock('@/components/status-bar', async () => {
 });
 vi.mock('@/components/integrated-file-browser', async () => {
   const ReactModule = await import('react');
-  return { IntegratedFileBrowser: () => ReactModule.createElement('div') };
+  return { IntegratedFileBrowser: () => ReactModule.createElement('div', { 'data-testid': 'session-files' }) };
 });
 vi.mock('@/components/update-checker', async () => {
   const ReactModule = await import('react');
@@ -257,6 +257,7 @@ describe('App connection dialog and reconnect', () => {
           createdAt: '2026-01-01T00:00:00.000Z',
           authMethod: 'password',
           password: 'secret',
+          forwardRules: [{ ruleId: 'proxy', name: 'Proxy', kind: 'dynamic', bindAddress: '127.0.0.1', bindPort: 1080, startOnConnect: true }],
         },
       ]),
     );
@@ -291,6 +292,7 @@ describe('App connection dialog and reconnect', () => {
     expect(lifecycle.ptyMounts).toEqual(['conn-1']);
 
     // Drive the existing-tab branch: onConnect with the existing tab's id.
+    expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'start_forward')).toHaveLength(0);
     fireEvent.click(screen.getByTestId('trigger-onconnect'));
 
     // ssh_connect resolves success → onConnect → existing-tab branch.
@@ -299,6 +301,7 @@ describe('App connection dialog and reconnect', () => {
       expect(lifecycle.ptyMounts.length).toBe(2);
     });
     expect(lifecycle.ptyMounts).toEqual(['conn-1', 'conn-1']);
+    expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'start_forward')).toHaveLength(1);
 
     // Reducer-level effect: RECONNECT_TAB bumped reconnectCount on the
     // existing tab (the mechanism that changes PtyTerminal's key and forces
@@ -307,6 +310,25 @@ describe('App connection dialog and reconnect', () => {
     const tab = lastState.groups['group-1'].tabs[0];
     expect(tab.reconnectCount).toBe(1);
     expect(tab.connectionStatus).toBe('connecting');
+  });
+
+  it('stops monitoring and browsing after reconnecting to a terminal-only profile, independently of MFA', async () => {
+    lifecycle.invoke.mockResolvedValue({});
+    mockDialogConfig.authMethod = 'keyboard-interactive';
+    render(<App />);
+    expect(await screen.findByTestId('session-files')).toBeTruthy();
+    expect(await screen.findByTestId('session-monitor')).toBeTruthy();
+
+    mockDialogConfig = { ...mockDialogConfig, authMethod: 'password', terminalOnly: true };
+    fireEvent.click(screen.getByTestId('trigger-onconnect'));
+    await vi.waitFor(() => expect(lifecycle.ptyMounts).toHaveLength(2));
+    expect(screen.queryByTestId('session-files')).toBeNull();
+    expect(screen.queryByTestId('session-monitor')).toBeNull();
+
+    mockDialogConfig = { ...mockDialogConfig, authMethod: 'keyboard-interactive', terminalOnly: false };
+    fireEvent.click(screen.getByTestId('trigger-onconnect'));
+    expect(await screen.findByTestId('session-files')).toBeTruthy();
+    expect(await screen.findByTestId('session-monitor')).toBeTruthy();
   });
 
   it('leaves a cancelled RDP attempt disconnected without an error toast', async () => {
@@ -363,6 +385,49 @@ describe('App connection dialog and reconnect', () => {
     });
   });
 
+  it.each(['linked', 'renamed mid-login', 'missing', 'locked', 'ask'])('quick-connect resolves a %s credential before dialing', async (mode) => {
+    mockState.groups['group-1'].tabs = [];
+    mockState.groups['group-1'].activeTabId = null;
+    mockState.tabToGroupMap = {};
+    const [connection] = JSON.parse(localStorage.getItem('r-shell-connections')!);
+    delete connection.password;
+    if (mode === 'ask') connection.askForPassword = true;
+    else connection.credentialId = 'fleet';
+    localStorage.setItem('r-shell-connections', JSON.stringify([connection]));
+    if (mode !== 'missing') localStorage.setItem('r-shell-shared-credentials', JSON.stringify([
+      { id: 'fleet', name: 'Fleet', username: 'current', password: 'v1:key:rotated', updatedAt: 'now' },
+    ]));
+    lifecycle.invoke.mockImplementation(async (command, args) => {
+      if (command === 'credential_open') {
+        if (mode === 'locked') throw new Error('locked');
+        return args.sealed.split(':')[2];
+      }
+      if (command === 'ssh_connect') {
+        if (mode === 'renamed mid-login') {
+          const [entry] = JSON.parse(localStorage.getItem('r-shell-shared-credentials')!);
+          localStorage.setItem('r-shell-shared-credentials', JSON.stringify([{ ...entry, username: 'next' }]));
+        }
+        return { success: true };
+      }
+      return {};
+    });
+    render(<App />);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('rshell-quick-connect', { detail: { connectionId: 'conn-1' } }));
+    });
+    const attempts = lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'ssh_connect');
+    if (mode === 'linked' || mode === 'renamed mid-login') {
+      expect(attempts).toHaveLength(1);
+      expect(attempts[0][1].request).toMatchObject({ username: 'current', password: 'rotated' });
+    } else {
+      expect(attempts).toHaveLength(0);
+    }
+    expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'start_forward')).toEqual(mode === 'linked' ? [
+      ['start_forward', expect.objectContaining({ sessionId: 'conn-1', savedConnectionId: 'conn-1' })],
+    ] : []);
+    expect(localStorage.getItem('r-shell-connections')).not.toContain('rotated');
+  });
+
   it.each([false, true])('quick-connect opens a terminal beside an orphaned editor (prompt for credentials: %s)', async (promptForCredentials) => {
     const editor = createEditorTab({
       connectionId: 'conn-1-dup-1', savedConnectionId: 'conn-1', name: 'Test Server',
@@ -397,6 +462,10 @@ describe('App connection dialog and reconnect', () => {
     });
     expect(lifecycle.toast.info).not.toHaveBeenCalled();
     expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'ssh_connect')).toHaveLength(1);
+    const sessionId = lifecycle.stateHistory.at(-1)!.groups['group-1'].activeTabId;
+    expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'start_forward')).toEqual([
+      ['start_forward', expect.objectContaining({ sessionId, savedConnectionId: 'conn-1' })],
+    ]);
   });
 
   it.each(['retina', '2560x1440'])('keeps an unsaved %s RDP mode through the real tab reducer and portal', async (rdpResolution) => {

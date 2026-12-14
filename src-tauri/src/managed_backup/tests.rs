@@ -149,6 +149,7 @@ async fn connect_restored_hosts(vault: Vault, configuration: &serde_json::Value)
             require_known_host_key: false,
             connect_timeout: 10,
             x11: None,
+            terminal_only: false,
         };
         let mut client = SshClient::new();
         client.connect(&session).await.unwrap();

@@ -30,6 +30,9 @@ export function SessionMonitors({
         open.set(connectionId, tab);
       }
     }
+    // An editor can still point at a terminal after a profile reconnect.
+    // Check the selected owner after deduplication, not only the visible tab.
+    for (const [id, tab] of open) if (tab.terminalOnly) open.delete(id);
     return open;
   }, [tabs]);
   const [visited, setVisited] = useState<ReadonlySet<string>>(() => new Set());

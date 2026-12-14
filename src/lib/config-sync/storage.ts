@@ -1,4 +1,6 @@
 import { SECRET_FIELDS, isSealed } from '../credential-crypto';
+import { CREDENTIAL_LINKS, LINK_FIELDS, transferLinks } from '../credential-transfer';
+import { CREDENTIALS_KEY, parseCredentials, withCredentialNames, stripLinkedSecrets, type SharedCredential } from '../credential-links';
 import { defaultAppearanceSettings, normalizeAppearanceSettings } from '../terminal-config';
 import { DEFAULT_EDITOR_CONFIG, normalizeEditorConfig } from '../editor-config';
 import { DEFAULT_SETTINGS, normalizeSettings } from '@/components/settings/shared';
@@ -13,19 +15,19 @@ export type StorageImage = Record<string, string | null>;
 export const CONFIG_KEYS = [
   'r-shell-connections', 'r-shell-connection-folders', 'r-shell-connection-profiles',
   'r-shell-command-snippets', 'sshClientSettings', 'terminalAppearance', 'rshell-editor-config',
-  'r-shell-language', 'r-shell-monitor-config', 'r-shell-dashboards',
+  'r-shell-language', 'r-shell-monitor-config', 'r-shell-dashboards', CREDENTIALS_KEY,
 ] as const;
 const APP_FIELDS = ['defaultProtocol', 'connectionTimeout', 'keepAliveInterval', 'autoReconnect',
   'theme', 'connectionListFontSize', 'showConnectionHost'] as const;
-const CONNECTION_FIELDS = ['name', 'host', 'port', 'username', 'protocol', 'authMethod', 'favorite', 'color',
-  'managedKeyId', 'tunnelManagedKeyId', 'tags', 'description', 'notes', 'profileId', 'compression', 'keepAlive', 'keepAliveInterval',
+const CONNECTION_FIELDS = ['askForPassword', 'proxyCredentialId', 'tunnelCredentialId', 'name', 'host', 'port', 'username', 'protocol', 'authMethod', 'favorite', 'color',
+  'managedKeyId', 'tunnelManagedKeyId', 'tags', 'description', 'notes', 'profileId', 'terminalOnly', 'compression', 'keepAlive', 'keepAliveInterval',
   'serverAliveCountMax', 'ftpsEnabled', 'ftpsVerifyCert', 'proxyType', 'proxyHost', 'proxyPort',
   'proxyUsername', 'tunnelEnabled', 'tunnelHost', 'tunnelPort', 'tunnelUsername', 'tunnelAuthMethod',
   'domain', 'rdpResolution', 'rdpScalingMode', 'vncColorDepth', 'sortOrder', 'identitiesOnly', 'connectTimeout', 'requireKnownHostKey'] as const;
-const HOP_FIELDS = ['host', 'port', 'username', 'authMethod', 'managedKeyId', 'identitiesOnly', 'connectTimeout',
+const HOP_FIELDS = ['credentialId', 'host', 'port', 'username', 'authMethod', 'managedKeyId', 'identitiesOnly', 'connectTimeout',
   'requireKnownHostKey', 'compression', 'keepAlive', 'keepAliveInterval', 'serverAliveCountMax'] as const;
 const DEVICE_FIELDS = ['privateKey', 'privateKeyPath', 'identityFiles', 'identityAgent', 'tunnelKeyPath', 'sshConfigSource', 'x11'] as const;
-const BOOL_FIELDS = new Set(['favorite', 'compression', 'keepAlive', 'ftpsEnabled', 'ftpsVerifyCert',
+const BOOL_FIELDS = new Set(['terminalOnly', 'askForPassword', 'favorite', 'compression', 'keepAlive', 'ftpsEnabled', 'ftpsVerifyCert',
   'tunnelEnabled', 'identitiesOnly', 'requireKnownHostKey']);
 const NUM_FIELDS = new Set(['port', 'keepAliveInterval', 'serverAliveCountMax', 'proxyPort', 'tunnelPort', 'sortOrder', 'connectTimeout']);
 
@@ -81,7 +83,10 @@ function keyFlags(value: unknown): KeyFlags {
 }
 const anyFlag = (flags: KeyFlags) => flags.target || flags.tunnel || flags.hops.some(Boolean);
 function connection(row: Row, hop = false): Row {
-  const result = pick(row, hop ? HOP_FIELDS : CONNECTION_FIELDS);
+  // Never publish a usable vault ID outside its bound, opted-in credentials
+  // record. A receiving device without that record must ask or require repair.
+  const result = pick(transferLinks(row, undefined, hop), hop ? HOP_FIELDS : CONNECTION_FIELDS);
+  if (!result.askForPassword) delete result.askForPassword;
   for (const [key, value] of Object.entries(result)) {
     if (BOOL_FIELDS.has(key)) { if (typeof value !== 'boolean') throw new Error('SYNC_INVALID_DATA'); }
     else if (NUM_FIELDS.has(key)) {
@@ -115,11 +120,19 @@ function connection(row: Row, hop = false): Row {
   return result;
 }
 
+const ROLE_FIELDS = [...SECRET_FIELDS, ...LINK_FIELDS];
+const HOP_SECRET_FIELDS = ['password', 'passphrase', 'credentialId'];
+
 function secrets(row: Row): Row {
   const values = pick(row, SECRET_FIELDS);
   for (const value of Object.values(values)) if (value !== '' && !isSealed(value)) throw new Error('SYNC_LOCAL_SECRET');
+  for (const field of LINK_FIELDS) {
+    const ref = row[field];
+    if (ref === undefined || ref === '?') continue;
+    values[field] = id(ref);
+  }
   if (row.jumpHosts !== undefined) {
-    const hops = array(row.jumpHosts).map(h => secrets(pick(h, ['password', 'passphrase'])));
+    const hops = array(row.jumpHosts).map(h => secrets(pick(h, HOP_SECRET_FIELDS)));
     if (hops.some(h => Object.keys(h).length)) values.jumpHosts = hops;
   }
   return values;
@@ -156,6 +169,16 @@ function dashboard(row: Row): Row {
   };
 }
 
+/** Login names are part of the public route even when secrets stay local.
+ * Only an opted-in sync can replace the vault, so it must reject corruption. */
+function localCredentials(image: StorageImage, includeCredentials: boolean): SharedCredential[] {
+  try { return parseCredentials(image[CREDENTIALS_KEY] ?? null); }
+  catch {
+    if (includeCredentials) throw new Error('SYNC_LOCAL_SECRET');
+    return [];
+  }
+}
+
 /** Strict projection: never interpret a loader's error fallback as deletion. */
 export function captureConfig(image = readStorageImage(), includeCredentials = false): SyncRecords {
   const records: SyncRecords = Object.create(null) as SyncRecords;
@@ -172,12 +195,19 @@ export function captureConfig(image = readStorageImage(), includeCredentials = f
     if (typeof row.name !== 'string' || !row.name || row.name.includes('/')) throw new Error('SYNC_INVALID_DATA');
     records[`folders/${id(row.id)}`] = { ...pick(row, ['name']), sortOrder: row.sortOrder ?? index, parentId: folderId(row.parentPath) };
   }
+  const shared = localCredentials(image, includeCredentials);
+  if (includeCredentials) {
+    for (const { id: credentialId, password, ...metadata } of shared) {
+      records[`sharedCredentials/${id(credentialId)}`] = { ...metadata, values: { password } };
+    }
+  }
   for (const [prefix, key] of [['connections', CONFIG_KEYS[0]], ['profiles', CONFIG_KEYS[2]]] as const) {
     for (const [index, row] of unique(array(json(image, key, []))).entries()) {
       const name = `${prefix}/${id(row.id)}`;
-      records[name] = { ...connection(row), ...(prefix === 'connections' ? { folderId: folderId(row.folder), sortOrder: row.sortOrder ?? index } : {}) };
+      const owner = withCredentialNames(row, shared);
+      records[name] = { ...connection(owner), ...(prefix === 'connections' ? { folderId: folderId(row.folder), sortOrder: row.sortOrder ?? index } : {}) };
       if (includeCredentials) {
-        const values = secrets(row);
+        const values = secrets(stripLinkedSecrets(row));
         if (Object.keys(values).length) records[`credentials/${name}`] = { values };
       }
     }
@@ -228,6 +258,20 @@ export function captureConfig(image = readStorageImage(), includeCredentials = f
 function validateReferences(records: SyncRecords): void {
   const paths = new Set<string>();
   for (const [key, value] of Object.entries(records)) {
+    if (key.startsWith('credentials/')) {
+      if (!records[key.slice(12)]) throw new Error('SYNC_REFERENCES');
+      const values = object(object(value).values);
+      for (const scope of [values, ...array(values.jumpHosts ?? [])]) {
+        for (const field of LINK_FIELDS) if (scope[field] !== undefined) {
+          const entry = records[`sharedCredentials/${id(scope[field])}`];
+          if (!entry || (field !== 'sudoCredentialId' && (field === 'vncCredentialId') === !!object(entry).username)) {
+            throw new Error('SYNC_REFERENCES');
+          }
+          if (scope[CREDENTIAL_LINKS[field]] !== undefined || (field === 'vncCredentialId' && scope.password !== undefined))
+            throw new Error('SYNC_INVALID_DATA');
+        }
+      }
+    }
     if (key.startsWith('folders/')) {
       const path = folderPath(records, key.slice(8));
       if (paths.has(path)) throw new Error('SYNC_REFERENCES'); paths.add(path);
@@ -252,11 +296,11 @@ function folderPath(records: SyncRecords, folderId: string, seen = new Set<strin
 
 /** Authentication identity excludes local paths and operational hop options. */
 export function authBinding(row: Row, profiles: Row[] = []): string {
-  const fields = ['host', 'port', 'username', 'protocol', 'authMethod', 'domain', 'proxyType', 'proxyHost', 'proxyPort', 'proxyUsername',
+  const fields = ['askForPassword', 'proxyCredentialId', 'tunnelCredentialId', 'host', 'port', 'username', 'protocol', 'authMethod', 'domain', 'proxyType', 'proxyHost', 'proxyPort', 'proxyUsername',
     'tunnelEnabled', 'tunnelHost', 'tunnelPort', 'tunnelUsername', 'tunnelAuthMethod', 'jumpHosts', 'profileId', 'ftpsEnabled', 'managedKeyId', 'tunnelManagedKeyId'];
   const route = (value: Row): Row => {
     const result = pick(connection(value), fields);
-    if (result.jumpHosts !== undefined) result.jumpHosts = array(result.jumpHosts).map(hop => pick(hop, ['host', 'port', 'username', 'authMethod', 'managedKeyId']));
+    if (result.jumpHosts !== undefined) result.jumpHosts = array(result.jumpHosts).map(hop => pick(hop, ['host', 'port', 'username', 'authMethod', 'managedKeyId', 'credentialId']));
     return result;
   };
   const profile = profiles.find(p => p.id === row.profileId);
@@ -277,12 +321,15 @@ export function validateShortcutRecords(records: SyncRecords): Record<string, st
 
 /** Build the entire write set first; no partial applies or default-on remote commands. */
 export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, includeCredentials: boolean): StorageImage {
-  if (![1, 2].includes(snapshot.version)) throw new Error('SYNC_VERSION');
+  if (![1, 2, 3].includes(snapshot.version)) throw new Error('SYNC_VERSION');
   const records = object(snapshot.records);
   if (stable(records).length > 16 * 1024 * 1024) throw new Error('SYNC_TOO_LARGE');
   for (const key of Object.keys(records)) {
     const [prefix, ...parts] = key.split('/');
-    if (prefix === 'credentials') {
+    if (prefix === 'sharedCredentials') {
+      if (snapshot.version !== 3 || parts.length !== 1) throw new Error('SYNC_VERSION');
+      id(parts[0]);
+    } else if (prefix === 'credentials') {
       if (!['connections', 'profiles'].includes(parts[0]) || parts.length !== 2) throw new Error('SYNC_INVALID_DATA');
       id(parts[1]);
     } else {
@@ -292,12 +339,32 @@ export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, 
   }
   validateReferences(records);
   const entries = (prefix: string) => Object.entries(records).filter(([key]) => key.startsWith(`${prefix}/`));
-  const oldConnections = array(json(before, CONFIG_KEYS[0], []));
-  const oldProfiles = array(json(before, CONFIG_KEYS[2], []));
+  const previousCredentials = localCredentials(before, includeCredentials);
+  let sharedStorage = before[CREDENTIALS_KEY] ?? null;
+  if (includeCredentials) {
+    const incoming = entries('sharedCredentials').map(([key, value]) => {
+      const { values, ...metadata } = object(value);
+      allowed(metadata, ['name', 'username', 'domain', 'notes', 'updatedAt']);
+      allowed(object(values), ['password']);
+      return { id: key.slice('sharedCredentials/'.length), ...metadata, password: object(values).password };
+    });
+    try {
+      sharedStorage = incoming.length ? JSON.stringify(parseCredentials(JSON.stringify(incoming))) : null;
+    } catch { throw new Error('SYNC_LOCAL_SECRET'); }
+  }
+  // Compare the same effective routes that captureConfig published. An edit in
+  // the local vault can leave a different display name in the stored owner.
+  const previousOwners = (key: string) => array(json(before, key, []))
+    .map(row => withCredentialNames(row, previousCredentials));
+  const oldConnections = previousOwners(CONFIG_KEYS[0]);
+  const oldProfiles = previousOwners(CONFIG_KEYS[2]);
   const newProfiles = entries('profiles').map(([key, value]) => ({ ...object(value), id: key.slice(9) }));
   const applyConnection = (prefix: string, key: string, value: unknown, old: Row[]): Row => {
     const row = object(value); allowed(row, [...CONNECTION_FIELDS, 'jumpHosts', 'localKeyRequirements', ...(prefix === 'connections' ? ['folderId'] : [])]);
     const shared = connection(row);
+    if ((row.proxyCredentialId !== undefined && row.proxyCredentialId !== '?') ||
+        (row.tunnelCredentialId !== undefined && row.tunnelCredentialId !== '?') ||
+        array(row.jumpHosts ?? []).some(hop => hop.credentialId !== undefined && hop.credentialId !== '?')) throw new Error('SYNC_INVALID_DATA');
     const keyRequirements = shared.localKeyRequirements;
     delete shared.localKeyRequirements;
     if (row.jumpHosts !== undefined) for (const hop of array(row.jumpHosts)) allowed(hop, HOP_FIELDS);
@@ -312,27 +379,34 @@ export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, 
     const merged: Row = { ...shared, ...(keyRequirements ? { syncKeyRequirements: keyRequirements } : {}), id: identity, createdAt: previous?.createdAt ?? new Date().toISOString(),
       ...(prefix === 'connections' ? { folder: folderPath(records, text(row.folderId)) } : { updatedAt: previous?.updatedAt ?? new Date().toISOString() }),
       ...(previous ? pick(previous, ['lastConnected', 'rdpLastScalingMode']) : {}), ...(same ? device(previous, ended.target) : {}) };
+    // A synchronized server change must not give the new server access to
+    // local services. Retain this device's definitions for manual review.
+    if (prefix === 'connections' && previous?.forwardRules !== undefined) {
+      merged.forwardRules = same ? previous.forwardRules
+        : array(previous.forwardRules).map(rule => ({ ...rule, startOnConnect: false }));
+    }
     if (ended.tunnel) delete merged.tunnelKeyPath;
     if (row.jumpHosts !== undefined) merged.jumpHosts = array(row.jumpHosts).map((hop, index) => ({ ...hop,
       ...(same ? device(array(previous.jumpHosts ?? [])[index] ?? {}, ended.hops[index] === true) : {}) }));
     if (!includeCredentials && same) {
-      Object.assign(merged, pick(previous, SECRET_FIELDS));
+      Object.assign(merged, pick(previous, ROLE_FIELDS));
       if (merged.jumpHosts) merged.jumpHosts = array(merged.jumpHosts).map((hop, index) => ({ ...hop,
-        ...pick(array(previous.jumpHosts ?? [])[index] ?? {}, ['password', 'passphrase']) }));
+        ...pick(array(previous.jumpHosts ?? [])[index] ?? {}, HOP_SECRET_FIELDS) }));
     }
     const secret = records[`credentials/${key}`];
     if (includeCredentials && secret !== undefined) {
-      const values = object(object(secret).values); allowed(values, [...SECRET_FIELDS, 'jumpHosts']); secrets(values);
-      Object.assign(merged, pick(values, SECRET_FIELDS));
+      const values = object(object(secret).values); allowed(values, [...ROLE_FIELDS, 'jumpHosts']); secrets(values);
+      Object.assign(merged, pick(values, ROLE_FIELDS));
       if (values.jumpHosts !== undefined) {
         const hops = array(values.jumpHosts);
         if (hops.length !== array(merged.jumpHosts ?? []).length) throw new Error('SYNC_INVALID_DATA');
         merged.jumpHosts = array(merged.jumpHosts).map((hop, index) => {
-          allowed(hops[index], ['password', 'passphrase']); return { ...hop, ...hops[index] };
+          allowed(hops[index], HOP_SECRET_FIELDS); return { ...hop, ...hops[index] };
         });
       }
     }
-    return merged;
+    if (merged.credentialId || merged.vncCredentialId) delete merged.askForPassword;
+    return stripLinkedSecrets(merged);
   };
   const connections = entries('connections').map(([key, value]) => applyConnection('connections', key, value, oldConnections));
   const profiles = entries('profiles').map(([key, value]) => applyConnection('profiles', key, value, oldProfiles));
@@ -403,13 +477,14 @@ export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, 
     [CONFIG_KEYS[0], JSON.stringify(connections)], [CONFIG_KEYS[1], JSON.stringify(folders)], [CONFIG_KEYS[2], JSON.stringify(profiles)],
     [CONFIG_KEYS[3], JSON.stringify(snippets)], [CONFIG_KEYS[4], JSON.stringify(app)], [CONFIG_KEYS[5], JSON.stringify(terminalDefaults)],
     [CONFIG_KEYS[6], JSON.stringify(editorDefaults)], [CONFIG_KEYS[7], language], [CONFIG_KEYS[8], JSON.stringify(monitors)],
-    [CONFIG_KEYS[9], JSON.stringify({ version: 3, dashboards: boards })],
+    [CONFIG_KEYS[9], JSON.stringify({ version: 3, dashboards: boards })], [CREDENTIALS_KEY, sharedStorage],
   ]);
 }
 
 export function writeStorageImage(image: StorageImage): void {
   for (const key of CONFIG_KEYS) {
     const value = image[key];
+    if (key === CREDENTIALS_KEY && value === undefined) continue; // pre-v3 recovery journal
     if (value === undefined) throw new Error('SYNC_INVALID_DATA');
     if (localStorage.getItem(key) === value) continue;
     if (value === null) localStorage.removeItem(key); else localStorage.setItem(key, value);

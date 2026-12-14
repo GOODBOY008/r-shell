@@ -8,6 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
+use crate::forwarding::Activity;
 use crate::ssh::{bounded_channel_close, Client};
 
 /// Read bytes from `stream` until a null byte (0x00) is encountered.
@@ -17,6 +18,7 @@ async fn read_until_null(stream: &mut TcpStream) -> Result<Vec<u8>> {
     let mut single = [0u8; 1];
     loop {
         stream.read_exact(&mut single).await?;
+        anyhow::ensure!(buf.len() < 1024, "SOCKS4 handshake field too long");
         buf.push(single[0]);
         if single[0] == 0 {
             return Ok(buf);
@@ -24,111 +26,159 @@ async fn read_until_null(stream: &mut TcpStream) -> Result<Vec<u8>> {
     }
 }
 
-/// Create a TCP listener with `SO_REUSEADDR` enabled so that restarting a
-/// SOCKS proxy on the same port works immediately, even if the previous
-/// listener's socket is still in `TIME_WAIT` (common on Windows).
-fn bind_with_reuseaddr(addr: SocketAddr) -> Result<tokio::net::TcpListener> {
+/// Local and dynamic forwards share a bind namespace. Ask the OS for the
+/// actual bind result, including conflicts with listeners in other apps.
+/// The legacy SOCKS command may request port zero.
+pub(crate) fn bind_listener(
+    bind_addr: &str,
+    bind_port: u16,
+) -> Result<(tokio::net::TcpListener, u16)> {
+    let addr = SocketAddr::new(bind_addr.parse()?, bind_port);
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    // Windows SO_REUSEADDR can hijack another live listener.
+    #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
     socket.bind(&addr.into())?;
     socket.listen(128)?;
     socket.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(socket.into())?;
-    Ok(listener)
-}
-
-/// Bind the SOCKS proxy listener on `bind_addr:bind_port` (port 0 picks an
-/// ephemeral port). Returns the listener plus the actual bound port.
-///
-/// Binding is split from [`run_socks_proxy`] so the caller can surface bind
-/// errors (port in use, bad address) synchronously and only then hand the
-/// listener to the accept-loop task.
-pub fn bind_socks_listener(
-    bind_addr: &str,
-    bind_port: u16,
-) -> Result<(tokio::net::TcpListener, u16)> {
-    let addr: SocketAddr = format!("{bind_addr}:{bind_port}")
-        .parse()
-        .map_err(|e| anyhow::anyhow!("Invalid bind address {bind_addr}:{bind_port}: {e}"))?;
-
-    let listener = bind_with_reuseaddr(addr)?;
     let actual_port = listener.local_addr()?.port();
 
-    tracing::info!("SOCKS proxy listening on {bind_addr}:{actual_port} (requested {bind_port})");
     Ok((listener, actual_port))
 }
 
-/// How often the accept loop polls the SSH session for death. russh exposes
-/// session loss only as a sync flag (`Handle::is_closed`), so there is no
-/// future to await — the loop wakes on this cadence and checks.
-const SESSION_DEATH_POLL: std::time::Duration = std::time::Duration::from_secs(3);
+// A client can disappear before accept completes. Keep established streams
+// alive in that case, and avoid spinning on resource exhaustion.
+fn accept_retry_delay(kind: std::io::ErrorKind) -> Option<std::time::Duration> {
+    use std::io::ErrorKind::*;
+    match kind {
+        ConnectionAborted | ConnectionReset | Interrupted | WouldBlock => {
+            Some(std::time::Duration::ZERO)
+        }
+        InvalidInput | NotConnected | PermissionDenied => None,
+        _ => Some(std::time::Duration::from_millis(250)),
+    }
+}
 
-/// Run the SOCKS accept loop until the proxy is stopped, the SSH session
-/// dies, or the listener errors out.
-///
-/// The caller owns this future (the connection manager spawns it as a
-/// supervisor task). When it returns, the proxy is down and the manager must
-/// drop the entry — unless a newer generation of the same proxy id has
-/// already replaced it.
-pub async fn run_socks_proxy(
+/// Shared accept loop for a local TCP forward or a SOCKS proxy. Dropping
+/// the listener releases its port before stop returns. Handshakes as well
+/// as established streams observe the same session-scoped cancellation.
+pub(crate) async fn run_listener(
     listener: tokio::net::TcpListener,
-    ssh_handle: Arc<russh::client::Handle<Client>>,
-    cancel: CancellationToken,
-) {
-    let bind_desc = listener
-        .local_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| "unknown".into());
-    // interval's first tick completes immediately; consume it so the poll
-    // arm below fires on the 3s cadence, not instantly.
-    let mut session_check = tokio::time::interval(SESSION_DEATH_POLL);
-    session_check.tick().await;
-
+    handle: Arc<russh::client::Handle<Client>>,
+    target: Option<(String, u16)>,
+    activity: Activity,
+) -> Result<()> {
+    let cancel = activity.cancellation();
+    let mut check = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
-                tracing::info!("SOCKS proxy on {bind_desc} shutting down");
-                break;
-            }
-            _ = session_check.tick() => {
-                if ssh_handle.is_closed() {
-                    tracing::info!(
-                        "SOCKS proxy on {bind_desc}: SSH session closed, stopping"
-                    );
-                    break;
+            _ = cancel.cancelled() => return Ok(()),
+            _ = check.tick() => {
+                if handle.is_closed() {
+                    cancel.cancel();
+                    return Ok(());
                 }
             }
             accept = listener.accept() => {
-                match accept {
-                    Ok((stream, peer)) => {
-                        tracing::debug!("SOCKS connection from {peer}");
-                        let handle = ssh_handle.clone();
-                        let peer_cancel = cancel.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = handle_socks_connection(stream, handle, peer_cancel).await {
-                                tracing::warn!("SOCKS connection from {peer} failed: {e}");
+                let (stream, peer) = match accept {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        let Some(delay) = accept_retry_delay(error.kind()) else {
+                            return Err(error.into());
+                        };
+                        if !delay.is_zero() {
+                            activity.error(error);
+                            tokio::select! {
+                                _ = cancel.cancelled() => return Ok(()),
+                                _ = tokio::time::sleep(delay) => {}
                             }
-                        });
+                        }
+                        continue;
                     }
-                    Err(e) => {
-                        tracing::error!("SOCKS accept error: {e}");
+                };
+                let handle = handle.clone();
+                let activity = activity.clone();
+                let target = target.clone();
+                let cancel = cancel.clone();
+                tokio::spawn(async move {
+                    let _stream = activity.stream();
+                    let connect = async {
+                        if let Some((host, port)) = target {
+                            let channel = PendingChannel::open(handle, host, port, peer).await?;
+                            Ok((stream, channel.into_channel()))
+                        } else {
+                            socks_handshake(stream, handle).await
+                        }
+                    };
+                    let handshake = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        result = tokio::time::timeout(std::time::Duration::from_secs(30), connect) => result,
+                    };
+                    let result = match handshake {
+                        Ok(Ok((stream, channel))) => relay_with_cancel(stream, channel, cancel).await,
+                        Ok(Err(e)) => Err(e),
+                        Err(e) => Err(e.into()),
+                    };
+                    if let Err(e) = result {
+                        activity.error(e);
                     }
-                }
+                });
             }
         }
     }
+}
 
-    tracing::debug!("SOCKS proxy accept loop exited");
+/// russh does not cancel a direct-tcpip request once queued. Let the
+/// confirmation complete even when the SOCKS client has already gone away.
+/// The guard also covers failed writes of the final SOCKS reply.
+struct PendingChannel(Option<russh::Channel<Msg>>);
+
+impl PendingChannel {
+    async fn open(
+        handle: Arc<russh::client::Handle<Client>>,
+        host: String,
+        port: u16,
+        origin: std::net::SocketAddr,
+    ) -> Result<Self, russh::Error> {
+        tokio::spawn(async move {
+            let channel = handle
+                .channel_open_direct_tcpip(
+                    host,
+                    u32::from(port),
+                    origin.ip().to_string(),
+                    u32::from(origin.port()),
+                )
+                .await?;
+            Ok(Self(Some(channel)))
+        })
+        .await
+        .map_err(|_| russh::Error::Disconnect)?
+    }
+
+    fn into_channel(mut self) -> russh::Channel<Msg> {
+        self.0
+            .take()
+            .expect("pending channel is consumed only once")
+    }
+}
+
+impl Drop for PendingChannel {
+    fn drop(&mut self) {
+        if let Some(channel) = self.0.take() {
+            tokio::spawn(async move { bounded_channel_close(&channel).await });
+        }
+    }
 }
 
 // ── SOCKS4 / SOCKS5 connection handler ──────────────────────────────────
 
-async fn handle_socks_connection(
+async fn socks_handshake(
     mut stream: TcpStream,
     ssh_handle: Arc<russh::client::Handle<Client>>,
-    cancel: CancellationToken,
-) -> Result<()> {
+) -> Result<(TcpStream, russh::Channel<Msg>)> {
     // Read the fixed greeting first: version byte + one protocol-specific
     // byte (SOCKS4 command / SOCKS5 method count). Reading exactly this much
     // — instead of peeking — tolerates clients whose greeting arrives split
@@ -170,24 +220,18 @@ async fn handle_socks_connection(
 
             tracing::debug!("SOCKS4 CONNECT {host}:{port}");
 
-            let channel = match ssh_handle
-                .channel_open_direct_tcpip(&host, port as u32, "127.0.0.1", 0)
-                .await
-            {
-                Ok(ch) => {
-                    tracing::debug!("SSH direct-tcpip channel opened to {host}:{port}");
-                    ch
-                }
-                Err(e) => {
-                    tracing::warn!("SSH direct-tcpip failed to {host}:{port}: {e}");
-                    send_socks4_reply(&mut stream, 0x5b).await?;
-                    return Err(anyhow::anyhow!("SSH direct-tcpip failed: {e}"));
-                }
-            };
+            let channel =
+                match PendingChannel::open(ssh_handle, host, port, stream.peer_addr()?).await {
+                    Ok(channel) => channel,
+                    Err(e) => {
+                        send_socks4_reply(&mut stream, 0x5b).await?;
+                        return Err(anyhow::anyhow!("SSH direct-tcpip failed: {e}"));
+                    }
+                };
 
             send_socks4_reply(&mut stream, 0x5a).await?;
 
-            relay_with_cancel(stream, channel, cancel).await
+            Ok((stream, channel.into_channel()))
         }
 
         // ── SOCKS5 ────────────────────────────────────────────────────
@@ -253,25 +297,19 @@ async fn handle_socks_connection(
 
             tracing::debug!("SOCKS5 CONNECT {host}:{port}");
 
-            let channel = match ssh_handle
-                .channel_open_direct_tcpip(&host, port as u32, "127.0.0.1", 0)
-                .await
-            {
-                Ok(ch) => {
-                    tracing::debug!("SSH direct-tcpip channel opened to {host}:{port}");
-                    ch
-                }
-                Err(e) => {
-                    tracing::warn!("SSH direct-tcpip failed to {host}:{port}: {e}");
-                    let rep = socks5_rep_for_channel_error(&e);
-                    send_socks5_reply(&mut stream, rep).await?;
-                    return Err(anyhow::anyhow!("SSH direct-tcpip failed: {e}"));
-                }
-            };
+            let channel =
+                match PendingChannel::open(ssh_handle, host, port, stream.peer_addr()?).await {
+                    Ok(channel) => channel,
+                    Err(e) => {
+                        let rep = socks5_rep_for_channel_error(&e);
+                        send_socks5_reply(&mut stream, rep).await?;
+                        return Err(anyhow::anyhow!("SSH direct-tcpip failed: {e}"));
+                    }
+                };
 
             send_socks5_reply(&mut stream, 0x00).await?;
 
-            relay_with_cancel(stream, channel, cancel).await
+            Ok((stream, channel.into_channel()))
         }
 
         _ => Err(anyhow::anyhow!("Unknown SOCKS version: {}", greeting[0])),
@@ -280,85 +318,52 @@ async fn handle_socks_connection(
 
 // ── bidirectional relay ─────────────────────────────────────────────────
 
-/// Relay data bidirectionally between a local TCP socket and an SSH channel.
-///
-/// Properly terminates the SSH channel:
-/// - Sends `SSH_MSG_CHANNEL_EOF` when local reads EOF
-/// - Sends `SSH_MSG_CHANNEL_CLOSE` if the server hasn't already closed
-/// - Shuts down the local socket writer on exit
-async fn relay_with_cancel(
-    local: TcpStream,
-    channel: russh::Channel<Msg>,
+/// Copy both directions concurrently. A TCP half-close must send SSH EOF
+/// without cutting off a response. Cancellation interrupts blocked writes too.
+pub(crate) async fn relay_with_cancel(
+    mut local: TcpStream,
+    mut channel: russh::Channel<Msg>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let (mut local_r, mut local_w) = tokio::io::split(local);
-    let mut channel = channel;
-    let mut buf = vec![0u8; 65536];
-    let mut server_closed = false;
-
-    tracing::debug!("relay started");
-
-    loop {
+    let (mut reader, mut writer) = local.split();
+    let mut upstream = channel.make_writer();
+    let result = {
+        let upload = async {
+            tokio::io::copy(&mut reader, &mut upstream).await?;
+            upstream.shutdown().await
+        };
+        tokio::pin!(upload);
+        let mut sent_eof = false;
+        let mut received_eof = false;
+        let transfer = async {
+            while !sent_eof || !received_eof {
+                tokio::select! {
+                    result = &mut upload, if !sent_eof => {
+                        result?;
+                        sent_eof = true;
+                    }
+                    msg = channel.wait() => match msg {
+                        Some(ChannelMsg::Data { data }) => writer.write_all(&data).await?,
+                        Some(ChannelMsg::Eof) => {
+                            writer.shutdown().await?;
+                            received_eof = true;
+                        }
+                        Some(ChannelMsg::Close) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+            Ok(())
+        };
         tokio::select! {
-            _ = cancel.cancelled() => {
-                tracing::debug!("relay cancelled");
-                break;
-            }
-            msg = channel.wait() => {
-                match msg {
-                    None => {
-                        tracing::debug!("relay channel wait returned None (closed)");
-                        server_closed = true;
-                        break;
-                    }
-                    Some(ChannelMsg::Data { data }) => {
-                        tracing::trace!("relay channel -> local: {} bytes", data.len());
-                        if local_w.write_all(&data[..]).await.is_err() {
-                            tracing::debug!("relay local write error (peer disconnected)");
-                            break;
-                        }
-                    }
-                    Some(ChannelMsg::Eof | ChannelMsg::Close) => {
-                        server_closed = true;
-                        tracing::debug!("relay received SSH channel close/eof");
-                        let _ = local_w.shutdown().await;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            result = local_r.read(&mut buf) => {
-                match result {
-                    Ok(0) => {
-                        tracing::debug!("relay local EOF");
-                        let _ = channel.eof().await;
-                        break;
-                    }
-                    Ok(n) => {
-                        tracing::trace!("relay local -> channel: {} bytes", n);
-                        if channel.data(&buf[..n]).await.is_err() {
-                            tracing::debug!("relay channel write error");
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::debug!("relay local read error: {e}");
-                        break;
-                    }
-                }
-            }
+            biased;
+            _ = cancel.cancelled() => Ok(()),
+            result = transfer => result,
         }
-    }
-
-    let _ = local_w.shutdown().await;
-
-    if !server_closed {
-        tracing::debug!("relay sending SSH channel close");
-        bounded_channel_close(&channel).await;
-    }
-
-    tracing::debug!("relay finished");
-    Ok(())
+    };
+    drop(local);
+    bounded_channel_close(&channel).await;
+    result
 }
 
 /// Map an SSH channel-open failure to the closest SOCKS5 reply code
@@ -425,6 +430,15 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn accept_retries_peer_errors_and_backs_off_for_resource_errors() {
+        use std::io::ErrorKind::*;
+        assert_eq!(accept_retry_delay(ConnectionAborted), Some(Duration::ZERO));
+        assert_eq!(accept_retry_delay(ConnectionReset), Some(Duration::ZERO));
+        assert!(accept_retry_delay(Other).is_some_and(|delay| !delay.is_zero()));
+        assert_eq!(accept_retry_delay(InvalidInput), None);
+    }
+
     fn endpoint() -> (String, u16) {
         let host =
             std::env::var("RSHELL_TEST_SSH_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
@@ -466,11 +480,40 @@ mod tests {
                 require_known_host_key: false,
                 tunnel: None,
                 x11: None,
+                terminal_only: false,
             })
             .await
             .expect("SSH connect to fixture");
         let handle = client.get_session_handle().expect("session handle");
         (client, handle)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires OpenSSH with host.docker.internal"]
+    async fn abandoned_connect_closes_the_confirmed_channel_without_closing_ssh() {
+        let (mut client, handle) = connected_handle().await;
+        let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = service.local_addr().unwrap();
+        // Drop the task's result before the relay can take ownership, just as
+        // a cancelled handshake would. The target should get EOF promptly.
+        let task = tokio::spawn(PendingChannel::open(
+            handle,
+            "host.docker.internal".into(),
+            origin.port(),
+            origin,
+        ));
+        drop(task);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut stream, _) = service.accept().await.unwrap();
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .expect("unclaimed channel must close");
+        assert_eq!(
+            client.execute_command("printf alive").await.unwrap(),
+            "alive"
+        );
+        client.disconnect().await.unwrap();
     }
 
     /// Minimal SOCKS5 client: negotiate no-auth, CONNECT, return the stream
@@ -567,9 +610,14 @@ mod tests {
         handle: Arc<russh::client::Handle<Client>>,
     ) -> (u16, CancellationToken) {
         let cancel = CancellationToken::new();
-        let (listener, port) = bind_socks_listener("127.0.0.1", 0).expect("bind proxy listener");
+        let (listener, port) = bind_listener("127.0.0.1", 0).expect("bind proxy listener");
         assert_ne!(0, port, "ephemeral bind must report a real port");
-        tokio::spawn(run_socks_proxy(listener, handle, cancel.clone()));
+        tokio::spawn(run_listener(
+            listener,
+            handle,
+            None,
+            Activity::for_test(cancel.clone()),
+        ));
         (port, cancel)
     }
 

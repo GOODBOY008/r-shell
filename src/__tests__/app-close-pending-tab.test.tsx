@@ -161,13 +161,13 @@ vi.mock('../components/pty-terminal', async () => {
 });
 
 // Keep the real ConnectionStorageManager (seeded via localStorage) but neuter
-// ActiveConnectionsManager so the mount-time restore effect stays a no-op.
+// ActiveConnectionsManager writes so only explicit fixtures trigger restore.
 vi.mock('../lib/connection-storage', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../lib/connection-storage')>();
   return {
     ...actual,
     ActiveConnectionsManager: {
-      getActiveConnections: () => [],
+      getActiveConnections: () => actual.ActiveConnectionsManager.getActiveConnections(),
       saveActiveConnections: () => {},
       clearActiveConnections: () => {},
     },
@@ -312,6 +312,74 @@ describe('closing a pending tab while its connect is in flight', () => {
     localStorage.clear();
   });
 
+  function enableForwarding() {
+    const [saved] = JSON.parse(localStorage.getItem('r-shell-connections')!);
+    const rule = { ruleId: 'proxy', name: 'Browser', kind: 'dynamic', bindAddress: '127.0.0.1', bindPort: 1080, startOnConnect: true };
+    localStorage.setItem('r-shell-connections', JSON.stringify([{
+      ...saved, password: '', forwardRules: [rule, { ...rule, ruleId: 'manual', bindPort: 1081, startOnConnect: false }],
+    }]));
+    return rule;
+  }
+
+  it('starts opted-in rules only after successful sidebar, duplicate and reconnect logins', async () => {
+    const rule = enableForwarding();
+    const { sessionId, settle } = await startSidebarConnect();
+    const starts = () => lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'start_forward').map(([, args]) => args);
+    expect(starts()).toEqual([]);
+    await act(async () => { settle.resolve({ success: true }); });
+    const first = { sessionId, savedConnectionId: 'conn-x', rule };
+    expect(starts()).toEqual([first]);
+    await act(async () => { await lifecycle.callbacks.onDuplicateTab?.(sessionId); });
+    const duplicate = lifecycle.stateHistory.at(-1)!.groups['group-1'].activeTabId;
+    expect(duplicate).not.toBe(sessionId);
+    expect(starts()).toEqual([first, { ...first, sessionId: duplicate }]);
+    await act(async () => { await lifecycle.callbacks.onReconnectTab?.(sessionId); });
+    expect(starts()).toEqual([first, { ...first, sessionId: duplicate }, first]);
+  });
+
+  it('disconnects a slow duplicate without opening listeners when the source was closed', async () => {
+    enableForwarding();
+    const { sessionId, settle } = await startSidebarConnect();
+    await act(async () => { settle.resolve({ success: true }); });
+    const login = deferred<{ success: boolean }>();
+    let duplicateId = '';
+    lifecycle.invoke.mockImplementation(async (command, args) => {
+      if (command === 'ssh_connect') {
+        duplicateId = args.request.connection_id;
+        return login.promise;
+      }
+      return [];
+    });
+    const pending = lifecycle.callbacks.onDuplicateTab?.(sessionId);
+    await vi.waitFor(() => expect(duplicateId).not.toBe(''));
+    await act(async () => { await lifecycle.callbacks.onCloseTab?.(sessionId); });
+    await act(async () => { login.resolve({ success: true }); await pending; });
+    expect(lifecycle.invoke).toHaveBeenCalledWith('ssh_disconnect', { connection_id: duplicateId });
+    expect(lifecycle.invoke.mock.calls.some(([cmd, args]) => cmd === 'start_forward' && args.sessionId === duplicateId)).toBe(false);
+  });
+
+  it('starts forwarding on lazy SSH login only when activated, ignoring prior live SOCKS snapshots', async () => {
+    enableForwarding();
+    const tabs: TerminalTab[] = ['session-a', 'session-b'].map(id => ({
+      id, originalConnectionId: 'conn-x', name: 'SSH', protocol: 'SSH', connectionStatus: 'pending', reconnectCount: 0,
+    }));
+    mockState.groups['group-1'] = { id: 'group-1', tabs, activeTabId: tabs[0].id };
+    mockState.tabToGroupMap = Object.fromEntries(tabs.map(tab => [tab.id, 'group-1']));
+    localStorage.setItem('r-shell-active-connections', JSON.stringify(tabs.map(({ id }, order) => ({
+      tabId: id, connectionId: id, originalConnectionId: 'conn-x', order,
+    }))));
+    localStorage.setItem('r-shell-socks-proxy-state', JSON.stringify([
+      { connection_id: tabs[0].id, bind_address: '127.0.0.1', bind_port: 8080 },
+    ]));
+    lifecycle.invoke.mockImplementation(async command => command === 'ssh_connect' ? { success: true } : []);
+    const starts = () => lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'start_forward').map(([, args]) => args.sessionId);
+    await act(async () => { render(<App />); });
+    expect(starts()).toEqual(['session-a']);
+    expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'start_socks_proxy')).toBe(false);
+    await act(async () => { await lifecycle.callbacks.onCloseTab?.(tabs[0].id); });
+    expect(starts()).toEqual(['session-a', 'session-b']);
+  });
+
   it('opens and duplicates independent local tabs and closes them without SSH teardown', async () => {
     lifecycle.invoke.mockResolvedValue({});
     render(<App />);
@@ -374,6 +442,7 @@ describe('closing a pending tab while its connect is in flight', () => {
   });
 
   it('tears down the orphaned backend session when a success races the close', async () => {
+    enableForwarding();
     const handle = await startSidebarConnect();
 
     await act(async () => {
@@ -387,6 +456,7 @@ describe('closing a pending tab while its connect is in flight', () => {
     });
 
     expect(handle.disconnects).toContainEqual({ connection_id: handle.sessionId });
+    expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'start_forward')).toBe(false);
     // And no 'connecting' transition for the removed tab (no terminal mount).
     expect(lifecycle.toast.success).not.toHaveBeenCalled();
   });
@@ -615,6 +685,7 @@ describe('closing a pending tab while its connect is in flight', () => {
     });
 
     expect(disconnects).toHaveLength(0);
+    expect(lifecycle.invoke).toHaveBeenCalledWith('stop_forwards_for_session', { sessionId: 'ssh-1' });
     const tabs = Object.values(lifecycle.stateHistory.at(-1)!.groups).flatMap(group => group.tabs);
     expect(tabs).toHaveLength(1);
     expect(tabs[0].tabType).toBe('editor');

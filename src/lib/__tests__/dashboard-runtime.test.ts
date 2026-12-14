@@ -182,6 +182,25 @@ describe('dashboard collection ownership', () => {
     expect(deps.execute).toHaveBeenCalledTimes(2);
     expect(runtime.connectionState('one').status).toBe('connected');
   });
+  it('retires a dashboard session when its saved profile becomes terminal-only', async () => {
+    const board = fixture();
+    board.sources[0].connectionIds = ['one'];
+    runtime.configure([board], profiles, [board.id], [board.id]);
+    await tick();
+    expect(deps.execute).toHaveBeenCalledTimes(1);
+    const restricted = profiles.map(connection => ({ ...connection, terminalOnly: true }));
+    runtime.configure([board], restricted, [board.id], [board.id]);
+    runtime.retry('one');
+    const trialResult = vi.fn();
+    await runtime.trial(board.sources[0], ['one'], new AbortController().signal, trialResult);
+    expect(trialResult).toHaveBeenCalledWith('one', expect.objectContaining({ status: 'transport_error' }));
+    await tick(60_000);
+    expect(runtime.connectionState('one').status).toBe('missing');
+    expect(deps.disconnect).toHaveBeenCalledTimes(1);
+    expect(deps.connect).toHaveBeenCalledTimes(1);
+    expect(deps.execute).toHaveBeenCalledTimes(1);
+    expect(board.sources[0].connectionIds).toEqual(['one']);
+  });
   it('trials never change saved readings or replay; cancelling connection setup releases the attempt', async () => {
     const board = fixture(); runtime.configure([board], profiles, [], []);
     const pending = deferred<{ success: boolean }>(); deps.connect.mockImplementationOnce(() => pending.promise);

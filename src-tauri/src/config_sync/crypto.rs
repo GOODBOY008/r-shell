@@ -55,6 +55,10 @@ pub fn transform_secrets(
             for (field, value) in map {
                 if field == "jumpHosts" {
                     transform_secrets(value, key, opening)?;
+                } else if super::shared::is_link(field) {
+                    if !value.as_str().is_some_and(super::shared::valid_id) {
+                        return Err("SYNC_INVALID_DATA".into());
+                    }
                 } else if [
                     "password",
                     "passphrase",

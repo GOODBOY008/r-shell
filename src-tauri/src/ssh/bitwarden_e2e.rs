@@ -61,6 +61,7 @@ async fn bitwarden_desktop_live_agent() {
         require_known_host_key: false,
         connect_timeout: 10,
         x11: None,
+        terminal_only: false,
     };
     let started = std::time::Instant::now();
     eprintln!("Bitwarden live E2E: {scenario}; waiting for desktop approval");

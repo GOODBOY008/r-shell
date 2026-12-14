@@ -186,7 +186,15 @@ pub(super) fn merge(
         conflicts.retain(|c| c.key != k);
     }
     if needs_v2(&result.records) || result.tombstones.iter().any(|k| id_of(k).is_some()) {
-        result.version = 2;
+        result.version = result.version.max(2);
+    }
+    if super::shared::needs_v3(&result.records)
+        || result
+            .tombstones
+            .iter()
+            .any(|k| k.starts_with(super::shared::PREFIX))
+    {
+        result.version = 3;
     }
     (result, conflicts)
 }

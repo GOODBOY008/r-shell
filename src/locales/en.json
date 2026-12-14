@@ -1,4 +1,26 @@
 {
+  "folderCredentials": {
+    "title": "Default credential",
+    "hint": "For new connections on this device",
+    "none": "None",
+    "applied": "Folder default · {{name}}",
+    "clear": "Clear default for this connection",
+    "failed": "Could not save the default credential."
+  },
+  "sharedCredentials": {
+    "source": "Credential source · {{role}}",
+    "manual": "Enter manually",
+    "ask": "Ask every time",
+    "manage": "Manage credentials",
+    "saveAs": "Save as a new credential",
+    "missingSelection": "Credential unavailable. Select another credential or enter the password manually.",
+    "unavailable": "Unable to open the saved credential. Check the credential and try again.",
+    "stale": "Credentials changed during editing. Reopen the editor before saving.",
+    "corrupt": "Cannot read credentials or their references. No changes were made.",
+    "disabled": "Enable password saving in Security settings first.",
+    "invalid": "Check the credential type, account and password.",
+    "inUse": "This credential is still in use. Reassign its references first."
+  },
   "fontFamilySelect": {
     "fileFilter": "Fonts",
     "defaultLabel": "Custom Font",
@@ -12,6 +34,48 @@
     "loadError": "Could not load the font file",
     "remove": "Remove custom font {{name}}",
     "removeError": "Settings saved. Could not remove the selected fonts. Save again to retry."
+  },
+  "sharedManager": {
+    "title": "Shared credentials",
+    "description": "Save an account or password once and use it across connections.",
+    "create": "New credential",
+    "edit": "Edit credential",
+    "name": "Credential name",
+    "type": "Credential type",
+    "account": "Username and password",
+    "secret": "Password only",
+    "domain": "RDP domain (optional)",
+    "source": "Password source",
+    "manual": "Enter a password",
+    "fromExisting": "Use a saved connection",
+    "sourceHint": "Saving copies the stored password. Choose which connections to link in the next step.",
+    "empty": "No shared credentials yet.",
+    "disabled": "To save passwords, enable password saving in Security settings and save the settings first.",
+    "unavailable": "Cannot read credentials or their references. Repair the stored data before making changes.",
+    "failed": "Could not save the change. Check your saved credentials and try again.",
+    "changed": "The stored data has changed. Reopen the manager to review the latest version.",
+    "updated": "Updated {{date}}",
+    "references": "Linked uses · {{total}}",
+    "unused": "No links yet.",
+    "folder": "Folder default for new connections",
+    "used": "To delete, unlink or reassign all uses first.",
+    "delete": "Delete “{{name}}”?",
+    "newPassword": "New password",
+    "unchanged": "Leave blank to keep the saved password",
+    "impact": "Changes apply to all linked uses at the next authentication. This does not update the password on the server.",
+    "link": "Link connections",
+    "linkTo": "Link to “{{name}}”",
+    "review": "Review selection ({{total}})",
+    "replace": "Selected uses will lose their individual saved passwords or previous links. Other uses stay unchanged.",
+    "confirm": "Confirm links ({{total}})",
+    "mismatch": "Account will change",
+    "matches": "Select matching logins",
+    "missing": "Missing credential",
+    "login": "Login",
+    "proxy": "Proxy",
+    "tunnel": "SSH tunnel",
+    "hop": "Jump host {{number}}",
+    "profile": "{{name}} (profile)"
   },
   "managedKeys": {
     "missingHere": "This device is missing {{id}}. Import its matching private key, or select a replacement above.",
@@ -67,6 +131,8 @@
     "closeFailed": "Could not close the local shell."
   },
   "common": {
+    "showPassword": "Show password",
+    "hidePassword": "Hide password",
     "cancel": "Cancel",
     "save": "Save",
     "delete": "Delete",
@@ -278,6 +344,8 @@
       "verifyCertDesc": "Reject untrusted or self-signed certificates. Disable only for servers whose self-signed certificate you trust."
     },
     "advanced": {
+      "terminalOnly": "Terminal only",
+      "terminalOnlyDesc": "For menu gateways. Each tab starts a new login and opens only the terminal.",
       "enableCompression": "Enable Compression",
       "enableCompressionDesc": "Compress data to improve performance over slow connections",
       "keepAlive": "Keep Alive",
@@ -1900,19 +1968,69 @@
   },
   "portForwarding": {
     "title": "Port Forwarding",
-    "noProxies": "No SOCKS proxies running",
-    "newProxy": "New SOCKS Proxy",
-    "bindAddress": "Bind address",
-    "bindPort": "Port",
+    "current": "Current",
+    "all": "All running",
+    "noConnection": "Connect to an SSH server to add a rule.",
+    "noRules": "No forwarding rules for this connection.",
+    "noneRunning": "No active forwards.",
+    "requiresSavedConnection": "Enable “Save as connection” to configure saved rules.",
+    "newRule": "New rule",
+    "editRule": "Edit rule",
+    "deleteRule": "Delete “{{name}}”?",
+    "deleteHint": "This removes the rule from the saved connection.",
+    "ruleName": "Rule name (optional)",
+    "kind": {
+      "local": "Local -L",
+      "remote": "Remote -R",
+      "dynamic": "Dynamic -D"
+    },
+    "hint": {
+      "local": "Listen on this computer and reach the destination from the SSH server.",
+      "remote": "Listen on the SSH server and reach the destination from this computer.",
+      "dynamic": "Run a local SOCKS4/5 proxy. Each request selects its destination."
+    },
+    "listenLocal": "Listen on this computer",
+    "listenRemote": "Listen on SSH server",
+    "bindPort": "Listen port",
+    "targetRemote": "Destination host from SSH server",
+    "targetLocal": "Destination host from this computer",
+    "targetPort": "Target port",
+    "remotePolicy": "The SSH server may override the requested listen address.",
+    "externalWarning": "Listening on {{address}} may allow other computers to access this service.",
+    "allowExternal": "Allow external access",
+    "saveRule": "Save to this connection",
+    "startOnConnect": "Start on connect",
+    "local": "Local",
+    "remote": "Remote",
+    "temporary": "This session only",
+    "saved": "Saved",
+    "state": {
+      "stopped": "Stopped",
+      "starting": "Starting…",
+      "listening": "Listening",
+      "stopping": "Stopping…",
+      "failed": "Failed",
+      "releaseUnconfirmed": "Remote release unconfirmed"
+    },
     "start": "Start",
-    "stop": "Stop proxy",
-    "started": "SOCKS proxy listening on {{address}}:{{port}}",
-    "startFailed": "Failed to start proxy",
-    "stopped": "Proxy stopped",
-    "stopFailed": "Failed to stop proxy",
-    "noConnection": "No active connection",
-    "invalidPort": "Invalid port number",
-    "alreadyRunning": "A proxy on this port is already running for this connection"
+    "stop": "Stop",
+    "retry": "Retry",
+    "retryStop": "Retry stop",
+    "dismiss": "Dismiss",
+    "confirmStop": "Stop “{{name}}”?",
+    "stopFirst": "Stop the rule in Port Forwarding before editing or deleting it.",
+    "invalidAddress": "Enter an IPv4 or IPv6 listen address.",
+    "invalidPort": "Enter a port from 1 to 65535.",
+    "invalidHost": "Enter a destination hostname or IP address.",
+    "saveFailed": "Could not save forwarding rules.",
+    "startOnConnectFailed": "Could not start “{{name}}”.",
+    "startFailed": "Could not start forwarding.",
+    "stopFailed": "Could not stop forwarding.",
+    "lastError": "Last error · {{error}}",
+    "streams_one": "{{count}} active connection",
+    "stopStreams_one": "This will close {{count}} active connection.",
+    "streams_other": "{{count}} active connections",
+    "stopStreams_other": "This will close {{count}} active connections."
   },
   "hostKey": {
     "changedTitle": "Host key changed",
@@ -2606,6 +2724,7 @@
       "error": "Synchronization needs attention"
     },
     "groups": {
+      "sharedCredentials": "Shared credentials",
       "managedKeys": "Managed SSH keys",
       "keyPassphrases": "Saved key passphrases",
       "folders": "Folders",
@@ -2712,5 +2831,12 @@
       "keepSecret": "Leave the secret key blank to keep the saved credentials. To rotate them, enter the new key and its session token if required.",
       "savedToken": "The saved credentials include a session token. Supply its replacement when entering a new secret key."
     }
+  },
+  "sshAuthPrompt": {
+    "title": "SSH authentication",
+    "description": "{{username}} is signing in to {{host}}.",
+    "submit": "Continue",
+    "response": "Response {{number}}",
+    "sendFailed": "Could not send your response. Try again."
   }
 }

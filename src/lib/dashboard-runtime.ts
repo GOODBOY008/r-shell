@@ -1,5 +1,5 @@
 import type { ConnectionData } from './connection-storage';
-import { isCommandWidget, type CommandDataSource, type Dashboard, type DashboardWidget } from './dashboard-config';
+import { isCommandWidget, isDashboardConnection, type CommandDataSource, type Dashboard, type DashboardWidget } from './dashboard-config';
 import { appendMonitorSample, createMonitorOutputParser, type MonitorData, type MonitorSample } from './monitor-data';
 import { DashboardWorkQueue } from './dashboard-work-queue';
 import type { MonitorCommandResult } from './use-monitor-command';
@@ -181,7 +181,7 @@ export class DashboardRuntime {
 
   configure(boards: Dashboard[], connections: ConnectionData[], openIds: string[], visibleIds: string[]) {
     const nextBoards = new Map(boards.map(board => [board.id, board]));
-    const nextConnections = new Map(connections.map(connection => [connection.id, connection]));
+    const nextConnections = new Map(connections.filter(isDashboardConnection).map(connection => [connection.id, connection]));
     const nextOpen = new Set(openIds);
     for (const id of this.open) if (!nextOpen.has(id)) {
       this.started.delete(id);
@@ -219,7 +219,7 @@ export class DashboardRuntime {
     for (const id of visibleIds) if (this.open.has(id)) this.started.add(id);
     for (const [id, session] of this.sessions) {
       const connection = this.connections.get(id);
-      if (!connection || connection.protocol !== 'SSH' || this.deps.fingerprint(connection) !== session.fingerprint) {
+      if (!connection || this.deps.fingerprint(connection) !== session.fingerprint) {
         this.retire(session); this.sessions.delete(id);
       }
     }
@@ -237,7 +237,7 @@ export class DashboardRuntime {
     for (const job of this.jobs.values()) {
       const next = desired.get(job.key);
       if (!next || sourceSchedule(next.source) !== sourceSchedule(job.source) || job.session?.retired
-        || (!job.session && this.connections.get(job.connectionId)?.protocol === 'SSH')) this.removeJob(job);
+        || (!job.session && this.connections.has(job.connectionId))) this.removeJob(job);
     }
     for (const [key, { board, source, connectionId }] of desired) {
       if (!this.jobs.has(key)) {
@@ -268,7 +268,7 @@ export class DashboardRuntime {
   }
   hasStarted(id: string) { return this.started.has(id); }
   connectionState(id: string): DashboardConnectionState {
-    if (this.connections.get(id)?.protocol !== 'SSH') return { status: 'missing' };
+    if (!this.connections.has(id)) return { status: 'missing' };
     const session = this.sessions.get(id);
     return session ? { status: session.status, error: session.error } : { status: 'idle' };
   }
@@ -285,7 +285,7 @@ export class DashboardRuntime {
 
   private acquire(id: string, owner: string) {
     const connection = this.connections.get(id);
-    if (!connection || connection.protocol !== 'SSH') return undefined;
+    if (!connection) return undefined;
     let session = this.sessions.get(id);
     if (!session) {
       session = { savedId: id, runtimeId: '', fingerprint: this.deps.fingerprint(connection), connection,

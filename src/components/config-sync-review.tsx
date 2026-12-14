@@ -15,6 +15,11 @@ function ConflictRow({ conflict, choice, onChange, disabled }: { conflict: SyncC
   const value = (data: unknown) => {
     if (data == null) return t('cloudSync.removed');
     if (fingerprint && typeof data === 'object' && 'name' in data && typeof data.name === 'string') return data.name;
+    if (conflict.key.startsWith('sharedCredentials/')) {
+      if (typeof data !== 'object' || !('name' in data) || typeof data.name !== 'string') return t('cloudSync.credentialChanged');
+      const updatedAt = 'updatedAt' in data && typeof data.updatedAt === 'string' ? data.updatedAt : '';
+      return [data.name, updatedAt, t('cloudSync.credentialChanged')].filter(Boolean).join(' · ');
+    }
     if (fingerprint || conflict.key.startsWith('credentials/')) return t('cloudSync.credentialChanged');
     return JSON.stringify(data, null, 2);
   };

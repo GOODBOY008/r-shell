@@ -1,4 +1,6 @@
 import { withoutSecrets } from './credential-crypto';
+import { transferLinks, LINK_FIELDS } from './credential-transfer';
+import { CREDENTIALS_KEY, displayCredentials, getCredentials, parseCredentials, withCredentialNames, stripLinkedSecrets, type SharedCredential } from './credential-links';
 /**
  * Config Export / Import
  *
@@ -90,6 +92,8 @@ interface CredentialsBlock {
   /** Canonical public configuration, authenticated inside the encrypted block. */
   metadata: string;
   connections: Record<string, ConnectionSecrets>;
+  /** One entry per account, with IDs scoped to this authenticated archive. */
+  shared?: SharedCredential[];
 }
 
 export interface ExportOptions {
@@ -180,14 +184,19 @@ export async function exportAllConfig(options: ExportOptions = {}): Promise<bool
       data: {},
     };
 
-    // Connections + folders. Secret fields (plaintext AND sealed ciphertext)
-    // are stripped — an exported file must not carry credentials.
-    const connections = ConnectionStorageManager.getConnections();
+    // Resolve current login metadata before dropping links. Plain exports never
+    // decrypt passwords. Only encrypted backups require a readable vault.
+    const shared = options.credentialsPassphrase ? getCredentials() : displayCredentials();
+    // File-scoped IDs neither disclose live IDs nor authorize local credentials.
+    const archiveIds = options.credentialsPassphrase
+      ? new Map(shared.map(entry => [entry.id, crypto.randomUUID()])) : undefined;
+    const connections = ConnectionStorageManager.getConnections()
+      .map(connection => withCredentialNames(stripLinkedSecrets(connection), shared));
     const folders = ConnectionStorageManager.getFolders();
     if (connections.length || folders.length) {
       bundle.data.connections = {
         connections: connections.map((c) => {
-          const clone = withoutSecrets({ ...c }) as Record<string, unknown>;
+          const clone = transferLinks(withoutSecrets({ ...c }), archiveIds) as Record<string, unknown>;
           for (const field of EXPORT_STRIPPED_FIELDS) {
             delete clone[field];
           }
@@ -198,10 +207,11 @@ export async function exportAllConfig(options: ExportOptions = {}): Promise<bool
     }
 
     // Connection profiles — strip secrets the same way.
-    const profiles = ConnectionProfileManager.getProfiles();
+    const profiles = ConnectionProfileManager.getProfiles()
+      .map(profile => withCredentialNames(stripLinkedSecrets(profile), shared));
     if (profiles.length) {
       bundle.data.profiles = profiles.map((p) => {
-        const clone = withoutSecrets({ ...p }) as Record<string, unknown>;
+        const clone = transferLinks(withoutSecrets({ ...p }), archiveIds) as Record<string, unknown>;
         for (const field of EXPORT_STRIPPED_FIELDS) {
           delete clone[field];
         }
@@ -231,6 +241,10 @@ export async function exportAllConfig(options: ExportOptions = {}): Promise<bool
 
     if (options.managedKeys || referencesManagedKey(connections) || referencesManagedKey(profiles)) {
       bundle.version = 2;
+    }
+
+    if (archiveIds?.size || [...connections, ...profiles].some(c => c.askForPassword || LINK_FIELDS.some(field => c[field]) || c.jumpHosts?.some(h => h.credentialId))) {
+      bundle.version = 3;
     }
 
     // 2. Ask where to save -----------------------------------------------------
@@ -270,8 +284,14 @@ export async function exportAllConfig(options: ExportOptions = {}): Promise<bool
       } catch (error) {
         console.error('[config-export] Sync storage settings were left out:', error);
       }
-      if (Object.keys(secrets).length > 0 || syncStorage) {
+      if (Object.keys(secrets).length > 0 || syncStorage || shared.length) {
         const block: CredentialsBlock = { metadata: credentialMetadata(bundle), connections: secrets };
+        if (shared.length && archiveIds) {
+          block.shared = [];
+          for (const entry of shared) {
+            block.shared.push({ ...entry, id: archiveIds.get(entry.id)!, password: await openSecret(entry.password) });
+          }
+        }
         bundle.data.credentials = {
           format: CREDENTIALS_FORMAT,
           sealed: await sealForBackup(options.credentialsPassphrase, JSON.stringify(block)),
@@ -338,8 +358,8 @@ export async function pickConfigBundle(): Promise<ConfigBundle | null> {
     const raw = await readLocalTextFile(filePath);
     const value: unknown = JSON.parse(raw);
     if (!isRecord(value)) throw new Error('Invalid config file');
-    if (value.version === 2 && value.kind === 'r-shell-config' && isRecord(value.configuration) && !('data' in value)) {
-      return { version: 2, exportedAt: String(value.exportedAt), appVersion: String(value.appVersion),
+    if ((value.version === 2 || value.version === 3) && value.kind === 'r-shell-config' && isRecord(value.configuration) && !('data' in value)) {
+      return { version: value.version, exportedAt: String(value.exportedAt), appVersion: String(value.appVersion),
         data: value.configuration };
     }
     if (typeof value.version !== 'number' || !isRecord(value.data)) {
@@ -382,7 +402,12 @@ function parseCredentialsBlock(json: string): CredentialsBlock {
   if (!isRecord(value) || typeof value.metadata !== 'string' || !isRecord(value.connections)) {
     throw new WrongPassphraseError();
   }
+  if ('shared' in value && (!Array.isArray(value.shared) ||
+      value.shared.some(entry => !isRecord(entry) || typeof entry.password !== 'string'))) {
+    throw new WrongPassphraseError();
+  }
   return {
+    shared: value.shared as SharedCredential[] | undefined,
     metadata: value.metadata,
     connections: Object.fromEntries(Object.entries(value.connections).map(([id, entry]) => {
       const secrets: ConnectionSecrets = parseSecretValues(entry);
@@ -418,6 +443,7 @@ const BACKUP_STORES = {
   editorConfig: ['rshell-editor-config'],
   appSettings: [APP_SETTINGS_STORAGE_KEY],
   language: [LANGUAGE_STORAGE_KEY],
+  credentials: [CREDENTIALS_KEY],
 } as const;
 function backupBeforeImage(data: ConfigBundle['data']): StorageImage {
   return Object.fromEntries(Object.entries(BACKUP_STORES)
@@ -441,6 +467,7 @@ export async function recoverManagedBackup(): Promise<boolean> {
   await invoke('managed_backup_finish', { id: recovery.id });
   // Also refresh already mounted consumers when recovering a failed live import.
   window.dispatchEvent(new Event('rshell-connections-changed'));
+  window.dispatchEvent(new Event('rshell-shared-credentials-changed'));
   window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
   dispatchEditorConfigChanged();
   return recovery.committed;
@@ -474,7 +501,7 @@ export async function applyConfigBundle(
     // Manual imports allocate new profile IDs. Rebind the host reference so
     // this restored configuration can subsequently join a cloud space.
     const profileIds = new Map<string, string>();
-    if (bundle.version === 2) {
+    if (bundle.version === 2 || bundle.version === 3) {
       for (const profile of data.profiles ?? []) {
         if (!profile.id || profileIds.has(profile.id)) throw new Error('Invalid profile identity');
         profileIds.set(profile.id, crypto.randomUUID());
@@ -487,6 +514,7 @@ export async function applyConfigBundle(
 
     // 2. Credentials block first: a wrong passphrase must fail before any write.
     let restored: CredentialsBlock['connections'] = {};
+    let shared: SharedCredential[] = [];
     const block = data.credentials;
     if ('credentials' in data && !skipCredentials) {
       if (!isRecord(block) || block.format !== CREDENTIALS_FORMAT || !isBackupSealed(block.sealed)) {
@@ -496,6 +524,13 @@ export async function applyConfigBundle(
         try {
           const decrypted = parseCredentialsBlock(await openFromBackup(credentialsPassphrase, block.sealed));
           if (decrypted.metadata !== credentialMetadata(bundle)) throw new WrongPassphraseError();
+          if (decrypted.shared && (bundle.version !== 3 ||
+              decrypted.shared.some(entry => typeof entry.id !== 'string' || !/^[a-zA-Z0-9_$:.-]{1,128}$/.test(entry.id)))) {
+            throw new WrongPassphraseError();
+          }
+          if (decrypted.shared && isPasswordSavingAllowed() && data.appSettings?.allowPasswordSaving !== false) {
+            shared = decrypted.shared;
+          }
           restored = decrypted.connections;
         } catch (error) {
           console.error('[config-import] Credentials block did not open:', error);
@@ -504,7 +539,25 @@ export async function applyConfigBundle(
       }
     }
 
-    if (bundle.version === 2) {
+    // Validate the complete authenticated graph before touching any stores.
+    // Never match credential names or reuse external IDs, even on merge.
+    const importedIds = shared.length ? new Map<string, string>() : undefined;
+    const incoming: SharedCredential[] = [];
+    if (importedIds) {
+      for (const entry of shared) {
+        if (importedIds.has(entry.id)) throw new WrongPassphraseError();
+        const id = crypto.randomUUID();
+        importedIds.set(entry.id, id);
+        incoming.push({ ...entry, id, password: await sealSecret(entry.password) });
+      }
+      parseCredentials(JSON.stringify(incoming));
+      parseCredentials(localStorage.getItem(CREDENTIALS_KEY));
+      for (const owner of [...(data.connections?.connections ?? []), ...(data.profiles ?? [])]) {
+        transferLinks(owner, importedIds);
+      }
+    }
+
+    if (bundle.version === 2 || bundle.version === 3) {
       const include = 'managedKeys' in data && !skipCredentials;
       if (include && (!credentialsPassphrase || !isBackupSealed(data.managedKeys))) {
         throw new WrongPassphraseError();
@@ -555,10 +608,18 @@ export async function applyConfigBundle(
           }
         }
       }
+      if (importedIds) {
+        for (const c of payload.connections) {
+          const values = locallySealedCredentials.get(c.id);
+          if (values && (hasSecret(values) || values.jumpHosts?.some(hasSecret))) continue;
+          if (LINK_FIELDS.some(field => c[field]) || c.jumpHosts?.some(hop => hop.credentialId)) result.credentials += 1;
+        }
+      }
       result.connections = ConnectionStorageManager.importConnections(
         JSON.stringify(payload),
         merge,
         locallySealedCredentials,
+        importedIds,
       );
     }
 
@@ -568,8 +629,16 @@ export async function applyConfigBundle(
         JSON.stringify(data.profiles),
         merge,
         profileIds,
+        importedIds,
       );
       result.profiles = importedCount;
+    }
+
+    if (incoming.length) {
+      // Independent entries may still be used by profiles not included in a
+      // partial backup. Restore under fresh IDs without deleting those entries.
+      const current = parseCredentials(localStorage.getItem(CREDENTIALS_KEY));
+      localStorage.setItem(CREDENTIALS_KEY, JSON.stringify([...current, ...incoming]));
     }
 
     // 3c. Terminal appearance ---------------------------------------------------
@@ -651,6 +720,7 @@ export async function applyConfigBundle(
       window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
     }
 
+    if (incoming.length) window.dispatchEvent(new Event('rshell-shared-credentials-changed'));
     return result;
   } catch (error) {
     if (managedImportId) await recoverManagedBackup();

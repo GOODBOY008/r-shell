@@ -7,6 +7,7 @@
  */
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { invoke } from '@tauri-apps/api/core';
 import { ConnectionDialog, type ConnectionConfig } from '../components/connection-dialog';
 import { ConnectionStorageManager, type ConnectionData } from '../lib/connection-storage';
 import { toConnectionConfig } from '../lib/connection-config';
@@ -14,6 +15,10 @@ import { APP_SETTINGS_STORAGE_KEY } from '../lib/keyboard-shortcuts';
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async () => vi.fn()),
 }));
 
 vi.mock('sonner', () => ({
@@ -63,6 +68,76 @@ beforeEach(() => {
 async function switchToAdvancedTab() {
   fireEvent.mouseDown(screen.getByRole('tab', { name: 'Advanced' }), { button: 0 });
 }
+
+it('saves rules before first login and hides saved-rule actions for a one-off session', async ({ onTestFinished }) => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  onTestFinished(() => vi.unstubAllGlobals());
+  vi.mocked(invoke).mockImplementation(async command => command === 'ssh_connect' ? { success: true } : []);
+  const connected = vi.fn();
+  render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={connected} />);
+  fireEvent.change(screen.getByLabelText('Connection Name'), { target: { value: 'New gateway' } });
+  fireEvent.change(screen.getByLabelText('Host'), { target: { value: 'example.com' } });
+  fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'ops' } });
+  fireEvent.mouseDown(screen.getByRole('tab', { name: 'Port Forwarding' }), { button: 0 });
+  fireEvent.click(screen.getByRole('switch', { name: 'Save as persistent connection' }));
+  expect(screen.queryByRole('button', { name: 'New rule' })).toBeNull();
+  fireEvent.click(screen.getByRole('switch', { name: 'Save as persistent connection' }));
+  fireEvent.click(screen.getByRole('button', { name: 'New rule' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Dynamic -D' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+  await waitFor(() => expect(connected).toHaveBeenCalledOnce());
+  const saved = ConnectionStorageManager.getConnection(connected.mock.calls[0][0].id);
+  expect(saved?.forwardRules).toEqual([expect.objectContaining({ kind: 'dynamic', bindPort: 1080, startOnConnect: false })]);
+});
+
+it('edits SSH rules offline and commits them only when saving the connection', async ({ onTestFinished }) => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  onTestFinished(() => vi.unstubAllGlobals());
+  vi.mocked(invoke).mockResolvedValue([]);
+  const saved = ConnectionStorageManager.saveConnectionWithId('gateway', {
+    name: 'Gateway', host: 'example.com', port: 22, protocol: 'SSH', username: 'operator', authMethod: 'password',
+  });
+  const onSave = vi.fn();
+  const dialog = render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={vi.fn()} onSave={onSave} editingConnection={toConnectionConfig(saved)} />);
+  const openRules = () => fireEvent.mouseDown(screen.getByRole('tab', { name: 'Port Forwarding' }), { button: 0 });
+  openRules();
+  fireEvent.click(screen.getByRole('button', { name: 'New rule' }));
+  fireEvent.change(screen.getByLabelText('Rule name (optional)'), { target: { value: 'Dev DB' } });
+  fireEvent.change(screen.getByLabelText('Listen port'), { target: { value: '15432' } });
+  fireEvent.change(screen.getByLabelText('Target port'), { target: { value: '5432' } });
+  const auto = screen.getByRole('checkbox', { name: 'Start on connect' });
+  expect(auto.getAttribute('aria-checked')).toBe('false');
+  fireEvent.click(auto);
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  expect(await screen.findByText('Dev DB')).toBeTruthy();
+  expect(ConnectionStorageManager.getConnection(saved.id)?.forwardRules).toBeUndefined();
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  await waitFor(() => expect(onSave).toHaveBeenCalled());
+  const updated = ConnectionStorageManager.getConnection(saved.id)!;
+  expect(updated.forwardRules).toEqual([{
+    ruleId: expect.any(String), kind: 'local', bindAddress: '127.0.0.1', bindPort: 15432,
+    targetHost: '127.0.0.1', targetPort: 5432, startOnConnect: true, name: 'Dev DB',
+  }]);
+  dialog.unmount();
+  render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={vi.fn()} editingConnection={toConnectionConfig(updated)} />);
+  openRules();
+  expect(screen.getByText('Dev DB')).toBeTruthy();
+  expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === 'start_forward')).toBe(false);
+});
+
+it('does not restore an old automatic rule on a credential-only save', async () => {
+  const saved = ConnectionStorageManager.saveConnectionWithId('old-route', {
+    name: 'Gateway', host: 'example.com', port: 22, protocol: 'SSH', username: 'dev',
+    forwardRules: [{ ruleId: 'old', kind: 'dynamic', name: 'Browser', bindAddress: '127.0.0.1', bindPort: 1080, startOnConnect: true }],
+  });
+  const onSave = vi.fn();
+  render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={vi.fn()} onSave={onSave} editingConnection={toConnectionConfig(saved)} />);
+  ConnectionStorageManager.updateConnection(saved.id, { forwardRules: [] });
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  await waitFor(() => expect(onSave).toHaveBeenCalled());
+  expect(ConnectionStorageManager.getConnection(saved.id)?.forwardRules).toEqual([]);
+});
 
 it('saves the default RDP scaling and shows it when the connection is reopened', async () => {
   const saved = ConnectionStorageManager.saveConnectionWithId('rdp-scaling', {
@@ -168,6 +243,30 @@ describe('edit advanced options round-trip (real storage)', () => {
     await waitFor(() => expect(onSave).toHaveBeenCalled());
     expect(ConnectionStorageManager.getConnection('imported')).toMatchObject({ ...endpoint, name: 'Custom label', notes: 'Keep notes', sshConfigSource: saved.sshConfigSource });
   });
+  it('persists and reopens terminal-only mode through the saved connection editor', async () => {
+    const saved = ConnectionStorageManager.saveConnectionWithId('menu', {
+      name: 'Gateway', host: 'menu.example', port: 22, protocol: 'SSH', username: 'ops', authMethod: 'password',
+    });
+    const renderEditor = (record: ConnectionData) => render(
+      <ConnectionDialog open onOpenChange={vi.fn()} onConnect={vi.fn()} editingConnection={toConnectionConfig(record)} />,
+    );
+    const toggle = () => screen.getByRole('switch', { name: 'Terminal only' });
+    const view = renderEditor(saved);
+    await switchToAdvancedTab();
+    expect(toggle().getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(toggle());
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(ConnectionStorageManager.getConnection(saved.id)?.terminalOnly).toBe(true));
+    view.unmount();
+
+    renderEditor(ConnectionStorageManager.getConnection(saved.id)!);
+    await switchToAdvancedTab();
+    expect(toggle().getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(toggle());
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(ConnectionStorageManager.getConnection(saved.id)!.terminalOnly ?? false).toBe(false));
+  });
+
   it('compression OFF survives save → re-open as OFF', async () => {
     ConnectionStorageManager.saveConnectionWithId('c1', {
       name: 'My Server',
@@ -194,9 +293,9 @@ describe('edit advanced options round-trip (real storage)', () => {
       />,
     );
     await switchToAdvancedTab();
-    const switches = await screen.findAllByRole('switch');
-    expect(switches[0].getAttribute('data-state')).toBe('checked'); // compression starts ON
-    fireEvent.click(switches[0]); // compression → OFF
+    const compression = await screen.findByRole('switch', { name: 'Enable Compression' });
+    expect(compression.getAttribute('data-state')).toBe('checked');
+    fireEvent.click(compression);
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
     // handleSave is async (seals secrets via IPC) — wait for the persist.
@@ -219,8 +318,7 @@ describe('edit advanced options round-trip (real storage)', () => {
       />,
     );
     await switchToAdvancedTab();
-    const switches2 = await screen.findAllByRole('switch');
-    expect(switches2[0].getAttribute('data-state')).toBe('unchecked');
+    expect(screen.getByRole('switch', { name: 'Enable Compression' }).getAttribute('data-state')).toBe('unchecked');
   });
 
   it('keepalive interval edit survives save → re-open', async () => {

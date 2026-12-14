@@ -137,7 +137,12 @@ pub(crate) async fn execute(
     let mut permit = None;
     let exchange = async {
         permit = Some(job.limit.acquire().await.map_err(|e| e.to_string())?);
-        let session = client.read().await.session.clone().ok_or("Not connected")?;
+        let session = client
+            .read()
+            .await
+            .command_session()
+            .map_err(|e| e.to_string())?
+            .clone();
         channel = Some(
             session
                 .channel_open_session()
@@ -304,6 +309,7 @@ mod tests {
             connect_timeout: 5,
             tunnel: None,
             x11: None,
+            terminal_only: false,
         };
         manager
             .create_connection("monitor-test".into(), config)

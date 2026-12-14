@@ -53,5 +53,6 @@ export function toConnectionConfig(data: ConnectionData): ConnectionConfig {
     keepAliveInterval: data.keepAliveInterval,
     serverAliveCountMax: data.serverAliveCountMax,
     x11: data.x11,
+    forwardRules: data.forwardRules,
   };
 }

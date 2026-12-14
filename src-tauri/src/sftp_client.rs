@@ -155,6 +155,7 @@ async fn authenticate_sftp_session_inner(
         &config.username,
         &config.auth_method,
         auth_timeout_for(config.connect_timeout),
+        None,
     )
     .await
 }
@@ -166,6 +167,7 @@ fn sftp_transport_config(config: &SftpConfig, window_size: u32) -> client::Confi
         port: config.port,
         username: config.username.clone(),
         auth_method: config.auth_method.clone(),
+        terminal_only: false,
         tunnel: config.tunnel.clone(),
         proxy: None,
         compression: options.compression,
@@ -199,7 +201,7 @@ impl StandaloneSftpClient {
         // out instantly.
         let connection_timeout = Duration::from_secs(config.connect_timeout.max(1));
 
-        let mut ssh_session = crate::ssh::dial_ssh(
+        let (mut ssh_session, _) = crate::ssh::dial_ssh(
             ssh_config,
             &config.host,
             config.port,
@@ -209,6 +211,7 @@ impl StandaloneSftpClient {
             None,
             crate::ssh::fresh_x11_registry(),
             connection_timeout,
+            None,
         )
         .await?;
 
@@ -296,7 +299,7 @@ impl StandaloneSftpClient {
         let dials = (0..count).map(|_| {
             let ssh_config = sftp_transport_config(config, window_size);
             async move {
-                let mut session = crate::ssh::dial_ssh(
+                let (mut session, _) = crate::ssh::dial_ssh(
                     ssh_config,
                     &config.host,
                     config.port,
@@ -306,6 +309,7 @@ impl StandaloneSftpClient {
                     None,
                     crate::ssh::fresh_x11_registry(),
                     timeout,
+                    None,
                 )
                 .await?;
                 authenticate_sftp_session(&mut session, config).await?;

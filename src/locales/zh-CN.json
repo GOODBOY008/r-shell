@@ -1,4 +1,26 @@
 {
+  "folderCredentials": {
+    "title": "默认凭据",
+    "hint": "仅用于本机在此文件夹中新建的连接",
+    "none": "无",
+    "applied": "文件夹默认凭据 · {{name}}",
+    "clear": "此连接不使用默认凭据",
+    "failed": "无法保存默认凭据。"
+  },
+  "sharedCredentials": {
+    "source": "凭据来源 · {{role}}",
+    "manual": "手动输入",
+    "ask": "每次询问",
+    "manage": "管理凭据",
+    "saveAs": "另存为新凭据",
+    "missingSelection": "凭据不可用，请选择其他凭据或手动输入密码。",
+    "unavailable": "无法解密已保存的凭据，请检查凭据后重试。",
+    "stale": "编辑期间凭据已变更，请重新打开编辑窗口后再保存。",
+    "corrupt": "无法读取凭据或关联信息，未做任何更改。",
+    "disabled": "请先在安全设置中允许保存密码。",
+    "invalid": "请检查凭据类型、账号和密码。",
+    "inUse": "该凭据仍在使用中，请先更换关联的凭据。"
+  },
   "fontFamilySelect": {
     "fileFilter": "字体",
     "defaultLabel": "自定义字体",
@@ -12,6 +34,48 @@
     "loadError": "无法加载字体文件",
     "remove": "删除自定义字体 {{name}}",
     "removeError": "设置已保存，所选字体未能删除。请再次点击保存以重试。"
+  },
+  "sharedManager": {
+    "title": "共享凭据",
+    "description": "保存一份账号或密码，供多个连接使用。",
+    "create": "新建凭据",
+    "edit": "编辑凭据",
+    "name": "凭据名称",
+    "type": "凭据类型",
+    "account": "用户名和密码",
+    "secret": "仅密码",
+    "domain": "RDP 域（可选）",
+    "source": "密码来源",
+    "manual": "手动输入密码",
+    "fromExisting": "从现有连接提取",
+    "sourceHint": "保存时会复制此连接的密码。下一步可选择要关联的连接。",
+    "empty": "尚无共享凭据。",
+    "disabled": "如需保存密码，请先在安全设置中允许保存密码并保存设置。",
+    "unavailable": "无法读取凭据或关联记录，请先修复存储的数据。",
+    "failed": "保存失败，请检查已保存的凭据后重试。",
+    "changed": "数据已变更，请重新打开凭据管理器查看最新内容。",
+    "updated": "更新于 {{date}}",
+    "references": "关联用途 · {{total}}",
+    "unused": "暂无关联。",
+    "folder": "文件夹内新建连接的默认凭据",
+    "used": "删除前需先解除所有关联或改用其他凭据。",
+    "delete": "删除「{{name}}」？",
+    "newPassword": "新密码",
+    "unchanged": "留空保留原密码",
+    "impact": "所有关联项将在下次认证时使用新凭据。此操作不会修改服务器上的密码。",
+    "link": "批量关联",
+    "linkTo": "关联到「{{name}}」",
+    "review": "检查所选项（{{total}}）",
+    "replace": "所选用途原有的独立密码或关联将被替换。其他用途保持不变。",
+    "confirm": "确认关联（{{total}}）",
+    "mismatch": "将更换账号",
+    "matches": "选择同名同域的登录项",
+    "missing": "凭据缺失",
+    "login": "登录",
+    "proxy": "代理",
+    "tunnel": "SSH 隧道",
+    "hop": "跳板机 {{number}}",
+    "profile": "{{name}}（配置文件）"
   },
   "managedKeys": {
     "missingHere": "此设备缺少密钥 {{id}}。请导入匹配的私钥，或在上方选择替代密钥。",
@@ -67,6 +131,8 @@
     "closeFailed": "无法关闭本地 shell。"
   },
   "common": {
+    "showPassword": "显示密码",
+    "hidePassword": "隐藏密码",
     "cancel": "取消",
     "save": "保存",
     "delete": "删除",
@@ -278,6 +344,8 @@
       "verifyCertDesc": "拒绝不受信任或自签名证书。仅在你信任服务器的自签名证书时关闭。"
     },
     "advanced": {
+      "terminalOnly": "仅终端",
+      "terminalOnlyDesc": "适用于菜单式堡垒机。每个标签页都会重新登录，并且只打开终端。",
       "enableCompression": "启用压缩",
       "enableCompressionDesc": "压缩数据以改善慢速连接的性能",
       "keepAlive": "保持连接",
@@ -1891,19 +1959,67 @@
   },
   "portForwarding": {
     "title": "端口转发",
-    "noProxies": "没有正在运行的 SOCKS 代理",
-    "newProxy": "新建 SOCKS 代理",
-    "bindAddress": "绑定地址",
-    "bindPort": "端口",
+    "current": "当前连接",
+    "all": "全部运行中",
+    "noConnection": "连接到 SSH 服务器后即可添加规则。",
+    "noRules": "当前连接没有转发规则。",
+    "noneRunning": "没有正在运行的转发。",
+    "requiresSavedConnection": "请先勾选“保存为连接”，再配置转发规则。",
+    "newRule": "新建规则",
+    "editRule": "编辑规则",
+    "deleteRule": "删除“{{name}}”？",
+    "deleteHint": "此操作会从保存的连接中移除此规则。",
+    "ruleName": "规则名称（可选）",
+    "kind": {
+      "local": "本地 -L",
+      "remote": "远程 -R",
+      "dynamic": "动态 -D"
+    },
+    "hint": {
+      "local": "在本机监听，从 SSH 服务器访问目标。",
+      "remote": "在 SSH 服务器上监听，从本机访问目标。",
+      "dynamic": "在本机启动 SOCKS4/5 代理。目标地址由每次请求指定。"
+    },
+    "listenLocal": "本机监听地址",
+    "listenRemote": "远端监听地址",
+    "bindPort": "监听端口",
+    "targetRemote": "远端侧目标主机",
+    "targetLocal": "本机侧目标主机",
+    "targetPort": "目标端口",
+    "remotePolicy": "SSH 服务器可能会覆盖请求的监听地址。",
+    "externalWarning": "在 {{address}} 上监听可能会允许其他计算机访问此服务。",
+    "allowExternal": "允许外部访问",
+    "saveRule": "保存到当前连接",
+    "startOnConnect": "连接时启动",
+    "local": "本机侧",
+    "remote": "远端侧",
+    "temporary": "仅本次会话",
+    "saved": "已保存",
+    "state": {
+      "stopped": "已停止",
+      "starting": "正在启动…",
+      "listening": "监听中",
+      "stopping": "正在停止…",
+      "failed": "启动失败",
+      "releaseUnconfirmed": "远端尚未确认释放端口"
+    },
     "start": "启动",
-    "stop": "停止代理",
-    "started": "SOCKS 代理已监听 {{address}}:{{port}}",
-    "startFailed": "启动代理失败",
-    "stopped": "代理已停止",
-    "stopFailed": "停止代理失败",
-    "noConnection": "没有活动连接",
-    "invalidPort": "端口号无效",
-    "alreadyRunning": "该连接在此端口上已有正在运行的代理"
+    "stop": "停止",
+    "retry": "重试",
+    "retryStop": "重试停止",
+    "dismiss": "关闭",
+    "confirmStop": "停止“{{name}}”？",
+    "stopFirst": "请先在端口转发面板停止此规则，再编辑或删除。",
+    "invalidAddress": "请输入 IPv4 或 IPv6 监听地址。",
+    "invalidPort": "请输入 1 到 65535 之间的端口号。",
+    "invalidHost": "请输入目标主机名或 IP 地址。",
+    "saveFailed": "无法保存转发规则。",
+    "startOnConnectFailed": "无法启动“{{name}}”。",
+    "startFailed": "无法启动转发。",
+    "stopFailed": "无法停止转发。",
+    "lastError": "最近错误 · {{error}}",
+    "streams_other": "{{count}} 条活动连接",
+    "stopStreams_other": "此操作将断开 {{count}} 条活动连接。"
   },
   "hostKey": {
     "changedTitle": "主机密钥已更改",
@@ -2588,6 +2704,7 @@
       "error": "同步需要处理"
     },
     "groups": {
+      "sharedCredentials": "共享凭据",
       "managedKeys": "托管 SSH 密钥",
       "keyPassphrases": "已保存的私钥口令",
       "folders": "分组",
@@ -2694,5 +2811,12 @@
       "keepSecret": "访问密钥留空即可沿用已保存的凭据。轮换时请填写新密钥，临时凭据还需填写配套的会话令牌。",
       "savedToken": "已保存的凭据包含会话令牌。填写新密钥时请同时填写相应的新令牌。"
     }
+  },
+  "sshAuthPrompt": {
+    "title": "SSH 身份验证",
+    "description": "{{username}} 正在登录 {{host}}。",
+    "submit": "继续",
+    "response": "回答 {{number}}",
+    "sendFailed": "无法发送回答，请重试。"
   }
 }

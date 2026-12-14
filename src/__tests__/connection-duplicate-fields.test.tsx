@@ -78,6 +78,20 @@ describe('ConnectionManager duplicate', () => {
     cleanup();
   });
 
+  it('gives copied rules fresh IDs and requires opt-in for the new connection', () => {
+    const rule = {
+      ruleId: 'proxy', name: 'Proxy', kind: 'dynamic' as const, bindAddress: '127.0.0.1', bindPort: 1080, startOnConnect: true,
+    };
+    ConnectionStorageManager.updateConnection(FULL_CONNECTION.id, { forwardRules: [rule] });
+    render(<ConnectionManager onConnectionSelect={vi.fn()} selectedConnectionId={null} activeConnections={new Set()} />);
+    fireEvent.contextMenu(screen.getByText('Full Server'));
+    fireEvent.click(screen.getByText('Duplicate Connection'));
+    const copy = ConnectionStorageManager.getConnections().find(c => c.name === 'Full Server (Copy)');
+    expect(copy?.forwardRules).toEqual([{ ...rule, ruleId: expect.any(String), startOnConnect: false }]);
+    expect(copy?.forwardRules?.[0].ruleId).not.toBe(rule.ruleId);
+    expect(ConnectionStorageManager.getConnection(FULL_CONNECTION.id)?.forwardRules).toEqual([rule]);
+  });
+
   it('keeps all advanced fields when duplicating a connection', () => {
     render(
       <ConnectionManager

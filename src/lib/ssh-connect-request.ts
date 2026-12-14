@@ -1,3 +1,4 @@
+import { clearInteractiveCredentials } from './credential-links';
 import { assertLocalKeyBindings } from './config-sync/key-bindings';
 import { type SshExtendedOptions, type SshIdentityRequest, sshIdentityRequest } from './ssh-options';
 import { getHostKeyPolicy, type HostKeyPolicy } from './host-key';
@@ -96,6 +97,7 @@ export interface SshConnectRequest extends SshIdentityRequest, ProxyConnectField
   connection_id: string;
   /** Lease a matching authenticated SSH transport for dashboard channels. */
   reuse_existing?: boolean;
+  terminal_only: boolean;
   host: string;
   port: number;
   username: string;
@@ -136,8 +138,10 @@ export interface SshConnectRequest extends SshIdentityRequest, ProxyConnectField
  */
 export function buildSshConnectRequest(
   connectionId: string,
-  source: SshConnectRequestSource,
+  input: SshConnectRequestSource,
 ): SshConnectRequest {
+  const source = { ...input };
+  clearInteractiveCredentials(source);
   assertLocalKeyBindings(source);
   const keepAlive = source.keepAlive !== false;
   const tunnelEnabled = source.tunnelEnabled === true;
@@ -145,6 +149,7 @@ export function buildSshConnectRequest(
   return {
     ...sshIdentityRequest(source),
     connection_id: connectionId,
+    terminal_only: source.terminalOnly === true,
     host: source.host,
     port: source.port || 22,
     username: source.username,
@@ -237,8 +242,10 @@ export interface SftpConnectRequest extends SshIdentityRequest {
  */
 export function buildSftpConnectRequest(
   connectionId: string,
-  source: SftpConnectRequestSource,
+  input: SftpConnectRequestSource,
 ): SftpConnectRequest {
+  const source = { ...input };
+  clearInteractiveCredentials(source);
   assertLocalKeyBindings(source);
   const tunnelEnabled = source.tunnelEnabled === true;
 
@@ -253,7 +260,7 @@ export function buildSftpConnectRequest(
     port: source.port || 22,
     username: source.username,
     auth_method: source.authMethod || 'password',
-    password: source.password || '',
+    password: source.authMethod === 'keyboard-interactive' ? null : source.password || '',
     ...(source.managedKeyId && { managed_key_id: source.managedKeyId }),
     key_path: source.managedKeyId ? null : source.privateKeyPath || null,
     passphrase: source.managedKeyId ? null : source.passphrase || null,

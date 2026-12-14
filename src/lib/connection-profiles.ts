@@ -1,3 +1,5 @@
+import { displayCredentials, stripLinkedSecrets, withCredentialNames } from './credential-links';
+import { transferLinks } from './credential-transfer';
 import type { SshExtendedOptions } from '@/lib/ssh-options';
 /**
  * Connection Profile Management
@@ -11,7 +13,7 @@ export interface ConnectionProfile extends SshExtendedOptions {
   host: string;
   port: number;
   username: string;
-  authMethod: 'password' | 'key' | 'auto';
+  authMethod: 'password' | 'key' | 'auto' | 'keyboard-interactive';
   password?: string; // Note: In production, use encrypted storage
   privateKey?: string;
   createdAt: string;
@@ -53,7 +55,7 @@ export class ConnectionProfileManager {
     const profiles = this.getProfiles();
     
     const newProfile: ConnectionProfile = {
-      ...profile,
+      ...stripLinkedSecrets(profile),
       id: crypto.randomUUID(),
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -74,11 +76,11 @@ export class ConnectionProfileManager {
     
     if (index === -1) return null;
     
-    profiles[index] = {
+    profiles[index] = stripLinkedSecrets({
       ...profiles[index],
       ...updates,
       updatedAt: new Date().toISOString(),
-    };
+    });
     
     localStorage.setItem(STORAGE_KEY, JSON.stringify(profiles));
     return profiles[index];
@@ -101,14 +103,20 @@ export class ConnectionProfileManager {
    * Export profiles as JSON
    */
   static exportProfiles(): string {
-    const profiles = this.getProfiles();
-    return JSON.stringify(withoutSecrets(profiles), null, 2);
+    const credentials = displayCredentials();
+    const profiles = this.getProfiles().map(profile =>
+      transferLinks(withoutSecrets(withCredentialNames(profile, credentials)))
+    );
+    return JSON.stringify(profiles, null, 2);
   }
 
   /**
    * Import profiles from JSON
    */
-  static importProfiles(json: string, merge: boolean = false, importedIds?: ReadonlyMap<string, string>): number {
+  static importProfiles(
+    json: string, merge: boolean = false, importedIds?: ReadonlyMap<string, string>,
+    importedCredentialIds?: ReadonlyMap<string, string>,
+  ): number {
     try {
       const imported = JSON.parse(json) as ConnectionProfile[];
       
@@ -122,7 +130,7 @@ export class ConnectionProfileManager {
       // predate export sanitization — never persist secrets coming from
       // outside (storage secrets are handled by the startup seal migration).
       imported.forEach(profile => {
-        const clone = withoutSecrets(profile);
+        const clone = transferLinks(withoutSecrets(profile), importedCredentialIds);
         profiles.push({
           ...clone,
           id: importedIds?.get(profile.id) ?? crypto.randomUUID(),

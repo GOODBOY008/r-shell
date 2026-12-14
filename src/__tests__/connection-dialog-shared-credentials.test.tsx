@@ -1,0 +1,323 @@
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { invoke } from '@tauri-apps/api/core';
+import { toast } from 'sonner';
+import { ConnectionDialog } from '../components/connection-dialog';
+import { toConnectionConfig } from '../lib/connection-config';
+import { ConnectionStorageManager as store, type ConnectionData } from '../lib/connection-storage';
+import { CREDENTIALS_KEY } from '../lib/credential-links';
+import { APP_SETTINGS_STORAGE_KEY } from '../lib/keyboard-shortcuts';
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => vi.fn()) }));
+vi.mock('sonner', () => ({ toast: { error: vi.fn(), info: vi.fn(), success: vi.fn() } }));
+
+beforeAll(() => { Element.prototype.scrollIntoView = vi.fn(); });
+beforeEach(() => {
+  vi.clearAllMocks();
+  localStorage.clear();
+  const updatedAt = new Date().toISOString();
+  localStorage.setItem(CREDENTIALS_KEY, JSON.stringify([
+    { id: 'account', username: 'ops', domain: 'CORP', name: 'Production', password: 'v1:test:target', updatedAt },
+    { id: 'network', username: 'gateway', name: 'Network', password: 'v1:test:proxy', updatedAt },
+    { id: 'secret', name: 'Secret only', password: 'v1:test:sudo', updatedAt },
+  ]));
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+    if (cmd === 'credential_seal') return 'v1:test:sealed';
+    if (cmd === 'credential_open') return 'opened-' + (args as { sealed: string }).sealed.split(':')[2];
+    if (cmd === 'ssh_connect') return { success: true };
+    return [];
+  });
+});
+
+function tab(name: string) {
+  fireEvent.mouseDown(screen.getByRole('tab', { name }), { button: 0 });
+}
+
+function source(role: string) {
+  return screen.getByRole('combobox', { name: `Credential source · ${role}` });
+}
+
+function openSource(role: string) {
+  const trigger = source(role);
+  expect(trigger.dataset.slot).toBe('select-trigger');
+  fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+  return within(screen.getByRole('listbox'));
+}
+
+function choose(role: string, name: string | RegExp) {
+  fireEvent.click(openSource(role).getByRole('option', { name }));
+}
+
+function type(label: string, value: string) {
+  fireEvent.change(screen.getByLabelText(label), { target: { value } });
+}
+
+function click(name: string) {
+  fireEvent.click(screen.getByRole('button', { name }));
+}
+
+function edit(overrides: Partial<ConnectionData> = {}, pendingLogin = false) {
+  const saved = store.saveConnectionWithId('existing', {
+    name: 'Gateway', host: 'server.test', username: 'local', port: 22, protocol: 'SSH',
+    authMethod: 'password', password: 'v1:test:old', ...overrides,
+  });
+  const onSave = vi.fn();
+  render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={vi.fn()} onSave={onSave} pendingLogin={pendingLogin} editingConnection={toConnectionConfig(saved)} />);
+  return onSave;
+}
+
+function create() {
+  const onConnect = vi.fn();
+  render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={onConnect} />);
+  type('Connection Name', 'New server');
+  type('Host', 'server.test');
+  return onConnect;
+}
+
+describe('connection dialog shared credentials', () => {
+  it('links independent login, sudo, proxy and jump credentials and opens only the ones needed at connect', async () => {
+    const onConnect = create();
+    tab('Auth');
+    choose('Password', /Production/);
+    choose('sudo password (optional)', 'Secret only');
+    expect(screen.queryByLabelText('Password')).toBeNull();
+    tab('Proxy');
+    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Proxy Type' }), { key: 'ArrowDown' });
+    fireEvent.click(await screen.findByRole('option', { name: 'HTTP Proxy' }));
+    type('Proxy Host', 'proxy.test');
+    choose('Proxy Password', /Network/);
+    expect((screen.getByLabelText('Proxy Username') as HTMLInputElement).readOnly).toBe(true);
+    tab('Tunnel');
+    fireEvent.click(screen.getByRole('switch', { name: 'Enable SSH Tunnel' }));
+    type('Tunnel Host', 'jump.test');
+    choose('Tunnel Password', /Network/);
+    click('Edit as a jump host chain');
+    expect(source('Jump host 1').textContent).toContain('Network');
+    choose('Jump host 1', /Production/);
+    click('Connect');
+    await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
+    expect(invoke).toHaveBeenCalledWith('ssh_connect', { request: expect.objectContaining({
+      username: 'ops', password: 'opened-target', proxy_username: 'gateway', proxy_password: 'opened-proxy',
+      jump_hosts: [expect.objectContaining({ username: 'ops', password: 'opened-target' })],
+    }) });
+    expect(invoke).not.toHaveBeenCalledWith('credential_open', { sealed: 'v1:test:sudo' });
+    const [saved] = store.getConnections();
+    expect(saved).toMatchObject({
+      credentialId: 'account', sudoCredentialId: 'secret', proxyCredentialId: 'network',
+      jumpHosts: [{ credentialId: 'account' }],
+    });
+    for (const k of ['password', 'proxyPassword', 'sudoPassword', 'tunnelCredentialId']) expect(saved).not.toHaveProperty(k);
+    expect(saved.jumpHosts![0]).not.toHaveProperty('password');
+    expect(localStorage.getItem('r-shell-connections')).not.toContain('opened-');
+  });
+
+  it.each(['typed', 'shared'])('discards the %s password when switching to keyboard-interactive', async source => {
+    const onConnect = create();
+    type('Username', 'ops');
+    tab('Auth');
+    if (source === 'typed') type('Password', 'draft-password');
+    else choose('Password', /Production/);
+    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Authentication Method' }), { key: 'ArrowDown' });
+    fireEvent.click(screen.getByRole('option', { name: 'Keyboard Interactive' }));
+    click('Connect');
+    await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
+
+    expect(invoke).toHaveBeenCalledWith('ssh_connect', { request: expect.objectContaining({
+      auth_method: 'keyboard-interactive', password: null,
+    }) });
+    expect(invoke).not.toHaveBeenCalledWith('credential_seal', { secret: 'draft-password' });
+    expect(invoke).not.toHaveBeenCalledWith('credential_open', { sealed: 'v1:test:target' });
+    const [saved] = store.getConnections();
+    expect(saved.authMethod).toBe('keyboard-interactive');
+    expect(saved.credentialId).toBeUndefined();
+    expect(saved.password).toBeFalsy();
+  });
+
+  it('removes the retained sealed password when editing a saved login to keyboard-interactive', async () => {
+    const onSave = edit();
+    tab('Auth');
+    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Authentication Method' }), { key: 'ArrowDown' });
+    fireEvent.click(screen.getByRole('option', { name: 'Keyboard Interactive' }));
+    click('Save');
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    const saved = store.getConnection('existing')!;
+    expect(saved.authMethod).toBe('keyboard-interactive');
+    expect(saved.password).toBeFalsy();
+    expect(invoke).not.toHaveBeenCalledWith('credential_open', { sealed: 'v1:test:old' });
+  });
+
+  it.each([true, false])('replaces saved RDP password and domain without opening a secret (saving allowed %s)', async allowed => {
+    localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ allowPasswordSaving: allowed }));
+    const onSave = edit({ protocol: 'RDP', domain: 'OLD' });
+    tab('Auth');
+    choose('Password', /Production/);
+    tab('Connection');
+    expect((screen.getByDisplayValue('CORP') as HTMLInputElement).readOnly).toBe(true);
+    expect((screen.getByDisplayValue('ops') as HTMLInputElement).readOnly).toBe(true);
+    click('Save');
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    const saved = store.getConnection('existing')!;
+    expect(saved).toMatchObject({ domain: 'CORP', username: 'ops', credentialId: 'account' });
+    expect(saved).not.toHaveProperty('password');
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('limits VNC to password-only entries and resolves the desktop password without persisting it', async () => {
+    const onConnect = create();
+    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Protocol' }), { key: 'ArrowDown' });
+    fireEvent.click(await screen.findByRole('option', { name: 'VNC' }));
+    tab('Auth');
+    const menu = openSource('Password');
+    expect(menu.queryByRole('option', { name: /Production/ })).toBeNull();
+    fireEvent.click(menu.getByRole('option', { name: 'Secret only' }));
+    click('Connect');
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith(expect.objectContaining({ password: 'opened-sudo' })));
+    const [saved] = store.getConnections();
+    expect(saved.vncCredentialId).toBe('secret');
+    expect(saved).not.toHaveProperty('password');
+    expect(saved).not.toHaveProperty('vncPassword');
+  });
+
+  it('passes a one-time password to a pending connection without persisting it or the old one', async () => {
+    const onSave = edit();
+    tab('Auth');
+    choose('Password', 'Ask every time');
+    type('Password', 'one-time');
+    click('Save');
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ password: 'one-time', askForPassword: true })));
+    expect(store.getConnection('existing')).toMatchObject({ askForPassword: true });
+    expect(store.getConnection('existing')).not.toHaveProperty('password');
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('lets the user detach a missing link and re-enter an independent password', async () => {
+    const onSave = edit({ credentialId: 'missing' });
+    tab('Auth');
+    const trigger = source('Password');
+    expect(trigger.getAttribute('aria-invalid')).toBe('true');
+    expect(trigger.getAttribute('aria-describedby')).toBe(screen.getByRole('alert').id);
+    const menu = openSource('Password');
+    expect(menu.getByRole('option', { name: 'Missing credential' }).getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(menu.getByRole('option', { name: 'Enter manually' }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(trigger.hasAttribute('aria-describedby')).toBe(false);
+    expect((screen.getByLabelText('Password') as HTMLInputElement).value).toBe('');
+    type('Password', 'replacement');
+    click('Save');
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    const saved = store.getConnection('existing')!;
+    expect(saved).not.toHaveProperty('credentialId');
+    expect(saved.password).toBe('v1:test:sealed');
+  });
+
+  it('never overwrites a newer bulk assignment from the credential manager', async () => {
+    const onSave = edit();
+    store.updateConnection('existing', { credentialId: 'account' });
+    click('Save');
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(onSave).not.toHaveBeenCalled();
+    expect(store.getConnection('existing')!.credentialId).toBe('account');
+  });
+
+  it.each(['FTP', 'SFTP', 'RDP'])('passes the selected %s account to App without copying its password', async protocol => {
+    const onConnect = create();
+    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Protocol' }), { key: 'ArrowDown' });
+    fireEvent.click(await screen.findByRole('option', { name: protocol }));
+    tab('Auth');
+    choose('Password', /Production/);
+    click('Connect');
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith(expect.objectContaining({
+      username: 'ops', password: 'opened-target', protocol,
+      ...(protocol === 'RDP' ? { domain: 'CORP' } : {}),
+    })));
+    expect(store.getConnections()[0]).toMatchObject({ credentialId: 'account' });
+    expect(store.getConnections()[0]).not.toHaveProperty('password');
+  });
+
+  it.each(['SSH', 'SFTP'])('offers interactive jump authentication only to prompt-capable sessions (%s)', async protocol => {
+    const onSave = edit({
+      protocol, jumpHosts: [{ host: 'gateway.example', port: 22, username: 'ops',
+        authMethod: 'password', password: 'v1:test:jump' }],
+    });
+    tab('Tunnel');
+    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Authentication' }), { key: 'ArrowDown' });
+    const menu = within(screen.getByRole('listbox'));
+    if (protocol === 'SFTP') {
+      expect(menu.queryByRole('option', { name: 'Keyboard Interactive' })).toBeNull();
+      return;
+    }
+    fireEvent.click(menu.getByRole('option', { name: 'Keyboard Interactive' }));
+    expect(screen.queryByRole('combobox', { name: 'Credential source · Jump host 1' })).toBeNull();
+    click('Save');
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    const [hop] = store.getConnection('existing')!.jumpHosts!;
+    expect(hop.authMethod).toBe('keyboard-interactive');
+    expect(hop.password).toBeUndefined();
+  });
+
+  it('clears the old sealed tunnel password when a legacy hop is linked after conversion', async () => {
+    const onSave = edit({
+      tunnelEnabled: true, tunnelHost: 'jump.test', tunnelPort: 22,
+      tunnelUsername: 'ops', tunnelAuthMethod: 'password', tunnelPassword: 'v1:test:legacy',
+    });
+    tab('Tunnel');
+    click('Edit as a jump host chain');
+    choose('Jump host 1', /Production/);
+    click('Save');
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    const saved = store.getConnection('existing')!;
+    expect(saved.jumpHosts![0].credentialId).toBe('account');
+    expect(saved.jumpHosts![0]).not.toHaveProperty('password');
+    expect(saved.tunnelEnabled).toBe(false);
+    expect(JSON.stringify(saved)).not.toContain('v1:test:legacy');
+  });
+
+  it('keeps the editor open and makes no connection attempt when an account cannot be unsealed', async () => {
+    const onConnect = create();
+    tab('Auth');
+    choose('Password', /Production/);
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('locked'));
+    click('Connect');
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(invoke).not.toHaveBeenCalledWith('ssh_connect', expect.anything());
+    expect(onConnect).not.toHaveBeenCalled();
+    expect(store.getConnections()).toHaveLength(0);
+  });
+
+  it('requests a transient password before continuing a pending login', async () => {
+    const onSave = edit({ askForPassword: true }, true);
+    click('Connect');
+    expect(onSave).not.toHaveBeenCalled();
+    type('Password', 'use-once');
+    click('Connect');
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ password: 'use-once' })));
+    expect(localStorage.getItem('r-shell-connections')).not.toContain('use-once');
+  });
+
+  it('opens an ask-every-time connection on the auth tab with an empty field', () => {
+    edit({ askForPassword: true });
+    expect((screen.getByLabelText('Password') as HTMLInputElement).value).toBe('');
+    expect(source('Password').textContent).toBe('Ask every time');
+    expect(screen.queryByRole('button', { name: 'Change Password' })).toBeNull();
+  });
+
+  it('creates a credential from typed values and selects it without saving another copy', async () => {
+    const onConnect = create();
+    type('Username', 'new-user');
+    tab('Auth');
+    type('Password', 'secret-to-share');
+    const login = source('Password').parentElement!;
+    fireEvent.click(within(login).getByRole('button', { name: /save as/i }));
+    type('Credential name', 'New account');
+    click('Save');
+    await waitFor(() => expect(screen.queryByLabelText('Credential name')).toBeNull());
+    expect(screen.queryByLabelText('Password')).toBeNull();
+    click('Connect');
+    await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
+    const [saved] = store.getConnections();
+    expect(saved.credentialId).toBeTruthy();
+    expect(saved).not.toHaveProperty('password');
+    expect(localStorage.getItem(CREDENTIALS_KEY)).not.toContain('secret-to-share');
+  });
+});

@@ -1,5 +1,7 @@
 import { useTranslation } from 'react-i18next';
 import { useManagedKeys } from '@/lib/managed-keys';
+import { CredentialSelect } from './credential-select';
+import { SelectItem } from './ui/select';
 import { ManagedKeyImport } from './managed-key-import';
 
 export function ManagedKeyPicker({ id, selected, onChange }: {
@@ -13,13 +15,12 @@ export function ManagedKeyPicker({ id, selected, onChange }: {
   return (
     <div className="grid min-w-0 gap-2">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <select id={id} aria-label={t('managedKeys.source')}
-          className="min-w-0 flex-1 rounded-md border bg-background p-2 text-sm" value={selected ?? ''}
-          onChange={event => onChange(event.target.value || undefined)}>
-          <option value="">{t('managedKeys.file')}</option>
-          {selected && !keys?.some(key => key.id === selected) && <option value={selected}>{selected}</option>}
-          {keys?.map(key => <option key={key.id} value={key.id}>{key.name} · {key.id}</option>)}
-        </select>
+        <CredentialSelect id={id} aria-label={t('managedKeys.source')} value={selected || '@file'}
+          onValueChange={value => onChange(value === '@file' ? undefined : value)}>
+          <SelectItem value="@file">{t('managedKeys.file')}</SelectItem>
+          {selected && !keys?.some(key => key.id === selected) && <SelectItem value={selected} disabled>{selected}</SelectItem>}
+          {keys?.map(key => <SelectItem key={key.id} value={key.id}>{key.name} · {key.id}</SelectItem>)}
+        </CredentialSelect>
         <ManagedKeyImport onImported={key => onChange(key.id)} />
       </div>
       {missing && <div className="space-y-2">
