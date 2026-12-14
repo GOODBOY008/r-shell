@@ -48,6 +48,7 @@ fn config() -> SshConfig {
         host_key_policy: HostKeyPolicy::Off,
         require_known_host_key: false,
         x11: None,
+        terminal_only: false,
     }
 }
 

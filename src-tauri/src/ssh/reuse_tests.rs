@@ -18,6 +18,7 @@ fn config() -> SshConfig {
         require_known_host_key: false,
         connect_timeout: 5,
         x11: None,
+        terminal_only: false,
     }
 }
 
@@ -38,6 +39,7 @@ fn reuse_requires_matching_route_credentials_and_transport_options() {
             serde_json::json!({"type":"PublicKey","key_path":"id_ed25519","passphrase":null}),
         ),
         ("compression", serde_json::json!(true)),
+        ("terminal_only", serde_json::json!(true)),
         ("keepalive_interval", serde_json::json!(60)),
         ("keepalive_max", serde_json::json!(3)),
         ("connect_timeout", serde_json::json!(10)),
@@ -94,6 +96,106 @@ fn reuse_ignores_only_auth_attempt_nonces() {
         options.identity_agent = Some("/another/agent".into());
     }
     assert_ne!(first.reuse_key().unwrap(), second.reuse_key().unwrap());
+}
+
+#[test]
+fn only_explicit_terminal_only_sessions_refuse_leases_regardless_of_auth() {
+    for auth in [AuthMethod::KeyboardInteractive, config().auth_method] {
+        let mut profile = config();
+        profile.auth_method = auth;
+        let mut client = SshClient::new();
+        client.config = Some(profile.clone());
+        assert!(client.can_share_transport());
+        profile.terminal_only = true;
+        client.config = Some(profile);
+        assert!(!client.can_share_transport());
+        assert!(!client.can_reuse(&config().reuse_key().unwrap()));
+        assert!(client.command_session().is_err());
+    }
+}
+
+/// Expose the requests received on each session channel to the test. A menu
+/// gateway expects its first channel to start a terminal, even on password auth.
+struct MenuGateway(mpsc::UnboundedSender<Channel<server::Msg>>);
+
+impl server::Handler for MenuGateway {
+    type Error = russh::Error;
+
+    async fn auth_password(
+        &mut self,
+        _: &str,
+        _: &str,
+    ) -> std::result::Result<server::Auth, Self::Error> {
+        Ok(server::Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<server::Msg>,
+        reply: server::ChannelOpenHandle,
+        _: &mut server::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        self.0.send(channel).unwrap();
+        reply.accept().await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn terminal_only_gateway_receives_only_a_pty_and_shell() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let mut profile = config();
+        profile.port = listener.local_addr().unwrap().port();
+        profile.terminal_only = true;
+        let (channels, mut opened) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let config = server::Config {
+                keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
+                ..Default::default()
+            };
+            server::run_stream(Arc::new(config), stream, MenuGateway(channels))
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+        });
+
+        let mut client = SshClient::new();
+        client.connect(&profile).await.unwrap();
+        assert!(!client.can_reuse(&profile.reuse_key().unwrap()));
+        assert!(client.command_session().is_err());
+        assert!(client.execute_command("pwd").await.is_err());
+        assert!(client.open_sftp_session().await.is_err());
+
+        let pty = client.create_pty_session(80, 24, "gateway").await.unwrap();
+        let mut channel = opened.recv().await.unwrap();
+        assert!(matches!(
+            channel.wait().await,
+            Some(ChannelMsg::RequestPty { .. })
+        ));
+        assert!(matches!(
+            channel.wait().await,
+            Some(ChannelMsg::RequestShell { .. })
+        ));
+        channel.data_bytes("Asset menu").await.unwrap();
+        assert_eq!(
+            pty.read_output(None).await,
+            PtyRead::Data(b"Asset menu".to_vec())
+        );
+        assert!(
+            opened.try_recv().is_err(),
+            "unexpected auxiliary SSH channel"
+        );
+        pty.cancel.cancel();
+        client.disconnect().await.unwrap();
+        server.await.unwrap();
+    })
+    .await
+    .expect("menu gateway login and PTY should complete");
 }
 
 #[tokio::test]

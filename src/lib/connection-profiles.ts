@@ -13,7 +13,7 @@ export interface ConnectionProfile extends SshExtendedOptions {
   host: string;
   port: number;
   username: string;
-  authMethod: 'password' | 'key' | 'auto';
+  authMethod: 'password' | 'key' | 'auto' | 'keyboard-interactive';
   password?: string; // Note: In production, use encrypted storage
   privateKey?: string;
   createdAt: string;

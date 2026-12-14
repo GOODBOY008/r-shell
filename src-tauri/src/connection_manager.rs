@@ -215,28 +215,35 @@ impl ConnectionManager {
         }
     }
 
+    #[cfg(test)]
     pub async fn create_connection(&self, connection_id: String, config: SshConfig) -> Result<()> {
-        self.create_ssh_connection(connection_id, config, false)
+        self.create_ssh_connection(connection_id, config, false, None)
             .await
     }
 
     /// Dashboard aliases own their jobs independently, but can lease an existing
     /// authenticated transport instead of paying for another TCP/SSH handshake.
+    #[cfg(test)]
     pub async fn create_reusable_connection(
         &self,
         connection_id: String,
         config: SshConfig,
     ) -> Result<()> {
-        self.create_ssh_connection(connection_id, config, true)
+        self.create_ssh_connection(connection_id, config, true, None)
             .await
     }
 
-    async fn create_ssh_connection(
+    pub(crate) async fn create_ssh_connection(
         &self,
         connection_id: String,
         config: SshConfig,
         reuse: bool,
+        prompt: Option<crate::ssh::auth_prompt::PromptSink>,
     ) -> Result<()> {
+        anyhow::ensure!(
+            !(reuse && config.terminal_only),
+            "Terminal-only connections cannot be used for dashboards"
+        );
         // Two concurrent connects for one id race at the insert below: the
         // second silently replaces the first client, tearing down the live
         // PTY riding on it. No legitimate flow starts two connects for the
@@ -281,7 +288,7 @@ impl ConnectionManager {
                     }
                 }
                 let mut client = SshClient::new();
-                client.connect(&config).await?;
+                client.connect_with_prompt(&config, prompt).await?;
                 // A detached terminal can still own listeners under this ID.
                 // Never replace its transport while the old runs are live.
                 let connections = self.connections.write().await;
@@ -589,6 +596,7 @@ impl ConnectionManager {
         {
             Ok(pty) => pty,
             Err(e) => {
+                tracing::warn!("PTY start failed for {}: {}", connection_id, e);
                 if is_session_dead_error(&e) {
                     self.evict_dead_connection(connection_id, &client).await;
                     return Err(PtyStartError::SshSessionDead(format!(
@@ -2378,6 +2386,7 @@ mod tests {
                 require_known_host_key: false,
                 tunnel: None,
                 x11: None,
+                terminal_only: false,
             })
             .await
             .expect("SSH connect to fixture");

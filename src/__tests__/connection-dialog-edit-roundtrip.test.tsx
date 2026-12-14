@@ -243,6 +243,30 @@ describe('edit advanced options round-trip (real storage)', () => {
     await waitFor(() => expect(onSave).toHaveBeenCalled());
     expect(ConnectionStorageManager.getConnection('imported')).toMatchObject({ ...endpoint, name: 'Custom label', notes: 'Keep notes', sshConfigSource: saved.sshConfigSource });
   });
+  it('persists and reopens terminal-only mode through the saved connection editor', async () => {
+    const saved = ConnectionStorageManager.saveConnectionWithId('menu', {
+      name: 'Gateway', host: 'menu.example', port: 22, protocol: 'SSH', username: 'ops', authMethod: 'password',
+    });
+    const renderEditor = (record: ConnectionData) => render(
+      <ConnectionDialog open onOpenChange={vi.fn()} onConnect={vi.fn()} editingConnection={toConnectionConfig(record)} />,
+    );
+    const toggle = () => screen.getByRole('switch', { name: 'Terminal only' });
+    const view = renderEditor(saved);
+    await switchToAdvancedTab();
+    expect(toggle().getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(toggle());
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(ConnectionStorageManager.getConnection(saved.id)?.terminalOnly).toBe(true));
+    view.unmount();
+
+    renderEditor(ConnectionStorageManager.getConnection(saved.id)!);
+    await switchToAdvancedTab();
+    expect(toggle().getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(toggle());
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(ConnectionStorageManager.getConnection(saved.id)!.terminalOnly ?? false).toBe(false));
+  });
+
   it('compression OFF survives save → re-open as OFF', async () => {
     ConnectionStorageManager.saveConnectionWithId('c1', {
       name: 'My Server',
@@ -269,9 +293,9 @@ describe('edit advanced options round-trip (real storage)', () => {
       />,
     );
     await switchToAdvancedTab();
-    const switches = await screen.findAllByRole('switch');
-    expect(switches[0].getAttribute('data-state')).toBe('checked'); // compression starts ON
-    fireEvent.click(switches[0]); // compression → OFF
+    const compression = await screen.findByRole('switch', { name: 'Enable Compression' });
+    expect(compression.getAttribute('data-state')).toBe('checked');
+    fireEvent.click(compression);
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
     // handleSave is async (seals secrets via IPC) — wait for the persist.
@@ -294,8 +318,7 @@ describe('edit advanced options round-trip (real storage)', () => {
       />,
     );
     await switchToAdvancedTab();
-    const switches2 = await screen.findAllByRole('switch');
-    expect(switches2[0].getAttribute('data-state')).toBe('unchecked');
+    expect(screen.getByRole('switch', { name: 'Enable Compression' }).getAttribute('data-state')).toBe('unchecked');
   });
 
   it('keepalive interval edit survives save → re-open', async () => {

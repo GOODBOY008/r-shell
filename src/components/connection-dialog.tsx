@@ -86,7 +86,7 @@ export interface ConnectionConfig extends SshExtendedOptions {
   tunnelHost?: string;
   tunnelPort?: number;
   tunnelUsername?: string;
-  tunnelAuthMethod?: 'password' | 'publickey';
+  tunnelAuthMethod?: 'password' | 'publickey' | 'keyboard-interactive';
   tunnelPassword?: string;
   tunnelKeyPath?: string;
   tunnelPassphrase?: string;
@@ -522,7 +522,7 @@ export function ConnectionDialog({
         host: config.host,
         port: config.port,
         username: config.username,
-        authMethod: config.authMethod === 'publickey' ? 'key' : config.authMethod === 'auto' ? 'auto' : 'password',
+        authMethod: config.authMethod === 'publickey' ? 'key' : config.authMethod === 'anonymous' ? 'password' : config.authMethod,
         password: secrets.password,
         privateKey: config.privateKeyPath,
       });
@@ -1599,21 +1599,23 @@ const handleCancelConnectionAttempt = async () => {
                   </div>
                 )}
 
-                <div className="p-4 bg-muted rounded-lg">
-                  <div className="flex items-center gap-2 mb-2">
-                    <Key className="h-4 w-4" />
-                    <span className="font-medium">{t('connectionDialog.securityNote.title')}</span>
+                {config.authMethod !== 'keyboard-interactive' && (
+                  <div className="p-4 bg-muted rounded-lg">
+                    <div className="flex items-center gap-2 mb-2">
+                      <Key className="h-4 w-4" />
+                      <span className="font-medium">{t('connectionDialog.securityNote.title')}</span>
+                    </div>
+                    <p className="text-sm text-muted-foreground">
+                      {config.authMethod === 'password' ? (
+                        <>{t('connectionDialog.securityNote.password')}</>
+                      ) : config.authMethod === 'anonymous' ? (
+                        <>{t('connectionDialog.securityNote.anonymous')}</>
+                      ) : (
+                        <>{t('connectionDialog.securityNote.publicKey')}</>
+                      )}
+                    </p>
                   </div>
-                  <p className="text-sm text-muted-foreground">
-                    {config.authMethod === 'password' ? (
-                      <>{t('connectionDialog.securityNote.password')}</>
-                    ) : config.authMethod === 'anonymous' ? (
-                      <>{t('connectionDialog.securityNote.anonymous')}</>
-                    ) : (
-                      <>{t('connectionDialog.securityNote.publicKey')}</>
-                    )}
-                  </p>
-                </div>
+                )}
               </CardContent>
             </Card>
           </TabsContent>
@@ -1739,6 +1741,7 @@ const handleCancelConnectionAttempt = async () => {
                   <CardContent>
                     <SshJumpHostsEditor
                       value={config.jumpHosts}
+                      allowKeyboardInteractive={config.protocol === 'SSH'}
                       credentials={credentials}
                       onChangeSource={hop => removedHopPasswords.current.add(hopIdentity(hop))}
                       onChange={jumpHosts => updateConfig({ jumpHosts })}
@@ -1838,6 +1841,7 @@ const handleCancelConnectionAttempt = async () => {
                             </SelectTrigger>
                             <SelectContent>
                               <SelectItem value="password">{t('connectionDialog.authMethod.password')}</SelectItem>
+                              {config.protocol === 'SSH' && <SelectItem value="keyboard-interactive">{t('connectionDialog.authMethod.keyboardInteractive')}</SelectItem>}
                               <SelectItem value="publickey">{t('connectionDialog.authMethod.publicKey')}</SelectItem>
                             </SelectContent>
                           </Select>
@@ -1972,6 +1976,22 @@ const handleCancelConnectionAttempt = async () => {
                   </CardHeader>
                   <CardContent className="space-y-4 px-5 last:pb-5">
                     <div className="space-y-4">
+                      {config.protocol === 'SSH' && (
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="space-y-0.5">
+                            <Label htmlFor="terminal-only">{t('connectionDialog.advanced.terminalOnly')}</Label>
+                            <p id="terminal-only-desc" className="text-sm text-muted-foreground">
+                              {t('connectionDialog.advanced.terminalOnlyDesc')}
+                            </p>
+                          </div>
+                          <Switch
+                            id="terminal-only"
+                            aria-describedby="terminal-only-desc"
+                            checked={config.terminalOnly ?? false}
+                            onCheckedChange={(enabled) => updateConfig({ terminalOnly: enabled || undefined })}
+                          />
+                        </div>
+                      )}
                       {!isCompHidden && (
                         <div className="flex flex-wrap items-center justify-between gap-3">
                           <div className="space-y-0.5">

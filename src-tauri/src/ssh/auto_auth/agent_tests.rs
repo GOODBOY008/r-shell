@@ -74,7 +74,10 @@ impl TestAgent {
     }
 }
 
-struct AcceptKey(PublicKey);
+struct AcceptKey {
+    key: PublicKey,
+    require_second_factor: bool,
+}
 impl server::Handler for AcceptKey {
     type Error = russh::Error;
 
@@ -83,7 +86,7 @@ impl server::Handler for AcceptKey {
         _user: &str,
         key: PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
-        Ok(if key.public_key == &self.0 {
+        Ok(if key.public_key == &self.key {
             Auth::Accept
         } else {
             Auth::reject()
@@ -95,15 +98,31 @@ impl server::Handler for AcceptKey {
         _user: &str,
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        Ok(if key.public_key == &self.0 {
-            Auth::Accept
-        } else {
-            Auth::reject()
-        })
+        if key.public_key != &self.key {
+            return Ok(Auth::reject());
+        }
+        if self.require_second_factor {
+            return Ok(Auth::Reject {
+                proceed_with_methods: Some(keyboard_interactive_methods()),
+                partial_success: true,
+            });
+        }
+        Ok(Auth::Accept)
     }
 }
 
 async fn session(accepted: &PrivateKey) -> (client::Handle<Client>, Task) {
+    session_with_auth(accepted, false).await
+}
+
+fn keyboard_interactive_methods() -> russh::MethodSet {
+    [russh::MethodKind::KeyboardInteractive].as_slice().into()
+}
+
+async fn session_with_auth(
+    accepted: &PrivateKey,
+    require_second_factor: bool,
+) -> (client::Handle<Client>, Task) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let config = Arc::new(server::Config {
@@ -111,12 +130,13 @@ async fn session(accepted: &PrivateKey) -> (client::Handle<Client>, Task) {
         auth_rejection_time: Duration::ZERO,
         ..Default::default()
     });
-    let public = accepted.public_key().clone();
+    let handler = AcceptKey {
+        key: accepted.public_key().clone(),
+        require_second_factor,
+    };
     let task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let connection = server::run_stream(config, stream, AcceptKey(public))
-            .await
-            .unwrap();
+        let connection = server::run_stream(config, stream, handler).await.unwrap();
         let _ = connection.await;
     });
     let (handler, _) = Client::with_known_hosts(
@@ -157,6 +177,45 @@ fn options() -> AutoKeyOptions {
 }
 
 #[tokio::test]
+async fn accepted_local_and_agent_keys_preserve_the_remaining_auth_methods() {
+    let dir = directory();
+    let accepted = key();
+    let path = dir.path().join("identity");
+    std::fs::write(
+        &path,
+        accepted.to_openssh(Default::default()).unwrap().as_bytes(),
+    )
+    .unwrap();
+    let agent = TestAgent::start(
+        &dir.path().join("agent.sock"),
+        &[&accepted],
+        AgentPolicy::default(),
+    )
+    .await;
+    for (files, agents) in [
+        (vec![path.to_string_lossy().into_owned()], vec![]),
+        (vec![], vec![agent.path.clone()]),
+    ] {
+        let (mut session, _server) = session_with_auth(&accepted, true).await;
+        let options = AutoKeyOptions {
+            identity_files: Some(files),
+            ..options()
+        };
+        let result = authenticate_with_candidates(&mut session, "user", &options, Ok(agents))
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            client::AuthResult::Failure {
+                remaining_methods: keyboard_interactive_methods(),
+                partial_success: true,
+            }
+        );
+    }
+    assert_eq!(agent.signatures(), 1);
+}
+
+#[tokio::test]
 async fn stalled_identity_lookup_still_authenticates_with_a_local_key() {
     let dir = directory();
     let key = key();
@@ -185,7 +244,7 @@ async fn stalled_identity_lookup_still_authenticates_with_a_local_key() {
     };
     tokio::time::timeout(
         Duration::from_secs(8),
-        authenticate_session(&mut session, "user", &method, auth_timeout_for(3)),
+        authenticate_session(&mut session, "user", &method, auth_timeout_for(3), None),
     )
     .await
     .expect("discovery must leave time for the local-key fallback")
@@ -351,7 +410,7 @@ async fn signing_approval_can_take_longer_than_agent_discovery() {
             ..options()
         },
     };
-    authenticate_session(&mut session, "user", &method, auth_timeout_for(3))
+    authenticate_session(&mut session, "user", &method, auth_timeout_for(3), None)
         .await
         .unwrap();
     assert_eq!(agent.signatures(), 1);

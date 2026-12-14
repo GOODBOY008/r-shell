@@ -114,6 +114,7 @@ fn main() {
             "sftp_standalone_disconnect",
             "sftp_upload_file",
             "ssh_cancel_connect",
+            "ssh_auth_respond",
             "ssh_connect",
             "preview_ssh_config_import",
             "ssh_disconnect",

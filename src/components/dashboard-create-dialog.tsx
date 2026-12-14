@@ -2,7 +2,7 @@ import { useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Activity, ArrowRight, Box, Check, ChevronDown, Cpu, FilePlus2, FileText, HardDrive, Layers, LayoutTemplate, Network, Search, Server, Settings2 } from 'lucide-react';
 import { DASHBOARD_TEMPLATES, appendDashboardTemplate, dashboardFromTemplates, planDashboardTemplates, type DashboardTemplateBindings, type DashboardTemplateCategory, type DashboardTemplateId } from '@/lib/dashboard-templates';
-import { DASHBOARD_NEW_CONNECTION_EVENT, type Dashboard } from '@/lib/dashboard-config';
+import { DASHBOARD_NEW_CONNECTION_EVENT, isDashboardConnection, type Dashboard } from '@/lib/dashboard-config';
 import { useDashboards } from '@/lib/use-dashboards';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -28,7 +28,7 @@ export function DashboardCreateDialog({ board, onClose }: { board?: Dashboard; o
   const [error, setError] = useState(false);
   const templates = selection.map(id => DASHBOARD_TEMPLATES.find(item => item.id === id)!);
   const validBindings: DashboardTemplateBindings = Object.fromEntries(Object.entries(bindings).map(([id, values]) => [id,
-    (values ?? []).filter(value => connections.some(connection => connection.id === value && connection.protocol === 'SSH')),
+    (values ?? []).filter(value => connections.some(connection => connection.id === value && isDashboardConnection(connection))),
   ]));
   const plan = planDashboardTemplates(templates, validBindings);
   const title = selection.length === 1 ? t(`dashboard.templates.${selection[0]}.name`) : t('dashboard.templates.composedName');

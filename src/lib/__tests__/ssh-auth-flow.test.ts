@@ -38,6 +38,17 @@ describe('SSH unlock attempt lifecycle', () => {
     invoke.mockReset();
   });
   afterEach(() => removers.splice(0).forEach((remove) => remove()));
+  it('opts into native prompts only for a foreground SSH attempt', async () => {
+    invoke.mockResolvedValueOnce({ success: false, needs_input: true });
+    const background = await connectWithDecisions('ssh_connect', request(), { interactive: false });
+    expect(background.needs_input).toBe(true);
+    expect(invoke.mock.calls[0][1].request.allow_interaction).toBe(false);
+    invoke.mockResolvedValueOnce({ success: false, cancelled: true });
+    const foreground = await connectWithDecisions('ssh_connect', request());
+    expect(foreground.cancelled).toBe(true);
+    expect(invoke.mock.calls[1][1].request.allow_interaction).toBe(true);
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
   it('retries wrong passphrases without persisting them', async () => {
     const seen: { attempt_id: string; auth_responses: { passphrase?: string }[] }[] = [];
     invoke.mockImplementation(async (_command, { request: req }) => {

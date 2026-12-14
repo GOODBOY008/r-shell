@@ -1,5 +1,10 @@
+import type { ConnectionData } from './connection-storage';
 import { newCommandMonitor, validMonitorDisplay, type MonitorColumns, type MonitorDisplayConfig } from './monitor-config';
 import { monitorPath, MonitorParseError } from './monitor-data';
+
+export function isDashboardConnection(connection: ConnectionData): boolean {
+  return connection.protocol === 'SSH' && !connection.terminalOnly;
+}
 
 export interface CommandDataSource {
   id: string;

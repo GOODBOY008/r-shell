@@ -101,6 +101,7 @@ describe('sshConnect (changed host key → user decision → accept-new retry)',
       request: {
         ...request,
         attempt_id: expect.any(String), auth_responses: [],
+        allow_interaction: true,
         host_key_policy: 'accept-new',
         accept_new_for: { host: changed.host, port: changed.port },
       },

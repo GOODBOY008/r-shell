@@ -548,6 +548,7 @@ pub fn run() {
             commands::ssh_connect,
             commands::preview_ssh_config_import,
             commands::ssh_cancel_connect,
+            commands::ssh_auth_respond,
             commands::ssh_disconnect,
             commands::get_session_health,
             commands::list_detached_sessions,

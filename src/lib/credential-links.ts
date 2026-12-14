@@ -52,6 +52,14 @@ export function displayCredentials(): SharedCredential[] {
 }
 
 interface Target extends CredentialLinks {
+  authMethod?: string;
+  passphrase?: string;
+  managedKeyId?: string;
+  privateKeyPath?: string;
+  tunnelAuthMethod?: string;
+  tunnelPassphrase?: string;
+  tunnelKeyPath?: string;
+  tunnelManagedKeyId?: string;
   protocol?: string;
   username?: string;
   domain?: string;
@@ -65,10 +73,34 @@ interface Target extends CredentialLinks {
   jumpHosts?: Target[];
 }
 
+/** Keyboard-interactive collects the login factors from the server's prompts.
+ * Old/imported records may still carry a password or linked key from a prior
+ * method. Drop it before opening the vault or building a native request. */
+export function clearInteractiveCredentials(row: Target): void {
+  if (row.authMethod === 'keyboard-interactive') {
+    delete row.password;
+    delete row.credentialId;
+    delete row.vncCredentialId;
+    delete row.vncPassword;
+    delete row.askForPassword;
+    delete row.passphrase;
+    delete row.privateKeyPath;
+    delete row.managedKeyId;
+  }
+  if (row.tunnelAuthMethod === 'keyboard-interactive') {
+    delete row.tunnelPassword;
+    delete row.tunnelCredentialId;
+    delete row.tunnelPassphrase;
+    delete row.tunnelKeyPath;
+    delete row.tunnelManagedKeyId;
+  }
+}
+
 /** Never shadow a reference with an independent secret, even if the caller
  * passes a resolved connection. */
 export function stripLinkedSecrets<T extends object>(row: T): T {
   const copy: T & Target = { ...row };
+  clearInteractiveCredentials(copy);
   for (const field of LINK_FIELDS) {
     if (copy[field] !== undefined) delete copy[CREDENTIAL_LINKS[field]];
   }
@@ -84,6 +116,7 @@ export function stripLinkedSecrets<T extends object>(row: T): T {
  * authoritative for the actual login name and RDP domain. */
 export function withCredentialNames<T extends object>(row: T, credentials: SharedCredential[]): T {
   const result: T & Target = { ...row };
+  clearInteractiveCredentials(result);
   const account = credentials.find(c => c.id === result.credentialId);
   if (account?.username) {
     result.username = account.username;

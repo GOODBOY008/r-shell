@@ -6,6 +6,7 @@ use crate::os_keypath::resolve_private_key_path;
 use crate::proxy::ProxyRequest;
 use crate::sftp_client::{FileEntry, FileEntryType, SftpConfig};
 use crate::sftp_transfer;
+use crate::ssh::auth_prompt::{self, PromptEvent, PromptSink};
 use crate::ssh::passphrase_store::{PassphraseAttempt, PassphraseStore, SavedKeyPassphrase};
 use crate::ssh::{
     AuthMethod, HostKeyChanged, HostKeyPolicy, SshConfig, TunnelConfig,
@@ -140,6 +141,9 @@ fn build_auth(
                 passphrases: identity.passphrases.clone(),
             },
         }),
+        // Never offer a retained password when the profile explicitly
+        // selects server-driven prompts. Password + MFA starts in Password.
+        "keyboard-interactive" => Ok(AuthMethod::KeyboardInteractive),
         _ => Err("Invalid SSH auth method".into()),
     }
 }
@@ -211,6 +215,11 @@ pub struct ConnectRequest {
     /// Dashboard-only opt-in; normal terminal logins retain their own transport.
     #[serde(default)]
     pub reuse_existing: bool,
+    /// Only foreground attempts with a listening window may ask questions.
+    #[serde(default)]
+    pub allow_interaction: bool,
+    #[serde(default)]
+    pub terminal_only: bool,
     pub host: String,
     pub port: u16,
     pub username: String,
@@ -302,6 +311,8 @@ pub struct SshConnectResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_required: Option<crate::ssh::auto_auth::AuthRequired>,
     pub passphrase_save_failed: bool,
+    pub cancelled: bool,
+    pub needs_input: bool,
 }
 
 // Keep the UI handle at the command boundary. Authentication state also lives in
@@ -347,6 +358,22 @@ pub async fn preview_ssh_config_import(
         })?
 }
 
+// Only the main window owns login decisions. Keep window handles out of
+// persistent SSH clients and the transport configuration used for leases.
+fn prompt_sink(app: tauri::AppHandle) -> PromptSink {
+    Arc::new(move |event| {
+        match event {
+            PromptEvent::Ask(prompt) => app.emit_to("main", "ssh-auth-prompt", prompt)?,
+            PromptEvent::Closed(id) => app.emit_to(
+                "main",
+                "ssh-auth-prompt-closed",
+                serde_json::json!({ "id": id }),
+            )?,
+        }
+        Ok(())
+    })
+}
+
 #[tauri::command]
 pub async fn ssh_connect(
     app: tauri::AppHandle,
@@ -356,6 +383,7 @@ pub async fn ssh_connect(
     let passphrases = PassphraseAttempt::for_app(&app);
     request.identity.vault = Some(crate::managed_keys::Vault::for_app(&app));
     request.identity.passphrases = Some(passphrases.clone());
+    let prompt = request.allow_interaction.then(|| prompt_sink(app.clone()));
     let proxy = request.proxy.to_config()?;
     let tunnel = build_tunnel(&request)?;
 
@@ -405,17 +433,17 @@ pub async fn ssh_connect(
         require_known_host_key: request.require_known_host_key,
         connect_timeout: request.connect_timeout.unwrap_or(3),
         x11: request.x11,
+        terminal_only: request.terminal_only,
     };
 
-    let connected = if request.reuse_existing {
-        state
-            .create_reusable_connection(request.connection_id.clone(), config)
-            .await
-    } else {
-        state
-            .create_connection(request.connection_id.clone(), config)
-            .await
-    };
+    let connected = state
+        .create_ssh_connection(
+            request.connection_id.clone(),
+            config,
+            request.reuse_existing,
+            prompt,
+        )
+        .await;
     match connected {
         Ok(_) => Ok(SshConnectResponse {
             success: true,
@@ -423,6 +451,8 @@ pub async fn ssh_connect(
             error: None,
             host_key_changed: None,
             auth_required: None,
+            cancelled: false,
+            needs_input: false,
             passphrase_save_failed: !save_connection_passphrases(&app, passphrases).await,
         }),
         Err(e) => Ok(SshConnectResponse {
@@ -433,8 +463,24 @@ pub async fn ssh_connect(
             auth_required: e
                 .downcast_ref::<crate::ssh::auto_auth::AuthRequired>()
                 .cloned(),
+            cancelled: e.is::<auth_prompt::Cancelled>(),
+            needs_input: e.is::<auth_prompt::NeedsInput>(),
             passphrase_save_failed: false,
         }),
+    }
+}
+
+/// Answer a parked keyboard-interactive login (`ssh-auth-prompt` event).
+///
+/// `cancelled` releases the waiting attempt with an error instead of answers,
+/// which is what the dialog's Cancel button sends. Returns `false` when the
+/// attempt already timed out or was cancelled, so the UI can drop the dialog.
+#[tauri::command]
+pub fn ssh_auth_respond(id: String, responses: Vec<String>, cancelled: bool) -> bool {
+    if cancelled {
+        crate::ssh::auth_prompt::respond(&id, None)
+    } else {
+        crate::ssh::auth_prompt::respond(&id, Some(responses))
     }
 }
 
@@ -481,7 +527,7 @@ fn build_tunnel_config(
                 .filter(|u| !u.trim().is_empty())
                 .ok_or("SSH tunnel username is required")?;
             let method = auth_method.as_deref().unwrap_or("password");
-            if !matches!(method, "publickey" | "password") {
+            if !matches!(method, "publickey" | "password" | "keyboard-interactive") {
                 return Err(format!("Invalid SSH tunnel auth method: {method:?}"));
             }
             if method == "publickey"
@@ -3181,6 +3227,8 @@ pub async fn sftp_connect(
             error: None,
             host_key_changed: None,
             auth_required: None,
+            cancelled: false,
+            needs_input: false,
             passphrase_save_failed: !save_connection_passphrases(&app, passphrases).await,
         }),
         Err(e) => Ok(SshConnectResponse {
@@ -3191,6 +3239,8 @@ pub async fn sftp_connect(
             auth_required: e
                 .downcast_ref::<crate::ssh::auto_auth::AuthRequired>()
                 .cloned(),
+            cancelled: e.is::<auth_prompt::Cancelled>(),
+            needs_input: e.is::<auth_prompt::NeedsInput>(),
             passphrase_save_failed: false,
         }),
     }
@@ -6165,8 +6215,10 @@ mod proxy_config_tests {
             identity: IdentityRequest::default(),
             jump_hosts: None,
             x11: None,
+            terminal_only: false,
             connection_id: "c1".to_string(),
             reuse_existing: false,
+            allow_interaction: false,
             host: "example.com".to_string(),
             port: 22,
             username: "root".to_string(),
@@ -6371,6 +6423,29 @@ mod tunnel_config_tests {
     }
 
     #[test]
+    fn keyboard_interactive_never_offers_a_retained_password() {
+        let mut req = request();
+        for password in [None, Some(String::new()), Some("stale".into())] {
+            let method = build_auth(
+                "keyboard-interactive",
+                password.clone(),
+                None,
+                None,
+                &req.identity,
+                "target".into(),
+            )
+            .unwrap();
+            assert!(matches!(method, AuthMethod::KeyboardInteractive));
+            req.tunnel_auth_method = Some("keyboard-interactive".into());
+            req.tunnel_password = password;
+            assert!(matches!(
+                build_tunnel(&req).unwrap().unwrap().auth_method,
+                AuthMethod::KeyboardInteractive
+            ));
+        }
+    }
+
+    #[test]
     fn defaults_tunnel_port_to_22() {
         let mut req = request();
         req.tunnel_port = None;
@@ -6531,6 +6606,7 @@ mod shell_escape_tests {
                 connect_timeout: 3,
                 tunnel: None,
                 x11: None,
+                terminal_only: false,
             })
             .await
             .expect("connect to Docker SSH fixture");

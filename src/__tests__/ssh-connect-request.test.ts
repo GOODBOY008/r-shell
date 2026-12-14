@@ -18,6 +18,7 @@ describe('buildSshConnectRequest', () => {
     const req = buildSshConnectRequest('conn-1', baseSource);
 
     expect(req.connection_id).toBe('conn-1');
+    expect(req.terminal_only).toBe(false);
     expect(req.host).toBe('example.com');
     expect(req.port).toBe(22);
     expect(req.username).toBe('alice');
@@ -25,6 +26,15 @@ describe('buildSshConnectRequest', () => {
     expect(req.password).toBe('secret');
     expect(req.key_path).toBeNull();
     expect(req.passphrase).toBeNull();
+  });
+
+  it('uses terminal-only mode independently of the authentication method', () => {
+    expect(buildSshConnectRequest('menu', { ...baseSource, terminalOnly: true })).toMatchObject({
+      terminal_only: true, auth_method: 'password', password: 'secret',
+    });
+    expect(buildSshConnectRequest('mfa', { ...baseSource, authMethod: 'keyboard-interactive' })).toMatchObject({
+      terminal_only: false, auth_method: 'keyboard-interactive', password: null,
+    });
   });
 
   it('keeps an intentionally empty password instead of sending null', () => {
@@ -167,6 +177,15 @@ describe('buildSshConnectRequest tunnel fields', () => {
     expect(req.tunnel_password).toBe('jumppass');
     expect(req.tunnel_key_path).toBeNull();
     expect(req.tunnel_passphrase).toBeNull();
+  });
+
+  it('omits a retained password on an interactive tunnel without changing the target login', () => {
+    const req = buildSshConnectRequest('session', {
+      ...baseSource, tunnelEnabled: true, tunnelHost: 'jump', tunnelUsername: 'operator',
+      tunnelAuthMethod: 'keyboard-interactive', tunnelPassword: 'stale',
+    });
+
+    expect(req).toMatchObject({ password: 'secret', tunnel_auth_method: 'keyboard-interactive', tunnel_password: null });
   });
 
   it('sends key-path tunnel fields for publickey auth', () => {
