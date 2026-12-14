@@ -969,9 +969,12 @@ export class ConnectionStorageManager {
    * Export connections as JSON
    */
   static exportConnections(): string {
-    const connections = this.getConnections();
+    const credentials = displayCredentials();
+    const connections = this.getConnections().map(connection =>
+      transferLinks(withoutSecrets(withCredentialNames(connection, credentials)))
+    );
     const folders = this.getFolders();
-    return JSON.stringify({ connections: connections.map(connection => transferLinks(withoutSecrets(connection))), folders }, null, 2);
+    return JSON.stringify({ connections, folders }, null, 2);
   }
 
   /**

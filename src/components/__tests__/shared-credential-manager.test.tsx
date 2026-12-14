@@ -76,7 +76,7 @@ describe('shared credential manager', () => {
     const before = connections();
     open();
     expect(screen.getByText(/Prod profile \(profile\)/)).toBeTruthy();
-    expect(screen.getByText(/Jump host 1/)).toBeTruthy();
+    expect(screen.getByText(/jump\.test:22 · Jump host 1/)).toBeTruthy();
     expect(screen.getByText(/sudo/)).toBeTruthy();
     expect(button('Delete').disabled).toBe(true);
     fireEvent.click(button('Edit'));
@@ -104,6 +104,7 @@ describe('shared credential manager', () => {
     fireEvent.click(button('New credential'));
     const sources = openSelect('Password source');
     expect(sources.getByText('Use a saved connection')).toBeTruthy();
+    expect(sources.getByRole('option', { name: /web1\.test:3389/ })).toBeTruthy();
     fireEvent.click(sources.getByRole('option', { name: /Web 1/ }));
     expect(screen.getByDisplayValue('CORP')).toBeTruthy();
     fireEvent.click(openSelect('Password source').getByRole('option', { name: 'Enter a password' }));
@@ -164,6 +165,21 @@ describe('shared credential manager', () => {
     expect(connections()[0].credentialId).toBe('qa');
     fireEvent.click(button('Confirm links (1)'));
     expect(connections().map(c => c.credentialId)).toEqual(['ops', 'qa']);
+  });
+
+  it('distinguishes and searches forwarded endpoints on the same host by port', () => {
+    localStorage.setItem(CREDENTIALS_KEY, JSON.stringify([ops]));
+    localStorage.setItem('r-shell-connections', JSON.stringify([
+      { ...rdp, host: '::1', port: 13389 },
+      { ...rdp, id: 'web2', host: '::1', port: 23389 },
+    ]));
+    open();
+    fireEvent.click(button('Link connections'));
+    enter('Search', '[::1]:23389');
+    expect(screen.getAllByRole('checkbox')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('checkbox', { name: /23389/ }));
+    fireEvent.click(button('Review selection (1)'));
+    expect(screen.getByText(/\[::1\]:23389/)).toBeTruthy();
   });
 
   it('offers password-only credentials only for VNC or explicit sudo and confirms unused credential deletion', async () => {

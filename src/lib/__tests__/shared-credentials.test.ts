@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
-import { bindCredential, CREDENTIALS_KEY, deleteCredential, getCredentials, getCredentialUsages, parseCredentials, saveCredential } from '../shared-credentials';
+import { bindCredential, CREDENTIALS_KEY, deleteCredential, getCredentials, getCredentialUsages, parseCredentials, saveCredential, type CredentialRole } from '../shared-credentials';
 import { openConnectionSecrets } from '../credential-crypto';
-import { ConnectionStorageManager as store, connectionHasCredentials } from '../connection-storage';
+import { ConnectionStorageManager as store, connectionHasCredentials, type ConnectionData } from '../connection-storage';
 import { ConnectionProfileManager as profiles } from '../connection-profiles';
 import { buildDesktopConnectRequest } from '../desktop-connect';
 import { buildSshConnectRequest } from '../ssh-connect-request';
@@ -140,6 +140,36 @@ describe('shared credential store', () => {
     expect(localStorage.getItem('r-shell-connections')).toBe(before);
     bindCredential(updated.id, [selected[0]]);
     expect(store.getConnection('a')!.forwardRules?.[0].startOnConnect).toBe(false);
+  });
+
+  it.each([
+    ['password', 22, { port: 2222 }],
+    ['vncPassword', 5900, { port: 5901 }],
+    ['sudoPassword', 22, { port: 2222 }],
+    ['proxyPassword', 1080, { proxyPort: 1081 }],
+    ['tunnelPassword', 2201, { tunnelPort: 2202 }],
+    ['jump:0', 2301, { jumpHosts: [{ ...ssh, port: 2302 }] }],
+  ] satisfies Array<[CredentialRole, number, Partial<ConnectionData>]>)('rejects the whole batch when the %s port changes after selection', async (role, originalPort, changes) => {
+    const vnc = role === 'vncPassword';
+    const entry = await saveCredential(vnc ? { name: 'viewer', password: 'view' } : login);
+    store.saveConnectionWithId('first', ssh);
+    store.saveConnectionWithId('second', {
+      ...ssh, ...(vnc && { protocol: 'VNC', port: 5900 }),
+      proxyType: 'socks5', proxyHost: ssh.host, proxyPort: 1080,
+      tunnelEnabled: true, tunnelHost: ssh.host, tunnelPort: 2201,
+      jumpHosts: role === 'jump:0' ? [{ ...ssh, port: 2301 }] : undefined,
+    });
+    const usages = getCredentialUsages();
+    const first = usages.find(u => u.id === 'first' && u.role === 'sudoPassword')!;
+    const second = usages.find(u => u.id === 'second' && u.role === role)!;
+    store.updateConnection('second', changes);
+    const before = localStorage.getItem('r-shell-connections');
+    expect(() => bindCredential(entry.id, [first, second])).toThrow();
+    expect(localStorage.getItem('r-shell-connections')).toBe(before);
+    expect(second.port).toBe(originalPort);
+    const refreshed = getCredentialUsages().find(u => u.id === 'second' && u.role === role)!;
+    bindCredential(entry.id, [first, refreshed]);
+    expect(getCredentialUsages().filter(u => u.credentialId === entry.id)).toHaveLength(2);
   });
 
   it('fails closed on malformed storage and refuses to overwrite local data', async () => {

@@ -1,4 +1,4 @@
-import { stripLinkedSecrets } from './credential-links';
+import { displayCredentials, stripLinkedSecrets, withCredentialNames } from './credential-links';
 import { transferLinks } from './credential-transfer';
 import type { SshExtendedOptions } from '@/lib/ssh-options';
 /**
@@ -103,8 +103,11 @@ export class ConnectionProfileManager {
    * Export profiles as JSON
    */
   static exportProfiles(): string {
-    const profiles = this.getProfiles();
-    return JSON.stringify(profiles.map(profile => transferLinks(withoutSecrets(profile))), null, 2);
+    const credentials = displayCredentials();
+    const profiles = this.getProfiles().map(profile =>
+      transferLinks(withoutSecrets(withCredentialNames(profile, credentials)))
+    );
+    return JSON.stringify(profiles, null, 2);
   }
 
   /**

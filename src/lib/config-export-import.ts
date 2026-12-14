@@ -1,6 +1,6 @@
 import { withoutSecrets } from './credential-crypto';
 import { transferLinks, LINK_FIELDS } from './credential-transfer';
-import { CREDENTIALS_KEY, parseCredentials, withCredentialNames, stripLinkedSecrets, type SharedCredential } from './credential-links';
+import { CREDENTIALS_KEY, displayCredentials, getCredentials, parseCredentials, withCredentialNames, stripLinkedSecrets, type SharedCredential } from './credential-links';
 /**
  * Config Export / Import
  *
@@ -184,9 +184,9 @@ export async function exportAllConfig(options: ExportOptions = {}): Promise<bool
       data: {},
     };
 
-    // Connections + folders. Secret fields (plaintext AND sealed ciphertext)
-    // are stripped — an exported file must not carry credentials.
-    const shared = options.credentialsPassphrase ? parseCredentials(localStorage.getItem(CREDENTIALS_KEY)) : [];
+    // Resolve current login metadata before dropping links. Plain exports never
+    // decrypt passwords. Only encrypted backups require a readable vault.
+    const shared = options.credentialsPassphrase ? getCredentials() : displayCredentials();
     // File-scoped IDs neither disclose live IDs nor authorize local credentials.
     const archiveIds = options.credentialsPassphrase
       ? new Map(shared.map(entry => [entry.id, crypto.randomUUID()])) : undefined;
@@ -243,7 +243,7 @@ export async function exportAllConfig(options: ExportOptions = {}): Promise<bool
       bundle.version = 2;
     }
 
-    if (shared.length || [...connections, ...profiles].some(c => c.askForPassword || LINK_FIELDS.some(field => c[field]) || c.jumpHosts?.some(h => h.credentialId))) {
+    if (archiveIds?.size || [...connections, ...profiles].some(c => c.askForPassword || LINK_FIELDS.some(field => c[field]) || c.jumpHosts?.some(h => h.credentialId))) {
       bundle.version = 3;
     }
 

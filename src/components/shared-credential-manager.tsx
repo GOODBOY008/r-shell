@@ -34,6 +34,11 @@ const passwordOnly = (role: CredentialRole) => role === 'sudoPassword' || role =
 const account = ({ username, domain }: { username?: string; domain?: string }) =>
   domain && username ? domain + '\\' + username : username;
 
+function endpoint({ host, port }: CredentialUsage) {
+  if (!host || port === undefined) return host;
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
 function useRoleName() {
   const { t } = useTranslation();
   return (role: CredentialRole) => {
@@ -56,7 +61,7 @@ function UsageLabel({ usage }: { usage: CredentialUsage }) {
     <span className="grid min-w-0 flex-1 gap-0.5 text-sm [overflow-wrap:anywhere]">
       <span>{usage.profile ? t('sharedManager.profile', { name: usage.name }) : usage.name}</span>
       <span className="text-xs text-muted-foreground">
-        {[usage.folder, usage.protocol, usage.host, roleName(usage.role)].filter(Boolean).join(' · ')}
+        {[usage.folder, usage.protocol, endpoint(usage), roleName(usage.role)].filter(Boolean).join(' · ')}
       </span>
     </span>
   );
@@ -131,7 +136,7 @@ function CredentialForm({ item, initialDraft, usages, busy, onCancel, onSubmit }
           <SelectGroup>
             <SelectLabel>{t('sharedManager.fromExisting')}</SelectLabel>
             {sources.map(u => <SelectItem key={usageKey(u)} value={usageKey(u)}>
-              {[u.name, u.host, u.protocol, roleName(u.role), account(u)].filter(Boolean).join(' · ')}
+              {[u.name, endpoint(u), u.protocol, roleName(u.role), account(u)].filter(Boolean).join(' · ')}
             </SelectItem>)}
           </SelectGroup>
         </CredentialSelect>
@@ -207,7 +212,7 @@ function LinkConnections({ item, source, usages, credentials, onCancel, onApply 
   const differs = (u: CredentialUsage) => login(u) !== login(u, item);
   const candidates = usages.filter(u => !u.profile && u.role !== 'folder' && u.credentialId !== item.id &&
     (u.role === 'sudoPassword' || (item.username ? u.role !== 'vncPassword' : u.role === 'vncPassword')) &&
-    [u.name, u.protocol, u.folder, u.host, login(u), roleName(u.role), byId.get(u.credentialId ?? '')?.name]
+    [u.name, u.protocol, u.folder, endpoint(u), login(u), roleName(u.role), byId.get(u.credentialId ?? '')?.name]
       .join(' ').toLowerCase().includes(query.trim().toLowerCase()));
   // Only an exact account match is a shortcut. A local SSH login with the
   // same username as a domain account still requires individual selection.

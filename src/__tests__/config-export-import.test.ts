@@ -703,6 +703,50 @@ describe('credentials block', () => {
       expect(ConnectionProfileManager.getProfiles()[0].credentialId).toBeUndefined();
     });
 
+    it('exports current linked usernames and RDP domains without opening or copying secrets', async () => {
+      const [target] = ConnectionStorageManager.getConnections();
+      localStorage.setItem('r-shell-connections', JSON.stringify([
+        { ...target, protocol: 'RDP', domain: 'old-domain', username: 'old-login' },
+        { ...target, id: 'ssh', tunnelCredentialId: entry.id, tunnelUsername: 'old-tunnel' },
+      ]));
+      localStorage.setItem(store, JSON.stringify([{ ...entry, username: 'current-login', domain: 'new-domain' }]));
+      const plain = await exportWithPassphrase();
+      const connections = ConnectionStorageManager.exportConnections();
+      const profiles = ConnectionProfileManager.exportProfiles();
+      for (const file of [plain, connections, profiles]) {
+        for (const secret of [entry.id, entry.name, entry.notes, entry.password, 'hunter2', 'v1:']) {
+          expect(file).not.toContain(secret);
+        }
+      }
+      expect(mockInvoke).not.toHaveBeenCalledWith('credential_open', expect.anything());
+      const config = JSON.parse(plain).configuration;
+      expect(config.credentials).toBeUndefined();
+      expect(JSON.parse(connections)).toEqual(config.connections);
+      expect(JSON.parse(profiles)).toEqual(config.profiles);
+      expect(ConnectionStorageManager.getConnections()[0].username).toBe('old-login');
+
+      localStorage.clear();
+      mockReadTextFile.mockResolvedValue(plain);
+      const { importAllConfig } = await import('../lib/config-export-import');
+      await importAllConfig(false);
+      const [rdp, ssh] = ConnectionStorageManager.getConnections();
+      expect(rdp).toMatchObject({ username: 'current-login', domain: 'new-domain', askForPassword: true });
+      expect(ssh).toMatchObject({ username: 'current-login', tunnelUsername: 'current-login',
+        proxyUsername: 'current-login', jumpHosts: [{ username: 'current-login' }] });
+      expect(ConnectionProfileManager.getProfiles()[0]).toMatchObject({
+        username: 'current-login', jumpHosts: [{ username: 'current-login' }],
+      });
+    });
+
+    it('keeps plain exports in the original format when no owner references the vault', async () => {
+      seedLocalStorage();
+      localStorage.setItem(store, JSON.stringify([entry]));
+      const plain = await exportWithPassphrase();
+      expect(JSON.parse(plain).version).toBe(1);
+      expect(plain).not.toContain(entry.id);
+      expect(plain).not.toContain(entry.name);
+    });
+
     it('authenticates references, re-seals one account and remaps every owner without overwriting local entries', async () => {
       const archive = await exportWithPassphrase('test');
       const disk = JSON.parse(archive);

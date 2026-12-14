@@ -23,6 +23,7 @@ export interface CredentialUsage {
   domain?: string;
   hasSecret: boolean;
   host: string;
+  port?: number;
 }
 
 function subscribe(listener: () => void) {
@@ -66,24 +67,33 @@ function readOwners(key: string): ConnectionData[] {
 function usages(row: ConnectionData, profile: boolean): CredentialUsage[] {
   const protocol = profile ? 'SSH' : row.protocol;
   const result: CredentialUsage[] = [];
-  const add = (role: CredentialRole, credentialId: string | undefined, secret?: string, username?: string, domain?: string, host = row.host) => {
+  const add = (role: CredentialRole, credentialId: string | undefined, secret: string | undefined,
+    endpoint: Pick<CredentialUsage, 'host' | 'port' | 'username' | 'domain'> = { host: row.host, port: row.port }) => {
+    // Each role targets its own service, even when several share one hostname.
+    const { host, port, username, domain } = endpoint;
     result.push({ id: row.id, name: row.name, folder: row.folder, protocol, profile, role, credentialId,
-      username, domain, host, hasSecret: !credentialId && typeof secret === 'string' });
+      username, domain, host, port, hasSecret: !credentialId && typeof secret === 'string' });
   };
   const ssh = protocol === 'SSH' || protocol === 'SFTP';
   if (row.credentialId || ((ssh || protocol === 'RDP' || protocol === 'FTP') && (row.authMethod ?? 'password') === 'password')) {
-    add('password', row.credentialId, row.password, row.username, protocol === 'RDP' ? row.domain : undefined);
+    add('password', row.credentialId, row.password, {
+      host: row.host, port: row.port, username: row.username, domain: protocol === 'RDP' ? row.domain : undefined,
+    });
   }
   if (row.vncCredentialId || protocol === 'VNC') add('vncPassword', row.vncCredentialId, row.password || row.vncPassword);
   if (row.sudoCredentialId || (!profile && protocol === 'SSH')) add('sudoPassword', row.sudoCredentialId, row.sudoPassword || undefined);
   if (row.proxyCredentialId || ((protocol === 'SSH' || protocol === 'VNC') && row.proxyType && row.proxyType !== 'none')) {
-    add('proxyPassword', row.proxyCredentialId, row.proxyPassword || undefined, row.proxyUsername, undefined, row.proxyHost);
+    add('proxyPassword', row.proxyCredentialId, row.proxyPassword || undefined, {
+      host: row.proxyHost ?? '', port: row.proxyPort, username: row.proxyUsername,
+    });
   }
   if (row.tunnelCredentialId || (ssh && row.tunnelEnabled && (row.tunnelAuthMethod ?? 'password') === 'password' && !row.jumpHosts?.length)) {
-    add('tunnelPassword', row.tunnelCredentialId, row.tunnelPassword, row.tunnelUsername, undefined, row.tunnelHost);
+    add('tunnelPassword', row.tunnelCredentialId, row.tunnelPassword, {
+      host: row.tunnelHost ?? '', port: row.tunnelPort, username: row.tunnelUsername,
+    });
   }
   row.jumpHosts?.forEach((hop, index) => {
-    if (hop.credentialId || (ssh && hop.authMethod === 'password')) add(`jump:${index}`, hop.credentialId, hop.password, hop.username, undefined, hop.host);
+    if (hop.credentialId || (ssh && hop.authMethod === 'password')) add(`jump:${index}`, hop.credentialId, hop.password, hop);
   });
   return result;
 }
@@ -109,7 +119,7 @@ export function getCredentialUsages(): CredentialUsage[] {
 function findOwner(rows: ConnectionData[], usage: CredentialUsage, credentials = getCredentials()): ConnectionData {
   const row = rows.find(r => r.id === usage.id);
   const current = row && usages(withCredentialNames(row, credentials), usage.profile).find(u => u.role === usage.role);
-  if (!row || !current || current.credentialId !== usage.credentialId || current.host !== usage.host
+  if (!row || !current || current.credentialId !== usage.credentialId || current.host !== usage.host || current.port !== usage.port
     || current.username !== usage.username || current.domain !== usage.domain || current.protocol !== usage.protocol) {
     throw credentialError('stale');
   }
