@@ -28,7 +28,15 @@ const connections = () => JSON.parse(localStorage.getItem('r-shell-connections')
 const button = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name });
 const enter = (name: string, value: string) => fireEvent.change(screen.getByLabelText(name), { target: { value } });
 
+function openSelect(name: string) {
+  const trigger = screen.getByRole('combobox', { name });
+  expect(trigger.dataset.slot).toBe('select-trigger');
+  fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+  return within(screen.getByRole('listbox'));
+}
+
 beforeEach(async () => {
+  Element.prototype.scrollIntoView = vi.fn();
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   localStorage.clear();
   await i18n.changeLanguage('en');
@@ -73,14 +81,36 @@ describe('shared credential manager', () => {
     expect(button('Delete').disabled).toBe(true);
     fireEvent.click(button('Edit'));
     expect(screen.getByText(/all linked uses/)).toBeTruthy();
-    expect(screen.getByLabelText<HTMLInputElement>('New password').value).toBe('');
+    const replacement = screen.getByLabelText<HTMLInputElement>('New password');
+    expect(replacement.type).toBe('password');
+    fireEvent.click(button('Show password'));
+    expect(replacement.type).toBe('text');
+    expect(replacement.value).toBe('');
+    expect(invoke).not.toHaveBeenCalledWith('credential_open', expect.anything());
     enter('New password', '  fresh-value  ');
+    fireEvent.click(button('Hide password'));
+    expect(replacement.type).toBe('password');
     fireEvent.click(button('Save'));
     await screen.findByRole('heading', { name: 'Operations' });
     expect(invoke).toHaveBeenCalledWith('credential_seal', { secret: '  fresh-value  ' });
     expect(getCredentials()[0]).toMatchObject({ id: 'ops', password: 'v1:new:sealed' });
     expect(connections()).toEqual(before);
     expect(JSON.stringify(localStorage)).not.toContain('fresh-value');
+  });
+
+  it('switches from a saved source back to manual entry without copying its secret', () => {
+    localStorage.setItem('r-shell-connections', JSON.stringify([rdp]));
+    open();
+    fireEvent.click(button('New credential'));
+    const sources = openSelect('Password source');
+    expect(sources.getByText('Use a saved connection')).toBeTruthy();
+    fireEvent.click(sources.getByRole('option', { name: /Web 1/ }));
+    expect(screen.getByDisplayValue('CORP')).toBeTruthy();
+    fireEvent.click(openSelect('Password source').getByRole('option', { name: 'Enter a password' }));
+    expect(screen.getByLabelText<HTMLInputElement>('Password').value).toBe('');
+    expect(screen.getByLabelText<HTMLInputElement>('Username').value).toBe('');
+    expect(screen.getByRole<HTMLButtonElement>('combobox', { name: 'Credential type' }).disabled).toBe(false);
+    expect(invoke).not.toHaveBeenCalledWith('credential_open', expect.anything());
   });
 
   it('promotes an existing login, previews same-account matches and leaves other domains and sudo untouched', async () => {
@@ -91,9 +121,10 @@ describe('shared credential manager', () => {
     const before = connections();
     open();
     fireEvent.click(button('New credential'));
-    const sources = screen.getByLabelText('Password source');
-    const option = within(sources).getByRole<HTMLOptionElement>('option', { name: /Web 1/ });
-    fireEvent.change(sources, { target: { value: option.value } });
+    const sources = openSelect('Password source');
+    fireEvent.click(sources.getByRole('option', { name: /Web 1/ }));
+    expect(screen.getByRole('combobox', { name: 'Password source' }).textContent).toContain('Web 1');
+    expect(screen.getByRole<HTMLButtonElement>('combobox', { name: 'Credential type' }).disabled).toBe(true);
     expect(screen.queryByLabelText('Password')).toBeNull();
     enter('Credential name', 'Production');
     fireEvent.click(button('Save'));
@@ -140,7 +171,8 @@ describe('shared credential manager', () => {
       { id: 'screen', name: 'Display', protocol: 'VNC', host: 'screen.test', port: 5900, username: '' }]));
     open();
     fireEvent.click(button('New credential'));
-    enter('Credential type', 'secret');
+    fireEvent.click(openSelect('Credential type').getByRole('option', { name: 'Password only' }));
+    expect(screen.queryByLabelText('Username')).toBeNull();
     enter('Credential name', 'Screen code');
     enter('Password', 'new-code');
     fireEvent.click(button('Save'));
@@ -194,6 +226,14 @@ describe('shared credential manager', () => {
     </Dialog>);
     fireEvent.click(button('Manage credentials'));
     expect(screen.getByRole('dialog', { name: 'Shared credentials' })).toBeTruthy();
+    fireEvent.click(button('New credential'));
+    enter('Credential name', 'Unsaved draft');
+    openSelect('Credential type');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(screen.getByDisplayValue('Unsaved draft')).toBeTruthy();
+    expect(screen.getByRole('combobox', { name: 'Credential type' }).textContent).toBe('Username and password');
+    expect(outer).not.toHaveBeenCalled();
     fireEvent.keyDown(document, { key: 'Escape' });
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Shared credentials' })).toBeNull());
     expect(outer).not.toHaveBeenCalled();

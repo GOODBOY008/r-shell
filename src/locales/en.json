@@ -131,6 +131,8 @@
     "closeFailed": "Could not close the local shell."
   },
   "common": {
+    "showPassword": "Show password",
+    "hidePassword": "Hide password",
     "cancel": "Cancel",
     "save": "Save",
     "delete": "Delete",

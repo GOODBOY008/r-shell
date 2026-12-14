@@ -5,6 +5,7 @@ import i18n from '@/lib/i18n';
 import { pickPrivateKeyFile } from '@/lib/key-file-picker';
 import { ManagedKeyImport } from '../managed-key-import';
 import { ManagedKeyManager } from '../managed-key-manager';
+import { ManagedKeyPicker } from '../managed-key-picker';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@/lib/key-file-picker', () => ({ pickPrivateKeyFile: vi.fn() }));
@@ -12,6 +13,7 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) })
 
 const key = { id: 'SHA256:example', algorithm: 'ssh-ed25519', encrypted: false, name: 'Cloud', portable: false, hasPassphrase: false, pendingWithdrawal: false };
 beforeEach(async () => {
+  Element.prototype.scrollIntoView = vi.fn();
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   await i18n.changeLanguage('en');
   localStorage.clear();
@@ -23,6 +25,21 @@ beforeEach(async () => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('managed keys', () => {
+  it('selects by fingerprint and allows switching back to a key file', async () => {
+    vi.mocked(invoke).mockResolvedValue([key]);
+    const change = vi.fn();
+    const picker = render(<ManagedKeyPicker id="test-key" onChange={change} />);
+    const trigger = screen.getByRole('combobox', { name: 'Key source' });
+    fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+    fireEvent.click(await screen.findByRole('option', { name: 'Cloud · SHA256:example' }));
+    expect(change).toHaveBeenLastCalledWith(key.id);
+    picker.rerender(<ManagedKeyPicker id="test-key" selected={key.id} onChange={change} />);
+    expect(trigger.textContent).toContain(key.name);
+    fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+    fireEvent.click(screen.getByRole('option', { name: i18n.t('managedKeys.file') }));
+    expect(change).toHaveBeenLastCalledWith(undefined);
+  });
+
   it('inspects the source before importing and defaults to this device', async () => {
     const imported = vi.fn();
     render(<ManagedKeyImport onImported={imported} />);
@@ -43,7 +60,8 @@ describe('managed keys', () => {
     vi.mocked(invoke).mockImplementation(async command => command === 'managed_key_list' ? [] : { ...key, encrypted: true });
     render(<ManagedKeyImport />);
     fireEvent.click(screen.getByRole('button', { name: 'Import key' }));
-    fireEvent.change(screen.getByLabelText('Key source'), { target: { value: 'file' } });
+    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Key source' }), { key: 'ArrowDown' });
+    fireEvent.click(screen.getByRole('option', { name: i18n.t('managedKeys.file') }));
     fireEvent.click(screen.getByRole('button', { name: i18n.t('connectionDialog.button.browseKey') }));
     await screen.findByText('/chosen/team.pem');
     fireEvent.change(screen.getByLabelText(i18n.t('connectionDialog.label.passphrase')), { target: { value: 'test-phrase' } });

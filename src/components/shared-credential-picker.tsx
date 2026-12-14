@@ -6,6 +6,8 @@ import type { SharedCredential } from '@/lib/shared-credentials';
 import { SharedCredentialManager } from './shared-credential-manager';
 import { Button } from './ui/button';
 import { Label } from './ui/label';
+import { SelectItem } from './ui/select';
+import { CredentialSelect } from './credential-select';
 
 interface SharedCredentialPickerProps {
   id: string;
@@ -21,7 +23,6 @@ interface SharedCredentialPickerProps {
   onChange: (credential?: SharedCredential, ask?: boolean) => void;
 }
 
-/** Match the native source selector used by the managed SSH key picker. */
 export function SharedCredentialPicker({
   id, role, credentials, selected, kind, ask, username, domain, typed, onChange,
 }: SharedCredentialPickerProps) {
@@ -29,29 +30,27 @@ export function SharedCredentialPicker({
   const [manager, setManager] = useState<'manage' | 'create'>();
   const accepts = (c: SharedCredential) => kind === 'either' || (kind === 'account' ? !!c.username : !c.username);
   const options = credentials.filter(accepts);
-  const missing = selected && !options.some(c => c.id === selected);
+  const missing = !!selected && !options.some(c => c.id === selected);
   return (
     <div className="grid min-w-0 gap-2">
       <Label htmlFor={id}>{t('sharedCredentials.source', { role })}</Label>
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <select
+      <div className="flex min-w-0 items-center gap-2">
+        <CredentialSelect
           id={id}
-          className="min-w-0 flex-1 rounded-md border bg-background p-2 text-sm"
-          value={selected ?? (ask ? '@ask' : '')}
-          onChange={event => {
-            const value = event.target.value;
-            onChange(options.find(c => c.id === value), value === '@ask');
-          }}
+          value={selected || (ask ? '@ask' : '@manual')}
+          onValueChange={value => onChange(options.find(c => c.id === value), value === '@ask')}
+          aria-invalid={missing}
+          aria-describedby={missing ? id + '-missing' : undefined}
         >
-          <option value="">{t('sharedCredentials.manual')}</option>
-          {ask !== undefined && <option value="@ask">{t('sharedCredentials.ask')}</option>}
-          {missing && <option value={selected}>{t('sharedManager.missing')}</option>}
+          <SelectItem value="@manual">{t('sharedCredentials.manual')}</SelectItem>
+          {ask !== undefined && <SelectItem value="@ask">{t('sharedCredentials.ask')}</SelectItem>}
+          {missing && <SelectItem value={selected} disabled>{t('sharedManager.missing')}</SelectItem>}
           {options.map(c => (
-            <option key={c.id} value={c.id}>
+            <SelectItem key={c.id} value={c.id}>
               {c.name}{c.username && ` · ${c.domain ? c.domain + '\\' : ''}${c.username}`}
-            </option>
+            </SelectItem>
           ))}
-        </select>
+        </CredentialSelect>
         <Button
           type="button" variant="outline" size="icon"
           aria-label={t('sharedCredentials.manage')} title={t('sharedCredentials.manage')}
@@ -69,7 +68,7 @@ export function SharedCredentialPicker({
           </Button>
         )}
       </div>
-      {missing && <p role="alert" className="text-sm text-destructive">{t('sharedCredentials.missingSelection')}</p>}
+      {missing && <p id={id + '-missing'} role="alert" className="text-sm text-destructive">{t('sharedCredentials.missingSelection')}</p>}
       {manager && (
         <SharedCredentialManager
           open

@@ -34,10 +34,19 @@ function tab(name: string) {
   fireEvent.mouseDown(screen.getByRole('tab', { name }), { button: 0 });
 }
 
-function choose(id: string, value: string) {
-  const element = document.getElementById(id) as HTMLSelectElement;
-  expect(Array.from(element.options, o => o.value)).toContain(value);
-  fireEvent.change(element, { target: { value } });
+function source(role: string) {
+  return screen.getByRole('combobox', { name: `Credential source · ${role}` });
+}
+
+function openSource(role: string) {
+  const trigger = source(role);
+  expect(trigger.dataset.slot).toBe('select-trigger');
+  fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+  return within(screen.getByRole('listbox'));
+}
+
+function choose(role: string, name: string | RegExp) {
+  fireEvent.click(openSource(role).getByRole('option', { name }));
 }
 
 function type(label: string, value: string) {
@@ -70,22 +79,22 @@ describe('connection dialog shared credentials', () => {
   it('links independent login, sudo, proxy and jump credentials and opens only the ones needed at connect', async () => {
     const onConnect = create();
     tab('Auth');
-    choose('credential-source', 'account');
-    choose('sudo-credential-source', 'secret');
+    choose('Password', /Production/);
+    choose('sudo password (optional)', 'Secret only');
     expect(screen.queryByLabelText('Password')).toBeNull();
     tab('Proxy');
     fireEvent.keyDown(screen.getByRole('combobox', { name: 'Proxy Type' }), { key: 'ArrowDown' });
     fireEvent.click(await screen.findByRole('option', { name: 'HTTP Proxy' }));
     type('Proxy Host', 'proxy.test');
-    choose('proxy-credential-source', 'network');
+    choose('Proxy Password', /Network/);
     expect((screen.getByLabelText('Proxy Username') as HTMLInputElement).readOnly).toBe(true);
     tab('Tunnel');
     fireEvent.click(screen.getByRole('switch', { name: 'Enable SSH Tunnel' }));
     type('Tunnel Host', 'jump.test');
-    choose('tunnel-credential-source', 'network');
+    choose('Tunnel Password', /Network/);
     click('Edit as a jump host chain');
-    expect((document.getElementById('hop-credential-source-0') as HTMLSelectElement).value).toBe('network');
-    choose('hop-credential-source-0', 'account');
+    expect(source('Jump host 1').textContent).toContain('Network');
+    choose('Jump host 1', /Production/);
     click('Connect');
     await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
     expect(invoke).toHaveBeenCalledWith('ssh_connect', { request: expect.objectContaining({
@@ -107,7 +116,7 @@ describe('connection dialog shared credentials', () => {
     localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ allowPasswordSaving: allowed }));
     const onSave = edit({ protocol: 'RDP', domain: 'OLD' });
     tab('Auth');
-    choose('credential-source', 'account');
+    choose('Password', /Production/);
     tab('Connection');
     expect((screen.getByDisplayValue('CORP') as HTMLInputElement).readOnly).toBe(true);
     expect((screen.getByDisplayValue('ops') as HTMLInputElement).readOnly).toBe(true);
@@ -124,8 +133,9 @@ describe('connection dialog shared credentials', () => {
     fireEvent.keyDown(screen.getByRole('combobox', { name: 'Protocol' }), { key: 'ArrowDown' });
     fireEvent.click(await screen.findByRole('option', { name: 'VNC' }));
     tab('Auth');
-    expect(screen.queryByRole('option', { name: /Production/ })).toBeNull();
-    choose('credential-source', 'secret');
+    const menu = openSource('Password');
+    expect(menu.queryByRole('option', { name: /Production/ })).toBeNull();
+    fireEvent.click(menu.getByRole('option', { name: 'Secret only' }));
     click('Connect');
     await waitFor(() => expect(onConnect).toHaveBeenCalledWith(expect.objectContaining({ password: 'opened-sudo' })));
     const [saved] = store.getConnections();
@@ -137,7 +147,7 @@ describe('connection dialog shared credentials', () => {
   it('passes a one-time password to a pending connection without persisting it or the old one', async () => {
     const onSave = edit();
     tab('Auth');
-    choose('credential-source', '@ask');
+    choose('Password', 'Ask every time');
     type('Password', 'one-time');
     click('Save');
     await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ password: 'one-time', askForPassword: true })));
@@ -149,8 +159,14 @@ describe('connection dialog shared credentials', () => {
   it('lets the user detach a missing link and re-enter an independent password', async () => {
     const onSave = edit({ credentialId: 'missing' });
     tab('Auth');
-    expect(screen.getByRole('alert')).toBeTruthy();
-    choose('credential-source', '');
+    const trigger = source('Password');
+    expect(trigger.getAttribute('aria-invalid')).toBe('true');
+    expect(trigger.getAttribute('aria-describedby')).toBe(screen.getByRole('alert').id);
+    const menu = openSource('Password');
+    expect(menu.getByRole('option', { name: 'Missing credential' }).getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(menu.getByRole('option', { name: 'Enter manually' }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(trigger.hasAttribute('aria-describedby')).toBe(false);
     expect((screen.getByLabelText('Password') as HTMLInputElement).value).toBe('');
     type('Password', 'replacement');
     click('Save');
@@ -174,7 +190,7 @@ describe('connection dialog shared credentials', () => {
     fireEvent.keyDown(screen.getByRole('combobox', { name: 'Protocol' }), { key: 'ArrowDown' });
     fireEvent.click(await screen.findByRole('option', { name: protocol }));
     tab('Auth');
-    choose('credential-source', 'account');
+    choose('Password', /Production/);
     click('Connect');
     await waitFor(() => expect(onConnect).toHaveBeenCalledWith(expect.objectContaining({
       username: 'ops', password: 'opened-target', protocol,
@@ -191,7 +207,7 @@ describe('connection dialog shared credentials', () => {
     });
     tab('Tunnel');
     click('Edit as a jump host chain');
-    choose('hop-credential-source-0', 'account');
+    choose('Jump host 1', /Production/);
     click('Save');
     await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
     const saved = store.getConnection('existing')!;
@@ -204,7 +220,7 @@ describe('connection dialog shared credentials', () => {
   it('keeps the editor open and makes no connection attempt when an account cannot be unsealed', async () => {
     const onConnect = create();
     tab('Auth');
-    choose('credential-source', 'account');
+    choose('Password', /Production/);
     vi.mocked(invoke).mockRejectedValueOnce(new Error('locked'));
     click('Connect');
     await waitFor(() => expect(toast.error).toHaveBeenCalled());
@@ -226,7 +242,7 @@ describe('connection dialog shared credentials', () => {
   it('opens an ask-every-time connection on the auth tab with an empty field', () => {
     edit({ askForPassword: true });
     expect((screen.getByLabelText('Password') as HTMLInputElement).value).toBe('');
-    expect((document.getElementById('credential-source') as HTMLSelectElement).value).toBe('@ask');
+    expect(source('Password').textContent).toBe('Ask every time');
     expect(screen.queryByRole('button', { name: 'Change Password' })).toBeNull();
   });
 
@@ -235,7 +251,7 @@ describe('connection dialog shared credentials', () => {
     type('Username', 'new-user');
     tab('Auth');
     type('Password', 'secret-to-share');
-    const login = document.getElementById('credential-source')!.parentElement!;
+    const login = source('Password').parentElement!;
     fireEvent.click(within(login).getByRole('button', { name: /save as/i }));
     type('Credential name', 'New account');
     click('Save');

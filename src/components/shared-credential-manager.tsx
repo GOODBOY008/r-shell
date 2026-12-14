@@ -11,6 +11,9 @@ import { Checkbox } from './ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
+import { PasswordInput } from './ui/password-input';
+import { SelectGroup, SelectItem, SelectLabel } from './ui/select';
+import { CredentialSelect } from './credential-select';
 import { Textarea } from './ui/textarea';
 
 interface ManagerProps {
@@ -78,8 +81,6 @@ type View =
   | { page: 'edit' | 'delete'; item: SharedCredential }
   | { page: 'link'; item: SharedCredential; source?: CredentialUsage };
 
-const selectStyle = 'w-full min-w-0 truncate rounded-md border bg-background p-2 text-sm';
-
 function CredentialForm({ item, initialDraft, usages, busy, onCancel, onSubmit }: {
   item?: SharedCredential;
   initialDraft?: ManagerProps['initialDraft'];
@@ -124,15 +125,16 @@ function CredentialForm({ item, initialDraft, usages, busy, onCancel, onSubmit }
     }}>
       {!initialDraft && !item && sources.length > 0 && <div className="grid min-w-0 gap-2">
         <Label htmlFor={id + '-source'}>{t('sharedManager.source')}</Label>
-        <select id={id + '-source'} className={selectStyle} value={source ? usageKey(source) : ''}
-          disabled={busy} onChange={e => changeSource(e.target.value)}>
-          <option value="">{t('sharedManager.manual')}</option>
-          <optgroup label={t('sharedManager.fromExisting')}>
-            {sources.map(u => <option key={usageKey(u)} value={usageKey(u)}>
+        <CredentialSelect id={id + '-source'} value={source ? usageKey(source) : '@manual'}
+          disabled={busy} onValueChange={changeSource}>
+          <SelectItem value="@manual">{t('sharedManager.manual')}</SelectItem>
+          <SelectGroup>
+            <SelectLabel>{t('sharedManager.fromExisting')}</SelectLabel>
+            {sources.map(u => <SelectItem key={usageKey(u)} value={usageKey(u)}>
               {[u.name, u.host, u.protocol, roleName(u.role), account(u)].filter(Boolean).join(' · ')}
-            </option>)}
-          </optgroup>
-        </select>
+            </SelectItem>)}
+          </SelectGroup>
+        </CredentialSelect>
         {source && <p className="text-sm text-muted-foreground">{t('sharedManager.sourceHint')}</p>}
       </div>}
       <div className="grid min-w-0 gap-4 sm:grid-cols-2">
@@ -142,11 +144,11 @@ function CredentialForm({ item, initialDraft, usages, busy, onCancel, onSubmit }
         </div>
         <div className="grid min-w-0 gap-2">
           <Label htmlFor={id + '-type'}>{t('sharedManager.type')}</Label>
-          <select id={id + '-type'} className={selectStyle} value={secretOnly ? 'secret' : 'account'}
-            disabled={busy || !!source || !!item || !!initialDraft} onChange={e => setSecretOnly(e.target.value === 'secret')}>
-            <option value="account">{t('sharedManager.account')}</option>
-            <option value="secret">{t('sharedManager.secret')}</option>
-          </select>
+          <CredentialSelect id={id + '-type'} value={secretOnly ? 'secret' : 'account'}
+            disabled={busy || !!source || !!item || !!initialDraft} onValueChange={value => setSecretOnly(value === 'secret')}>
+            <SelectItem value="account">{t('sharedManager.account')}</SelectItem>
+            <SelectItem value="secret">{t('sharedManager.secret')}</SelectItem>
+          </CredentialSelect>
         </div>
         {!secretOnly && <>
           <div className="grid min-w-0 gap-2">
@@ -161,7 +163,7 @@ function CredentialForm({ item, initialDraft, usages, busy, onCancel, onSubmit }
       </div>
       {!source && <div className="grid min-w-0 gap-2">
         <Label htmlFor={id + '-password'}>{t(item ? 'sharedManager.newPassword' : 'connectionDialog.label.password')}</Label>
-        <Input id={id + '-password'} type="password" disabled={busy} value={password} required={!item}
+        <PasswordInput id={id + '-password'} disabled={busy} value={password} required={!item}
           aria-describedby={item ? id + '-hint' : undefined} onChange={e => setPassword(e.target.value)} />
         {item && <p id={id + '-hint'} className="text-xs text-muted-foreground">{t('sharedManager.unchanged')}</p>}
       </div>}
@@ -328,15 +330,15 @@ function ManagerContent({ initialDraft, onOpenChange, onCreated, busy, setBusy }
               <Plus />{t('sharedManager.create')}
             </Button>
             {credentials.map(item => (
-              <button key={item.id} type="button" onClick={() => show({ page: 'list', id: item.id })}
+              <Button key={item.id} type="button" variant="ghost" onClick={() => show({ page: 'list', id: item.id })}
                 aria-pressed={active?.id === item.id}
-                className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm hover:bg-muted aria-pressed:bg-primary/10 aria-pressed:text-primary">
+                className="h-auto w-full justify-start whitespace-normal px-3 py-2 text-left aria-pressed:bg-primary/10 aria-pressed:text-primary">
                 <span className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere]">
                   {item.name}
                   <span className="block text-xs font-normal text-muted-foreground">{account(item) ?? t('sharedManager.secret')}</span>
                 </span>
                 <span className="text-xs tabular-nums">{references(item).length}</span>
-              </button>
+              </Button>
             ))}
           </nav>
           <div className="min-w-0 space-y-4 p-5 sm:overflow-y-auto">

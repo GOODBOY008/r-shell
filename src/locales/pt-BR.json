@@ -131,6 +131,8 @@
     "closeFailed": "Não foi possível fechar o shell local."
   },
   "common": {
+    "showPassword": "Mostrar senha",
+    "hidePassword": "Ocultar senha",
     "cancel": "Cancelar",
     "save": "Salvar",
     "delete": "Excluir",

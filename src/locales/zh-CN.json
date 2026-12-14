@@ -131,6 +131,8 @@
     "closeFailed": "无法关闭本地 shell。"
   },
   "common": {
+    "showPassword": "显示密码",
+    "hidePassword": "隐藏密码",
     "cancel": "取消",
     "save": "保存",
     "delete": "删除",

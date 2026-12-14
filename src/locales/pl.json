@@ -131,6 +131,8 @@
     "closeFailed": "Nie udało się zamknąć powłoki lokalnej."
   },
   "common": {
+    "showPassword": "Pokaż hasło",
+    "hidePassword": "Ukryj hasło",
     "cancel": "Anuluj",
     "save": "Zapisz",
     "delete": "Usuń",
