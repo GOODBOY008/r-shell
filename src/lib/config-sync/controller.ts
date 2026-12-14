@@ -90,7 +90,7 @@ function lockInterface(): () => void {
   };
 }
 function notifyStores(): void {
-  for (const event of ['rshell-connections-changed', 'storage', 'sshClientSettingsChanged', 'rshell-editor-config-changed',
+  for (const event of ['rshell-connections-changed', 'rshell-shared-credentials-changed', 'storage', 'sshClientSettingsChanged', 'rshell-editor-config-changed',
     'rshell-snippets-changed', 'rshell-monitor-changed', 'rshell-dashboards-changed']) window.dispatchEvent(new Event(event));
   applyTheme(getSavedTheme());
   void applyLanguageFromPreference();
@@ -151,12 +151,12 @@ function resolvedPublicSnapshot(preview: SyncPreview, choices: SyncChoices) {
   const snapshot = structuredClone(preview.snapshot);
   // Credential choices are opaque to the webview. Their resolved shape is
   // checked by Rust before upload and again with the returned local batch.
-  for (const key of Object.keys(snapshot.records)) if (key.startsWith('credentials/')) delete snapshot.records[key];
+  for (const key of Object.keys(snapshot.records)) if (/^(credentials|sharedCredentials)\//.test(key)) delete snapshot.records[key];
   const related = (key: string) => ['folders/', 'connections/', 'profiles/', 'monitors/', 'dashboards/'].some(prefix => key.startsWith(prefix));
   for (const conflict of preview.conflicts) {
     const choice = choices[conflict.key];
     if (!choice) throw new Error('SYNC_CONFLICT');
-    if (/^(credentials|managedKeys|keyPassphrases)\//.test(conflict.key)) continue; // Opaque to the webview; Rust resolves and seals it.
+    if (/^(credentials|sharedCredentials|managedKeys|keyPassphrases)\//.test(conflict.key)) continue; // Opaque to the webview; Rust resolves and seals it.
     const value = choice === 'local' ? conflict.local : conflict.remote;
     if (conflict.key === '@relationships') {
       for (const key of Object.keys(snapshot.records)) if (related(key)) delete snapshot.records[key];

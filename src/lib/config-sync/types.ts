@@ -1,6 +1,6 @@
 export type SyncRecords = Record<string, unknown>;
 export interface SyncSnapshot {
-  version: 1 | 2;
+  version: 1 | 2 | 3;
   vaultId: string;
   revision: number;
   records: SyncRecords;

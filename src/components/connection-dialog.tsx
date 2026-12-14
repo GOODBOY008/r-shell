@@ -7,6 +7,10 @@ import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Textarea } from './ui/textarea';
 import { ManagedKeyPicker } from './managed-key-picker';
+import { SharedCredentialPicker } from './shared-credential-picker';
+import { getCredentials, stripLinkedSecrets, withCredentialNames } from '@/lib/credential-links';
+import { getFolderCredential } from '@/lib/folder-credentials';
+import { useSharedCredentials } from '@/lib/shared-credentials';
 import { KeyPathInput } from './key-path-input';
 import { StoredSecretInput } from './stored-secret-input';
 import { Label } from './ui/label';
@@ -34,6 +38,7 @@ import {
   Server,
   Shield,
   Key,
+  X,
   Network,
   Terminal as TerminalIcon,
   Monitor,
@@ -49,6 +54,7 @@ interface ConnectionDialogProps {
   onConnect: (config: ConnectionConfig) => void;
   onSave?: (config: ConnectionConfig) => void | Promise<void>;
   editingConnection?: ConnectionConfig | null;
+  pendingLogin?: boolean;
   initialFolder?: string;
 }
 
@@ -137,12 +143,35 @@ function mergeWithDefaults(defaults: ConnectionConfig, overrides: ConnectionConf
 type StoredSecrets = Record<SecretField, string>;
 type SavedSecrets = Pick<ConnectionConfig, SecretField> & Pick<SshExtendedOptions, 'jumpHosts'>;
 
+function credentialBindings(row: SshExtendedOptions) {
+  return JSON.stringify([
+    row.credentialId, row.vncCredentialId, row.askForPassword, row.sudoCredentialId,
+    row.proxyCredentialId, row.tunnelCredentialId, row.jumpHosts?.map(h => h.credentialId),
+  ]);
+}
+
+function hopIdentity(hop: SshJumpHost) {
+  return JSON.stringify([hop.host, hop.port, hop.username]);
+}
+
+/** Snapshot only the chosen identity on open. Future folder changes, moves,
+ * imports and edits must never change a connection's authentication. */
+function folderSuggestion(folderId?: string) {
+  if (!folderId) return;
+  try {
+    const id = getFolderCredential(folderId);
+    if (!id) return;
+    const entry = getCredentials().find(c => c.id === id);
+    if (entry) return { id, account: !!entry.username };
+  } catch { /* no suggestion if local preferences or credentials are unavailable */ }
+}
+
 function savedSecretsSource(config: ConnectionConfig): ConnectionConfig {
   // Failed connect callbacks can carry a decrypted in-memory copy. Retain
   // credentials from storage so saving the edit never replaces sealed values
   // with that transient plaintext (which persistence would correctly strip).
   const stored = config.id ? ConnectionStorageManager.getConnection(config.id) : undefined;
-  if (!stored) return { ...config };
+  if (!stored) return stripLinkedSecrets(config);
   const source = { ...config };
   for (const field of SECRET_FIELDS) {
     source[field] = isSealed(config[field]) ? config[field] : (stored[field] ?? '');
@@ -157,7 +186,7 @@ function savedSecretsSource(config: ConnectionConfig): ConnectionConfig {
       passphrase: previous && !isSealed(hop.passphrase) ? (previous.passphrase ?? '') : hop.passphrase,
     };
   });
-  return source;
+  return stripLinkedSecrets(source);
 }
 
 function legacyJump(config: ConnectionConfig): SshJumpHost[] | undefined {
@@ -167,6 +196,7 @@ function legacyJump(config: ConnectionConfig): SshJumpHost[] | undefined {
     host: config.tunnelHost ?? '',
     port: config.tunnelPort ?? 22,
     username: config.tunnelUsername ?? '',
+    credentialId: config.tunnelCredentialId,
     authMethod: config.tunnelAuthMethod ?? 'password',
     password: config.tunnelPassword,
     privateKeyPath: config.tunnelKeyPath,
@@ -244,6 +274,7 @@ export function ConnectionDialog({
   onConnect,
   onSave,
   editingConnection,
+  pendingLogin = false,
   initialFolder
 }: ConnectionDialogProps) {
   const prefilledProtocol = getDefaultProtocolSetting();
@@ -285,9 +316,19 @@ export function ConnectionDialog({
   };
 
   const [formConfig, setConfig] = useState<ConnectionConfig>(defaultConfig);
+  const credentials = useSharedCredentials();
+  const [suggestion, setSuggestion] = useState<ReturnType<typeof folderSuggestion>>();
+  const applySuggestion = !editingConnection && suggestion && formConfig.authMethod === 'password' &&
+    (suggestion.account ? ['SSH', 'SFTP', 'FTP', 'RDP'].includes(formConfig.protocol) : formConfig.protocol === 'VNC');
   // Every save and connect below reads this, so removing a key here also ends
   // the synchronized requirement for that key (#344).
-  const config: ConnectionConfig = { ...formConfig, syncKeyRequirements: editedKeyRequirements(formConfig, editingConnection) };
+  const config: ConnectionConfig = withCredentialNames({
+    ...formConfig,
+    ...(applySuggestion && (suggestion.account ? { credentialId: suggestion.id } : { vncCredentialId: suggestion.id })),
+    syncKeyRequirements: editedKeyRequirements(formConfig, editingConnection),
+  }, credentials);
+  const isVnc = config.protocol === 'VNC';
+  const targetCredential = isVnc ? config.vncCredentialId : config.credentialId;
   // Sealed secrets of the connection being edited (empty for a new one). A
   // blank form field on save resolves back to these — plaintext is never
   // echoed into the form.
@@ -296,15 +337,20 @@ export function ConnectionDialog({
   const [removedSecrets, setRemovedSecrets] = useState<SecretField[]>([]);
   // What a blank field keeps: the stored secret, unless the user removed it.
   const keptSecret = (field: SecretField) => removedSecrets.includes(field) ? '' : previousSecrets[field];
+  const removedHopPasswords = useRef(new Set<string>());
+  const loadedProfile = useRef<ConnectionProfile | undefined>(undefined);
   const previousJumpHosts = () => {
-    if (!editingConnection) return undefined;
-    const saved = savedSecretsSource(editingConnection);
+    const profile = loadedProfile.current;
+    if (!profile && !editingConnection) return undefined;
+    const saved = profile ? undefined : editingConnection && savedSecretsSource(editingConnection);
     // Removing a legacy tunnel secret also removes the retained value when
     // that tunnel is converted to the ordered jump-host editor.
-    if (saved.jumpHosts === undefined) {
+    if (saved && saved.jumpHosts === undefined) {
       for (const field of removedSecrets) saved[field] = '';
     }
-    return legacyJump(saved);
+    const previous = saved ? legacyJump(saved) : profile?.jumpHosts;
+    return previous?.map(h => removedHopPasswords.current.has(hopIdentity(h))
+      ? { ...h, password: undefined } : h);
   };
 
   // Track number input display values separately from config to allow
@@ -358,6 +404,8 @@ export function ConnectionDialog({
     if (open) {
       // Reset connection state when dialog opens
       resetConnectionState();
+      removedHopPasswords.current.clear();
+      loadedProfile.current = undefined;
 
       setSavedProfiles(ConnectionProfileManager.getProfiles());
 
@@ -370,8 +418,10 @@ export function ConnectionDialog({
       // folder context menu). Guarded: a caller wired into onClick can hand
       // us a click event instead of a path (#218).
       const presetFolder = folderPathFromArg(initialFolder);
-      if (presetFolder && !editingConnection) {
-        setConnectionFolder(presetFolder);
+      if (!editingConnection) {
+        setConnectionFolder(presetFolder ?? 'All Connections');
+        const owner = presetFolder && folders.find(f => f.path === presetFolder);
+        setSuggestion(owner ? folderSuggestion(owner.id) : undefined);
       }
 
       // Load editing connection data into config when dialog opens.
@@ -462,6 +512,10 @@ export function ConnectionDialog({
       const secrets = await resolveSecretsForSave();
       const profile = ConnectionProfileManager.saveProfile({
         ...sshExtendedOptions(config),
+        // A profile stores SSH login and ordered hops, not desktop credentials
+        // or connection-specific proxy and privilege settings.
+        vncCredentialId: undefined, proxyCredentialId: undefined,
+        tunnelCredentialId: undefined, sudoCredentialId: undefined,
         jumpHosts: secrets.jumpHosts,
         sshConfigSource: undefined,
         name: config.name,
@@ -481,15 +535,25 @@ export function ConnectionDialog({
   };
 
   const _handleLoadProfile = (profile: ConnectionProfile) => {
+    // Loading a profile replaces the previous authentication source, including
+    // any retained password from the last connection displayed by the editor.
+    loadedProfile.current = profile;
+    setSuggestion(undefined);
+    removedHopPasswords.current.clear();
+    setPreviousSecrets({ ...EMPTY_STORED_SECRETS, password: stripLinkedSecrets(profile).password ?? '' });
+    setRemovedSecrets([]);
     setConfig({
-      ...config,
+      ...defaultConfig,
+      id: config.id,
+      protocol: 'SSH',
       name: profile.name,
       host: profile.host,
       port: profile.port,
       username: profile.username,
       ...sshExtendedOptions(profile),
+      jumpHosts: profile.jumpHosts?.map(h => ({ ...h, password: '', passphrase: '' })),
       authMethod: profile.authMethod === 'key' ? 'publickey' : profile.authMethod,
-      password: profile.password,
+      password: '',
       privateKeyPath: profile.privateKey,
     });
     notify.success(t('connectionDialog.toast.loadedProfile', { name: profile.name }));
@@ -538,10 +602,11 @@ export function ConnectionDialog({
     if (!isPasswordSavingAllowed()) {
       const kept = { ...previousSecrets };
       for (const field of removedSecrets) kept[field] = '';
-      return {
+      return stripLinkedSecrets({
+        ...config,
         ...kept,
         jumpHosts: await sealJumpHosts(config.jumpHosts, previousJumpHosts(), false),
-      };
+      });
     }
     const result: Pick<ConnectionConfig, SecretField> = {
       password: '',
@@ -553,6 +618,7 @@ export function ConnectionDialog({
       sudoPassword: '',
     };
     for (const field of SECRET_FIELDS) {
+      if (field === 'password' && (targetCredential || config.askForPassword)) continue;
       // Use the value as typed — never trim it. Leading/trailing whitespace
       // can be part of a credential, and the connect request below sends the
       // unmodified `config` value, so trimming here would store a different
@@ -571,14 +637,15 @@ export function ConnectionDialog({
         }
       }
     }
-    return {
+    return stripLinkedSecrets({
+      ...config,
       ...result,
       jumpHosts: await sealJumpHosts(
         config.jumpHosts,
         previousJumpHosts(),
         true,
       ),
-    };
+    });
   };
 
   // Save only deliberate edits. Reject a stale editor rather than overwriting
@@ -628,6 +695,13 @@ export function ConnectionDialog({
       resetConnectionState();
       return;
     }
+    if (config.askForPassword && !config.password) {
+      notify.error(t('connectionDialog.toast.passwordRequired'), {
+        description: t('connectionDialog.toast.passwordRequiredDesc'),
+      });
+      resetConnectionState();
+      return;
+    }
 
     // Validate authentication method specific fields.
     // A blank password is allowed — it is a valid credential for hosts that
@@ -657,8 +731,15 @@ export function ConnectionDialog({
         previousJumpHosts(),
       ),
     };
-    await openConnectionSecrets(connectConfig as unknown as Record<string, unknown>);
+    try {
+      await openConnectionSecrets(connectConfig as unknown as Record<string, unknown>);
+    } catch {
+      notify.error(t('sharedCredentials.unavailable'));
+      resetConnectionState();
+      return;
+    }
     for (const field of CONNECT_SECRET_FIELDS) {
+      if (field === 'password' && (targetCredential || config.askForPassword)) continue;
       if (connectConfig[field] === '' && keptSecret(field)) {
         try {
           connectConfig[field] = await openSecret(keptSecret(field));
@@ -945,6 +1026,12 @@ const handleCancelConnectionAttempt = async () => {
 
   const handleSave = async () => {
     if (!editingConnection?.id) return;
+    if (pendingLogin && config.askForPassword && !config.password) {
+      notify.error(t('connectionDialog.toast.passwordRequired'), {
+        description: t('connectionDialog.toast.passwordRequiredDesc'),
+      });
+      return;
+    }
 
     // Encrypt secrets for persistence (blank field = keep stored value).
     let sealed: SavedSecrets;
@@ -955,6 +1042,13 @@ const handleCancelConnectionAttempt = async () => {
       return;
     }
 
+    // The nested manager can bulk-reassign this connection while it is open.
+    // Never overwrite that newer binding (or restore an old inline password).
+    const latest = ConnectionStorageManager.getConnection(editingConnection.id);
+    if (latest && credentialBindings(latest) !== credentialBindings(editingConnection)) {
+      notify.error(t('sharedCredentials.stale'));
+      return;
+    }
     const changes = forwardingEdits(editingConnection.id);
     if (!changes) return;
     // Save updated connection to storage
@@ -1011,7 +1105,20 @@ const handleCancelConnectionAttempt = async () => {
   };
 
   const updateConfig = (updates: Partial<ConnectionConfig>) => {
+    // A compatible protocol change may still use the suggestion. Any explicit
+    // login choice (including manual entry) wins for the rest of this draft.
+    if (suggestion && !updates.protocol && (
+      'username' in updates || 'domain' in updates || 'authMethod' in updates ||
+      'password' in updates || 'credentialId' in updates || 'vncCredentialId' in updates
+    )) setSuggestion(undefined);
     setConfig(prev => ({ ...prev, ...updates }));
+  };
+
+  // Switching authentication sources is explicit. In particular, switching
+  // back to manual must never resurrect the old connection's sealed value.
+  const changeSource = (field: SecretField, updates: Partial<ConnectionConfig>) => {
+    setPreviousSecrets(prev => ({ ...prev, [field]: '' }));
+    updateConfig({ ...updates, [field]: '' });
   };
 
   const handleOpenChange = (newOpen: boolean) => {
@@ -1044,7 +1151,7 @@ const handleCancelConnectionAttempt = async () => {
           </div>
         </DialogHeader>
 
-        <Tabs defaultValue="connection" className="min-h-0 flex-1 flex flex-col overflow-hidden">
+        <Tabs defaultValue={editingConnection?.askForPassword ? 'authentication' : 'connection'} className="min-h-0 flex-1 flex flex-col overflow-hidden">
           <TabsList className="w-full shrink-0 justify-start rounded-none border-b border-border bg-sidebar/30 h-auto p-0 px-4 overflow-x-auto">
             <TabsTrigger
               value="connection"
@@ -1124,6 +1231,16 @@ const handleCancelConnectionAttempt = async () => {
                         const defaultPort = getDefaultPort(value);
                         updateConfig({
                           protocol: value,
+                          credentialId: undefined,
+                          vncCredentialId: undefined,
+                          askForPassword: undefined,
+                          ...(config.askForPassword && { password: '' }),
+                          ...(value !== 'SSH' && { sudoCredentialId: undefined }),
+                          ...(value !== 'SSH' && value !== 'VNC' && { proxyCredentialId: undefined }),
+                          ...(value !== 'SSH' && value !== 'SFTP' && {
+                            tunnelCredentialId: undefined,
+                            jumpHosts: config.jumpHosts?.map(h => ({ ...h, credentialId: undefined })),
+                          }),
                           ...(!currentAuthValid && { managedKeyId: undefined }),
                           port: defaultPort,
                           ...(!currentAuthValid && { authMethod: validAuthMethods[0] }),
@@ -1173,12 +1290,29 @@ const handleCancelConnectionAttempt = async () => {
                   </div>
                 </div>
 
+                {applySuggestion && (
+                  <div className="flex min-w-0 items-center gap-2 rounded-md bg-muted px-3 py-1.5 text-sm">
+                    <Key className="size-4 shrink-0" />
+                    <span className="min-w-0 flex-1 break-all">
+                      {t('folderCredentials.applied', {
+                        name: credentials.find(c => c.id === suggestion.id)?.name ?? t('sharedManager.missing'),
+                      })}
+                    </span>
+                    <Button type="button" variant="ghost" size="icon" className="shrink-0"
+                      aria-label={t('folderCredentials.clear')} title={t('folderCredentials.clear')}
+                      onClick={() => setSuggestion(undefined)}>
+                      <X className="size-4" />
+                    </Button>
+                  </div>
+                )}
+
                 {/* Username — hidden for VNC (VNC uses password-only auth) */}
                 {config.protocol !== 'VNC' && (
                   <div className="space-y-2">
                     <Label htmlFor="username">{t('connectionDialog.label.username')}</Label>
                     <Input
                       id="username"
+                      readOnly={!!config.credentialId}
                       placeholder={t('connectionDialog.placeholder.username')}
                       value={config.username}
                       onChange={(e) => updateConfig({ username: e.target.value })}
@@ -1193,6 +1327,7 @@ const handleCancelConnectionAttempt = async () => {
                       <Label htmlFor="rdp-domain">{t('connectionDialog.label.domain')}</Label>
                       <Input
                         id="rdp-domain"
+                        readOnly={!!config.credentialId}
                         placeholder={t('connectionDialog.placeholder.domain')}
                         value={config.domain || ''}
                         onChange={(e) => updateConfig({ domain: e.target.value })}
@@ -1303,7 +1438,11 @@ const handleCancelConnectionAttempt = async () => {
                   <Label>{t('connectionDialog.section.authentication')}</Label>
                   <Select
                     value={config.authMethod}
-                    onValueChange={(value: ConnectionConfig['authMethod']) => updateConfig({ authMethod: value, managedKeyId: undefined })}
+                    onValueChange={(value: ConnectionConfig['authMethod']) => updateConfig({
+                      authMethod: value, managedKeyId: undefined,
+                      credentialId: undefined, vncCredentialId: undefined, askForPassword: undefined,
+                      ...(config.askForPassword && { password: '' }),
+                    })}
                   >
                     <SelectTrigger aria-label={t('connectionDialog.section.authentication')}>
                       <SelectValue />
@@ -1326,13 +1465,35 @@ const handleCancelConnectionAttempt = async () => {
 
                 {config.authMethod === 'password' && (
                   <div className="space-y-2">
-                    <Label htmlFor="password">{t('connectionDialog.label.password')}</Label>
-                    {secretInput(
-                      'password',
-                      'password',
-                      t('connectionDialog.label.password'),
-                      t('connectionDialog.placeholder.password'),
+                    {['SSH', 'SFTP', 'FTP', 'RDP', 'VNC'].includes(config.protocol) && (
+                      <SharedCredentialPicker
+                        id="credential-source"
+                        role={t('connectionDialog.label.password')}
+                        credentials={credentials}
+                        selected={targetCredential}
+                        kind={isVnc ? 'password' : 'account'}
+                        ask={!!config.askForPassword}
+                        username={isVnc ? undefined : config.username}
+                        domain={config.protocol === 'RDP' ? config.domain : undefined}
+                        typed={config.password}
+                        onChange={(c, ask) => changeSource('password', {
+                          credentialId: isVnc ? undefined : c?.id,
+                          vncCredentialId: isVnc ? c?.id : undefined,
+                          username: c?.username ?? config.username,
+                          ...(config.protocol === 'RDP' && { domain: c ? c.domain : config.domain }),
+                          askForPassword: ask || undefined,
+                        })}
+                      />
                     )}
+                    {!targetCredential && <>
+                      <Label htmlFor="password">{t('connectionDialog.label.password')}</Label>
+                      {secretInput(
+                        'password',
+                        'password',
+                        t('connectionDialog.label.password'),
+                        t('connectionDialog.placeholder.password'),
+                      )}
+                    </>}
                   </div>
                 )}
 
@@ -1416,13 +1577,24 @@ const handleCancelConnectionAttempt = async () => {
 
                 {!['SFTP', 'FTP', 'RDP', 'VNC'].includes(config.protocol) && (
                   <div className="space-y-2">
-                    <Label htmlFor="sudo-password">{t('connectionDialog.label.sudoPassword')}</Label>
-                    {secretInput(
-                      'sudoPassword',
-                      'sudo-password',
-                      t('connectionDialog.label.sudoPassword'),
-                      t('connectionDialog.placeholder.sudoPassword'),
-                    )}
+                    {config.protocol === 'SSH' && <SharedCredentialPicker
+                      id="sudo-credential-source"
+                      role={t('connectionDialog.label.sudoPassword')}
+                      credentials={credentials}
+                      selected={config.sudoCredentialId}
+                      kind="either"
+                      typed={config.sudoPassword}
+                      onChange={c => changeSource('sudoPassword', { sudoCredentialId: c?.id })}
+                    />}
+                    {!config.sudoCredentialId && <>
+                      <Label htmlFor="sudo-password">{t('connectionDialog.label.sudoPassword')}</Label>
+                      {secretInput(
+                        'sudoPassword',
+                        'sudo-password',
+                        t('connectionDialog.label.sudoPassword'),
+                        t('connectionDialog.placeholder.sudoPassword'),
+                      )}
+                    </>}
                     <p className="text-xs text-muted-foreground">{t('connectionDialog.hint.sudoPassword')}</p>
                   </div>
                 )}
@@ -1462,7 +1634,10 @@ const handleCancelConnectionAttempt = async () => {
                   <Label>{t('connectionDialog.label.proxyType')}</Label>
                   <Select
                     value={config.proxyType}
-                    onValueChange={(value: string) => updateConfig({ proxyType: value as ConnectionConfig['proxyType'] })}
+                    onValueChange={(value: string) => updateConfig({
+                      proxyType: value as ConnectionConfig['proxyType'],
+                      ...(value === 'none' && { proxyCredentialId: undefined }),
+                    })}
                   >
                     <SelectTrigger aria-label={t('connectionDialog.label.proxyType')}>
                       <SelectValue />
@@ -1499,17 +1674,31 @@ const handleCancelConnectionAttempt = async () => {
                       </div>
                     </div>
 
+                    {(config.protocol === 'SSH' || isVnc) && <SharedCredentialPicker
+                      id="proxy-credential-source"
+                      role={t('connectionDialog.label.proxyPassword')}
+                      credentials={credentials}
+                      selected={config.proxyCredentialId}
+                      kind="account"
+                      username={config.proxyUsername}
+                      typed={config.proxyPassword}
+                      onChange={c => changeSource('proxyPassword', {
+                        proxyCredentialId: c?.id,
+                        proxyUsername: c?.username ?? config.proxyUsername,
+                      })}
+                    />}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                       <div className="space-y-2">
                         <Label htmlFor="proxy-username">{t('connectionDialog.label.proxyUsername')}</Label>
                         <Input
                           id="proxy-username"
+                          readOnly={!!config.proxyCredentialId}
                           placeholder={t('connectionDialog.placeholder.proxyUsername')}
                           value={config.proxyUsername}
                           onChange={(e) => updateConfig({ proxyUsername: e.target.value })}
                         />
                       </div>
-                      <div className="space-y-2">
+                      {!config.proxyCredentialId && <div className="space-y-2">
                         <Label htmlFor="proxy-password">{t('connectionDialog.label.proxyPassword')}</Label>
                         {secretInput(
                           'proxyPassword',
@@ -1517,7 +1706,7 @@ const handleCancelConnectionAttempt = async () => {
                           t('connectionDialog.label.proxyPassword'),
                           t('connectionDialog.placeholder.proxyPassword'),
                         )}
-                      </div>
+                      </div>}
                     </div>
                   </>
                 )}
@@ -1550,6 +1739,8 @@ const handleCancelConnectionAttempt = async () => {
                   <CardContent>
                     <SshJumpHostsEditor
                       value={config.jumpHosts}
+                      credentials={credentials}
+                      onChangeSource={hop => removedHopPasswords.current.add(hopIdentity(hop))}
                       onChange={jumpHosts => updateConfig({ jumpHosts })}
                     />
                   </CardContent>
@@ -1568,7 +1759,16 @@ const handleCancelConnectionAttempt = async () => {
                     </CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-4 px-5 last:pb-5">
-                    <Button variant="outline" onClick={() => updateConfig({ jumpHosts: legacyJump(config) ?? [] })}>
+                    <Button variant="outline" onClick={() => {
+                      // The ordered route owns authentication from now on.
+                      // Retained secrets move with the hop in previousJumpHosts.
+                      const clear = { tunnelPassword: '', tunnelPassphrase: '' };
+                      setPreviousSecrets(prev => ({ ...prev, ...clear }));
+                      updateConfig({
+                        ...clear, jumpHosts: legacyJump(config) ?? [],
+                        tunnelCredentialId: undefined, tunnelManagedKeyId: undefined, tunnelEnabled: false,
+                      });
+                    }}>
                       {t('openSsh.editor.editChain')}
                     </Button>
 
@@ -1582,7 +1782,10 @@ const handleCancelConnectionAttempt = async () => {
                       <Switch
                         aria-label={t('connectionDialog.tunnel.enable')}
                         checked={config.tunnelEnabled ?? false}
-                        onCheckedChange={(checked) => updateConfig({ tunnelEnabled: checked })}
+                        onCheckedChange={(checked) => updateConfig({
+                          tunnelEnabled: checked,
+                          ...(!checked && { tunnelCredentialId: undefined }),
+                        })}
                       />
                     </div>
 
@@ -1614,6 +1817,7 @@ const handleCancelConnectionAttempt = async () => {
                           <Label htmlFor="tunnel-username">{t('connectionDialog.label.tunnelUsername')}</Label>
                           <Input
                             id="tunnel-username"
+                            readOnly={!!config.tunnelCredentialId}
                             placeholder={t('connectionDialog.placeholder.tunnelUsername')}
                             value={config.tunnelUsername}
                             onChange={(e) => updateConfig({ tunnelUsername: e.target.value })}
@@ -1624,7 +1828,10 @@ const handleCancelConnectionAttempt = async () => {
                           <Label>{t('connectionDialog.label.tunnelAuthMethod')}</Label>
                           <Select
                             value={config.tunnelAuthMethod}
-                            onValueChange={(value: string) => updateConfig({ tunnelAuthMethod: value as ConnectionConfig['tunnelAuthMethod'], tunnelManagedKeyId: undefined })}
+                            onValueChange={(value: string) => updateConfig({
+                              tunnelAuthMethod: value as ConnectionConfig['tunnelAuthMethod'],
+                              tunnelManagedKeyId: undefined, tunnelCredentialId: undefined,
+                            })}
                           >
                             <SelectTrigger aria-label={t('connectionDialog.label.tunnelAuthMethod')}>
                               <SelectValue />
@@ -1638,13 +1845,28 @@ const handleCancelConnectionAttempt = async () => {
 
                         {config.tunnelAuthMethod === 'password' && (
                           <div className="space-y-2">
-                            <Label htmlFor="tunnel-password">{t('connectionDialog.label.tunnelPassword')}</Label>
-                            {secretInput(
-                              'tunnelPassword',
-                              'tunnel-password',
-                              t('connectionDialog.label.tunnelPassword'),
-                              t('connectionDialog.placeholder.tunnelPassword'),
-                            )}
+                            <SharedCredentialPicker
+                              id="tunnel-credential-source"
+                              role={t('connectionDialog.label.tunnelPassword')}
+                              credentials={credentials}
+                              selected={config.tunnelCredentialId}
+                              kind="account"
+                              username={config.tunnelUsername}
+                              typed={config.tunnelPassword}
+                              onChange={c => changeSource('tunnelPassword', {
+                                tunnelCredentialId: c?.id,
+                                tunnelUsername: c?.username ?? config.tunnelUsername,
+                              })}
+                            />
+                            {!config.tunnelCredentialId && <>
+                              <Label htmlFor="tunnel-password">{t('connectionDialog.label.tunnelPassword')}</Label>
+                              {secretInput(
+                                'tunnelPassword',
+                                'tunnel-password',
+                                t('connectionDialog.label.tunnelPassword'),
+                                t('connectionDialog.placeholder.tunnelPassword'),
+                              )}
+                            </>}
                           </div>
                         )}
 
@@ -1883,7 +2105,10 @@ const handleCancelConnectionAttempt = async () => {
                   </Label>
                 </div>
                 {saveAsConnection && (
-                  <Select value={connectionFolder} onValueChange={setConnectionFolder}>
+                  <Select value={connectionFolder} onValueChange={path => {
+                    setSuggestion(undefined);
+                    setConnectionFolder(path);
+                  }}>
                       <SelectTrigger aria-label={t('connectionDialog.selectFolder')} className="w-[200px] h-8">
                         <SelectValue placeholder={t('connectionDialog.selectFolder')} />
                     </SelectTrigger>
@@ -1919,7 +2144,7 @@ const handleCancelConnectionAttempt = async () => {
               </Button>
               {editingConnection ? (
                 <Button onClick={handleSave} className="min-w-[140px]">
-                  {t('connectionDialog.button.save')}
+                  {t(pendingLogin && config.askForPassword ? 'connectionDialog.button.connect' : 'connectionDialog.button.save')}
                 </Button>
               ) : (
                 <Button onClick={handleConnect} disabled={isConnecting || isCancelling} className="min-w-[140px]">

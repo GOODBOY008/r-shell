@@ -1,4 +1,26 @@
 {
+  "folderCredentials": {
+    "title": "Credencial padrão",
+    "hint": "Para novas conexões neste dispositivo",
+    "none": "Nenhuma",
+    "applied": "Padrão da pasta · {{name}}",
+    "clear": "Não usar o padrão nesta conexão",
+    "failed": "Não foi possível salvar a credencial padrão."
+  },
+  "sharedCredentials": {
+    "source": "Origem da credencial · {{role}}",
+    "manual": "Inserir manualmente",
+    "ask": "Perguntar sempre",
+    "manage": "Gerenciar credenciais",
+    "saveAs": "Salvar como nova credencial",
+    "missingSelection": "Credencial indisponível. Escolha outra ou insira a senha manualmente.",
+    "unavailable": "Não foi possível abrir a credencial salva. Verifique-a e tente novamente.",
+    "stale": "As credenciais mudaram durante a edição. Reabra o editor antes de salvar.",
+    "corrupt": "Não foi possível ler as credenciais ou seus vínculos. Nenhuma alteração foi feita.",
+    "disabled": "Primeiro, ative o salvamento de senhas nas configurações de segurança.",
+    "invalid": "Verifique o tipo da credencial, a conta e a senha.",
+    "inUse": "Esta credencial está em uso. Altere os vínculos primeiro."
+  },
   "fontFamilySelect": {
     "fileFilter": "Fontes",
     "defaultLabel": "Fonte personalizada",
@@ -12,6 +34,48 @@
     "loadError": "Não foi possível carregar o arquivo de fonte",
     "remove": "Remover fonte personalizada {{name}}",
     "removeError": "As configurações foram salvas. Não foi possível remover as fontes selecionadas. Salve novamente para tentar de novo."
+  },
+  "sharedManager": {
+    "title": "Credenciais compartilhadas",
+    "description": "Salve uma conta ou senha uma vez e use-a em várias conexões.",
+    "create": "Nova credencial",
+    "edit": "Editar credencial",
+    "name": "Nome da credencial",
+    "type": "Tipo de credencial",
+    "account": "Nome de usuário e senha",
+    "secret": "Somente senha",
+    "domain": "Domínio RDP (opcional)",
+    "source": "Origem da senha",
+    "manual": "Digitar uma senha",
+    "fromExisting": "Usar uma conexão salva",
+    "sourceHint": "Ao salvar, a senha será copiada. Na próxima etapa, escolha quais conexões vincular.",
+    "empty": "Nenhuma credencial compartilhada.",
+    "disabled": "Para salvar senhas, ative essa opção nas configurações de segurança e salve as configurações.",
+    "unavailable": "Não foi possível ler as credenciais ou seus vínculos. Corrija os dados salvos antes de fazer alterações.",
+    "failed": "Não foi possível salvar a alteração. Verifique as credenciais salvas e tente novamente.",
+    "changed": "Os dados salvos mudaram. Reabra o gerenciador para verificar a versão mais recente.",
+    "updated": "Atualizada em {{date}}",
+    "references": "Vínculos · {{total}}",
+    "unused": "Nenhum vínculo.",
+    "folder": "Padrão da pasta para novas conexões",
+    "used": "Para excluir, desvincule ou reatribua todos os usos primeiro.",
+    "delete": "Excluir “{{name}}”?",
+    "newPassword": "Nova senha",
+    "unchanged": "Deixe em branco para manter a senha salva",
+    "impact": "As alterações se aplicam a todos os vínculos na próxima autenticação. A senha no servidor não será alterada.",
+    "link": "Vincular conexões",
+    "linkTo": "Vincular a “{{name}}”",
+    "review": "Revisar seleção ({{total}})",
+    "replace": "Os usos selecionados perderão as senhas individuais salvas ou os vínculos anteriores. Os demais permanecerão inalterados.",
+    "confirm": "Confirmar vínculos ({{total}})",
+    "mismatch": "A conta será alterada",
+    "matches": "Selecionar logins correspondentes",
+    "missing": "Credencial ausente",
+    "login": "Login",
+    "proxy": "Proxy",
+    "tunnel": "Túnel SSH",
+    "hop": "Host de salto {{number}}",
+    "profile": "{{name}} (perfil)"
   },
   "managedKeys": {
     "missingHere": "A chave {{id}} não está neste dispositivo. Importe a chave privada correspondente ou escolha outra acima.",
@@ -67,6 +131,8 @@
     "closeFailed": "Não foi possível fechar o shell local."
   },
   "common": {
+    "showPassword": "Mostrar senha",
+    "hidePassword": "Ocultar senha",
     "cancel": "Cancelar",
     "save": "Salvar",
     "delete": "Excluir",
@@ -2706,6 +2772,7 @@
       "error": "A sincronização precisa de atenção"
     },
     "groups": {
+      "sharedCredentials": "Credenciais compartilhadas",
       "managedKeys": "Chaves SSH gerenciadas",
       "keyPassphrases": "Frases secretas das chaves",
       "folders": "Pastas",

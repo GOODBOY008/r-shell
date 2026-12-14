@@ -8,6 +8,7 @@ import { Switch } from '../ui/switch';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../ui/card';
 import { Separator } from '../ui/separator';
 import { ManagedKeyManager } from '../managed-key-manager';
+import { SharedCredentialManager } from '../shared-credential-manager';
 import { Shield } from 'lucide-react';
 import { englishText, settingMatchesQuery } from './shared';
 
@@ -83,6 +84,7 @@ export function SecuritySection({
   query,
 }: SecuritySectionProps) {
   const { t } = useTranslation();
+  const [credentialsOpen, setCredentialsOpen] = useState(false);
 
   // t() is strictly keyed off en.json; the search helper takes dynamic keys,
   // so widen it once at this boundary.
@@ -95,7 +97,8 @@ export function SecuritySection({
   const showPasswordSaving = show('settings.security.allowPasswordSaving', 'password save credentials');
   const showPassphrases = show('settings.security.sshPassphrases.title', 'ssh keys forget');
   const showManagedKeys = show('managedKeys.title', 'SSH key vault managed keys private keys');
-  if (!showHostKey && !showPasswordSaving && !showPassphrases && !showManagedKeys) return null;
+  const showCredentials = show('sharedManager.title', 'credentials passwords accounts', t('sharedManager.description'));
+  if (!showHostKey && !showPasswordSaving && !showPassphrases && !showManagedKeys && !showCredentials) return null;
 
   return (
     <Card className="gap-4 rounded-lg shadow-none">
@@ -138,6 +141,18 @@ export function SecuritySection({
               checked={allowPasswordSaving}
               onCheckedChange={(checked) => onChange('allowPasswordSaving', checked)}
             />
+          </div>
+        )}
+        {showCredentials && (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <h3 className="text-sm font-medium">{t('sharedManager.title')}</h3>
+              <p className="text-sm text-muted-foreground">{t('sharedManager.description')}</p>
+            </div>
+            <Button type="button" size="sm" variant="outline" onClick={() => setCredentialsOpen(true)}>
+              {t('sharedCredentials.manage')}
+            </Button>
+            <SharedCredentialManager open={credentialsOpen} onOpenChange={setCredentialsOpen} />
           </div>
         )}
         {showManagedKeys && <ManagedKeyManager />}

@@ -359,6 +359,7 @@ async fn two_devices_sync_through_real_s3() {
     };
     let race = ".rshell-probe-race";
     exercise_managed_keys(store.as_ref()).await;
+    exercise_shared_credentials(store.as_ref()).await;
     let result = AssertUnwindSafe(exercise(options, auth, store.as_ref(), race))
         .catch_unwind()
         .await;
@@ -561,4 +562,120 @@ pub(super) async fn exercise_managed_keys(store: &dyn ObjectStore) {
         .unwrap_or_else(|err| std::panic::resume_unwind(err))
         .unwrap();
     cleanup.unwrap();
+}
+
+pub(super) async fn exercise_shared_credentials(store: &dyn ObjectStore) {
+    let scoped = ScopedVault {
+        store,
+        file: format!(".rshell-credentials-{}", model::random_id()),
+    };
+    let result = AssertUnwindSafe(credentials_roundtrip(&scoped))
+        .catch_unwind()
+        .await;
+    let cleanup = scoped.delete(FILE).await;
+    result
+        .unwrap_or_else(|err| std::panic::resume_unwind(err))
+        .unwrap();
+    cleanup.unwrap();
+}
+
+async fn credentials_roundtrip(store: &dyn ObjectStore) -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let device = |name: &str, byte, credentials| Device {
+        runtime: runtime(Stored {
+            options: Options {
+                credentials,
+                ..Default::default()
+            },
+            passphrase: Some(PHRASE.into()),
+            ..Default::default()
+        }),
+        key: [byte; 32],
+        path: dir.path().join(name).join("state.enc"),
+        records: root(),
+    };
+    let mut desktop = device("desktop", 11, true);
+    let mut laptop = device("laptop", 22, false);
+    let choices = BTreeMap::new();
+    let key = "sharedCredentials/acct";
+    let password = crate::commands::seal_with_key(&desktop.key, "first-password", b"")?;
+    desktop.records.insert(key.into(), json!({
+        "name":"Test account","username":"test","updatedAt":"2026-01-01","values":{"password":password}
+    }));
+    for name in ["one", "two"] {
+        desktop.records.insert(format!("connections/{name}"), json!({
+            "name":name,"port":22,"username":"test","host":name,"folderId":"$root","askForPassword":true,
+            "jumpHosts":[{"host":"jump","port":22,"username":"test","credentialId":"?"}]
+        }));
+        desktop.records.insert(
+            format!("credentials/connections/{name}"),
+            json!({
+                "values":{"credentialId":"acct","jumpHosts":[{"credentialId":"acct"}]}
+            }),
+        );
+    }
+    let mut first = desktop.preview(store).await?;
+    assert!(first.upgrade_required);
+    assert_eq!(first.snapshot.version, 3);
+    first.upgrade_required = false;
+    assert_eq!(
+        desktop.apply(store, &first, &choices).await.unwrap_err(),
+        "SYNC_VERSION"
+    );
+    assert!(store.read(FILE).await?.is_none());
+    first.upgrade_required = true;
+    desktop.apply(store, &first, &choices).await?;
+    let published = store.read(FILE).await?.unwrap();
+    assert!(!published.body.contains("first-password"));
+    let public = laptop.preview(store).await?;
+    assert!(!public
+        .snapshot
+        .records
+        .keys()
+        .any(|key| model::secret_key(key)));
+    laptop.apply(store, &public, &choices).await?;
+    laptop.runtime.stored.options.credentials = true;
+    let join = laptop.preview(store).await?;
+    assert!(join.conflicts.is_empty());
+    laptop.apply(store, &join, &choices).await?;
+    let local = laptop.records[key]["values"]["password"].as_str().unwrap();
+    assert_eq!(
+        crate::commands::open_with_key(&laptop.key, local, b"")?,
+        "first-password"
+    );
+    assert!(crate::commands::open_with_key(&desktop.key, local, b"").is_err());
+    for name in ["one", "two"] {
+        let fields = &laptop.records[&format!("credentials/connections/{name}")]["values"];
+        assert_eq!(fields["credentialId"], "acct");
+        assert_eq!(fields["jumpHosts"][0]["credentialId"], "acct");
+    }
+    desktop.records.get_mut(key).unwrap()["values"]["password"] = json!(
+        crate::commands::seal_with_key(&desktop.key, "rotated-password", b"")?
+    );
+    let rotation = desktop.preview(store).await?;
+    assert_eq!(rotation.changes.len(), 1);
+    assert_eq!(rotation.changes[0].key, key);
+    desktop.apply(store, &rotation, &choices).await?;
+    laptop.records.get_mut(key).unwrap()["values"]["password"] = json!(
+        crate::commands::seal_with_key(&laptop.key, "offline-password", b"")?
+    );
+    let conflict = laptop.preview(store).await?;
+    assert_eq!(conflict.conflicts.len(), 1);
+    let preview = serde_json::to_string(&conflict).unwrap();
+    assert!(!preview.contains("offline-password") && !preview.contains("rotated-password"));
+    laptop
+        .apply(
+            store,
+            &conflict,
+            &BTreeMap::from([(key.into(), Choice::Remote)]),
+        )
+        .await?;
+    let local = laptop.records[key]["values"]["password"].as_str().unwrap();
+    assert_eq!(
+        crate::commands::open_with_key(&laptop.key, local, b"")?,
+        "rotated-password"
+    );
+    laptop.records.remove(key);
+    assert!(matches!(laptop.preview(store).await,Err(e) if e=="SYNC_REFERENCES"));
+    Ok(())
 }

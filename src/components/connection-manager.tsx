@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronRight, ChevronDown, Folder, FolderOpen, FolderSync, FolderLock, Monitor, MonitorUp, ScreenShare, Server, HardDrive, Plus, Pencil, Copy, Trash2, FolderPlus, FolderEdit, Zap, Clock, Search, X, ArrowUpRight, FileDown } from 'lucide-react';
+import { ChevronRight, ChevronDown, Folder, FolderOpen, FolderSync, FolderLock, Monitor, MonitorUp, ScreenShare, Server, HardDrive, Plus, Pencil, Copy, Trash2, FolderPlus, FolderEdit, Zap, Clock, Search, X, ArrowUpRight, FileDown, KeyRound } from 'lucide-react';
 import { Button } from './ui/button';
 import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { Badge } from './ui/badge';
@@ -34,8 +34,10 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from './ui/alert-dialog';
-import { ConnectionStorageManager, getStorageCorruption } from '../lib/connection-storage';
+import { ConnectionStorageManager } from '../lib/connection-storage';
 import { SshConfigImportDialog } from './ssh-config-import-dialog';
+import { SharedCredentialManager } from './shared-credential-manager';
+import { FolderCredentialMenu } from './folder-credential-menu';
 import { ConnectionNotes } from './connection-notes';
 import {
   applyCollapsedState,
@@ -157,6 +159,7 @@ export function ConnectionManager({
   const [connections, setConnections] = useState<ConnectionNode[]>(loadConnections());
 
   const [sshImportOpen, setSshImportOpen] = useState(false);
+  const [credentialsOpen, setCredentialsOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
 
   // Folder management state
@@ -296,57 +299,14 @@ export function ConnectionManager({
     }
 
     try {
-      const oldPath = folderToRename.path;
       const newName = renameFolderNewName.trim();
-      const newPath = folderToRename.parentPath
-        ? `${folderToRename.parentPath}/${newName}`
-        : newName;
-
-      // Get all connections in this folder and subfolders
-      const allConnections = ConnectionStorageManager.getConnectionsByFolderRecursive(oldPath);
-
-      // Get all subfolders
-      const subfolders = ConnectionStorageManager.getSubfoldersRecursive(oldPath);
-
-      // Renaming updates both stores. Neither may change if either read failed.
-      const corruption = getStorageCorruption();
-      if (corruption.connections || corruption.folders) {
+      // Reuse the move path to preserve folder IDs and local defaults on rename.
+      if (!ConnectionStorageManager.moveFolderRecursive(
+        folderToRename.path, folderToRename.parentPath, newName,
+      )) {
         notify.error(t('connectionManager.failedToRenameFolder'));
         return;
       }
-
-      // Create new folder first
-      ConnectionStorageManager.createFolder(newName, folderToRename.parentPath);
-
-      // Recreate all subfolders with new parent path
-      subfolders.forEach(subfolder => {
-        const relativePath = subfolder.path.substring(oldPath.length + 1); // Remove old parent path
-        const _newSubfolderPath = `${newPath}/${relativePath}`;
-        const parts = relativePath.split('/');
-        const subfolderName = parts[parts.length - 1];
-        const subfolderParentPath = parts.length > 1
-          ? `${newPath}/${parts.slice(0, -1).join('/')}`
-          : newPath;
-
-        ConnectionStorageManager.createFolder(subfolderName, subfolderParentPath);
-      });
-
-      // Move all connections to new paths
-      allConnections.forEach(connection => {
-        let newConnectionPath: string;
-        if (connection.folder === oldPath) {
-          // Connection directly in the renamed folder
-          newConnectionPath = newPath;
-        } else {
-          // Connection in a subfolder - update the path
-          const relativePath = connection.folder!.substring(oldPath.length + 1);
-          newConnectionPath = `${newPath}/${relativePath}`;
-        }
-        ConnectionStorageManager.moveConnection(connection.id, newConnectionPath);
-      });
-
-      // Delete old folder and all subfolders
-      ConnectionStorageManager.deleteFolder(oldPath, true);
 
       setConnections(loadConnections());
       notify.success(t('connectionManager.folderRenamed', { name: newName }));
@@ -904,6 +864,7 @@ export function ConnectionManager({
                 <Plus className="w-4 h-4 mr-2" />
                 {t('connectionManager.newConnection')}
               </ContextMenuItem>
+              <FolderCredentialMenu folderId={node.id} />
               <ContextMenuSeparator />
               <ContextMenuItem
                 onClick={() => openNewFolderDialog(node.path)}
@@ -951,12 +912,22 @@ export function ConnectionManager({
   return (
     <>
     {sshImportOpen && <SshConfigImportDialog initialFolder={selectedConnectionId ? ConnectionStorageManager.getConnection(selectedConnectionId)?.folder ?? ConnectionStorageManager.getFolders().find(f => f.id === selectedConnectionId)?.path : undefined} onClose={() => setSshImportOpen(false)} onImported={() => setConnections(loadConnections())} />}
+    <SharedCredentialManager open={credentialsOpen} onOpenChange={setCredentialsOpen} />
     <div className="bg-sidebar text-sidebar-foreground h-full flex flex-col">
       {/* Connection Browser */}
       <div className="flex-1 min-h-0 flex flex-col">
         <div className="px-3 pt-4 pb-3 flex items-center gap-1">
-          <h3 className="font-semibold text-xs flex-1">{t('connectionManager.connectionsHeader')}</h3>
+          <h3 className="min-w-0 flex-1 truncate text-xs font-semibold" title={t('connectionManager.connectionsHeader')}>{t('connectionManager.connectionsHeader')}</h3>
           <TooltipProvider>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button type="button" variant="ghost" size="sm" className="h-7 w-7 p-0"
+                  aria-label={t('sharedCredentials.manage')} onClick={() => setCredentialsOpen(true)}>
+                  <KeyRound className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{t('sharedCredentials.manage')}</TooltipContent>
+            </Tooltip>
             {/* Quick Connect */}
             <DropdownMenu>
               <Tooltip>

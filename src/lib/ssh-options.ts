@@ -1,3 +1,5 @@
+import type { CredentialLinks } from './credential-links';
+
 /** Options shared by saved connections, the editor and SSH/SFTP requests. */
 export interface SshIdentityOptions {
   managedKeyId?: string;
@@ -8,6 +10,7 @@ export interface SshIdentityOptions {
 }
 
 export interface SshJumpHost extends SshIdentityOptions {
+  credentialId?: string;
   host: string;
   port: number;
   username: string;
@@ -32,7 +35,7 @@ export interface SshConfigSource {
   snapshot: OpenSshSnapshot;
 }
 
-export interface SshExtendedOptions extends SshIdentityOptions {
+export interface SshExtendedOptions extends SshIdentityOptions, CredentialLinks {
   tunnelManagedKeyId?: string;
   syncKeyRequirements?: import('./config-sync/key-bindings').LocalKeyRequirements;
   requireKnownHostKey?: boolean;
@@ -43,6 +46,12 @@ export interface SshExtendedOptions extends SshIdentityOptions {
 /** Keep every explicit mapping path in sync without copying runtime secrets. */
 export function sshExtendedOptions(source: SshExtendedOptions): SshExtendedOptions {
   return {
+    credentialId: source.credentialId,
+    proxyCredentialId: source.proxyCredentialId,
+    vncCredentialId: source.vncCredentialId,
+    sudoCredentialId: source.sudoCredentialId,
+    tunnelCredentialId: source.tunnelCredentialId,
+    askForPassword: source.askForPassword,
     managedKeyId: source.managedKeyId,
     tunnelManagedKeyId: source.tunnelManagedKeyId,
     syncKeyRequirements: source.syncKeyRequirements,

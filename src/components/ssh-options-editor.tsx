@@ -9,6 +9,8 @@ import { Label } from './ui/label';
 import { Switch } from './ui/switch';
 import { PasswordInput } from './ui/password-input';
 import { ManagedKeyPicker } from './managed-key-picker';
+import { SharedCredentialPicker } from './shared-credential-picker';
+import type { SharedCredential } from '@/lib/shared-credentials';
 import { KeyPathInput } from './key-path-input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 
@@ -85,9 +87,13 @@ export function SshIdentityEditor({
 
 export function SshJumpHostsEditor({
   value,
+  credentials,
+  onChangeSource,
   onChange,
 }: {
   value: SshJumpHost[];
+  credentials: SharedCredential[];
+  onChangeSource: (hop: SshJumpHost) => void;
   onChange: (value: SshJumpHost[]) => void;
 }) {
   const { t } = useTranslation();
@@ -158,13 +164,17 @@ export function SshJumpHostsEditor({
             <Input
               aria-label={t('openSsh.fields.username')}
               value={hop.username}
+              readOnly={!!hop.credentialId}
               onChange={(e) => update(index, { username: e.target.value })}
             />
           </div>
           <Select
             value={hop.authMethod}
             onValueChange={(authMethod) =>
-              update(index, { authMethod: authMethod as SshJumpHost['authMethod'], managedKeyId: undefined })
+              update(index, {
+                authMethod: authMethod as SshJumpHost['authMethod'],
+                managedKeyId: undefined, credentialId: undefined,
+              })
             }
           >
             <SelectTrigger aria-label={t('openSsh.fields.authMethod')}>
@@ -182,6 +192,21 @@ export function SshJumpHostsEditor({
             <SshIdentityEditor value={hop} onChange={(change) => update(index, change)} />
           )}
           {hop.authMethod === 'password' && (
+            <SharedCredentialPicker
+              id={`hop-credential-source-${index}`}
+              role={t('openSsh.editor.hop', { number: index + 1 })}
+              credentials={credentials}
+              selected={hop.credentialId}
+              kind="account"
+              username={hop.username}
+              typed={hop.password}
+              onChange={c => {
+                onChangeSource(hop);
+                update(index, { credentialId: c?.id, username: c?.username ?? hop.username, password: '' });
+              }}
+            />
+          )}
+          {hop.authMethod === 'password' && !hop.credentialId && (
             <PasswordInput
               aria-label={t('connectionDialog.label.password')}
               placeholder={t('connectionDialog.placeholder.password')}

@@ -29,6 +29,7 @@ import { registerDetachHandler } from '../lib/terminal-detach-registry';
 import { APP_SETTINGS_STORAGE_KEY } from '../lib/keyboard-shortcuts';
 import { ConnectionStorageManager } from '../lib/connection-storage';
 import { openSecret } from '../lib/credential-crypto';
+import { linkedCredential, getCredentials } from '../lib/credential-links';
 import '@xterm/xterm/css/xterm.css';
 
 function sendBinaryInput(ws: WebSocket, id: Uint8Array, payload: Uint8Array): void {
@@ -1728,13 +1729,16 @@ export function PtyTerminal({
   // PTY, then Enter — no paste normalization, exactly like typing it blind.
   const handleSendSudoPassword = React.useCallback(async () => {
     if (localShell) return;
-    const sealed = ConnectionStorageManager.getConnection(savedConnectionId ?? connectionId)?.sudoPassword;
-    if (!sealed) {
-      notify.info(i18n.t('ptyTerminal.noSudoPassword'));
-      return;
-    }
+    const saved = ConnectionStorageManager.getConnection(savedConnectionId ?? connectionId);
     let password: string;
     try {
+      const sealed = saved?.sudoCredentialId
+        ? linkedCredential(saved, 'sudoCredentialId', getCredentials()).password
+        : saved?.sudoPassword;
+      if (!sealed) {
+        notify.info(i18n.t('ptyTerminal.noSudoPassword'));
+        return;
+      }
       password = await openSecret(sealed);
     } catch (error) {
       console.error('[Credential] Failed to decrypt the sudo password:', error);

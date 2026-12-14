@@ -1,3 +1,6 @@
+import { credentialError, displayCredentials, stripLinkedSecrets, withCredentialNames } from './credential-links';
+import { removeFolderCredentials } from './folder-credentials';
+import { transferLinks } from './credential-transfer';
 import { mergeSshImport, SshImportError, type SshImportPreview, type ImportSelection } from './ssh-config-import';
 import type { SshExtendedOptions } from '@/lib/ssh-options';
 import type { ForwardRule } from './port-forwarding';
@@ -42,7 +45,7 @@ export interface ConnectionData extends SshExtendedOptions {
   notes?: string;
   // Authentication details
   authMethod?: 'password' | 'publickey' | 'auto' | 'keyboard-interactive' | 'anonymous';
-  password?: string; // Note: In production, this should be encrypted
+  password?: string; // Independent password, sealed at rest. Absent for linked logins.
   privateKeyPath?: string;
   passphrase?: string;
   /** Typed into the terminal on request (right-click menu); sealed at rest. */
@@ -98,6 +101,7 @@ export interface ConnectionFolder {
 }
 
 export function connectionHasCredentials(data: ConnectionData): boolean {
+  if (data.askForPassword) return false;
   const authMethod = data.authMethod || 'password';
 
   // Desktop protocols connect without stored credentials.
@@ -117,7 +121,7 @@ export function connectionHasCredentials(data: ConnectionData): boolean {
   // null in hand-edited or imported records) is unconfigured: connecting would
   // serialize it to null and the backend would reject it outright.
   if (authMethod === 'password') {
-    return data.password != null;
+    return data.password != null || !!data.credentialId;
   }
 
   // Public-key auth can fall back to the user's default SSH key.
@@ -334,7 +338,7 @@ function stripUnencryptedSecrets(connection: ConnectionData): ConnectionData {
  * before it can reach localStorage. Sealed (encrypted) values pass through.
  */
 function persistConnections(connections: ConnectionData[]): void {
-  writeStoredArray(CONNECTIONS_STORAGE_KEY, connections.map(stripUnencryptedSecrets));
+  writeStoredArray(CONNECTIONS_STORAGE_KEY, connections.map(row => stripUnencryptedSecrets(stripLinkedSecrets(row))));
   window.dispatchEvent(new Event('rshell-connections-changed'));
 }
 
@@ -350,6 +354,25 @@ export function forwardingRouteKey(source: ForwardRoute): string {
   const proxy = source.proxyType && source.proxyType !== 'none'
     ? [source.proxyType, source.proxyHost, source.proxyPort, source.proxyUsername || ''] : null;
   return JSON.stringify([source.protocol, source.host, source.port || 22, source.username, hops, proxy]);
+}
+
+/** Resolve saved snapshots only. A live session must keep the identities
+ * actually used for its handshake, even if a credential changes meanwhile. */
+export function savedForwardingRoute(row: ConnectionData): ConnectionData | undefined {
+  const ids = [row.credentialId, row.proxyCredentialId, row.tunnelCredentialId,
+    ...(row.jumpHosts ?? []).map(hop => hop.credentialId)].filter(id => id !== undefined);
+  if (!ids.length) return row;
+  const credentials = displayCredentials();
+  // A missing account (including a corrupt vault) must never fall back to
+  // the display name on the connection when authorizing a listener.
+  if (ids.some(id => !credentials.find(entry => entry.id === id)?.username)) return undefined;
+  return withCredentialNames(row, credentials);
+}
+
+function sameForwardingRoute(previous: ConnectionData, next: ConnectionData): boolean {
+  const before = savedForwardingRoute(previous);
+  const after = savedForwardingRoute(next);
+  return !!before && !!after && forwardingRouteKey(before) === forwardingRouteKey(after);
 }
 
 // Stored JSON is untyped. Project only definition fields, and never coerce a
@@ -378,6 +401,22 @@ function readForwardRules(value: unknown): ForwardRule[] {
 }
 
 export class ConnectionStorageManager {
+  static applyCredentialBindings(updates: ConnectionData[]): void {
+    const rows = this.getConnections();
+    for (const update of updates) {
+      const index = rows.findIndex(c => c.id === update.id);
+      if (index < 0) throw credentialError('stale');
+      const previous = rows[index];
+      if (previous.forwardRules && !sameForwardingRoute(previous, update)) {
+        update.forwardRules = previous.forwardRules.map(rule => ({ ...rule, startOnConnect: false }));
+      } else {
+        update.forwardRules = previous.forwardRules;
+      }
+      rows[index] = update;
+    }
+    persistConnections(rows);
+  }
+
   static importSshConfig(preview: SshImportPreview, selections: ImportSelection[], folder: string): number {
     const connections = this.getConnections();
     const folders = this.getFolders();
@@ -571,7 +610,7 @@ export class ConnectionStorageManager {
     const next = { ...previous, ...updates };
     // A new SSH route must not inherit permission to open listeners for
     // the previous target, including during a save-and-reconnect.
-    if (previous.forwardRules?.length && next.forwardRules && forwardingRouteKey(previous) !== forwardingRouteKey(next)) {
+    if (previous.forwardRules?.length && next.forwardRules && !sameForwardingRoute(previous, next)) {
       const inherited = new Set(previous.forwardRules.map(rule => rule.ruleId));
       next.forwardRules = next.forwardRules.map(rule => inherited.has(rule.ruleId) ? { ...rule, startOnConnect: false } : rule);
     }
@@ -709,12 +748,12 @@ export class ConnectionStorageManager {
   }
 
   /**
-   * Move a folder (with all subfolders and nested connections) to a new parent.
+   * Move or rename a folder, preserving the IDs that own local defaults.
    * @param folderPath - Current full path of the folder to move
    * @param newParentPath - New parent folder path (undefined = root level)
    * @returns true if the move succeeded
    */
-  static moveFolderRecursive(folderPath: string, newParentPath: string | undefined): boolean {
+  static moveFolderRecursive(folderPath: string, newParentPath: string | undefined, newName?: string): boolean {
     // Cannot move root folder
     if (folderPath === 'All Connections') return false;
 
@@ -729,14 +768,17 @@ export class ConnectionStorageManager {
     const folder = folders.find(f => f.path === folderPath);
     if (!folder) return false;
 
-    const newPath = newParentPath ? `${newParentPath}/${folder.name}` : folder.name;
-
-    // No-op if already in the target parent
-    if (folder.parentPath === newParentPath) return true;
+    const name = newName?.trim() ?? folder.name;
+    if (!name || name.includes('/')) return false;
+    const newPath = newParentPath ? `${newParentPath}/${name}` : name;
+    if (newPath === folderPath) return true;
+    // Never merge two folders and their different local credential choices.
+    if (folders.some(f => f.path === newPath)) return false;
 
     // Rewrite paths for all subfolders
     for (const f of folders) {
       if (f.path === folderPath) {
+        f.name = name;
         f.path = newPath;
         f.parentPath = newParentPath;
       } else if (f.path.startsWith(folderPath + '/')) {
@@ -825,6 +867,8 @@ export class ConnectionStorageManager {
     if (filteredFolders.length === folders.length) return false;
 
     writeStoredArray(FOLDERS_STORAGE_KEY, filteredFolders);
+    const keptIds = new Set(filteredFolders.map(f => f.id));
+    removeFolderCredentials(folders.filter(f => !keptIds.has(f.id)).map(f => f.id));
     persistConnections(filteredConnections);
 
     return true;
@@ -865,7 +909,8 @@ export class ConnectionStorageManager {
    */
   static buildConnectionTree(activeConnections: Set<string> = new Set()): ConnectionTreeNode[] {
     const folders = this.getFolders();
-    const connections = this.getConnections();
+    const credentials = displayCredentials();
+    const connections = this.getConnections().map(c => withCredentialNames(c, credentials));
 
     const bySortOrder = <T extends { sortOrder?: number }>(items: T[]): T[] =>
       [...items].sort((a, b) => (a.sortOrder ?? Infinity) - (b.sortOrder ?? Infinity));
@@ -926,6 +971,7 @@ export class ConnectionStorageManager {
    * Get recent connections (sorted by lastConnected)
    */
   static getRecentConnections(limit: number = 10): ConnectionData[] {
+    const credentials = displayCredentials();
     const connections = this.getConnections();
     return connections
       .filter(c => c.lastConnected)
@@ -934,16 +980,20 @@ export class ConnectionStorageManager {
         const dateB = b.lastConnected ? new Date(b.lastConnected).getTime() : 0;
         return dateB - dateA;
       })
-      .slice(0, limit);
+      .slice(0, limit)
+      .map(c => withCredentialNames(c, credentials));
   }
 
   /**
    * Export connections as JSON
    */
   static exportConnections(): string {
-    const connections = this.getConnections();
+    const credentials = displayCredentials();
+    const connections = this.getConnections().map(connection =>
+      transferLinks(withoutSecrets(withCredentialNames(connection, credentials)))
+    );
     const folders = this.getFolders();
-    return JSON.stringify({ connections: connections.map(withoutSecrets), folders }, null, 2);
+    return JSON.stringify({ connections, folders }, null, 2);
   }
 
   /**
@@ -954,6 +1004,7 @@ export class ConnectionStorageManager {
     json: string,
     merge: boolean = false,
     locallySealedCredentials?: ReadonlyMap<string, ConnectionSecrets>,
+    importedCredentialIds?: ReadonlyMap<string, string>,
   ): number {
     try {
       // Read before writing: this detects a corrupt store and gives merge its
@@ -994,7 +1045,7 @@ export class ConnectionStorageManager {
 
       // Import connections with new IDs
       imported.connections.forEach(connection => {
-        const importedConnection = withoutSecrets(connection);
+        const importedConnection = transferLinks(withoutSecrets(connection), importedCredentialIds);
         // A backup may describe a listener but cannot authorize it on this machine.
         if (importedConnection.forwardRules !== undefined) {
           importedConnection.forwardRules = readForwardRules(importedConnection.forwardRules)

@@ -1,3 +1,4 @@
+import { resolveSharedCredentials } from './credential-links';
 import type { SshJumpHost } from './ssh-options';
 import { APP_SETTINGS_STORAGE_KEY } from './keyboard-shortcut-model';
 /**
@@ -116,6 +117,9 @@ export async function openConnectionSecrets(connection: Record<string, unknown>)
     connection.jumpHosts = hops;
   }
   for (const field of CONNECT_SECRET_FIELDS) {
+    if ((field === 'password' && (connection.credentialId || connection.vncCredentialId))
+      || (field === 'proxyPassword' && connection.proxyCredentialId)
+      || (field === 'tunnelPassword' && connection.tunnelCredentialId)) continue;
     const value = connection[field];
     if (isSealed(value)) {
       try {
@@ -125,6 +129,7 @@ export async function openConnectionSecrets(connection: Record<string, unknown>)
       }
     }
   }
+  await resolveSharedCredentials(connection, openSecret);
 }
 
 /**
@@ -169,6 +174,10 @@ export async function sealJumpHosts(
       );
       const result = { ...hop };
       for (const field of ['password', 'passphrase'] as const) {
+        if (field === 'password' && hop.credentialId) {
+          delete result.password;
+          continue;
+        }
         if (field === 'passphrase' && hop.managedKeyId) {
           delete result.passphrase;
           continue;

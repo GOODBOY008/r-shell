@@ -39,7 +39,7 @@ pub fn random_id() -> String {
 }
 
 pub fn secret_key(key: &str) -> bool {
-    key.starts_with("credentials/")
+    key.starts_with("credentials/") || key.starts_with(super::shared::PREFIX)
 }
 
 // Compare authentication destinations, including inherited routing. Cosmetic
@@ -66,6 +66,9 @@ pub fn binding(records: &Records, owner: &str) -> Value {
         "ftpsEnabled",
         "managedKeyId",
         "tunnelManagedKeyId",
+        "askForPassword",
+        "proxyCredentialId",
+        "tunnelCredentialId",
     ];
     fn route(value: &Value) -> Value {
         let mut out = serde_json::Map::new();
@@ -102,8 +105,15 @@ fn hop_binding(value: &Value) -> Value {
                     fields
                         .iter()
                         .filter(|(key, _)| {
-                            ["host", "port", "username", "authMethod", "managedKeyId"]
-                                .contains(&key.as_str())
+                            [
+                                "host",
+                                "port",
+                                "username",
+                                "authMethod",
+                                "managedKeyId",
+                                "credentialId",
+                            ]
+                            .contains(&key.as_str())
                         })
                         .map(|(key, value)| (key.clone(), value.clone()))
                         .collect(),
@@ -129,10 +139,11 @@ pub fn binding_matches(records: &Records, owner: &str, previous: &Value) -> bool
 }
 
 pub fn validate(snapshot: &Snapshot) -> Result<(), String> {
-    if !matches!(snapshot.version, 1 | 2) {
+    if !matches!(snapshot.version, 1..=3) {
         return Err("SYNC_VERSION".into());
     }
     super::managed::validate_records(snapshot)?;
+    super::shared::validate(snapshot)?;
     if snapshot.vault_id.is_empty()
         || snapshot.vault_id.len() > 128
         || snapshot.records.len() > 50_000
@@ -155,6 +166,7 @@ pub fn validate(snapshot: &Snapshot) -> Result<(), String> {
                 "monitors/",
                 "dashboards/",
                 "credentials/",
+                super::shared::PREFIX,
             ]
             .iter()
             .any(|p| key.starts_with(p) && key.len() > p.len())
@@ -179,6 +191,11 @@ pub fn validate_references(records: &Records) -> Result<(), String> {
         return Err("SYNC_REFERENCES".into());
     }
     for (key, value) in records {
+        if key.starts_with("credentials/") {
+            if let Some(values) = value.get("values") {
+                super::shared::validate_links(records, values)?;
+            }
+        }
         if key.starts_with("folders/") {
             let mut seen = BTreeSet::new();
             let mut current = key.to_string();
@@ -321,6 +338,7 @@ fn related(key: &str) -> bool {
         "monitors/",
         "dashboards/",
         "credentials/",
+        super::shared::PREFIX,
     ]
     .iter()
     .any(|prefix| key.starts_with(prefix))
@@ -374,6 +392,8 @@ pub fn merge(
                         v.map(
                             |item| json!({"id":id,"name":item.get("name").and_then(Value::as_str)}),
                         )
+                    } else if key.starts_with(super::shared::PREFIX) {
+                        v.map(|item| json!({"name": item["name"], "updatedAt": item["updatedAt"]}))
                     } else if secret_key(&key) {
                         v.map(|_| json!({"saved": true}))
                     } else {

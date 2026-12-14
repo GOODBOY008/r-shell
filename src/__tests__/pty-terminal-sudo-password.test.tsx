@@ -313,6 +313,24 @@ describe('PtyTerminal send-sudo-password', () => {
     expect(payloads(webSocket)).toEqual([{ id: 'connection-1', data: 'hunter2\r' }]);
   });
 
+  it('resolves shared sudo credentials on demand and never falls back after removal', async () => {
+    saveConnection('saved-1', sealed);
+    ConnectionStorageManager.updateConnection('saved-1', { sudoCredentialId: 'sudo' });
+    const webSocket = await mountTerminalWithPty('saved-1');
+    webSocket.send.mockClear();
+    for (const value of ['first', 'rotated', null]) {
+      localStorage.setItem('r-shell-shared-credentials', JSON.stringify(value ? [{
+        id: 'sudo', name: 'ops', password: 'v1:test:' + btoa(value), updatedAt: 'now',
+      }] : []));
+      await act(async () => {
+        dispatchTerminalCommand('connection-1', 'send-sudo-password');
+        await vi.advanceTimersByTimeAsync(10);
+      });
+    }
+    expect(payloads(webSocket).map(p => p.data)).toEqual(['first\r', 'rotated\r']);
+    expect(toast.error).toHaveBeenCalledOnce();
+  });
+
   it('says so when the connection has no sudo password', async () => {
     saveConnection('connection-1');
     const webSocket = await mountTerminalWithPty();

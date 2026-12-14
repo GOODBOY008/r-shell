@@ -366,6 +366,49 @@ describe('App connection dialog and reconnect', () => {
     });
   });
 
+  it.each(['linked', 'renamed mid-login', 'missing', 'locked', 'ask'])('quick-connect resolves a %s credential before dialing', async (mode) => {
+    mockState.groups['group-1'].tabs = [];
+    mockState.groups['group-1'].activeTabId = null;
+    mockState.tabToGroupMap = {};
+    const [connection] = JSON.parse(localStorage.getItem('r-shell-connections')!);
+    delete connection.password;
+    if (mode === 'ask') connection.askForPassword = true;
+    else connection.credentialId = 'fleet';
+    localStorage.setItem('r-shell-connections', JSON.stringify([connection]));
+    if (mode !== 'missing') localStorage.setItem('r-shell-shared-credentials', JSON.stringify([
+      { id: 'fleet', name: 'Fleet', username: 'current', password: 'v1:key:rotated', updatedAt: 'now' },
+    ]));
+    lifecycle.invoke.mockImplementation(async (command, args) => {
+      if (command === 'credential_open') {
+        if (mode === 'locked') throw new Error('locked');
+        return args.sealed.split(':')[2];
+      }
+      if (command === 'ssh_connect') {
+        if (mode === 'renamed mid-login') {
+          const [entry] = JSON.parse(localStorage.getItem('r-shell-shared-credentials')!);
+          localStorage.setItem('r-shell-shared-credentials', JSON.stringify([{ ...entry, username: 'next' }]));
+        }
+        return { success: true };
+      }
+      return {};
+    });
+    render(<App />);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('rshell-quick-connect', { detail: { connectionId: 'conn-1' } }));
+    });
+    const attempts = lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'ssh_connect');
+    if (mode === 'linked' || mode === 'renamed mid-login') {
+      expect(attempts).toHaveLength(1);
+      expect(attempts[0][1].request).toMatchObject({ username: 'current', password: 'rotated' });
+    } else {
+      expect(attempts).toHaveLength(0);
+    }
+    expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'start_forward')).toEqual(mode === 'linked' ? [
+      ['start_forward', expect.objectContaining({ sessionId: 'conn-1', savedConnectionId: 'conn-1' })],
+    ] : []);
+    expect(localStorage.getItem('r-shell-connections')).not.toContain('rotated');
+  });
+
   it.each([false, true])('quick-connect opens a terminal beside an orphaned editor (prompt for credentials: %s)', async (promptForCredentials) => {
     const editor = createEditorTab({
       connectionId: 'conn-1-dup-1', savedConnectionId: 'conn-1', name: 'Test Server',

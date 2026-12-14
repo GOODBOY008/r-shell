@@ -1,4 +1,26 @@
 {
+  "folderCredentials": {
+    "title": "默认凭据",
+    "hint": "仅用于本机在此文件夹中新建的连接",
+    "none": "无",
+    "applied": "文件夹默认凭据 · {{name}}",
+    "clear": "此连接不使用默认凭据",
+    "failed": "无法保存默认凭据。"
+  },
+  "sharedCredentials": {
+    "source": "凭据来源 · {{role}}",
+    "manual": "手动输入",
+    "ask": "每次询问",
+    "manage": "管理凭据",
+    "saveAs": "另存为新凭据",
+    "missingSelection": "凭据不可用，请选择其他凭据或手动输入密码。",
+    "unavailable": "无法解密已保存的凭据，请检查凭据后重试。",
+    "stale": "编辑期间凭据已变更，请重新打开编辑窗口后再保存。",
+    "corrupt": "无法读取凭据或关联信息，未做任何更改。",
+    "disabled": "请先在安全设置中允许保存密码。",
+    "invalid": "请检查凭据类型、账号和密码。",
+    "inUse": "该凭据仍在使用中，请先更换关联的凭据。"
+  },
   "fontFamilySelect": {
     "fileFilter": "字体",
     "defaultLabel": "自定义字体",
@@ -12,6 +34,48 @@
     "loadError": "无法加载字体文件",
     "remove": "删除自定义字体 {{name}}",
     "removeError": "设置已保存，所选字体未能删除。请再次点击保存以重试。"
+  },
+  "sharedManager": {
+    "title": "共享凭据",
+    "description": "保存一份账号或密码，供多个连接使用。",
+    "create": "新建凭据",
+    "edit": "编辑凭据",
+    "name": "凭据名称",
+    "type": "凭据类型",
+    "account": "用户名和密码",
+    "secret": "仅密码",
+    "domain": "RDP 域（可选）",
+    "source": "密码来源",
+    "manual": "手动输入密码",
+    "fromExisting": "从现有连接提取",
+    "sourceHint": "保存时会复制此连接的密码。下一步可选择要关联的连接。",
+    "empty": "尚无共享凭据。",
+    "disabled": "如需保存密码，请先在安全设置中允许保存密码并保存设置。",
+    "unavailable": "无法读取凭据或关联记录，请先修复存储的数据。",
+    "failed": "保存失败，请检查已保存的凭据后重试。",
+    "changed": "数据已变更，请重新打开凭据管理器查看最新内容。",
+    "updated": "更新于 {{date}}",
+    "references": "关联用途 · {{total}}",
+    "unused": "暂无关联。",
+    "folder": "文件夹内新建连接的默认凭据",
+    "used": "删除前需先解除所有关联或改用其他凭据。",
+    "delete": "删除「{{name}}」？",
+    "newPassword": "新密码",
+    "unchanged": "留空保留原密码",
+    "impact": "所有关联项将在下次认证时使用新凭据。此操作不会修改服务器上的密码。",
+    "link": "批量关联",
+    "linkTo": "关联到「{{name}}」",
+    "review": "检查所选项（{{total}}）",
+    "replace": "所选用途原有的独立密码或关联将被替换。其他用途保持不变。",
+    "confirm": "确认关联（{{total}}）",
+    "mismatch": "将更换账号",
+    "matches": "选择同名同域的登录项",
+    "missing": "凭据缺失",
+    "login": "登录",
+    "proxy": "代理",
+    "tunnel": "SSH 隧道",
+    "hop": "跳板机 {{number}}",
+    "profile": "{{name}}（配置文件）"
   },
   "managedKeys": {
     "missingHere": "此设备缺少密钥 {{id}}。请导入匹配的私钥，或在上方选择替代密钥。",
@@ -67,6 +131,8 @@
     "closeFailed": "无法关闭本地 shell。"
   },
   "common": {
+    "showPassword": "显示密码",
+    "hidePassword": "隐藏密码",
     "cancel": "取消",
     "save": "保存",
     "delete": "删除",
@@ -2636,6 +2702,7 @@
       "error": "同步需要处理"
     },
     "groups": {
+      "sharedCredentials": "共享凭据",
       "managedKeys": "托管 SSH 密钥",
       "keyPassphrases": "已保存的私钥口令",
       "folders": "分组",

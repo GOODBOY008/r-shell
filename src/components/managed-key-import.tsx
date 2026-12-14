@@ -9,6 +9,9 @@ import { Checkbox } from './ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from './ui/dialog';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
+import { CredentialSelect } from './credential-select';
+import { SelectItem } from './ui/select';
+import { PasswordInput } from './ui/password-input';
 import { Textarea } from './ui/textarea';
 
 export function ManagedKeyImport({ expectedId, onImported }: {
@@ -105,14 +108,14 @@ function ImportForm({ expectedId, busy, setBusy, onImported, onCancel }: {
       <form className="grid min-w-0 gap-3" onSubmit={event => { event.preventDefault(); event.stopPropagation(); void inspectOrImport(); }}>
         {!info ? <>
           <Label htmlFor={prefix + '-source'}>{t('managedKeys.source')}</Label>
-          <select id={prefix + '-source'} disabled={busy} className="rounded-md border bg-background p-2 text-sm"
-            value={mode} onChange={event => {
-              setMode(event.target.value === 'file' ? 'file' : 'text');
+          <CredentialSelect id={prefix + '-source'} disabled={busy} value={mode}
+            onValueChange={value => {
+              setMode(value === 'file' ? 'file' : 'text');
               setText(''); setPath(''); setPassphrase(''); setError(''); setName('');
             }}>
-            <option value="text">{t('managedKeys.paste')}</option>
-            <option value="file">{t('managedKeys.file')}</option>
-          </select>
+            <SelectItem value="text">{t('managedKeys.paste')}</SelectItem>
+            <SelectItem value="file">{t('managedKeys.file')}</SelectItem>
+          </CredentialSelect>
           {mode === 'text' ? <Textarea aria-label={t('managedKeys.paste')} spellCheck={false} autoCapitalize="none" autoComplete="off"
             className="max-h-40 font-mono text-xs" rows={4} disabled={busy} value={text} onChange={event => setText(event.target.value)} /> :
             <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -120,7 +123,7 @@ function ImportForm({ expectedId, busy, setBusy, onImported, onCancel }: {
               {path && <span className="break-all text-xs">{path}</span>}
             </div>}
           <Label htmlFor={prefix + '-phrase'}>{t('connectionDialog.label.passphrase')}</Label>
-          <Input id={prefix + '-phrase'} type="password" disabled={busy} autoComplete="off"
+          <PasswordInput id={prefix + '-phrase'} disabled={busy}
             value={passphrase} onChange={event => setPassphrase(event.target.value)} />
         </> : <>
           <p className="break-all rounded-md bg-muted p-2 font-mono text-xs">{info.algorithm} · {info.id}</p>

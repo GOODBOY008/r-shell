@@ -1,5 +1,5 @@
 import { useMemo, useSyncExternalStore } from 'react';
-import { ConnectionStorageManager, forwardingRouteKey, type ForwardRoute } from './connection-storage';
+import { ConnectionStorageManager, forwardingRouteKey, savedForwardingRoute, type ForwardRoute } from './connection-storage';
 import i18n from './i18n';
 import { notify } from './notifications';
 import { startForward, type ForwardRule } from './port-forwarding';
@@ -23,7 +23,7 @@ function subscribe(update: () => void) {
 
 function savedSshConnection(id?: string | null) {
   const saved = id ? ConnectionStorageManager.getConnection(id) : undefined;
-  return saved?.protocol === 'SSH' ? saved : undefined;
+  return saved?.protocol === 'SSH' ? savedForwardingRoute(saved) : undefined;
 }
 
 /** An unsaved SSH tab may create temporary rules but cannot persist them. */

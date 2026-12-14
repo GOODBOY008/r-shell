@@ -150,6 +150,7 @@ function preserveHopSecrets(next: SshJumpHost[], previous: SshJumpHost[] = []): 
     );
     return {
       ...hop,
+      ...(old?.credentialId && { credentialId: old.credentialId }),
       ...(old?.password !== undefined ? { password: old.password } : {}),
       ...(old?.passphrase !== undefined ? { passphrase: old.passphrase } : {}),
       ...(old?.managedKeyId && { managedKeyId: old.managedKeyId }),
@@ -195,11 +196,21 @@ export function mergeSshImport(
         // Re-import can point the alias at a different SSH server.
         updated.forwardRules = updated.forwardRules.map(rule => ({ ...rule, startOnConnect: false }));
       }
+      // An updated alias cannot transfer a reusable login to a new host.
+      if (['host', 'port', 'username', 'authMethod'].includes(change.field)) {
+        if (updated.credentialId) {
+          delete updated.credentialId;
+          delete updated.password;
+          updated.askForPassword = true;
+        }
+        delete updated.sudoCredentialId;
+      }
       if (change.field === 'jumpHosts')
         updated.jumpHosts = preserveHopSecrets(snapshot.jumpHosts, existing.jumpHosts);
       else if (change.incoming === undefined) delete updated[change.field];
       else Object.assign(updated, { [change.field]: change.incoming });
     }
+    if (updated.authMethod !== 'password') delete updated.askForPassword;
     result[result.findIndex((c) => c.id === existing.id)] = updated;
   }
   return result;

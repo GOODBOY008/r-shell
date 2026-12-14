@@ -155,6 +155,7 @@ Save an SSH connection, then open **Dashboards → Browse templates** to create 
 - **Configurable** — Font size, line height, letter spacing, cursor style (block/underline/bar), scrollback (1K–100K lines)
 - **Background images** — Custom image with opacity, blur, and position controls
 - **Terminal transparency** — Configurable opacity
+- **[Shared credentials](docs/shared-credentials.md)** — Link many connections to one account, review its uses and rotate its saved password in one place.
 - **Config backup** — Export and import your full configuration
 - **Encrypted cloud sync** — Synchronize connections, preferences, snippets and monitor/dashboard definitions across macOS, Windows and Linux using WebDAV or S3-compatible storage, with conflict review and optional credential sync. [Setup and recovery](docs/cloud-sync.md)
 
