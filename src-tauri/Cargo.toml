@@ -71,14 +71,14 @@ des = "0.9"
 # Keep the IronRDP subcrates on one release generation: their PDU, graphics,
 # connector and virtual-channel types cross crate boundaries.
 ironrdp-core = "0.3"
-ironrdp-pdu = "0.11"
-ironrdp-connector = "0.12"
-ironrdp-session = "0.13"
-ironrdp-graphics = "0.11"
+ironrdp-pdu = "0.11.1"
+ironrdp-connector = "0.13"
+ironrdp-session = "0.14.1"
+ironrdp-graphics = "0.11.2"
 ironrdp-input = "0.9"
-ironrdp-displaycontrol = "0.10"
-ironrdp-dvc = "0.10"
-ironrdp-tokio = { version = "0.12", features = ["reqwest"] }
+ironrdp-displaycontrol = "0.11"
+ironrdp-dvc = "0.10.1"
+ironrdp-tokio = { version = "0.13", features = ["reqwest-rustls-ring"] }
 tokio-native-tls = "0.3"
 native-tls = "0.2"
 x509-cert = "0.3"
@@ -88,12 +88,6 @@ smallvec = "1"
 softbuffer = "0.4"
 raw-window-handle = "0.6"
 portable-pty = "0.9.0"
-
-[patch.crates-io]
-# RDS can interleave network probes with licensing (#410). This is the
-# published 0.12.0 connector plus Devolutions/IronRDP#2128 (905c28b3).
-# Remove the override and vendor copy once a release includes that fix.
-ironrdp-connector = { path = "vendor/ironrdp-connector" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

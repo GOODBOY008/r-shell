@@ -281,7 +281,7 @@ async fn rdp_connect_attempt_body(
     // Some Windows servers reject raw NTLM CredSSP but accept Negotiate.
     let kerberos_config = if enable_credssp {
         Some(
-            ironrdp_connector::credssp::KerberosConfig::new(None, config.host.clone())
+            ironrdp_connector::credssp::KerberosConfig::new_with_kdc_url(None, config.host.clone())
                 .map_err(|e| anyhow::anyhow!("KerberosConfig error: {}", e))?,
         )
     } else {
@@ -340,8 +340,7 @@ async fn rdp_connect_attempt_body(
 // ---------------------------------------------------------------------------
 
 fn build_ironrdp_config(cfg: &RdpConfig, enable_credssp: bool, enable_tls: bool) -> IronRdpConfig {
-    use ironrdp_pdu::gcc::ConnectionType;
-    use ironrdp_pdu::gcc::KeyboardType;
+    use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
     use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
     use ironrdp_pdu::rdp::capability_sets::RailSupportLevel;
     use ironrdp_pdu::rdp::client_info::PerformanceFlags;
@@ -379,6 +378,7 @@ fn build_ironrdp_config(cfg: &RdpConfig, enable_credssp: bool, enable_tls: bool)
         ),
         monitor_extended_layout: None,
         relative_mouse_input: false,
+        rdp_version: RdpVersion::V5_PLUS,
         enable_tls,
         enable_credssp,
         enable_standard_rdp_security: false,
@@ -412,6 +412,8 @@ fn build_ironrdp_config(cfg: &RdpConfig, enable_credssp: bool, enable_tls: bool)
         request_data: None,
         autologon: false,
         enable_audio_capture: false,
+        audio_playback_mode: Some(ironrdp_connector::AudioPlaybackMode::Disabled),
+        #[expect(deprecated, reason = "IronRDP 0.13 still requires this field")]
         enable_audio_playback: false,
         performance_flags: PerformanceFlags::default(),
         license_cache: None,
@@ -975,6 +977,9 @@ mod tests {
     fn mock_connection_result(config: IronRdpConfig) -> ConnectionResult {
         use ironrdp_connector::connection_activation::ConnectionActivationFactory;
         ConnectionResult {
+            selected_protocol: ironrdp_pdu::nego::SecurityProtocol::HYBRID,
+            kerberos_authenticated: false,
+            server_rdp_version: ironrdp_pdu::gcc::RdpVersion::V5_PLUS,
             io_channel_id: 1003,
             user_channel_id: 1001,
             message_channel_id: None,
@@ -987,7 +992,10 @@ mod tests {
             refresh_rect_support: false,
             suppress_output_support: false,
             window_support_level: None,
+            rail_support_level: None,
+            drawing_orders_color_depth: None,
             monitor_layout: None,
+            network_characteristics: None,
             activation_factory: ConnectionActivationFactory::new(config, 1003, 1001),
             compression_type: None,
         }
