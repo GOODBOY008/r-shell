@@ -169,6 +169,16 @@ function dashboard(row: Row): Row {
   };
 }
 
+/** Login names are part of the public route even when secrets stay local.
+ * Only an opted-in sync can replace the vault, so it must reject corruption. */
+function localCredentials(image: StorageImage, includeCredentials: boolean): SharedCredential[] {
+  try { return parseCredentials(image[CREDENTIALS_KEY] ?? null); }
+  catch {
+    if (includeCredentials) throw new Error('SYNC_LOCAL_SECRET');
+    return [];
+  }
+}
+
 /** Strict projection: never interpret a loader's error fallback as deletion. */
 export function captureConfig(image = readStorageImage(), includeCredentials = false): SyncRecords {
   const records: SyncRecords = Object.create(null) as SyncRecords;
@@ -185,10 +195,8 @@ export function captureConfig(image = readStorageImage(), includeCredentials = f
     if (typeof row.name !== 'string' || !row.name || row.name.includes('/')) throw new Error('SYNC_INVALID_DATA');
     records[`folders/${id(row.id)}`] = { ...pick(row, ['name']), sortOrder: row.sortOrder ?? index, parentId: folderId(row.parentPath) };
   }
-  let shared: SharedCredential[] = [];
+  const shared = localCredentials(image, includeCredentials);
   if (includeCredentials) {
-    try { shared = parseCredentials(image[CREDENTIALS_KEY] ?? null); }
-    catch { throw new Error('SYNC_LOCAL_SECRET'); }
     for (const { id: credentialId, password, ...metadata } of shared) {
       records[`sharedCredentials/${id(credentialId)}`] = { ...metadata, values: { password } };
     }
@@ -196,7 +204,7 @@ export function captureConfig(image = readStorageImage(), includeCredentials = f
   for (const [prefix, key] of [['connections', CONFIG_KEYS[0]], ['profiles', CONFIG_KEYS[2]]] as const) {
     for (const [index, row] of unique(array(json(image, key, []))).entries()) {
       const name = `${prefix}/${id(row.id)}`;
-      const owner = includeCredentials ? withCredentialNames(row, shared) : row;
+      const owner = withCredentialNames(row, shared);
       records[name] = { ...connection(owner), ...(prefix === 'connections' ? { folderId: folderId(row.folder), sortOrder: row.sortOrder ?? index } : {}) };
       if (includeCredentials) {
         const values = secrets(stripLinkedSecrets(row));
@@ -331,6 +339,7 @@ export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, 
   }
   validateReferences(records);
   const entries = (prefix: string) => Object.entries(records).filter(([key]) => key.startsWith(`${prefix}/`));
+  const previousCredentials = localCredentials(before, includeCredentials);
   let sharedStorage = before[CREDENTIALS_KEY] ?? null;
   if (includeCredentials) {
     const incoming = entries('sharedCredentials').map(([key, value]) => {
@@ -340,12 +349,15 @@ export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, 
       return { id: key.slice('sharedCredentials/'.length), ...metadata, password: object(values).password };
     });
     try {
-      parseCredentials(sharedStorage); // never overwrite a corrupt local vault
       sharedStorage = incoming.length ? JSON.stringify(parseCredentials(JSON.stringify(incoming))) : null;
     } catch { throw new Error('SYNC_LOCAL_SECRET'); }
   }
-  const oldConnections = array(json(before, CONFIG_KEYS[0], []));
-  const oldProfiles = array(json(before, CONFIG_KEYS[2], []));
+  // Compare the same effective routes that captureConfig published. An edit in
+  // the local vault can leave a different display name in the stored owner.
+  const previousOwners = (key: string) => array(json(before, key, []))
+    .map(row => withCredentialNames(row, previousCredentials));
+  const oldConnections = previousOwners(CONFIG_KEYS[0]);
+  const oldProfiles = previousOwners(CONFIG_KEYS[2]);
   const newProfiles = entries('profiles').map(([key, value]) => ({ ...object(value), id: key.slice(9) }));
   const applyConnection = (prefix: string, key: string, value: unknown, old: Row[]): Row => {
     const row = object(value); allowed(row, [...CONNECTION_FIELDS, 'jumpHosts', 'localKeyRequirements', ...(prefix === 'connections' ? ['folderId'] : [])]);

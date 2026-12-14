@@ -1,6 +1,7 @@
 import { act, renderHook } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConnectionStorageManager as storage } from '../connection-storage';
+import { CREDENTIALS_KEY, getCredentials, withCredentialNames } from '../credential-links';
 import { saveForwardRules, startSavedForwards, useForwardConnection } from '../forwarding-storage';
 import { startForward, type ForwardRule } from '../port-forwarding';
 import { notify } from '../notifications';
@@ -16,6 +17,7 @@ const local: ForwardRule = {
 const dynamic: ForwardRule = {
   ruleId: 'proxy', name: 'Browser', kind: 'dynamic', bindAddress: '127.0.0.1', bindPort: 1080, startOnConnect: false,
 };
+const account = { id: 'fleet', name: 'Fleet', username: 'dev', password: 'v1:key:sealed', updatedAt: 'now' };
 
 beforeEach(() => {
   localStorage.clear();
@@ -44,6 +46,57 @@ describe('forwarding rules', () => {
     startSavedForwards('duplicate', host);
     expect(startForward).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    ['login', { credentialId: account.id }],
+    ['proxy', { proxyType: 'socks5' as const, proxyHost: 'proxy', proxyPort: 1080, proxyCredentialId: account.id, proxyUsername: 'dev' }],
+    ['tunnel', { tunnelEnabled: true, tunnelHost: 'bastion', tunnelCredentialId: account.id, tunnelUsername: 'dev' }],
+    ['jump host', { jumpHosts: [
+      { host: 'first', username: 'other', port: 22, authMethod: 'auto' as const },
+      { host: 'second', username: 'dev', port: 22, authMethod: 'password' as const, credentialId: account.id },
+    ] }],
+  ])('checks the current shared %s name against the identity used at login', (_, link) => {
+    localStorage.setItem(CREDENTIALS_KEY, JSON.stringify([account]));
+    const old = storage.saveConnectionWithId(host.id, { ...host, ...link, forwardRules: [local, dynamic] });
+    startSavedForwards('original', old);
+    const previous = renderHook(() => useForwardConnection(host.id, 'original'));
+    expect(previous.result.current.savedId).toBe(host.id);
+    act(() => {
+      localStorage.setItem(CREDENTIALS_KEY, JSON.stringify([{ ...account, username: 'renamed' }]));
+      window.dispatchEvent(new Event('rshell-connections-changed'));
+    });
+    expect(previous.result.current.savedId).toBeNull();
+    vi.mocked(startForward).mockClear();
+    startSavedForwards('pending', old);
+    expect(startForward).not.toHaveBeenCalled();
+    const current = withCredentialNames(old, getCredentials());
+    startSavedForwards('fresh', current);
+    expect(startForward).toHaveBeenCalledExactlyOnceWith('fresh', local, host.id);
+    const fresh = renderHook(() => useForwardConnection(host.id, 'fresh'));
+    expect(fresh.result.current.rules).toEqual([local, dynamic]);
+    act(() => { storage.updateConnection(host.id, { ...current, notes: 'Edited notes' }); });
+    expect(fresh.result.current.rules).toEqual([local, dynamic]);
+    expect(previous.result.current.savedId).toBeNull();
+  });
+
+  it.each(['edit', 'batch'])('disables inherited rules on %s rebind even if stored name snapshots match', (mode) => {
+    localStorage.setItem(CREDENTIALS_KEY, JSON.stringify([{ ...account, username: 'renamed' }, { ...account, id: 'other' }]));
+    const row = storage.saveConnectionWithId(host.id, { ...host, credentialId: account.id, forwardRules: [local] });
+    const rebound = { ...row, credentialId: 'other' };
+    if (mode === 'batch') storage.applyCredentialBindings([rebound]);
+    else storage.updateConnection(host.id, rebound);
+    expect(storage.getConnection(host.id)?.forwardRules?.[0].startOnConnect).toBe(false);
+  });
+
+  it.each(['[]', 'corrupt', JSON.stringify([{ ...account, username: undefined }])])(
+    'never trusts a matching snapshot when the linked identity cannot be resolved (%#)', (raw) => {
+      localStorage.setItem(CREDENTIALS_KEY, raw);
+      const row = storage.saveConnectionWithId(host.id, { ...host, credentialId: account.id, forwardRules: [local] });
+      startSavedForwards('unknown', row);
+      expect(startForward).not.toHaveBeenCalled();
+      expect(renderHook(() => useForwardConnection(host.id, 'unknown')).result.current.savedId).toBeNull();
+    },
+  );
 
   it('does not apply rules after switching hosts mid-login, for an unsaved tab, or for a non-SSH login', () => {
     startSavedForwards('unsaved', { ...host, id: undefined });

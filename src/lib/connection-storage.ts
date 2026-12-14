@@ -356,6 +356,25 @@ export function forwardingRouteKey(source: ForwardRoute): string {
   return JSON.stringify([source.protocol, source.host, source.port || 22, source.username, hops, proxy]);
 }
 
+/** Resolve saved snapshots only. A live session must keep the identities
+ * actually used for its handshake, even if a credential changes meanwhile. */
+export function savedForwardingRoute(row: ConnectionData): ConnectionData | undefined {
+  const ids = [row.credentialId, row.proxyCredentialId, row.tunnelCredentialId,
+    ...(row.jumpHosts ?? []).map(hop => hop.credentialId)].filter(id => id !== undefined);
+  if (!ids.length) return row;
+  const credentials = displayCredentials();
+  // A missing account (including a corrupt vault) must never fall back to
+  // the display name on the connection when authorizing a listener.
+  if (ids.some(id => !credentials.find(entry => entry.id === id)?.username)) return undefined;
+  return withCredentialNames(row, credentials);
+}
+
+function sameForwardingRoute(previous: ConnectionData, next: ConnectionData): boolean {
+  const before = savedForwardingRoute(previous);
+  const after = savedForwardingRoute(next);
+  return !!before && !!after && forwardingRouteKey(before) === forwardingRouteKey(after);
+}
+
 // Stored JSON is untyped. Project only definition fields, and never coerce a
 // string such as "false" to an instruction to start a listener.
 function readForwardRules(value: unknown): ForwardRule[] {
@@ -388,7 +407,7 @@ export class ConnectionStorageManager {
       const index = rows.findIndex(c => c.id === update.id);
       if (index < 0) throw credentialError('stale');
       const previous = rows[index];
-      if (previous.forwardRules && forwardingRouteKey(previous) !== forwardingRouteKey(update)) {
+      if (previous.forwardRules && !sameForwardingRoute(previous, update)) {
         update.forwardRules = previous.forwardRules.map(rule => ({ ...rule, startOnConnect: false }));
       } else {
         update.forwardRules = previous.forwardRules;
@@ -591,7 +610,7 @@ export class ConnectionStorageManager {
     const next = { ...previous, ...updates };
     // A new SSH route must not inherit permission to open listeners for
     // the previous target, including during a save-and-reconnect.
-    if (previous.forwardRules?.length && next.forwardRules && forwardingRouteKey(previous) !== forwardingRouteKey(next)) {
+    if (previous.forwardRules?.length && next.forwardRules && !sameForwardingRoute(previous, next)) {
       const inherited = new Set(previous.forwardRules.map(rule => rule.ruleId));
       next.forwardRules = next.forwardRules.map(rule => inherited.has(rule.ruleId) ? { ...rule, startOnConnect: false } : rule);
     }

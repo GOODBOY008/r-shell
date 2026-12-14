@@ -15,8 +15,8 @@ account can be used across folders, protocols and hosts.
 3. Save the entry. When copying from an existing connection, the next view
    preselects that connection. Creating the entry alone changes no connection.
 4. In **Link connections**, search for a host, folder, protocol or account.
-   Select matching logins or check individual uses. Verify the domain,
-   username and role. A username match says nothing about the password.
+   Select matching logins or check individual uses. Verify the host, port,
+   domain, username and role. A username match says nothing about the password.
 5. Review the selection and confirm once. Only the selected uses lose their
    individual passwords or previous links. A single storage write applies
    the set. A changed or missing target cancels the batch.
@@ -65,7 +65,8 @@ machine key and credential encryption. The app opens it transiently for the
 authentication request. Names, domains and notes are metadata and should be
 treated as visible to local users with access to the configuration.
 
-- Plain exports omit the reusable entries and their live IDs. A receiving
+- Plain exports use the current usernames and RDP domains while omitting
+  passwords, reusable entries and their live IDs. A receiving
   device asks for a missing primary password. Choose a new account or enter
   missing proxy and jump-host passwords manually.
 - Select **Include passwords and other credentials** for a passphrase-encrypted

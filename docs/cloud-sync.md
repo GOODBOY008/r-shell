@@ -71,11 +71,12 @@ first-merge review after recovering any interrupted local apply.
   Disabling this option stops credential transfers on this device; it does not
   erase credentials previously uploaded by another device.
 
-**Include saved connection credentials** also transfers the full collection of
-[shared credentials](shared-credentials.md) and its links. A new device without
-credential sync must provide the missing login or reconnect the relevant proxy
-and jump-host accounts. Existing local links can survive a sync with this option
-off when the authentication route is unchanged. Folder defaults stay local.
+Connection settings include current usernames and RDP domains, even when
+password sync is off. **Include saved connection credentials** also transfers
+the full collection of [shared credentials](shared-credentials.md) and its
+links. With this option off, a new device prompts for the missing login or
+requires you to select proxy and jump-host accounts. Existing local links
+survive when the authentication route is unchanged. Folder defaults stay local.
 Shared credentials and prompt requirements use format v3. Review the upgrade
 before applying it. Older devices need a compatible R-Shell to sync again.
 

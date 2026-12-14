@@ -348,14 +348,43 @@ describe('shared credential sync projection', () => {
     expect(apply).toThrow('SYNC_INVALID_DATA');
   });
 
-  it('projects the current username into every bound authentication destination on opt-in', () => {
-    localStorage.setItem(store, JSON.stringify([{ ...account, username: 'rotated' }, vnc]));
-    const records = captureConfig(undefined, true);
+  it.each([false, true])('projects current login names and retains unchanged local bindings (credential sync: %s)', include => {
+    const forwardRules = [{ ruleId: 'proxy', startOnConnect: true }];
+    localStorage.setItem('r-shell-connections', JSON.stringify([
+      { ...connection, profileId: 'profile', forwardRules },
+      { ...conn('desktop'), protocol: 'RDP', domain: 'old', credentialId: account.id },
+    ]));
+    localStorage.setItem(store, JSON.stringify([{ ...account, username: 'rotated', domain: 'new-domain', notes: 'private note' }, vnc]));
+    const before = readStorageImage();
+    localStorage.clear(); // capture and apply must both use the supplied image
+    const records = captureConfig(before, include);
     expect(records['connections/a']).toMatchObject({
       username: 'rotated', proxyUsername: 'rotated', tunnelUsername: 'rotated', jumpHosts: [{ username: 'rotated' }],
     });
+    expect(records['connections/desktop']).toMatchObject({ username: 'rotated', domain: 'new-domain' });
     expect(records['profiles/profile']).toMatchObject({ username: 'rotated' });
-    expect(captureConfig()['connections/a']).toMatchObject({ username: 'user' });
+    const current = { ...snapshot(records), version: 3 as const };
+    const applied = buildStorageImage(current, before, include);
+    expect(JSON.parse(applied['r-shell-connections']!)[0]).toMatchObject({
+      credentialId: account.id, proxyCredentialId: account.id, tunnelCredentialId: account.id,
+      jumpHosts: [{ credentialId: account.id }], forwardRules,
+    });
+    expect(JSON.parse(applied['r-shell-connection-profiles']!)[0]).toMatchObject({ credentialId: account.id });
+    expect(captureConfig(applied, include)).toEqual(records);
+    if (!include) {
+      for (const forbidden of [account.id, account.name, 'private note', 'v1:', 'sharedCredentials/', 'credentials/']) {
+        expect(stable(records)).not.toContain(forbidden);
+      }
+      const other = buildStorageImage(current, readStorageImage(), false);
+      expect(other[store]).toBeNull();
+      const desktop = JSON.parse(other['r-shell-connections']!).find((c: { id: string }) => c.id === 'desktop');
+      expect(desktop).toMatchObject({ username: 'rotated', domain: 'new-domain', askForPassword: true });
+      expect(desktop.credentialId).toBeUndefined();
+      (records['connections/a'] as Record<string, unknown>).port = 2222;
+      const moved = JSON.parse(buildStorageImage(current, before, false)['r-shell-connections']!)[0];
+      expect(moved.credentialId).toBeUndefined();
+      expect(moved.forwardRules[0].startOnConnect).toBe(false);
+    }
   });
 
   it('rejects corrupt local data, unsealed entries, dangling references and inline fallbacks', () => {
