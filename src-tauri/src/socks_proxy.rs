@@ -480,6 +480,7 @@ mod tests {
                 require_known_host_key: false,
                 tunnel: None,
                 x11: None,
+                terminal_only: false,
             })
             .await
             .expect("SSH connect to fixture");

@@ -58,6 +58,26 @@ describe('shared credential store', () => {
     expect(() => deleteCredential(created.id)).toThrow();
   });
 
+  it('does not unlock stale login secrets for interactive endpoints while resolving a password hop', async () => {
+    const entry = await saveCredential(login);
+    const row = {
+      ...ssh, authMethod: 'keyboard-interactive' as const, credentialId: entry.id,
+      jumpHosts: [
+        { ...ssh, host: 'jump1', credentialId: entry.id, authMethod: 'keyboard-interactive' as const },
+        { ...ssh, host: 'jump2', password: sealed('retained'), authMethod: 'keyboard-interactive' as const },
+        { ...ssh, host: 'jump3', password: sealed('needed') },
+      ],
+    };
+    vi.mocked(invoke).mockClear();
+    await openConnectionSecrets(row);
+    const req = buildSshConnectRequest('session', row);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith('credential_open', { sealed: sealed('needed') });
+    expect(req.password).toBeNull();
+    expect(req.jump_hosts?.map(hop => hop.password)).toEqual([undefined, undefined, 'needed']);
+    expect(JSON.stringify(req)).not.toContain(entry.id);
+  });
+
   it('seals typed strings literally and never opens a sudo-only reference during login', async () => {
     const sudo = await saveCredential({ name: 'sudo', password: 'v1:looks:sealed' });
     expect(sudo.password).toBe(sealed('v1:looks:sealed'));

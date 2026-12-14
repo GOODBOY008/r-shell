@@ -27,6 +27,7 @@ mod tests {
             require_known_host_key: false,
             connect_timeout: 3,
             tunnel: None,
+            terminal_only: false,
             x11: None,
         }
     }
@@ -143,6 +144,7 @@ mod tests {
             require_known_host_key: false,
             connect_timeout: 3,
             tunnel: None,
+            terminal_only: false,
             x11: None,
         };
 
@@ -259,6 +261,7 @@ mod tests {
             require_known_host_key: false,
             connect_timeout: 3,
             tunnel: None,
+            terminal_only: false,
             x11: None,
         }
     }
@@ -561,6 +564,7 @@ mod shell_integration_tests {
                 require_known_host_key: false,
                 connect_timeout: 3,
                 tunnel: None,
+                terminal_only: false,
                 x11: None,
             })
             .await
@@ -609,6 +613,7 @@ mod shell_integration_tests {
                 require_known_host_key: false,
                 connect_timeout: 3,
                 tunnel: None,
+                terminal_only: false,
                 x11: None,
             })
             .await
@@ -686,6 +691,7 @@ mod shell_integration_tests {
                         password: "testpass".to_string(),
                     },
                 }),
+                terminal_only: false,
                 x11: None,
             })
             .await
@@ -821,6 +827,7 @@ mod shell_integration_tests {
                 require_known_host_key: false,
                 connect_timeout: 3,
                 tunnel: None,
+                terminal_only: false,
                 x11: None,
             })
             .await
@@ -867,6 +874,7 @@ mod shell_integration_tests {
                 keepalive_interval: Some(60),
                 keepalive_max: Some(3),
                 proxy: None,
+                terminal_only: false,
                 x11: None,
                 host_key_policy: crate::ssh::HostKeyPolicy::default(),
                 require_known_host_key: false,
@@ -994,6 +1002,7 @@ mod shell_integration_tests {
                 require_known_host_key: false,
                 connect_timeout: 3,
                 tunnel: None,
+                terminal_only: false,
                 x11: None,
             })
             .await
@@ -1054,6 +1063,7 @@ mod shell_integration_tests {
                     require_known_host_key: false,
                     connect_timeout: 3,
                     tunnel: None,
+                    terminal_only: false,
                     x11: None,
                 })
                 .await
@@ -1294,6 +1304,7 @@ mod shell_integration_tests {
                     passphrase: None,
                 },
                 crate::ssh::auth_timeout_for(3),
+                None,
             )
             .await
             .expect("authenticate to default-key fixture");
@@ -1739,22 +1750,27 @@ mod key_loading_tests {
     async fn test_connect_missing_key_file_returns_error() {
         use crate::ssh::{AuthMethod, SshClient, SshConfig};
 
+        // Complete the handshake without relying on a local sshd or the user's known_hosts.
+        let port = super::keyboard_interactive_tests::spawn_key_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing_key");
         let config = SshConfig {
             host: "127.0.0.1".to_string(),
-            port: 22,
+            port,
             username: "user".to_string(),
             auth_method: AuthMethod::PublicKey {
-                key_path: "/nonexistent/path/id_rsa".to_string(),
+                key_path: missing.to_string_lossy().into_owned(),
                 passphrase: None,
             },
             compression: true,
             keepalive_interval: None,
             keepalive_max: None,
             proxy: None,
-            host_key_policy: crate::ssh::HostKeyPolicy::default(),
+            host_key_policy: crate::ssh::HostKeyPolicy::Off,
             require_known_host_key: false,
             connect_timeout: 3,
             tunnel: None,
+            terminal_only: false,
             x11: None,
         };
 
@@ -1762,9 +1778,7 @@ mod key_loading_tests {
         let err = client.connect(&config).await.unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("not found")
-                || msg.contains("SSH key file")
-                || msg.contains("Connection refused"),
+            msg.contains("SSH key file not found") && msg.contains("missing_key"),
             "Error should mention the missing file, got: {msg}"
         );
     }
@@ -2033,6 +2047,7 @@ mod x11_e2e_tests {
             require_known_host_key: false,
             connect_timeout: 10,
             tunnel: None,
+            terminal_only: false,
             x11: Some(X11Config {
                 enabled,
                 display: display.map(str::to_string),
@@ -2295,7 +2310,10 @@ mod x11_e2e_tests {
 
 #[cfg(test)]
 mod auth_timeout_tests {
-    use crate::ssh::{auth_timeout_for, authenticate_session, AuthMethod, Client, HostKeyPolicy};
+    use crate::ssh::{
+        auth_timeout_for, authenticate_session, AuthMethod, AuthPromptContext, Client,
+        HostKeyPolicy,
+    };
     use russh::keys::{Algorithm, PrivateKey};
     use russh::server::Server;
     use std::sync::Arc;
@@ -2352,6 +2370,37 @@ mod auth_timeout_tests {
 
     #[tokio::test]
     async fn authentication_errors_promptly_when_the_server_stays_silent() {
+        let (message, elapsed) = silent_login_outcome(None)
+            .await
+            .expect_err("silent server must surface a timeout, not hang");
+        assert!(message.contains("Authentication timed out"), "{message}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout must fire near its deadline, took {elapsed:?}"
+        );
+    }
+
+    /// A connect that *may* prompt must not buy the extended deadline up front:
+    /// only a login that actually parks on a prompt may wait for a code, so a
+    /// server that never asks anything still fails in seconds.
+    #[tokio::test]
+    async fn a_capable_prompt_does_not_stretch_a_silent_login() {
+        let (prompt, _requests) = crate::ssh::auth_prompt::test_context("127.0.0.1", 22);
+        let (message, elapsed) = silent_login_outcome(Some(&prompt))
+            .await
+            .expect_err("silent server must surface a timeout, not hang");
+        assert!(message.contains("Authentication timed out"), "{message}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "prompt capability must not stretch the deadline, took {elapsed:?}"
+        );
+    }
+
+    /// Run one password login against a server that never answers and return
+    /// the error message with how long the deadline took to fire.
+    async fn silent_login_outcome(
+        prompt: Option<&AuthPromptContext>,
+    ) -> Result<(), (String, Duration)> {
         // In-process SSH server on an ephemeral port whose auth callbacks
         // never resolve.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2384,24 +2433,20 @@ mod auth_timeout_tests {
         .expect("handshake against the in-process server");
 
         let start = Instant::now();
-        let err = authenticate_session(
+        match authenticate_session(
             &mut session,
             "user",
             &AuthMethod::Password {
                 password: "secret".to_string(),
             },
             Duration::from_millis(300),
+            prompt,
         )
         .await
-        .expect_err("silent server must surface a timeout, not hang");
-
-        let message = err.to_string();
-        assert!(message.contains("Authentication timed out"), "{message}");
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "timeout must fire near its deadline, took {:?}",
-            start.elapsed()
-        );
+        {
+            Ok(()) => panic!("silent server must surface a timeout, not hang"),
+            Err(error) => Err((error.to_string(), start.elapsed())),
+        }
     }
 
     #[test]
@@ -2435,6 +2480,430 @@ mod auth_timeout_tests {
         assert_eq!(summary.chars().count(), 121);
         assert!(summary.ends_with('…'));
         assert_eq!(crate::ssh::summarize_command("echo hi"), "echo hi");
+    }
+}
+
+#[cfg(test)]
+mod keyboard_interactive_tests {
+    use crate::ssh::{
+        auth_prompt, authenticate_session, auto_auth::AutoKeyOptions, connect_via_ssh_tunnel,
+        AuthMethod, Client, HostKeyPolicy, TunnelConfig,
+    };
+    use russh::keys::{Algorithm, PrivateKey};
+    use russh::server::{Auth, Response, VerifiedPublicKey};
+    use russh::MethodKind;
+    use std::borrow::Cow;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    #[derive(Clone, Copy)]
+    enum Flow {
+        Rounds(usize),
+        FirstFactor(MethodKind),
+        RequirePublicKey,
+        AfterInteractive(MethodKind),
+        RepeatWithoutQuestions,
+        NoQuestions(&'static str),
+        SilentAfterReply,
+    }
+
+    struct InteractiveAuth(Flow);
+
+    impl InteractiveAuth {
+        fn first_factor(&mut self, method: MethodKind) -> Auth {
+            let next = match self.0 {
+                Flow::FirstFactor(expected) if method == expected => {
+                    MethodKind::KeyboardInteractive
+                }
+                Flow::RequirePublicKey if method == MethodKind::Password => MethodKind::PublicKey,
+                _ => return Auth::reject(),
+            };
+            self.0 = Flow::Rounds(1);
+            Self::require_next(next)
+        }
+
+        fn require_next(next: MethodKind) -> Auth {
+            Auth::Reject {
+                proceed_with_methods: Some([next].as_slice().into()),
+                partial_success: true,
+            }
+        }
+    }
+
+    impl russh::server::Handler for InteractiveAuth {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<Auth, Self::Error> {
+            Ok(self.first_factor(MethodKind::Password))
+        }
+
+        async fn auth_publickey(
+            &mut self,
+            _user: &str,
+            _key: VerifiedPublicKey<'_>,
+        ) -> Result<Auth, Self::Error> {
+            Ok(self.first_factor(MethodKind::PublicKey))
+        }
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            _user: &str,
+            _submethods: &str,
+            response: Option<Response<'a>>,
+        ) -> Result<Auth, Self::Error> {
+            if matches!(self.0, Flow::FirstFactor(_) | Flow::RequirePublicKey) {
+                return Ok(Auth::reject());
+            }
+            if matches!(self.0, Flow::RepeatWithoutQuestions) {
+                return Ok(Self::require_next(MethodKind::KeyboardInteractive));
+            }
+            if let Flow::NoQuestions(instructions) = self.0 {
+                return Ok(match response {
+                    None => Auth::Partial {
+                        name: Cow::Borrowed(""),
+                        instructions: Cow::Borrowed(instructions),
+                        prompts: Cow::Borrowed(&[]),
+                    },
+                    Some(mut answers) => {
+                        if answers.next().is_none() {
+                            Auth::Accept
+                        } else {
+                            Auth::reject()
+                        }
+                    }
+                });
+            }
+            if let Some(mut answers) = response {
+                if answers.next().as_deref() != Some(&b"123456"[..]) || answers.next().is_some() {
+                    return Ok(Auth::reject());
+                }
+                match self.0 {
+                    Flow::AfterInteractive(next) => {
+                        self.0 = Flow::Rounds(1);
+                        return Ok(Self::require_next(next));
+                    }
+                    Flow::SilentAfterReply => return std::future::pending().await,
+                    Flow::Rounds(1) => return Ok(Auth::Accept),
+                    Flow::Rounds(left) => self.0 = Flow::Rounds(left - 1),
+                    _ => unreachable!(),
+                }
+            }
+            Ok(Auth::Partial {
+                name: Cow::Borrowed("two-step"),
+                instructions: Cow::Borrowed(""),
+                prompts: Cow::Owned(vec![(Cow::Borrowed("Verification code: "), false)]),
+            })
+        }
+    }
+
+    async fn connect(port: u16) -> russh::client::Handle<Client> {
+        let (handler, _report) = Client::with_known_hosts(
+            "127.0.0.1",
+            port,
+            None,
+            HostKeyPolicy::Off,
+            crate::ssh::fresh_x11_registry(),
+        );
+        russh::client::connect(
+            Arc::new(russh::client::Config::default()),
+            ("127.0.0.1", port),
+            handler,
+        )
+        .await
+        .expect("handshake against the in-process server")
+    }
+
+    pub(super) async fn spawn_key_server() -> u16 {
+        spawn_server(Flow::FirstFactor(MethodKind::PublicKey)).await
+    }
+
+    async fn spawn_server(flow: Flow) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = Arc::new(russh::server::Config {
+            keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        });
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let connection = russh::server::run_stream(config, stream, InteractiveAuth(flow))
+                .await
+                .unwrap();
+            let _ = connection.await;
+        });
+        port
+    }
+
+    fn password() -> AuthMethod {
+        AuthMethod::Password {
+            password: "secret".into(),
+        }
+    }
+
+    /// Answer through the same pending request map as the UI. A late response
+    /// to one round must never be delivered to the next round.
+    async fn login(flow: Flow, method: AuthMethod, dialogs: usize) -> anyhow::Result<()> {
+        let port = spawn_server(flow).await;
+        let mut session = connect(port).await;
+        let (prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+        let login = authenticate_session(
+            &mut session,
+            "user",
+            &method,
+            Duration::from_secs(2),
+            Some(&prompt),
+        );
+        tokio::pin!(login);
+        timeout(Duration::from_secs(5), async {
+            let mut previous = None;
+            let mut count = 0;
+            let result = loop {
+                tokio::select! {
+                    result = &mut login => break result,
+                    Some(request) = requests.recv() => {
+                        assert!(count < dialogs, "unexpected authentication prompt");
+                        assert_eq!(request.host, "127.0.0.1");
+                        assert_eq!(request.port, port);
+                        assert_eq!(request.username, "user");
+                        if let Some(id) = previous.as_deref() {
+                            assert!(!auth_prompt::respond(id, None));
+                        }
+                        let answers = if let Flow::NoQuestions(message) = flow {
+                            assert_eq!(request.instructions, message);
+                            assert!(request.prompts.is_empty());
+                            vec![]
+                        } else {
+                            assert_eq!(request.prompts.len(), 1);
+                            assert_eq!(request.prompts[0].prompt, "Verification code: ");
+                            assert!(!request.prompts[0].echo);
+                            vec!["123456".into()]
+                        };
+                        assert!(auth_prompt::respond(&request.id, Some(answers)));
+                        previous = Some(request.id);
+                        count += 1;
+                    }
+                }
+            };
+            assert_eq!(count, dialogs, "unexpected prompt count for {result:?}");
+            result
+        })
+        .await
+        .expect("the login must finish")
+    }
+
+    #[tokio::test]
+    async fn the_fourth_reply_can_succeed_but_the_fifth_prompt_is_refused() {
+        login(Flow::Rounds(4), AuthMethod::KeyboardInteractive, 4)
+            .await
+            .unwrap();
+        let error = login(Flow::Rounds(5), AuthMethod::KeyboardInteractive, 4)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("4 rounds"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn partial_password_and_public_key_logins_continue_with_the_advertised_challenge() {
+        login(Flow::FirstFactor(MethodKind::Password), password(), 1)
+            .await
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity");
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        std::fs::write(
+            &path,
+            key.to_openssh(Default::default()).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let key_path = path.to_string_lossy().into_owned();
+        for method in [
+            AuthMethod::PublicKey {
+                key_path: key_path.clone(),
+                passphrase: None,
+            },
+            AuthMethod::AutoKey {
+                options: AutoKeyOptions {
+                    identity_files: Some(vec![key_path]),
+                    identity_agent: Some("none".into()),
+                    identities_only: true,
+                    ..Default::default()
+                },
+            },
+        ] {
+            login(Flow::FirstFactor(MethodKind::PublicKey), method, 1)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_interactive_success_restarts_only_when_the_server_allows_it() {
+        login(
+            Flow::AfterInteractive(MethodKind::KeyboardInteractive),
+            AuthMethod::KeyboardInteractive,
+            2,
+        )
+        .await
+        .unwrap();
+        let error = login(
+            Flow::AfterInteractive(MethodKind::PublicKey),
+            AuthMethod::KeyboardInteractive,
+            1,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("additional authentication"), "{error}");
+        assert!(error.contains("publickey"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn partial_success_without_questions_cannot_restart_indefinitely() {
+        let error = login(
+            Flow::RepeatWithoutQuestions,
+            AuthMethod::KeyboardInteractive,
+            0,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("4 rounds"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn rejected_password_does_not_fall_back_to_an_interactive_prompt() {
+        let error = login(Flow::Rounds(1), password(), 0).await.unwrap_err();
+        assert!(
+            error.to_string().contains("Authentication failed"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_password_does_not_prompt_when_only_public_key_is_allowed() {
+        let error = login(Flow::RequirePublicKey, password(), 0)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("additional authentication"), "{error}");
+        assert!(error.contains("publickey"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn zero_questions_only_needs_confirmation_when_there_is_a_message() {
+        login(Flow::NoQuestions(""), AuthMethod::KeyboardInteractive, 0)
+            .await
+            .unwrap();
+        login(
+            Flow::NoQuestions("Check your phone"),
+            AuthMethod::KeyboardInteractive,
+            1,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_user_pauses_only_the_network_deadline() {
+        let port = spawn_server(Flow::SilentAfterReply).await;
+        let mut session = connect(port).await;
+        let (prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+        let budget = Duration::from_millis(500);
+        let login = authenticate_session(
+            &mut session,
+            "user",
+            &AuthMethod::KeyboardInteractive,
+            budget,
+            Some(&prompt),
+        );
+        let answer = async {
+            let request = requests.recv().await.unwrap();
+            tokio::time::sleep(budget * 2).await;
+            assert!(auth_prompt::respond(
+                &request.id,
+                Some(vec!["123456".into()])
+            ));
+        };
+        let (result, ()) = timeout(Duration::from_secs(4), async {
+            tokio::join!(login, answer)
+        })
+        .await
+        .expect("a silent server must time out after a reply");
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("Authentication timed out"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_logins_fail_fast_when_a_prompt_is_required() {
+        for (flow, method) in [
+            (Flow::Rounds(1), AuthMethod::KeyboardInteractive),
+            (Flow::FirstFactor(MethodKind::Password), password()),
+        ] {
+            let port = spawn_server(flow).await;
+            let mut session = connect(port).await;
+            let error = timeout(
+                Duration::from_secs(2),
+                authenticate_session(&mut session, "user", &method, Duration::from_secs(5), None),
+            )
+            .await
+            .expect("headless login must not wait for user input")
+            .unwrap_err();
+            assert!(error.is::<auth_prompt::NeedsInput>(), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("requires interactive authentication"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_jump_prompt_identifies_the_hop_and_stops_the_tunnel() {
+        let port = spawn_server(Flow::FirstFactor(MethodKind::Password)).await;
+        let jump = TunnelConfig {
+            host: "127.0.0.1".into(),
+            port,
+            username: "jump".into(),
+            auth_method: password(),
+            options: None,
+            via: None,
+        };
+        let (prompt, mut requests) = auth_prompt::test_context("target.example", 22);
+        let tunnel = connect_via_ssh_tunnel(
+            &jump,
+            "target.example",
+            22,
+            Duration::from_secs(2),
+            HostKeyPolicy::Off,
+            Some(&prompt),
+        );
+        let cancel = async {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.host, jump.host);
+            assert_eq!(request.port, jump.port);
+            assert_eq!(request.username, jump.username);
+            assert!(auth_prompt::respond(&request.id, None));
+        };
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(tunnel, cancel)
+        })
+        .await
+        .expect("cancellation must stop the jump connection");
+        let Err(error) = result else {
+            panic!("cancelled jump host opened a tunnel")
+        };
+        assert!(error.is::<auth_prompt::Cancelled>(), "{error:#}");
+        assert!(error.to_string().contains("Jump host"), "{error:#}");
     }
 }
 

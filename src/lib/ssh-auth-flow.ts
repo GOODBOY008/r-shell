@@ -13,6 +13,7 @@ export interface SshConnectResult {
   passphrase_save_failed?: boolean;
   missing_managed_key_id?: string;
   cancelled?: boolean;
+  needs_input?: boolean;
 }
 export class SshConnectionError extends Error {
   constructor(readonly result: SshConnectResult) {
@@ -103,7 +104,14 @@ export async function connectWithDecisions(
   };
   attempts.set(original.connection_id, attempt);
   const attemptId = crypto.randomUUID();
-  let request = { ...original, attempt_id: attemptId, auth_responses: [] as SshAuthReply[] };
+  let request = {
+    ...original,
+    attempt_id: attemptId,
+    auth_responses: [] as SshAuthReply[],
+    // A second factor can be requested during native login on any hop,
+    // before invoke returns. Background attempts must never park on the UI.
+    ...(command === 'ssh_connect' && { allow_interaction: interaction.interactive !== false }),
+  };
   // Read the current language for each cancellation result: the user may
   // switch languages while an agent approval or key-unlock request is pending.
   const cancelled = (): SshConnectResult => ({
@@ -133,6 +141,7 @@ export async function connectWithDecisions(
       const missing = result.error && missingManagedKey(result.error);
       if (missing) return missing;
       if (result.passphrase_save_failed) notify.warning(i18n.t('openSsh.unlock.saveFailed'));
+      if (result.cancelled) return cancelled();
       if (result.success || interaction.interactive === false) return result;
       if (result.host_key_changed) {
         const { host, port } = result.host_key_changed;

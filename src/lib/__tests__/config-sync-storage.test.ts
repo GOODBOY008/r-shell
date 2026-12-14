@@ -44,6 +44,14 @@ describe('portable configuration projection', () => {
     expect(() => assertLocalKeyBindings(restored)).not.toThrow();
   });
 
+  it('preserves terminal-only mode when a gateway is synced to another device', () => {
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...conn(), terminalOnly: true }]));
+    const records = captureConfig();
+    localStorage.clear();
+    writeStorageImage(buildStorageImage(snapshot(records), readStorageImage(), false));
+    expect(ConnectionStorageManager.getConnection('a')?.terminalOnly).toBe(true);
+  });
+
   it('round trips the Brazilian Portuguese preference', () => {
     localStorage.setItem('r-shell-language', 'pt-BR');
     const records = captureConfig();

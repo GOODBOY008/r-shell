@@ -112,6 +112,41 @@ describe('connection dialog shared credentials', () => {
     expect(localStorage.getItem('r-shell-connections')).not.toContain('opened-');
   });
 
+  it.each(['typed', 'shared'])('discards the %s password when switching to keyboard-interactive', async source => {
+    const onConnect = create();
+    type('Username', 'ops');
+    tab('Auth');
+    if (source === 'typed') type('Password', 'draft-password');
+    else choose('Password', /Production/);
+    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Authentication Method' }), { key: 'ArrowDown' });
+    fireEvent.click(screen.getByRole('option', { name: 'Keyboard Interactive' }));
+    click('Connect');
+    await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
+
+    expect(invoke).toHaveBeenCalledWith('ssh_connect', { request: expect.objectContaining({
+      auth_method: 'keyboard-interactive', password: null,
+    }) });
+    expect(invoke).not.toHaveBeenCalledWith('credential_seal', { secret: 'draft-password' });
+    expect(invoke).not.toHaveBeenCalledWith('credential_open', { sealed: 'v1:test:target' });
+    const [saved] = store.getConnections();
+    expect(saved.authMethod).toBe('keyboard-interactive');
+    expect(saved.credentialId).toBeUndefined();
+    expect(saved.password).toBeFalsy();
+  });
+
+  it('removes the retained sealed password when editing a saved login to keyboard-interactive', async () => {
+    const onSave = edit();
+    tab('Auth');
+    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Authentication Method' }), { key: 'ArrowDown' });
+    fireEvent.click(screen.getByRole('option', { name: 'Keyboard Interactive' }));
+    click('Save');
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    const saved = store.getConnection('existing')!;
+    expect(saved.authMethod).toBe('keyboard-interactive');
+    expect(saved.password).toBeFalsy();
+    expect(invoke).not.toHaveBeenCalledWith('credential_open', { sealed: 'v1:test:old' });
+  });
+
   it.each([true, false])('replaces saved RDP password and domain without opening a secret (saving allowed %s)', async allowed => {
     localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ allowPasswordSaving: allowed }));
     const onSave = edit({ protocol: 'RDP', domain: 'OLD' });
@@ -198,6 +233,27 @@ describe('connection dialog shared credentials', () => {
     })));
     expect(store.getConnections()[0]).toMatchObject({ credentialId: 'account' });
     expect(store.getConnections()[0]).not.toHaveProperty('password');
+  });
+
+  it.each(['SSH', 'SFTP'])('offers interactive jump authentication only to prompt-capable sessions (%s)', async protocol => {
+    const onSave = edit({
+      protocol, jumpHosts: [{ host: 'gateway.example', port: 22, username: 'ops',
+        authMethod: 'password', password: 'v1:test:jump' }],
+    });
+    tab('Tunnel');
+    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Authentication' }), { key: 'ArrowDown' });
+    const menu = within(screen.getByRole('listbox'));
+    if (protocol === 'SFTP') {
+      expect(menu.queryByRole('option', { name: 'Keyboard Interactive' })).toBeNull();
+      return;
+    }
+    fireEvent.click(menu.getByRole('option', { name: 'Keyboard Interactive' }));
+    expect(screen.queryByRole('combobox', { name: 'Credential source · Jump host 1' })).toBeNull();
+    click('Save');
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    const [hop] = store.getConnection('existing')!.jumpHosts!;
+    expect(hop.authMethod).toBe('keyboard-interactive');
+    expect(hop.password).toBeUndefined();
   });
 
   it('clears the old sealed tunnel password when a legacy hop is linked after conversion', async () => {

@@ -65,7 +65,7 @@ export interface ConnectionData extends SshExtendedOptions {
   tunnelHost?: string;
   tunnelPort?: number;
   tunnelUsername?: string;
-  tunnelAuthMethod?: 'password' | 'publickey';
+  tunnelAuthMethod?: 'password' | 'publickey' | 'keyboard-interactive';
   tunnelPassword?: string;
   tunnelKeyPath?: string;
   tunnelPassphrase?: string;
@@ -101,7 +101,7 @@ export interface ConnectionFolder {
 }
 
 export function connectionHasCredentials(data: ConnectionData): boolean {
-  if (data.askForPassword) return false;
+  if (data.askForPassword && data.authMethod !== 'keyboard-interactive') return false;
   const authMethod = data.authMethod || 'password';
 
   // Desktop protocols connect without stored credentials.
@@ -124,8 +124,28 @@ export function connectionHasCredentials(data: ConnectionData): boolean {
     return data.password != null || !!data.credentialId;
   }
 
+  // Keyboard-interactive asks every factor at connect time (a bastion's
+  // password and one-time code), so the record is complete without secrets.
+  if (authMethod === 'keyboard-interactive') {
+    return true;
+  }
+
   // Public-key auth can fall back to the user's default SSH key.
   return authMethod === 'publickey' || authMethod === 'auto';
+}
+
+/**
+ * Whether a tab can come back on its own at startup.
+ *
+ * Keyboard-interactive logins are complete credentials-wise, but they need a
+ * one-time code typed by the user, so an unattended restore would sit on a
+ * prompt nobody is looking at. Those tabs restore to a placeholder instead.
+ */
+export function connectionRestoresUnattended(data: ConnectionData): boolean {
+  const interactiveJump = data.jumpHosts
+    ? data.jumpHosts.some(hop => hop.authMethod === 'keyboard-interactive')
+    : data.tunnelEnabled && data.tunnelAuthMethod === 'keyboard-interactive';
+  return connectionHasCredentials(data) && data.authMethod !== 'keyboard-interactive' && !interactiveJump;
 }
 
 const CONNECTIONS_STORAGE_KEY = 'r-shell-connections';

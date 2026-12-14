@@ -59,6 +59,7 @@ Save an SSH connection, then open **Dashboards → Browse templates** to create 
 - **Connection Manager** — Tree-view sidebar with folders, favorites, tags, and drag-and-drop reordering
 - **OpenSSH import** — Preview hosts and jump chains from `~/.ssh/config` and save them as editable connections. [OpenSSH import guide](docs/openssh-import.md)
 - **SSH Tunnel (Jump Host)** — Route connections through a bastion or jump server
+- **SSH authentication and gateways** — [Choose a sign-in method and set up a menu gateway](docs/ssh-authentication.md)
 - **Connection Profiles** — Save, import/export (JSON), duplicate, and edit connections
 - **Session Restore** — Chrome-style lazy restore: reopens your workspace on launch, reconnects the tab you were on, and reconnects the rest as you open them
 - **Quick Connect** — Toolbar dropdown with recent connections

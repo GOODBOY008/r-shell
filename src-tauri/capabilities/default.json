@@ -102,6 +102,7 @@
     "allow-sftp-standalone-disconnect",
     "allow-sftp-upload-file",
     "allow-ssh-cancel-connect",
+    "allow-ssh-auth-respond",
     "allow-ssh-connect",
     "allow-preview-ssh-config-import",
     "allow-ssh-disconnect",

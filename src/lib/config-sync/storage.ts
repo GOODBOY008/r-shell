@@ -20,14 +20,14 @@ export const CONFIG_KEYS = [
 const APP_FIELDS = ['defaultProtocol', 'connectionTimeout', 'keepAliveInterval', 'autoReconnect',
   'theme', 'connectionListFontSize', 'showConnectionHost'] as const;
 const CONNECTION_FIELDS = ['askForPassword', 'proxyCredentialId', 'tunnelCredentialId', 'name', 'host', 'port', 'username', 'protocol', 'authMethod', 'favorite', 'color',
-  'managedKeyId', 'tunnelManagedKeyId', 'tags', 'description', 'notes', 'profileId', 'compression', 'keepAlive', 'keepAliveInterval',
+  'managedKeyId', 'tunnelManagedKeyId', 'tags', 'description', 'notes', 'profileId', 'terminalOnly', 'compression', 'keepAlive', 'keepAliveInterval',
   'serverAliveCountMax', 'ftpsEnabled', 'ftpsVerifyCert', 'proxyType', 'proxyHost', 'proxyPort',
   'proxyUsername', 'tunnelEnabled', 'tunnelHost', 'tunnelPort', 'tunnelUsername', 'tunnelAuthMethod',
   'domain', 'rdpResolution', 'rdpScalingMode', 'vncColorDepth', 'sortOrder', 'identitiesOnly', 'connectTimeout', 'requireKnownHostKey'] as const;
 const HOP_FIELDS = ['credentialId', 'host', 'port', 'username', 'authMethod', 'managedKeyId', 'identitiesOnly', 'connectTimeout',
   'requireKnownHostKey', 'compression', 'keepAlive', 'keepAliveInterval', 'serverAliveCountMax'] as const;
 const DEVICE_FIELDS = ['privateKey', 'privateKeyPath', 'identityFiles', 'identityAgent', 'tunnelKeyPath', 'sshConfigSource', 'x11'] as const;
-const BOOL_FIELDS = new Set(['askForPassword', 'favorite', 'compression', 'keepAlive', 'ftpsEnabled', 'ftpsVerifyCert',
+const BOOL_FIELDS = new Set(['terminalOnly', 'askForPassword', 'favorite', 'compression', 'keepAlive', 'ftpsEnabled', 'ftpsVerifyCert',
   'tunnelEnabled', 'identitiesOnly', 'requireKnownHostKey']);
 const NUM_FIELDS = new Set(['port', 'keepAliveInterval', 'serverAliveCountMax', 'proxyPort', 'tunnelPort', 'sortOrder', 'connectTimeout']);
 

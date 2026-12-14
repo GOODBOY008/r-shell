@@ -58,6 +58,7 @@ import { useShortcutBindings } from '../lib/shortcut-registry';
 import { useConnectionListAppearance } from '../lib/connection-list-appearance';
 
 export interface DetachedSession {
+  terminalOnly?: boolean;
   connectionId: string;
   name: string;
   host?: string;

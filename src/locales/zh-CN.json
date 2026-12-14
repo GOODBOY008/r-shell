@@ -344,6 +344,8 @@
       "verifyCertDesc": "拒绝不受信任或自签名证书。仅在你信任服务器的自签名证书时关闭。"
     },
     "advanced": {
+      "terminalOnly": "仅终端",
+      "terminalOnlyDesc": "适用于菜单式堡垒机。每个标签页都会重新登录，并且只打开终端。",
       "enableCompression": "启用压缩",
       "enableCompressionDesc": "压缩数据以改善慢速连接的性能",
       "keepAlive": "保持连接",
@@ -2809,5 +2811,12 @@
       "keepSecret": "访问密钥留空即可沿用已保存的凭据。轮换时请填写新密钥，临时凭据还需填写配套的会话令牌。",
       "savedToken": "已保存的凭据包含会话令牌。填写新密钥时请同时填写相应的新令牌。"
     }
+  },
+  "sshAuthPrompt": {
+    "title": "SSH 身份验证",
+    "description": "{{username}} 正在登录 {{host}}。",
+    "submit": "继续",
+    "response": "回答 {{number}}",
+    "sendFailed": "无法发送回答，请重试。"
   }
 }

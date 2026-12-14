@@ -33,6 +33,27 @@ describe('dashboard SSH transport', () => {
     expect(await dashboardTransport.connect({ ...profile, askForPassword: true }, 'ask', false)).toMatchObject({ needsInput: true });
     expect(sshConnect).not.toHaveBeenCalled();
   });
+  it.each<Partial<ConnectionData>>([
+    { authMethod: 'keyboard-interactive' },
+    { jumpHosts: [{ host: 'jump', port: 22, username: 'test', authMethod: 'keyboard-interactive' }] },
+    { tunnelEnabled: true, tunnelHost: 'jump', tunnelUsername: 'test', tunnelAuthMethod: 'keyboard-interactive' },
+  ])('waits for manual retry on a keyboard-interactive route', async route => {
+    const saved = { ...profile, ...route };
+    expect(await dashboardTransport.connect(saved, 'auto', false)).toMatchObject({ success: false, needsInput: true });
+    expect(sshConnect).not.toHaveBeenCalled();
+    expect(await dashboardTransport.connect(saved, 'manual', true)).toMatchObject({ success: true });
+    expect(sshConnect).toHaveBeenCalledWith(expect.anything(), { interactive: true });
+  });
+  it('pauses after a native MFA challenge regardless of the server error text', async () => {
+    vi.mocked(sshConnect).mockResolvedValueOnce({ success: false, needs_input: true, error: '继续验证' });
+    expect(await dashboardTransport.connect(profile, 'auto', false)).toMatchObject({ success: false, needsInput: true });
+    expect(sshConnect).toHaveBeenCalledWith(expect.anything(), { interactive: false });
+  });
+  it('does not read credentials or request a login for a terminal-only profile', async () => {
+    expect(await dashboardTransport.connect({ ...profile, terminalOnly: true }, 'manual', true)).toMatchObject({ success: false });
+    expect(openConnectionSecrets).not.toHaveBeenCalled();
+    expect(sshConnect).not.toHaveBeenCalled();
+  });
   it('does not start SSH when cancelled while decrypting credentials', async () => {
     let finish!: () => void;
     vi.mocked(openConnectionSecrets).mockImplementation(() => new Promise<void>(resolve => { finish = resolve; }));

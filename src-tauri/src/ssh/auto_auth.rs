@@ -1,5 +1,5 @@
 use super::passphrase_store::PassphraseAttempt;
-use super::{client, offer_key, public_key_hash_algorithms, Client};
+use super::{client, factor_accepted, offer_key, public_key_hash_algorithms, Client};
 use anyhow::{anyhow, Result};
 use russh::keys::agent::{
     client::{AgentClient, AgentStream},
@@ -399,24 +399,23 @@ async fn offer_agent_key(
     username: &str,
     key: &PublicKey,
     agent: &mut DynamicAgent,
-) -> Result<bool> {
+) -> Result<Option<client::AuthResult>> {
     for hash in public_key_hash_algorithms(key.algorithm()) {
-        if session
+        let result = session
             .authenticate_publickey_with(username, key.clone(), *hash, agent)
-            .await?
-            .success()
-        {
-            return Ok(true);
+            .await?;
+        if factor_accepted(&result) {
+            return Ok(Some(result));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 pub(super) async fn authenticate(
     session: &mut client::Handle<Client>,
     username: &str,
     options: &AutoKeyOptions,
-) -> Result<()> {
+) -> Result<client::AuthResult> {
     authenticate_with_candidates(
         session,
         username,
@@ -431,7 +430,7 @@ async fn authenticate_with_candidates(
     username: &str,
     options: &AutoKeyOptions,
     candidates: Result<Vec<String>>,
-) -> Result<()> {
+) -> Result<client::AuthResult> {
     let paths = options.identity_files.clone().unwrap_or_else(|| {
         dirs::home_dir()
             .map(|home| {
@@ -470,11 +469,9 @@ async fn authenticate_with_candidates(
             for agent in &mut agents {
                 if agent.keys.iter().any(|key| fingerprint(key) == id) {
                     match offer_agent_key(session, username, public, &mut agent.client).await {
-                        Ok(accepted) => {
+                        Ok(Some(result)) => return Ok(result),
+                        Ok(None) => {
                             attempted.insert(id.clone());
-                            if accepted {
-                                return Ok(());
-                            }
                             // The server rejected this identity; another signer
                             // for the same key cannot change that decision.
                             break;
@@ -493,10 +490,11 @@ async fn authenticate_with_candidates(
         file.try_saved_passphrase(options.passphrases.as_ref())
             .await;
         if let Some(key) = file.private.take() {
-            if attempted.insert(fingerprint(key.public_key()))
-                && offer_key(session, username, key, &file.path).await?
-            {
-                return Ok(());
+            if attempted.insert(fingerprint(key.public_key())) {
+                let result = offer_key(session, username, key, &file.path).await?;
+                if factor_accepted(&result) {
+                    return Ok(result);
+                }
             }
         }
     }
@@ -508,8 +506,8 @@ async fn authenticate_with_candidates(
                     continue;
                 }
                 match offer_agent_key(session, username, key, &mut agent.client).await {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {
+                    Ok(Some(result)) => return Ok(result),
+                    Ok(None) => {
                         attempted.insert(id);
                     }
                     // A signer-specific refusal must not suppress the same

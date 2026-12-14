@@ -174,7 +174,7 @@ vi.mock('@/components/connection-dialog', async () => {
 
 vi.mock('@/components/system-monitor', async () => {
   const ReactModule = await import('react');
-  return { SystemMonitor: () => ReactModule.createElement('div') };
+  return { SystemMonitor: () => ReactModule.createElement('div', { 'data-testid': 'session-monitor' }) };
 });
 vi.mock('@/components/log-monitor', async () => {
   const ReactModule = await import('react');
@@ -190,7 +190,7 @@ vi.mock('@/components/status-bar', async () => {
 });
 vi.mock('@/components/integrated-file-browser', async () => {
   const ReactModule = await import('react');
-  return { IntegratedFileBrowser: () => ReactModule.createElement('div') };
+  return { IntegratedFileBrowser: () => ReactModule.createElement('div', { 'data-testid': 'session-files' }) };
 });
 vi.mock('@/components/update-checker', async () => {
   const ReactModule = await import('react');
@@ -310,6 +310,25 @@ describe('App connection dialog and reconnect', () => {
     const tab = lastState.groups['group-1'].tabs[0];
     expect(tab.reconnectCount).toBe(1);
     expect(tab.connectionStatus).toBe('connecting');
+  });
+
+  it('stops monitoring and browsing after reconnecting to a terminal-only profile, independently of MFA', async () => {
+    lifecycle.invoke.mockResolvedValue({});
+    mockDialogConfig.authMethod = 'keyboard-interactive';
+    render(<App />);
+    expect(await screen.findByTestId('session-files')).toBeTruthy();
+    expect(await screen.findByTestId('session-monitor')).toBeTruthy();
+
+    mockDialogConfig = { ...mockDialogConfig, authMethod: 'password', terminalOnly: true };
+    fireEvent.click(screen.getByTestId('trigger-onconnect'));
+    await vi.waitFor(() => expect(lifecycle.ptyMounts).toHaveLength(2));
+    expect(screen.queryByTestId('session-files')).toBeNull();
+    expect(screen.queryByTestId('session-monitor')).toBeNull();
+
+    mockDialogConfig = { ...mockDialogConfig, authMethod: 'keyboard-interactive', terminalOnly: false };
+    fireEvent.click(screen.getByTestId('trigger-onconnect'));
+    expect(await screen.findByTestId('session-files')).toBeTruthy();
+    expect(await screen.findByTestId('session-monitor')).toBeTruthy();
   });
 
   it('leaves a cancelled RDP attempt disconnected without an error toast', async () => {

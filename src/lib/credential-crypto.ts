@@ -1,4 +1,4 @@
-import { resolveSharedCredentials } from './credential-links';
+import { clearInteractiveCredentials, resolveSharedCredentials } from './credential-links';
 import type { SshJumpHost } from './ssh-options';
 import { APP_SETTINGS_STORAGE_KEY } from './keyboard-shortcut-model';
 /**
@@ -111,6 +111,7 @@ export async function sealLegacySecrets(
  * rather than silently sending a wrong password).
  */
 export async function openConnectionSecrets(connection: Record<string, unknown>): Promise<void> {
+  clearInteractiveCredentials(connection);
   if (Array.isArray(connection.jumpHosts)) {
     const hops = (connection.jumpHosts as Record<string, unknown>[]).map((h) => ({ ...h }));
     for (const hop of hops) await openConnectionSecrets(hop);

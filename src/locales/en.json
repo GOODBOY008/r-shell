@@ -344,6 +344,8 @@
       "verifyCertDesc": "Reject untrusted or self-signed certificates. Disable only for servers whose self-signed certificate you trust."
     },
     "advanced": {
+      "terminalOnly": "Terminal only",
+      "terminalOnlyDesc": "For menu gateways. Each tab starts a new login and opens only the terminal.",
       "enableCompression": "Enable Compression",
       "enableCompressionDesc": "Compress data to improve performance over slow connections",
       "keepAlive": "Keep Alive",
@@ -2829,5 +2831,12 @@
       "keepSecret": "Leave the secret key blank to keep the saved credentials. To rotate them, enter the new key and its session token if required.",
       "savedToken": "The saved credentials include a session token. Supply its replacement when entering a new secret key."
     }
+  },
+  "sshAuthPrompt": {
+    "title": "SSH authentication",
+    "description": "{{username}} is signing in to {{host}}.",
+    "submit": "Continue",
+    "response": "Response {{number}}",
+    "sendFailed": "Could not send your response. Try again."
   }
 }

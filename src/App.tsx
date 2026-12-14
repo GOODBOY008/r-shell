@@ -33,7 +33,7 @@ import { useAppearanceSettings } from './lib/use-appearance-settings';
 import { UpdateChecker, type UpdateAnnouncement } from './components/update-checker';
 import { toConnectionConfig } from './lib/connection-config';
 import { buildFtpConnectRequest } from './lib/ftp-connect-request';
-import { type ConnectionData, ActiveConnectionsManager, ConnectionStorageManager, connectionHasCredentials, getStorageCorruption, markSealFailed, clearSealFailed } from './lib/connection-storage';
+import { type ConnectionData, ActiveConnectionsManager, ConnectionStorageManager, connectionHasCredentials, connectionRestoresUnattended, getStorageCorruption, markSealFailed, clearSealFailed } from './lib/connection-storage';
 import { beginConnect, endConnect, nextDuplicateId } from './lib/connect-guard';
 import { ConnectionProfileManager } from './lib/connection-profiles';
 import { openConnectionSecrets, sealLegacySecrets, sealSecret, isLegacyPlaintext, CONNECT_SECRET_FIELDS, SECRET_FIELDS } from './lib/credential-crypto';
@@ -42,6 +42,7 @@ import { isDesktopProtocol } from './lib/protocol-config';
 import { buildSftpConnectRequest, buildSshConnectRequest, getConnectionTimeoutSetting } from './lib/ssh-connect-request';
 import { sshConnect } from '@/lib/ssh-connect';
 import { sftpConnect, cancelSshConnect, sshRouteTimeoutMs, SshConnectionError } from '@/lib/ssh-auth-flow';
+import { SshAuthPromptDialog } from './components/ssh-auth-prompt-dialog';
 import { SshKeyUnlockDialog } from './components/ssh-key-unlock-dialog';
 import { registerRestoration, clearAllRestorations } from './lib/restoration-manager';
 import { requestDetach } from './lib/terminal-detach-registry';
@@ -144,7 +145,8 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 // unconfigured password. Never send a stale inline value or leave plaintext
 // in the edit form when a later hop fails to open.
 async function prepareSavedConnection(connection: ConnectionData, interactive = true) {
-  if (connection.askForPassword) return false;
+  if (connection.askForPassword && connection.authMethod !== 'keyboard-interactive') return false;
+  if (!interactive && !connectionRestoresUnattended(connection)) return false;
   const opened = { ...connection };
   try {
     await openConnectionSecrets(opened);
@@ -330,7 +332,7 @@ function AppContent() {
 
   // Forwarding runs belong to terminal sessions. An editor can also point
   // at a duplicate session, whose saved connection ID differs from its tab ID.
-  const forwardingTab = allTabs.find(tab => tab.id === activeConnection?.connectionId && isSshTerminalTab(tab));
+  const activeSshTab = allTabs.find(tab => tab.id === activeConnection?.connectionId && isSshTerminalTab(tab));
   const connectionNames = useMemo(() => {
     const owners = allTabs.filter(isSshTerminalTab);
     return Object.fromEntries([
@@ -678,9 +680,8 @@ function AppContent() {
     }
 
     if (!await prepareSavedConnection(connectionData, false)) {
-      // Without stored credentials the tab cannot reconnect on its own; the
-      // Connect action on its placeholder opens the credentials dialog.
-      console.log(`[Restore] Connection ${connectionData.name} has no saved credentials`);
+      // Missing credentials and server-driven prompts both need an explicit Connect.
+      console.log(`[Restore] Connection ${connectionData.name} needs input`);
       markFailed();
       return false;
     }
@@ -741,6 +742,7 @@ function AppContent() {
         tabId: tab.id,
         status: isDesktop || isFileBrowser ? 'connected' : 'connecting',
         ...(isDesktop ? desktopTabDisplay(connectionData) : {}),
+        terminalOnly: !isDesktop && !isFileBrowser && !!connectionData.terminalOnly,
       });
       return true;
     } catch (error) {
@@ -1065,6 +1067,7 @@ function AppContent() {
         const newTab: TerminalTab = {
           id: sessionId,
           name: connectionData.name,
+          terminalOnly: connectionData.terminalOnly,
           protocol: connectionData.protocol,
           host: connectionData.host,
           username: connectionData.username,
@@ -1244,6 +1247,7 @@ function AppContent() {
           const duplicatedTab: TerminalTab = {
             id: duplicateId,
             name: tabToDuplicate.name,
+            terminalOnly: connectionData.terminalOnly,
             protocol: tabToDuplicate.protocol,
             host: tabToDuplicate.host,
             username: tabToDuplicate.username,
@@ -1448,14 +1452,14 @@ function AppContent() {
           }
           // Remount PtyTerminal so it opens a fresh WebSocket/PTY on the
           // newly re-established SSH connection.
-          dispatch({ type: 'RECONNECT_TAB', tabId });
+          dispatch({ type: 'RECONNECT_TAB', tabId, terminalOnly: !!connectionData.terminalOnly });
           notify.success(t('app.reconnected'), {
             description: t('app.reconnectedDesc', { name: tabToReconnect.name }),
           });
         } else {
           // Decisions belong to an explicit user attempt. Cancellation and
           // unattended challenges must never schedule another prompt/retry.
-          if (result.cancelled || result.auth_required || result.host_key_changed || result.missing_managed_key_id) {
+          if (result.cancelled || result.needs_input || result.auth_required || result.host_key_changed || result.missing_managed_key_id) {
             if (result.missing_managed_key_id && !automatic) notify.error(t('managedKeys.missing', { id: result.missing_managed_key_id }));
             clearReconnectRetry(tabId);
             dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'pending' });
@@ -1547,6 +1551,7 @@ function AppContent() {
       return [...prev, {
         connectionId: tabId,
         name: tab.name,
+        terminalOnly: tab.terminalOnly,
         host: tab.host,
         username: tab.username,
         protocol: tab.protocol || 'SSH',
@@ -1599,6 +1604,7 @@ function AppContent() {
       host: session.host,
       username: session.username,
       originalConnectionId: session.originalConnectionId,
+      terminalOnly: session.terminalOnly,
       connectionStatus: 'connecting',
       reconnectCount: 0,
     };
@@ -1765,7 +1771,7 @@ function AppContent() {
         // (RECONNECT_TAB increments reconnectCount, changing PtyTerminal's key
         // in terminal-tab-portals so it remounts; the tab status self-heals to
         // 'connected' once the new PTY session reports ready.)
-        dispatch({ type: 'RECONNECT_TAB', tabId });
+        dispatch({ type: 'RECONNECT_TAB', tabId, terminalOnly: !!config.terminalOnly });
       }
     } else {
       if (isDesktop) {
@@ -1829,6 +1835,7 @@ function AppContent() {
         const newTab: TerminalTab = {
           id: tabId,
           name: config.name,
+          terminalOnly: config.terminalOnly,
           protocol: config.protocol,
           host: config.host,
           username: config.username,
@@ -2085,7 +2092,7 @@ function AppContent() {
               // WebSocket + StartPty session. (UPDATE_TAB_STATUS alone would leave
               // the old terminal content showing.)
               dispatch({ type: 'UPDATE_TAB_NAME', tabId: sessionId, name: config.name });
-              dispatch({ type: 'RECONNECT_TAB', tabId: sessionId });
+              dispatch({ type: 'RECONNECT_TAB', tabId: sessionId, terminalOnly: !!config.terminalOnly });
               // A pending tab whose connect failed earlier is connected now.
               setFailedPendingTabIds(prev => {
                 if (!prev.has(sessionId)) return prev;
@@ -2098,6 +2105,7 @@ function AppContent() {
               const newTab: TerminalTab = {
                 id: sessionId,
                 name: config.name,
+                terminalOnly: config.terminalOnly,
                 protocol: config.protocol,
                 host: config.host,
                 username: config.username,
@@ -2265,7 +2273,7 @@ function AppContent() {
   // Desktop tabs (RDP/VNC) also don't need right sidebar or bottom panel
   const isDesktopTab = activeTab?.tabType === 'desktop';
   // Keep the file list available while editing so users can open the next file.
-  const hideExtraPanels = activeTab?.tabType === 'local-terminal' || isFileBrowserTab || isDesktopTab || activeTab?.tabType === 'dashboard'
+  const hideExtraPanels = activeSshTab?.terminalOnly || activeTab?.tabType === 'local-terminal' || isFileBrowserTab || isDesktopTab || activeTab?.tabType === 'dashboard'
     || activeConnection?.protocol === 'SFTP' || activeConnection?.protocol === 'FTP';
   const showRightSidebar = layout.rightSidebarVisible && hasAnyTabs && !hideExtraPanels;
 
@@ -2490,8 +2498,8 @@ function AppContent() {
                           {rightSidebar.mounted.has('port-forwarding') ? (
                             <ErrorBoundary label={t('portForwarding.title')}>
                               <PortForwardingPanel
-                                connectionId={forwardingTab?.connectionStatus === 'connected' ? forwardingTab.id : null}
-                                savedConnectionId={forwardingTab?.originalConnectionId ?? forwardingTab?.id ?? null}
+                                connectionId={activeSshTab?.connectionStatus === 'connected' ? activeSshTab.id : null}
+                                savedConnectionId={activeSshTab?.originalConnectionId ?? activeSshTab?.id ?? null}
                                 connectionNames={connectionNames}
                                 onActivateSession={id => {
                                   const detached = detachedSessions.find(session => session.connectionId === id);
@@ -2523,6 +2531,7 @@ function AppContent() {
       {/* Modals */}
       <HostKeyChangedDialog />
       <SshKeyUnlockDialog />
+      <SshAuthPromptDialog />
       <ConnectionDialog
         open={connectionDialogOpen}
         onOpenChange={(open) => {

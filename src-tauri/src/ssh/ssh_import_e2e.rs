@@ -72,6 +72,7 @@ fn config(hops: usize) -> SshConfig {
         require_known_host_key: false,
         connect_timeout: 10,
         x11: None,
+        terminal_only: false,
     }
 }
 fn sftp_config(config: &SshConfig) -> SftpConfig {

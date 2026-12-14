@@ -2,6 +2,7 @@ import { useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Search, Server } from 'lucide-react';
 import type { ConnectionData } from '@/lib/connection-storage';
+import { isDashboardConnection } from '@/lib/dashboard-config';
 import { dashboardConnectionLabel } from '@/lib/dashboard-labels';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -12,7 +13,7 @@ export function DashboardConnectionPicker({ connections, selected, onChange, onA
   const { t } = useTranslation();
   const id = useId();
   const [search, setSearch] = useState('');
-  const ssh = connections.filter(connection => connection.protocol === 'SSH');
+  const ssh = connections.filter(isDashboardConnection);
   const filtered = ssh.filter(connection => `${connection.name} ${connection.username} ${connection.host}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
   const missing = selected.filter(value => !ssh.some(connection => connection.id === value));
   return <fieldset className="min-w-0 space-y-2">

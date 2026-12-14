@@ -88,11 +88,13 @@ export function SshIdentityEditor({
 export function SshJumpHostsEditor({
   value,
   credentials,
+  allowKeyboardInteractive,
   onChangeSource,
   onChange,
 }: {
   value: SshJumpHost[];
   credentials: SharedCredential[];
+  allowKeyboardInteractive: boolean;
   onChangeSource: (hop: SshJumpHost) => void;
   onChange: (value: SshJumpHost[]) => void;
 }) {
@@ -183,6 +185,9 @@ export function SshJumpHostsEditor({
             <SelectContent>
               <SelectItem value="auto">{t('openSsh.editor.auto')}</SelectItem>
               <SelectItem value="password">{t('connectionDialog.authMethod.password')}</SelectItem>
+              {allowKeyboardInteractive && (
+                <SelectItem value="keyboard-interactive">{t('connectionDialog.authMethod.keyboardInteractive')}</SelectItem>
+              )}
               <SelectItem value="publickey">
                 {t('connectionDialog.authMethod.publicKey')}
               </SelectItem>

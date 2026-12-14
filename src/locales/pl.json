@@ -346,6 +346,8 @@
       "verifyCertDesc": "Odrzucaj niezaufane lub samopodpisane certyfikaty. Wyłącz tylko dla serwerów z zaufanym certyfikatem samopodpisanym."
     },
     "advanced": {
+      "terminalOnly": "Tylko terminal",
+      "terminalOnlyDesc": "Dla bram z menu. Każda karta rozpoczyna nowe logowanie i otwiera tylko terminal.",
       "enableCompression": "Włącz kompresję",
       "enableCompressionDesc": "Kompresuj dane, aby poprawić wydajność na wolnych łączach",
       "keepAlive": "Podtrzymywanie połączenia",
@@ -2915,5 +2917,12 @@
       "keepSecret": "Pozostaw pole tajnego klucza puste, aby zachować zapisane dane. Aby je zmienić, podaj nowy klucz i ewentualny token sesji.",
       "savedToken": "Zapisane dane zawierają token sesji. Wprowadzając nowy tajny klucz, podaj odpowiedni nowy token."
     }
+  },
+  "sshAuthPrompt": {
+    "title": "Uwierzytelnianie SSH",
+    "description": "Użytkownik {{username}} loguje się do {{host}}.",
+    "submit": "Kontynuuj",
+    "response": "Odpowiedź {{number}}",
+    "sendFailed": "Nie udało się wysłać odpowiedzi. Spróbuj ponownie."
   }
 }

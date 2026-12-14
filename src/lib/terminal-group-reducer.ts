@@ -603,6 +603,7 @@ export function terminalGroupReducer(
       newTabs[tabIndex] = {
         ...newTabs[tabIndex],
         connectionStatus: status,
+        ...(action.terminalOnly !== undefined ? { terminalOnly: action.terminalOnly } : {}),
         ...(action.rdpResolution !== undefined ? { rdpResolution: action.rdpResolution } : {}),
         ...(action.rdpScalingMode !== undefined ? { rdpScalingMode: action.rdpScalingMode } : {}),
       };
@@ -654,6 +655,7 @@ export function terminalGroupReducer(
       newTabs[tabIndex] = {
         ...newTabs[tabIndex],
         reconnectCount: (newTabs[tabIndex].reconnectCount ?? 0) + 1,
+        ...(action.terminalOnly !== undefined ? { terminalOnly: action.terminalOnly } : {}),
         connectionStatus: 'connecting',
       };
 

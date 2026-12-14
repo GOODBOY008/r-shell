@@ -36,11 +36,16 @@ afterEach(() => { cleanup(); context.runtime.stop(); vi.useRealTimers(); });
 
 describe('template onboarding', () => {
   it('previews without execution and atomically creates a paused dashboard for selected SSH hosts', () => {
-    context.connections = [...profiles, { ...profiles[0], id: 'ftp', name: 'FTP host', protocol: 'FTP' }];
+    context.connections = [
+      ...profiles,
+      { ...profiles[0], id: 'ftp', name: 'FTP host', protocol: 'FTP' },
+      { ...profiles[0], id: 'gateway', name: 'Terminal gateway', terminalOnly: true },
+    ];
     const close = vi.fn();
     render(<DashboardCreateDialog onClose={close} />);
     fireEvent.click(screen.getByRole('button', { name: /Docker fleet/ }));
     expect(screen.queryByRole('checkbox', { name: /FTP host/ })).toBeNull();
+    expect(screen.queryByRole('checkbox', { name: /Terminal gateway/ })).toBeNull();
     expect((screen.getByRole('button', { name: 'Create and start' }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.change(screen.getByLabelText('Search name or host'), { target: { value: 'one' } });
     fireEvent.click(screen.getByRole('button', { name: 'Select results' }));
@@ -56,6 +61,16 @@ describe('template onboarding', () => {
     expect(context.saveBoard).toHaveBeenCalledTimes(1);
     expect(context.openBoard).toHaveBeenCalledWith(saved);
     expect(close).toHaveBeenCalledTimes(1);
+  });
+  it('invalidates a template binding when a selected host becomes terminal-only', () => {
+    const dialog = <DashboardCreateDialog onClose={() => {}} />;
+    const { rerender } = render(dialog);
+    fireEvent.click(screen.getByRole('checkbox', { name: /one/ }));
+    expect((screen.getByRole('button', { name: 'Create and start' }) as HTMLButtonElement).disabled).toBe(false);
+    context = { ...context, connections: profiles.map(connection => ({ ...connection, terminalOnly: connection.id === 'one' })) };
+    rerender(<DashboardCreateDialog onClose={() => {}} />);
+    expect((screen.getByRole('button', { name: 'Create and start' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(context.saveBoard).not.toHaveBeenCalled();
   });
   it('can create an empty dashboard with no saved SSH connections and preserves a custom name', () => {
     context.connections = [];
