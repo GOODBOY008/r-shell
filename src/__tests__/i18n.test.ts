@@ -218,7 +218,19 @@ describe('i18n language preference', () => {
     },
   );
 
-  it.each(['zh-CN', 'pt-BR'])('re-applies the stored %s preference on startup', async locale => {
+  it('uses the six Arabic plural forms', async () => {
+    await changeLanguage('ar-EG');
+    expect([0, 1, 2, 3, 11, 100].map(count => i18n.t('app.quitSessionsTitle', { count }))).toEqual([
+      'لا توجد جلسات نشطة',
+      'جلسة نشطة واحدة',
+      'جلستان نشطتان',
+      '3 جلسات نشطة',
+      '11 جلسة نشطة',
+      '100 جلسة نشطة',
+    ]);
+  });
+
+  it.each(['zh-CN', 'pt-BR', 'ar-EG'])('re-applies the stored %s preference on startup', async locale => {
     await changeLanguage(locale);
     expect(localStorage.getItem('r-shell-language')).toBe(locale);
     await i18n.changeLanguage('en');
