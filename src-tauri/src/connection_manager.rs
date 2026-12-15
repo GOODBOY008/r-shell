@@ -1,7 +1,7 @@
 use crate::desktop_protocol::{
     ConnectProgress, DesktopConnectRequest, DesktopProtocol, SendableHandles,
 };
-use crate::forwarding::{ForwardKind, ForwardRegistry, ForwardRule, ForwardRun};
+use crate::forwarding::{ForwardDetails, ForwardKind, ForwardRegistry, ForwardRule, ForwardRun};
 use crate::ftp_client::FtpClient;
 use crate::os_detect::OsInfoCache;
 use crate::rdp::RdpClient;
@@ -1285,6 +1285,10 @@ impl ConnectionManager {
 
     pub(crate) async fn list_forwards(&self) -> Vec<ForwardRun> {
         self.forwards.list()
+    }
+
+    pub(crate) fn get_forward_details(&self, run_id: &str) -> Option<ForwardDetails> {
+        self.forwards.details(run_id)
     }
 
     // The old IPC uses a caller-provided proxy ID, allows port 0, and

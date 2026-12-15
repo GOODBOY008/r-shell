@@ -63,6 +63,7 @@ fn main() {
             "ftp_disconnect",
             "get_active_connections",
             "get_disk_usage",
+            "get_forward_details",
             "get_gpu_stats",
             "get_home_directory",
             "get_network_bandwidth",

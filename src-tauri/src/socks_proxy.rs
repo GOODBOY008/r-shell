@@ -3,13 +3,24 @@ use russh::client::Msg;
 use russh::ChannelMsg;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::SocketAddr;
-use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::pin::Pin;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+use std::task::{Context, Poll};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
-use crate::forwarding::Activity;
+use crate::forwarding::{error_summary, Activity, Traffic};
 use crate::ssh::{bounded_channel_close, Client};
+
+/// Safe to display in run history. Keep credentials, raw SOCKS bytes and
+/// destination names out of diagnostics.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct SocksProtocolError(&'static str);
 
 /// Read bytes from `stream` until a null byte (0x00) is encountered.
 /// Returns everything up to **and including** the null byte.
@@ -18,7 +29,10 @@ async fn read_until_null(stream: &mut TcpStream) -> Result<Vec<u8>> {
     let mut single = [0u8; 1];
     loop {
         stream.read_exact(&mut single).await?;
-        anyhow::ensure!(buf.len() < 1024, "SOCKS4 handshake field too long");
+        anyhow::ensure!(
+            buf.len() < 1024,
+            SocksProtocolError("SOCKS4 handshake field too long")
+        );
         buf.push(single[0]);
         if single[0] == 0 {
             return Ok(buf);
@@ -89,7 +103,7 @@ pub(crate) async fn run_listener(
                             return Err(error.into());
                         };
                         if !delay.is_zero() {
-                            activity.error(error);
+                            activity.error(error_summary("Listener accept failed", &error.into()));
                             tokio::select! {
                                 _ = cancel.cancelled() => return Ok(()),
                                 _ = tokio::time::sleep(delay) => {}
@@ -104,6 +118,7 @@ pub(crate) async fn run_listener(
                 let cancel = cancel.clone();
                 tokio::spawn(async move {
                     let _stream = activity.stream();
+                    let dynamic = target.is_none();
                     let connect = async {
                         if let Some((host, port)) = target {
                             let channel = PendingChannel::open(handle, host, port, peer).await?;
@@ -117,13 +132,17 @@ pub(crate) async fn run_listener(
                         _ = cancel.cancelled() => return,
                         result = tokio::time::timeout(std::time::Duration::from_secs(30), connect) => result,
                     };
-                    let result = match handshake {
-                        Ok(Ok((stream, channel))) => relay_with_cancel(stream, channel, cancel).await,
-                        Ok(Err(e)) => Err(e),
-                        Err(e) => Err(e.into()),
-                    };
-                    if let Err(e) = result {
-                        activity.error(e);
+                    match handshake {
+                        Ok(Ok((stream, channel))) => {
+                            if let Err(e) = relay_with_cancel(stream, channel, cancel, &activity.traffic).await {
+                                activity.error(error_summary("Payload relay failed", &e));
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            let stage = if dynamic { "SOCKS connection failed" } else { "Target connection failed" };
+                            activity.error(error_summary(stage, &e));
+                        }
+                        Err(_) => activity.error("Forwarding connection timed out".into()),
                     }
                 });
             }
@@ -192,9 +211,7 @@ async fn socks_handshake(
             let cmd = greeting[1];
             if cmd != 1 {
                 send_socks4_reply(&mut stream, 0x5b).await?;
-                return Err(anyhow::anyhow!(
-                    "SOCKS4 only supports CONNECT (1), got {cmd}"
-                ));
+                return Err(SocksProtocolError("SOCKS4 only supports CONNECT").into());
             }
             // Remainder of the 8-byte header: DSTPORT(2) + DSTIP(4)
             let mut rest = [0u8; 6];
@@ -225,7 +242,7 @@ async fn socks_handshake(
                     Ok(channel) => channel,
                     Err(e) => {
                         send_socks4_reply(&mut stream, 0x5b).await?;
-                        return Err(anyhow::anyhow!("SSH direct-tcpip failed: {e}"));
+                        return Err(anyhow::Error::new(e).context("SSH direct-tcpip failed"));
                     }
                 };
 
@@ -241,9 +258,10 @@ async fn socks_handshake(
             stream.read_exact(&mut methods).await?;
             if !methods.contains(&0x00) {
                 send_socks5_method_response(&mut stream, 0xff).await?;
-                return Err(anyhow::anyhow!(
-                    "SOCKS5: no auth method (0x00) not offered by client"
-                ));
+                return Err(SocksProtocolError(
+                    "SOCKS5 client did not offer the no-authentication method",
+                )
+                .into());
             }
             send_socks5_method_response(&mut stream, 0x00).await?;
 
@@ -252,7 +270,12 @@ async fn socks_handshake(
             stream.read_exact(&mut hdr).await?;
             if hdr[0] != 5 || hdr[1] != 1 {
                 send_socks5_reply(&mut stream, 0x07).await?;
-                return Err(anyhow::anyhow!("SOCKS5 only supports CONNECT (1)"));
+                let reason = if hdr[0] != 5 {
+                    "Invalid SOCKS5 request version"
+                } else {
+                    "SOCKS5 only supports CONNECT"
+                };
+                return Err(SocksProtocolError(reason).into());
             }
             let atyp = hdr[3];
 
@@ -291,7 +314,7 @@ async fn socks_handshake(
                 }
                 _ => {
                     send_socks5_reply(&mut stream, 0x08).await?;
-                    return Err(anyhow::anyhow!("SOCKS5 unknown address type {atyp}"));
+                    return Err(SocksProtocolError("Unsupported SOCKS5 address type").into());
                 }
             };
 
@@ -303,7 +326,7 @@ async fn socks_handshake(
                     Err(e) => {
                         let rep = socks5_rep_for_channel_error(&e);
                         send_socks5_reply(&mut stream, rep).await?;
-                        return Err(anyhow::anyhow!("SSH direct-tcpip failed: {e}"));
+                        return Err(anyhow::Error::new(e).context("SSH direct-tcpip failed"));
                     }
                 };
 
@@ -312,11 +335,38 @@ async fn socks_handshake(
             Ok((stream, channel.into_channel()))
         }
 
-        _ => Err(anyhow::anyhow!("Unknown SOCKS version: {}", greeting[0])),
+        _ => Err(SocksProtocolError("Unsupported SOCKS version").into()),
     }
 }
 
 // ── bidirectional relay ─────────────────────────────────────────────────
+
+/// Count exactly the bytes the underlying writer accepted, including partial
+/// writes followed by cancellation. Relay EOF and backpressure are unchanged.
+struct CountedWriter<'a, W> {
+    writer: W,
+    bytes: &'a AtomicU64,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for CountedWriter<'_, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let written = std::task::ready!(Pin::new(&mut self.writer).poll_write(cx, buf))?;
+        self.bytes.fetch_add(written as u64, Ordering::Relaxed);
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.writer).poll_shutdown(cx)
+    }
+}
 
 /// Copy both directions concurrently. A TCP half-close must send SSH EOF
 /// without cutting off a response. Cancellation interrupts blocked writes too.
@@ -324,9 +374,17 @@ pub(crate) async fn relay_with_cancel(
     mut local: TcpStream,
     mut channel: russh::Channel<Msg>,
     cancel: CancellationToken,
+    traffic: &Traffic,
 ) -> Result<()> {
-    let (mut reader, mut writer) = local.split();
-    let mut upstream = channel.make_writer();
+    let (mut reader, writer) = local.split();
+    let mut writer = CountedWriter {
+        writer,
+        bytes: &traffic.ssh_to_socket,
+    };
+    let mut upstream = CountedWriter {
+        writer: channel.make_writer(),
+        bytes: &traffic.socket_to_ssh,
+    };
     let result = {
         let upload = async {
             tokio::io::copy(&mut reader, &mut upstream).await?;
@@ -486,6 +544,30 @@ mod tests {
             .expect("SSH connect to fixture");
         let handle = client.get_session_handle().expect("session handle");
         (client, handle)
+    }
+
+    #[tokio::test]
+    async fn traffic_counts_accepted_bytes_during_a_partial_write() {
+        let bytes = AtomicU64::new(0);
+        let (socket, mut peer) = tokio::io::duplex(3);
+        let mut writer = CountedWriter {
+            writer: socket,
+            bytes: &bytes,
+        };
+        {
+            let mut send = Box::pin(writer.write_all(b"hello"));
+            assert!(futures::poll!(&mut send).is_pending());
+            assert_eq!(bytes.load(Ordering::Relaxed), 3);
+            // Cancelling the blocked write must not count the two unsent bytes.
+        }
+        writer.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"hel");
+        assert_eq!(bytes.load(Ordering::Relaxed), 3);
+        drop(peer);
+        assert!(writer.write_all(b"x").await.is_err());
+        assert_eq!(bytes.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]

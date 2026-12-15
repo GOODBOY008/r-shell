@@ -9,15 +9,18 @@ use anyhow::{anyhow, ensure, Result};
 use russh::client::Handle;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     net::IpAddr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, Weak,
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{oneshot, Notify};
+use tokio::{
+    sync::{oneshot, Notify},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -94,8 +97,70 @@ pub(crate) struct ForwardRun {
     pub last_error: Option<String>,
 }
 
+/// Payload bytes successfully written by the relay. Only the relay touches
+/// these atomics; no registry lock or frontend event is needed per write.
+#[derive(Default)]
+pub(crate) struct Traffic {
+    pub(crate) socket_to_ssh: AtomicU64,
+    pub(crate) ssh_to_socket: AtomicU64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ForwardError {
+    pub(crate) timestamp_ms: u64,
+    pub(crate) message: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ForwardDetails {
+    pub(crate) bytes_sent: u64,
+    pub(crate) bytes_received: u64,
+    pub(crate) uptime_seconds: u64,
+    pub(crate) recent_errors: Vec<ForwardError>,
+}
+
+const ERROR_HISTORY_LIMIT: usize = 5;
+
+// Only record a fixed stage and, when available, a system error category.
+// SSH descriptions, SOCKS fields and destination addresses can be sensitive.
+pub(crate) fn error_summary(stage: &'static str, error: &anyhow::Error) -> String {
+    if let Some(protocol) = error.downcast_ref::<crate::socks_proxy::SocksProtocolError>() {
+        return protocol.to_string();
+    }
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        return format!("{stage}: {}", io.kind());
+    }
+    if let Some(ssh) = error.downcast_ref::<russh::Error>() {
+        use russh::{ChannelOpenFailure, Error};
+        let category = match ssh {
+            Error::ChannelOpenFailure(reason) => match reason {
+                ChannelOpenFailure::AdministrativelyProhibited => "prohibited by server",
+                ChannelOpenFailure::ConnectFailed => "target connection failed",
+                ChannelOpenFailure::ResourceShortage => "server resource shortage",
+                ChannelOpenFailure::UnknownChannelType => "unsupported channel type",
+                ChannelOpenFailure::Other { .. } => "channel rejected by server",
+            },
+            Error::RequestDenied => "request denied by SSH server",
+            Error::HUP | Error::Disconnect | Error::SendError => "SSH transport closed",
+            Error::ConnectionTimeout | Error::KeepaliveTimeout | Error::InactivityTimeout => {
+                "SSH transport timed out"
+            }
+            Error::IO(io) => return format!("{stage}: {}", io.kind()),
+            _ => return stage.into(),
+        };
+        return format!("{stage}: {category}");
+    }
+    stage.into()
+}
+
 struct Entry {
     run: ForwardRun,
+    traffic: Arc<Traffic>,
+    listening_since: Option<Instant>,
+    uptime_seconds: u64,
+    recent_errors: VecDeque<ForwardError>,
     transport: Weak<Handle<Client>>,
     legacy_id: Option<String>,
     cancel: CancellationToken,
@@ -104,6 +169,51 @@ struct Entry {
 }
 
 impl Entry {
+    fn details(&self) -> ForwardDetails {
+        let outgoing = self.traffic.socket_to_ssh.load(Ordering::Relaxed);
+        let incoming = self.traffic.ssh_to_socket.load(Ordering::Relaxed);
+        // The socket is the destination for -R and the listener's client for -L/-D.
+        let (bytes_sent, bytes_received) = match self.run.rule.kind {
+            ForwardKind::Remote => (incoming, outgoing),
+            _ => (outgoing, incoming),
+        };
+        ForwardDetails {
+            bytes_sent,
+            bytes_received,
+            uptime_seconds: self
+                .listening_since
+                .map_or(self.uptime_seconds, |t| t.elapsed().as_secs()),
+            recent_errors: self.recent_errors.iter().cloned().collect(),
+        }
+    }
+
+    fn set_state(&mut self, state: ForwardState) {
+        if self.run.state == state {
+            return;
+        }
+        if state == ForwardState::Listening {
+            self.listening_since = Some(Instant::now());
+        } else if let Some(start) = self.listening_since.take() {
+            self.uptime_seconds = start.elapsed().as_secs();
+        }
+        self.run.state = state;
+    }
+
+    fn record_error(&mut self, message: String) {
+        self.run.last_error = Some(message.clone());
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if self.recent_errors.len() == ERROR_HISTORY_LIMIT {
+            self.recent_errors.pop_back();
+        }
+        self.recent_errors.push_front(ForwardError {
+            timestamp_ms,
+            message,
+        });
+    }
+
     fn socks_info(&self) -> Option<SocksProxyInfo> {
         let run = &self.run;
         (run.rule.kind == ForwardKind::Dynamic && run.state == ForwardState::Listening).then(|| {
@@ -125,6 +235,7 @@ pub(crate) struct ForwardRegistry(Arc<Mutex<BTreeMap<String, Entry>>>);
 #[derive(Clone)]
 pub(crate) struct Activity {
     registry: ForwardRegistry,
+    pub(crate) traffic: Arc<Traffic>,
     run_id: String,
     cancel: CancellationToken,
 }
@@ -133,7 +244,7 @@ struct StreamGuard(Activity);
 
 impl Drop for StreamGuard {
     fn drop(&mut self) {
-        self.0.update(|run| run.active_streams -= 1);
+        self.0.update(|entry| entry.run.active_streams -= 1);
     }
 }
 
@@ -142,6 +253,7 @@ impl Activity {
     pub(crate) fn for_test(cancel: CancellationToken) -> Self {
         Self {
             registry: ForwardRegistry::default(),
+            traffic: Arc::default(),
             run_id: String::new(),
             cancel,
         }
@@ -151,24 +263,27 @@ impl Activity {
         self.cancel.clone()
     }
 
-    fn update(&self, update: impl FnOnce(&mut ForwardRun)) {
+    fn update(&self, update: impl FnOnce(&mut Entry)) {
         let mut entries = self.registry.0.lock().unwrap();
         if let Some(entry) = entries.get_mut(&self.run_id) {
-            update(&mut entry.run);
+            update(entry);
             drop(entries);
             emit_forwards_changed(None);
         }
     }
 
     pub(crate) fn stream(&self) -> impl Drop + Send + 'static {
-        self.update(|run| run.active_streams += 1);
+        self.update(|entry| entry.run.active_streams += 1);
         StreamGuard(self.clone())
     }
 
-    pub(crate) fn error(&self, error: impl ToString) {
-        self.update(|run| {
-            if run.state == ForwardState::Listening {
-                run.last_error = Some(error.to_string());
+    pub(crate) fn error(&self, message: String) {
+        self.update(|entry| {
+            if matches!(
+                entry.run.state,
+                ForwardState::Starting | ForwardState::Listening
+            ) {
+                entry.record_error(message);
             }
         });
     }
@@ -178,6 +293,10 @@ type StartReply = oneshot::Sender<Result<ForwardRun>>;
 pub(crate) type StopResult = oneshot::Receiver<Result<()>>;
 
 impl ForwardRegistry {
+    pub(crate) fn details(&self, run_id: &str) -> Option<ForwardDetails> {
+        self.0.lock().unwrap().get(run_id).map(Entry::details)
+    }
+
     pub(crate) fn list(&self) -> Vec<ForwardRun> {
         self.0
             .lock()
@@ -263,6 +382,7 @@ impl ForwardRegistry {
         let stop = Arc::new(Notify::new());
         let activity = Activity {
             registry: self.clone(),
+            traffic: Arc::default(),
             run_id: run_id.clone(),
             cancel: cancel.clone(),
         };
@@ -280,6 +400,10 @@ impl ForwardRegistry {
             run_id,
             Entry {
                 run,
+                traffic: activity.traffic.clone(),
+                listening_since: None,
+                uptime_seconds: 0,
+                recent_errors: VecDeque::new(),
                 transport,
                 legacy_id,
                 cancel,
@@ -311,7 +435,7 @@ impl ForwardRegistry {
         } else {
             entry.waiters.push(tx);
             if entry.run.state != ForwardState::Stopping {
-                entry.run.state = ForwardState::Stopping;
+                entry.set_state(ForwardState::Stopping);
                 entry.cancel.cancel();
                 entry.stop.notify_one();
             }
@@ -340,8 +464,8 @@ impl ForwardRegistry {
         entry.cancel.cancel();
         let waiters = std::mem::take(&mut entry.waiters);
         if let Some(reason) = &error {
-            entry.run.state = ForwardState::ReleaseUnconfirmed;
-            entry.run.last_error = Some(reason.clone());
+            entry.set_state(ForwardState::ReleaseUnconfirmed);
+            entry.record_error(reason.clone());
         } else {
             entries.remove(id);
         }
@@ -380,16 +504,21 @@ async fn supervise(
         Err(e) if e.is::<RegistrationUnconfirmed>() => {
             // A timed-out request can still have opened the port.
             activity.cancel.cancel();
-            activity.update(|run| {
-                run.state = ForwardState::Stopping;
-                run.last_error = Some(e.to_string());
+            activity.update(|entry| {
+                entry.set_state(ForwardState::Stopping);
+                entry.record_error(e.to_string());
             });
             let _ = reply.send(Err(e));
             release_remote(&activity, handle, remote, &rule, stop).await;
             return;
         }
         Err(e) => {
-            let message = format!("{e:#}");
+            let stage = if rule.kind == ForwardKind::Remote {
+                "Remote listener registration failed"
+            } else {
+                "Local listener bind failed"
+            };
+            let message = error_summary(stage, &e);
             fail(&activity, message);
             let _ = reply.send(Err(e));
             return;
@@ -404,7 +533,7 @@ async fn supervise(
             let _ = reply.send(Err(anyhow!("Forward cancelled")));
         } else {
             entry.run.actual_port = port;
-            entry.run.state = ForwardState::Listening;
+            entry.set_state(ForwardState::Listening);
             let _ = reply.send(Ok(entry.run.clone()));
         }
     }
@@ -414,7 +543,7 @@ async fn supervise(
         if let Err(e) =
             crate::socks_proxy::run_listener(listener, handle, target, activity.clone()).await
         {
-            fail(&activity, e.to_string());
+            fail(&activity, error_summary("Listener failed", &e));
             return;
         }
         registry.finish(id, None);
@@ -448,8 +577,8 @@ fn fail(activity: &Activity, message: String) {
         registry.finish(&activity.run_id, None);
     } else {
         entry.cancel.cancel();
-        entry.run.state = ForwardState::Failed;
-        entry.run.last_error = Some(message);
+        entry.set_state(ForwardState::Failed);
+        entry.record_error(message);
         drop(entries);
         registry.changed(kind);
     }
@@ -514,7 +643,10 @@ async fn release_remote(
         .await;
         let Err(e) = result else { break };
         drop(transport);
-        registry.finish(&activity.run_id, Some(e.to_string()));
+        registry.finish(
+            &activity.run_id,
+            Some(error_summary("Remote listener cancellation failed", &e)),
+        );
         // Do not keep a disconnected transport alive just to report a
         // cancellation error. A surviving dashboard lease can still retry.
         tokio::select! {
