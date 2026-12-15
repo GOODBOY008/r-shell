@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.5.0] - 2026-12-15
+
+### 🔖 R-Shell 3.5 — SSH Port Forwarding, Shared Credentials, and MFA
+
+Open **Port Forwarding** in a connected SSH tab to start a temporary tunnel or save a rule for later. Use **Copy from…** to reuse rules on another connection. Copied rules start manually so you can check the listener and destination before enabling **Start on connect**.
+
+You can now link several connections to one account under **Settings → Security → Shared credentials**. After changing the password on the server, update it once in R-Shell. Linked connections use it at the next login.
+
+**Cloud sync users** should update R-Shell on all devices before approving a sync format upgrade for shared credentials or password prompts. Syncing credentials remains optional.
+
+### New Features 🎉
+
+- feat(forwarding): manage SOCKS listeners in the SSH tab that owns them and stop them when the session closes by @GOODBOY008 in #412
+- feat(forwarding): create local TCP forwards and choose which saved rules start on connect by @GOODBOY008 in #413
+- feat(forwarding): listen on a remote TCP port and confirm that the SSH server releases it when stopped by @GOODBOY008 in #414
+- feat(forwarding): show traffic in both directions, uptime, and the five most recent errors for each run by @GOODBOY008 in #421
+- feat(forwarding): copy selected rules between saved SSH connections by @GOODBOY008 in #422
+- feat(credentials): link connections to shared credentials, review where each account is used, and update its saved password in one place by @GOODBOY008 in #417
+- feat(ssh): answer keyboard-interactive MFA prompts on servers and jump hosts and use terminal-only sessions for gateways with menus by @sunxiaobin89 and @GOODBOY008 in #418
+- feat(i18n): add Arabic (Egypt) and support the language in Settings search and cloud sync by @moamen-ui and @GOODBOY008 in #420
+
+### Bug Fixes 🐛
+
+- fix(rdp): keep Windows Remote Desktop Services connections from failing when network probes arrive during licensing by @GOODBOY008 in #411
+
+### Other Changes
+
+- test(x11): restore the SSH configuration used by the X11 forwarding tests by @GOODBOY008 in #409
+- test(monitor): give Docker CPU tests time to start on slow Windows runners and limit how long each shell command can run by @GOODBOY008 in #419
+
+### Contributors
+
+Thanks to [@sunxiaobin89](https://github.com/sunxiaobin89) for SSH authentication and gateway support, [@moamen-ui](https://github.com/moamen-ui) for Arabic localization, and [@GOODBOY008](https://github.com/GOODBOY008) for port forwarding, shared credentials, the RDP fix, and integration work.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.4.5...v3.5.0
+
 ## [3.4.5] - 2026-12-12
 
 ### 🔖 R-Shell 3.4.5 — Custom Font Storage and SFTP Start Folders
