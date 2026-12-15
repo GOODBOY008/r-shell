@@ -71,14 +71,14 @@ des = "0.9"
 # Keep the IronRDP subcrates on one release generation: their PDU, graphics,
 # connector and virtual-channel types cross crate boundaries.
 ironrdp-core = "0.3"
-ironrdp-pdu = "0.11"
-ironrdp-connector = "0.12"
-ironrdp-session = "0.13"
-ironrdp-graphics = "0.11"
+ironrdp-pdu = "0.11.1"
+ironrdp-connector = "0.13"
+ironrdp-session = "0.14.1"
+ironrdp-graphics = "0.11.2"
 ironrdp-input = "0.9"
-ironrdp-displaycontrol = "0.10"
-ironrdp-dvc = "0.10"
-ironrdp-tokio = { version = "0.12", features = ["reqwest"] }
+ironrdp-displaycontrol = "0.11"
+ironrdp-dvc = "0.10.1"
+ironrdp-tokio = { version = "0.13", features = ["reqwest-rustls-ring"] }
 tokio-native-tls = "0.3"
 native-tls = "0.2"
 x509-cert = "0.3"
