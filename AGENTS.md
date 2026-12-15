@@ -125,7 +125,7 @@ authenticated session bridge.
   `<Trans>` for markup. Keep protocol values, option IDs, keyboard symbols,
   font names and raw backend error details intact.
 - Add keys to `src/locales/en.json` and every other locale in `src/locales/`.
-  Check English, Simplified Chinese, Polish and Brazilian Portuguese at narrow
+  Check English, Simplified Chinese, Polish, Brazilian Portuguese and Arabic at narrow
   widths. Run `pnpm i18n:check` and check `src/lib/i18n.ts` for language selection
   and native menus.
 

@@ -136,6 +136,7 @@ export function InterfaceSection({
                 <SelectItem value="zh-CN">{t('settings.language.zhCN')}</SelectItem>
                 <SelectItem value="pl">{t('settings.language.pl')}</SelectItem>
                 <SelectItem value="pt-BR">{t('settings.language.ptBR')}</SelectItem>
+                <SelectItem value="ar-EG">{t('settings.language.arEG')}</SelectItem>
               </SelectContent>
             </Select>
           </div>

@@ -7,6 +7,7 @@ import en from '../locales/en.json';
 import zhCN from '../locales/zh-CN.json';
 import pl from '../locales/pl.json';
 import ptBR from '../locales/pt-BR.json';
+import arEG from '../locales/ar-EG.json';
 import { invoke } from '@tauri-apps/api/core';
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -110,6 +111,7 @@ describe('i18n', () => {
       'zh-CN': flatten(zhCN),
       pl: flatten(pl),
       'pt-BR': flatten(ptBR),
+      'ar-EG': flatten(arEG),
     };
 
     const suffixes = ['one', 'other', 'zero', 'two', 'few', 'many', 'plural'];
@@ -202,7 +204,7 @@ describe('i18n language preference', () => {
     expect(i18n.language).toBe('pt-BR');
   });
 
-  it.each([['zh-CN', 'zh-CN'], ['pt-BR', 'pt-BR'], ['pt', 'pt-BR'], ['de-DE', 'en']])(
+  it.each([['zh-CN', 'zh-CN'], ['pt-BR', 'pt-BR'], ['pt', 'pt-BR'], ['ar', 'ar-EG'], ['ar-SA', 'ar-EG'], ['de-DE', 'en']])(
     'resolves AUTO from browser locale %s when the Tauri bridge is unavailable',
     async (locale, expected) => {
       const language = vi.spyOn(navigator, 'language', 'get').mockReturnValue(locale);

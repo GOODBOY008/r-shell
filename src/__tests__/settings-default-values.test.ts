@@ -83,6 +83,7 @@ it.each([
   ['en-US', 'en'],
   ['pl-PL', 'pl'],
   ['pt', 'pt-BR'],
+  ['ar', 'ar-EG'],
   [' PT_br ', 'pt-BR'],
 ])('normalizes the supported locale alias %s', (value, expected) => {
   localStorage.setItem('r-shell-language', value);
