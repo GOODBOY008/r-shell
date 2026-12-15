@@ -664,6 +664,7 @@ pub fn run() {
             commands::stop_forward,
             commands::stop_forwards_for_session,
             commands::list_forwards,
+            commands::get_forward_details,
             commands::start_socks_proxy,
             commands::stop_socks_proxy,
             commands::list_socks_proxies,

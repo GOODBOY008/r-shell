@@ -2028,6 +2028,12 @@
     "startOnConnectFailed": "无法启动“{{name}}”。",
     "startFailed": "无法启动转发。",
     "stopFailed": "无法停止转发。",
+    "runDetails": "运行详情",
+    "toDestination": "发送到目标端",
+    "toClient": "客户端接收",
+    "uptime": "运行时长",
+    "recentErrors": "最近的错误",
+    "detailsUnavailable": "暂时无法获取运行详情。",
     "lastError": "最近错误 · {{error}}",
     "streams_other": "{{count}} 条活动连接",
     "stopStreams_other": "此操作将断开 {{count}} 条活动连接。"

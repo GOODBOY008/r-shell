@@ -51,6 +51,7 @@ fn ipc_admits_frontend_forwarding_and_ssh_teardown_arguments() {
         .manage(Arc::new(ConnectionManager::new()))
         .invoke_handler(tauri::generate_handler![
             commands::list_forwards,
+            commands::get_forward_details,
             commands::start_forward,
             commands::stop_forward,
             commands::stop_forwards_for_session,
@@ -79,6 +80,11 @@ fn ipc_admits_frontend_forwarding_and_ssh_teardown_arguments() {
         )
     };
     assert!(invoke("list_forwards", json!({})).is_ok());
+    let details = invoke("get_forward_details", json!({"runId": "stale"})).unwrap();
+    assert_eq!(
+        details.deserialize::<serde_json::Value>().unwrap(),
+        json!(null)
+    );
     assert_eq!(
         invoke(
             "start_forward",
@@ -126,4 +132,109 @@ async fn late_release_reply_still_completes_the_original_stop() {
     assert_eq!(timeouts.get(), 2);
     reply.send(()).unwrap();
     release.await.unwrap();
+}
+
+#[test]
+fn error_history_omits_untrusted_error_descriptions() {
+    let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private target");
+    let summary = error_summary("Listener failed", &io.into());
+    assert!(summary.contains(&std::io::ErrorKind::PermissionDenied.to_string()));
+    assert!(!summary.contains("private"));
+    let addr_in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+    assert_eq!(
+        error_summary("Local listener bind failed", &addr_in_use.into()),
+        format!(
+            "Local listener bind failed: {}",
+            std::io::ErrorKind::AddrInUse
+        )
+    );
+    for (error, summary) in [
+        (russh::Error::RequestDenied, "request denied by SSH server"),
+        (russh::Error::Disconnect, "SSH transport closed"),
+    ] {
+        let with_context = anyhow::Error::new(error).context("registration failed");
+        assert_eq!(
+            error_summary("Remote listener registration failed", &with_context),
+            format!("Remote listener registration failed: {summary}")
+        );
+    }
+    let ssh = russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::Other {
+        code: 99,
+        reason: "private server detail".into(),
+    });
+    assert_eq!(
+        error_summary("Connection failed", &ssh.into()),
+        "Connection failed: channel rejected by server"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn details_follow_one_run_from_listening_through_removal() {
+    let activity = Activity::for_test(CancellationToken::new());
+    let registry = &activity.registry;
+    let id = &activity.run_id;
+    registry.0.lock().unwrap().insert(
+        id.clone(),
+        Entry {
+            run: ForwardRun {
+                run_id: id.clone(),
+                owner_session_id: "tab".into(),
+                saved_connection_id: None,
+                rule: dynamic(),
+                actual_port: 1080,
+                state: ForwardState::Starting,
+                active_streams: 0,
+                last_error: None,
+            },
+            traffic: activity.traffic.clone(),
+            listening_since: None,
+            uptime_seconds: 0,
+            recent_errors: VecDeque::new(),
+            transport: Weak::new(),
+            legacy_id: None,
+            cancel: activity.cancel.clone(),
+            stop: Arc::new(Notify::new()),
+            waiters: vec![],
+        },
+    );
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert_eq!(registry.details(id).unwrap().uptime_seconds, 0);
+    activity.update(|entry| entry.set_state(ForwardState::Listening));
+    tokio::time::advance(Duration::from_millis(7900)).await;
+    for i in 1..=7 {
+        activity.error(format!("Stream error {i}"));
+    }
+    let details = registry.details(id).unwrap();
+    assert_eq!(details.uptime_seconds, 7);
+    assert!(details.recent_errors.iter().all(|e| e.timestamp_ms > 0));
+    let messages: Vec<_> = details
+        .recent_errors
+        .iter()
+        .map(|e| e.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "Stream error 7",
+            "Stream error 6",
+            "Stream error 5",
+            "Stream error 4",
+            "Stream error 3"
+        ]
+    );
+    // An unconfirmed remote release also ends the listening interval, even if
+    // its caller didn't previously publish Stopping. A retry preserves it.
+    registry.finish(
+        id,
+        Some("Remote cancellation acknowledgement pending".into()),
+    );
+    tokio::time::advance(Duration::from_secs(15)).await;
+    assert_eq!(registry.details(id).unwrap().uptime_seconds, 7);
+    let stop = registry.stop(id).unwrap();
+    tokio::time::advance(Duration::from_secs(15)).await;
+    let stopped = registry.details(id).unwrap();
+    assert_eq!(stopped.uptime_seconds, 7);
+    registry.finish(id, None);
+    stop.await.unwrap().unwrap();
+    assert!(registry.details(id).is_none());
 }

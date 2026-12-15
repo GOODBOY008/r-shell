@@ -52,6 +52,7 @@
     "allow-ftp-disconnect",
     "allow-get-active-connections",
     "allow-get-disk-usage",
+    "allow-get-forward-details",
     "allow-get-gpu-stats",
     "allow-get-home-directory",
     "allow-get-network-bandwidth",

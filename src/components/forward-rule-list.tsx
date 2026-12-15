@@ -9,6 +9,7 @@ import {
 import { cn } from '@/lib/utils';
 import { ForwardRuleCopyDialog } from './forward-rule-copy-dialog';
 import { ForwardRuleEditor } from './forward-rule-editor';
+import { ForwardRunDetails } from './forward-run-details';
 import { Button } from './ui/button';
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
@@ -67,11 +68,6 @@ function RuleSummary({ rule, run, saved }: Row) {
         <span>{t(!saved ? 'portForwarding.temporary' : rule.startOnConnect ? 'portForwarding.startOnConnect' : 'portForwarding.saved')}</span>
       </div>
       {remote && run && <p className="text-xs text-muted-foreground">{t('portForwarding.remotePolicy')}</p>}
-      {run?.lastError && (
-        <p className="break-all text-xs text-destructive select-text">
-          {t('portForwarding.lastError', { error: run.lastError })}
-        </p>
-      )}
     </>
   );
 }
@@ -212,6 +208,7 @@ export function ForwardRuleList({ rules, onChange, savedConnectionId, session }:
           return (
             <div key={run?.runId ?? rule.ruleId} className="space-y-1.5 rounded-md border bg-card p-2.5">
               <RuleSummary rule={rule} run={run} saved={saved} />
+              {run && <ForwardRunDetails run={run} />}
               <div className="flex flex-wrap items-center justify-end gap-1">
                 {session && run && (all || other) && (
                   <Button

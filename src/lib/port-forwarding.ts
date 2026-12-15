@@ -24,6 +24,17 @@ export interface ForwardRun {
   lastError?: string;
 }
 
+export interface ForwardDetails {
+  bytesSent: number;
+  bytesReceived: number;
+  uptimeSeconds: number;
+  recentErrors: { timestampMs: number; message: string }[];
+}
+
+export function getForwardDetails(runId: string) {
+  return invoke<ForwardDetails | null>('get_forward_details', { runId });
+}
+
 // Accept IP literals only. URL's IPv4 parser also accepts shortened, octal and
 // hex addresses that Rust's IpAddr rejects, so check dotted decimal directly.
 export function isValidBindAddress(address: string): boolean {
