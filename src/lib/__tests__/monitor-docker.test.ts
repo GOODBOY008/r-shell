@@ -27,18 +27,24 @@ describe('Docker monitor template', () => {
     expect(addDockerMonitorModules(added, dockerMonitorModules(i18n.t))).toBe(added);
     expect(added.modules[0]).toMatchObject({ name: 'Customized', enabled: false, intervalSeconds: 30 });
   });
+
+  // The first sh/awk invocation on Windows CI can exceed Vitest's five-second default.
+  // Bound the synchronous child itself so a hang surfaces before Vitest times out.
+  const cpuShellOptions = { encoding: 'utf8', timeout: 10_000 } as const;
+  const cpuTestTimeout = cpuShellOptions.timeout + 2_000;
   it.each([
     ["printf '%s\\n' '1.25%' '200.50%'", '201.75'],
     ['return 0', '0.00'],
   ])('aggregates CPU without clamping multicore usage: %s', (body, expected) => {
-    const result = execFileSync('sh', ['-c', `docker() { ${body}; }\n${DOCKER_CPU_COMMAND}`], { encoding: 'utf8' });
+    const result = execFileSync('sh', ['-c', `docker() { ${body}; }\n${DOCKER_CPU_COMMAND}`], cpuShellOptions);
     expect(result.trim()).toBe(expected);
-  });
+  }, cpuTestTimeout);
   it.each([['return 7', 7], ["printf '%s\\n' 'N/A'", 1]])('does not turn a Docker or numeric error into zero: %s', (body, status) => {
-    const result = spawnSync('sh', ['-c', `docker() { ${body}; }\n${DOCKER_CPU_COMMAND}`], { encoding: 'utf8' });
+    const result = spawnSync('sh', ['-c', `docker() { ${body}; }\n${DOCKER_CPU_COMMAND}`], cpuShellOptions);
+    if (result.error) throw result.error;
     expect(result.status).toBe(status);
     expect(result.stdout).toBe('');
-  });
+  }, cpuTestTimeout);
 });
 
 // Opt-in real daemon acceptance: no lifecycle changes are made to any containers.
