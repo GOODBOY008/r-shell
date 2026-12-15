@@ -39,6 +39,20 @@ describe('forwarding rules', () => {
     expect(storage.getConnections()).toEqual([]);
   });
 
+  it('rejects a live save when either the rules or SSH route changed before the storage event', () => {
+    const sessionId = 'copy-destination';
+    startSavedForwards(sessionId, host);
+    const expected = { rules: [local, dynamic], sessionId };
+    const edited = { ...local, name: 'Edited in another window' };
+    storage.updateConnection(host.id, { forwardRules: [edited] });
+    expect(saveForwardRules(host.id, [dynamic], expected)).toBe(false);
+    expect(storage.getConnection(host.id)?.forwardRules).toEqual([edited]);
+
+    storage.updateConnection(host.id, { host: 'other.example', forwardRules: [dynamic] });
+    expect(saveForwardRules(host.id, [], { rules: [dynamic], sessionId })).toBe(false);
+    expect(storage.getConnection(host.id)?.forwardRules).toEqual([dynamic]);
+  });
+
   it('starts only opted-in rules using the SSH tab and original connection IDs', () => {
     startSavedForwards('duplicate', host);
     expect(startForward).toHaveBeenCalledExactlyOnceWith('duplicate', local, host.id);

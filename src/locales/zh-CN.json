@@ -1959,6 +1959,16 @@
     }
   },
   "portForwarding": {
+    "copy": {
+      "action": "从其他连接复制…",
+      "title": "复制转发规则",
+      "hint": "选择要添加到当前连接的已保存规则。复制的规则需要手动启动。",
+      "source": "来源连接",
+      "chooseSource": "选择连接",
+      "emptySources": "其他已保存的 SSH 连接中没有转发规则。",
+      "conflict": "另一条规则已使用此监听地址和端口。",
+      "submit": "复制规则"
+    },
     "title": "端口转发",
     "current": "当前连接",
     "all": "全部运行中",

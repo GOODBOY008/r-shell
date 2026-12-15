@@ -11,6 +11,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { ConnectionDialog, type ConnectionConfig } from '../components/connection-dialog';
 import { ConnectionStorageManager, type ConnectionData } from '../lib/connection-storage';
 import { toConnectionConfig } from '../lib/connection-config';
+import { notify } from '../lib/notifications';
 import { APP_SETTINGS_STORAGE_KEY } from '../lib/keyboard-shortcuts';
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -124,6 +125,35 @@ it('edits SSH rules offline and commits them only when saving the connection', a
   openRules();
   expect(screen.getByText('Dev DB')).toBeTruthy();
   expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === 'start_forward')).toBe(false);
+});
+
+it.for(['deleted', 'repointed'])('keeps copied rules in the editor if the destination was %s', async (change, { onTestFinished }) => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const error = vi.spyOn(notify, 'error').mockImplementation(() => {});
+  onTestFinished(() => { vi.unstubAllGlobals(); error.mockRestore(); });
+  vi.mocked(invoke).mockResolvedValue([]);
+  const ssh = { host: 'example.com', port: 22, protocol: 'SSH', username: 'dev' };
+  ConnectionStorageManager.saveConnectionWithId('source', {
+    ...ssh, name: 'Source', forwardRules: [
+      { ruleId: 'proxy', kind: 'dynamic', name: 'Browser', bindAddress: '127.0.0.1', bindPort: 1080, startOnConnect: true },
+    ],
+  });
+  const saved = ConnectionStorageManager.saveConnectionWithId('destination', { ...ssh, name: 'Destination' });
+  const onSave = vi.fn();
+  render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={vi.fn()} onSave={onSave} editingConnection={toConnectionConfig(saved)} />);
+  fireEvent.mouseDown(screen.getByRole('tab', { name: 'Port Forwarding' }), { button: 0 });
+  fireEvent.click(screen.getByRole('button', { name: 'Copy from…' }));
+  fireEvent.change(screen.getByLabelText('Source connection'), { target: { value: 'source' } });
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Browser' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Copy rules' }));
+  expect(await screen.findByText('Browser')).toBeTruthy();
+  if (change === 'deleted') ConnectionStorageManager.deleteConnection(saved.id);
+  else ConnectionStorageManager.updateConnection(saved.id, { host: 'elsewhere.example' });
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  await waitFor(() => expect(error).toHaveBeenCalledWith('Could not save forwarding rules.'));
+  expect(onSave).not.toHaveBeenCalled();
+  expect(screen.getByText('Browser')).toBeTruthy();
+  expect(ConnectionStorageManager.getConnection(saved.id)?.host).toBe(change === 'deleted' ? undefined : 'elsewhere.example');
 });
 
 it('does not restore an old automatic rule on a credential-only save', async () => {

@@ -22,7 +22,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/
 
 import { Separator } from './ui/separator';
 import { ConnectionProfileManager, type ConnectionProfile } from '../lib/connection-profiles';
-import { ConnectionStorageManager, type X11Config } from '../lib/connection-storage';
+import { ConnectionStorageManager, forwardingRouteKey, type X11Config } from '../lib/connection-storage';
 import { getForwards, type ForwardRule } from '../lib/port-forwarding';
 import { ForwardRuleList } from './forward-rule-list';
 import { SECRET_FIELDS, CONNECT_SECRET_FIELDS, isSealed, sealSecret, openSecret, openConnectionSecrets, sealJumpHosts, isPasswordSavingAllowed, type SecretField } from '../lib/credential-crypto';
@@ -398,6 +398,7 @@ export function ConnectionDialog({
   const connectionIdRef = useRef<string | null>(null);
   const cancelRequestedRef = useRef(false);
   const originalRules = useRef<ForwardRule[]>([]);
+  const originalForwardRoute = useRef<string | undefined>(undefined);
 
   // Reset connection state and load saved profiles when dialog opens/closes
   useEffect(() => {
@@ -452,6 +453,7 @@ export function ConnectionDialog({
         const latest = editingConnection.id ? ConnectionStorageManager.getConnection(editingConnection.id) : undefined;
         merged.forwardRules = (latest ?? editingConnection).forwardRules;
         originalRules.current = merged.forwardRules ?? [];
+        originalForwardRoute.current = latest && forwardingRouteKey(latest);
         // Stored secrets are never echoed back into the form: the values stay
         // empty and StoredSecretInput shows a fixed mask with Change / Remove.
         merged.password = '';
@@ -655,8 +657,11 @@ export function ConnectionDialog({
     const draft = config.forwardRules ?? [];
     const original = originalRules.current;
     if (JSON.stringify(draft) === JSON.stringify(original)) return {};
-    const current = ConnectionStorageManager.getConnection(id)?.forwardRules ?? [];
-    if (JSON.stringify(current) !== JSON.stringify(original)) {
+    // A destination with no rules can still have been deleted or repointed
+    // while the picker was open. Compare the saved route, not the user's edits.
+    const current = ConnectionStorageManager.getConnection(id);
+    if (!current || forwardingRouteKey(current) !== originalForwardRoute.current ||
+        JSON.stringify(current.forwardRules ?? []) !== JSON.stringify(original)) {
       notify.error(t('portForwarding.saveFailed'));
       return null;
     }

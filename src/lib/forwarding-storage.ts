@@ -2,7 +2,7 @@ import { useMemo, useSyncExternalStore } from 'react';
 import { ConnectionStorageManager, forwardingRouteKey, savedForwardingRoute, type ForwardRoute } from './connection-storage';
 import i18n from './i18n';
 import { notify } from './notifications';
-import { startForward, type ForwardRule } from './port-forwarding';
+import { defaultForwardRuleName, startForward, type ForwardRule } from './port-forwarding';
 
 // A saved ID can be repointed while its original SSH tab stays connected.
 // The original session may still stop its own runs and use temporary rules.
@@ -21,9 +21,12 @@ function subscribe(update: () => void) {
   };
 }
 
-function savedSshConnection(id?: string | null) {
+function savedSshConnection(id?: string | null, sessionId?: string | null) {
   const saved = id ? ConnectionStorageManager.getConnection(id) : undefined;
-  return saved?.protocol === 'SSH' ? savedForwardingRoute(saved) : undefined;
+  if (saved?.protocol !== 'SSH') return undefined;
+  const connection = savedForwardingRoute(saved);
+  const route = sessionId && sessionRoutes.get(sessionId);
+  return connection && (!route || forwardingRouteKey(connection) === route) ? connection : undefined;
 }
 
 /** An unsaved SSH tab may create temporary rules but cannot persist them. */
@@ -31,9 +34,7 @@ export function useForwardConnection(id?: string | null, sessionId?: string | nu
   // A connection read creates fresh objects. Keep the external snapshot stable
   // across unrelated changes (e.g. last-connected timestamps in other tabs).
   const snapshot = useSyncExternalStore(subscribe, () => {
-    const saved = savedSshConnection(id);
-    const route = sessionId && sessionRoutes.get(sessionId);
-    if (saved && route && route !== forwardingRouteKey(saved)) return null;
+    const saved = savedSshConnection(id, sessionId);
     return saved ? JSON.stringify(saved.forwardRules ?? []) : null;
   });
   return useMemo(() => ({
@@ -42,9 +43,42 @@ export function useForwardConnection(id?: string | null, sessionId?: string | nu
   }), [id, snapshot]);
 }
 
-export function saveForwardRules(id: string, rules: ForwardRule[]): boolean {
+interface ForwardCopySource {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  rules: ForwardRule[];
+}
+
+export function useForwardCopySources(destinationId?: string | null) {
+  const snapshot = useSyncExternalStore(subscribe, () => {
+    const sources: ForwardCopySource[] = [];
+    // getConnections projects stored rules to definition fields. Keep the
+    // picker's snapshot independent of credentials and live session state.
+    for (const connection of ConnectionStorageManager.getConnections()) {
+      if (connection?.protocol !== 'SSH' || connection.id === destinationId || !connection.forwardRules?.length) continue;
+      const { id, name, host, port = 22, forwardRules } = connection;
+      if (![id, name, host].every(field => typeof field === 'string' && field.trim()) ||
+          !Number.isInteger(port) || port < 1 || port > 65535) continue;
+      const rules = forwardRules.map(rule => rule.name.trim() ? rule :
+        { ...rule, name: defaultForwardRuleName(rule.kind, rule.bindPort) });
+      sources.push({ id, name, host, port, rules });
+    }
+    return JSON.stringify(sources);
+  });
+  return useMemo(() => JSON.parse(snapshot) as ForwardCopySource[], [snapshot]);
+}
+
+export function saveForwardRules(
+  id: string, rules: ForwardRule[], expected?: { rules: ForwardRule[]; sessionId: string | null },
+): boolean {
   try {
-    return !!savedSshConnection(id) && !!ConnectionStorageManager.updateConnection(id, { forwardRules: rules });
+    const saved = savedSshConnection(id, expected?.sessionId);
+    // A write from another window can precede its storage event. Never
+    // replace newer rules with the list that was last rendered.
+    if (!saved || (expected && JSON.stringify(saved.forwardRules ?? []) !== JSON.stringify(expected.rules))) return false;
+    return !!ConnectionStorageManager.updateConnection(id, { forwardRules: rules });
   } catch {
     return false;
   }

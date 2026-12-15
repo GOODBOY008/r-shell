@@ -46,6 +46,35 @@ export function isLoopbackAddress(address: string): boolean {
     : address.startsWith('127.');
 }
 
+export function defaultForwardRuleName(kind: ForwardRule['kind'], port: string | number) {
+  const prefix = { local: '-L', remote: '-R', dynamic: 'SOCKS' }[kind];
+  return `${prefix} ${port}`;
+}
+
+export function formatForwardEndpoint(host: string, port: number) {
+  return host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
+// Compare equivalent IPv6 spellings and IPv4-mapped addresses in the same
+// address space. An IPv6 wildcard may also accept IPv4 on dual-stack hosts.
+function listenerAddress(address: string) {
+  if (!isValidBindAddress(address)) return address;
+  return new URL(`http://[${address.includes(':') ? address : `::ffff:${address}`}]/`).hostname;
+}
+
+export function forwardListenersOverlap(a: ForwardRule, b: ForwardRule): boolean {
+  if (a.bindPort !== b.bindPort) return false;
+  // The SSH registry reserves one remote port per transport, since the server
+  // can override the requested address. Local and dynamic share local sockets.
+  if (a.kind === 'remote' || b.kind === 'remote') return a.kind === b.kind;
+  const left = listenerAddress(a.bindAddress);
+  const right = listenerAddress(b.bindAddress);
+  if (left === right || left === '[::]' || right === '[::]') return true;
+  const mappedIPv4 = /^\[::ffff:[\da-f]+:[\da-f]+\]$/;
+  return (left === '[::ffff:0:0]' && mappedIPv4.test(right))
+    || (right === '[::ffff:0:0]' && mappedIPv4.test(left));
+}
+
 let runs: readonly ForwardRun[] = [];
 let subscriptions = 0;
 let listener: Promise<UnlistenFn | undefined> | undefined;

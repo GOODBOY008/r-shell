@@ -18,7 +18,7 @@ export function PortForwardingPanel({ savedConnectionId, ...session }: PortForwa
       rules={rules}
       savedConnectionId={savedId}
       session={session}
-      onChange={next => !!savedId && saveForwardRules(savedId, next)}
+      onChange={next => !!savedId && saveForwardRules(savedId, next, { rules, sessionId: session.connectionId })}
     />
   );
 }
