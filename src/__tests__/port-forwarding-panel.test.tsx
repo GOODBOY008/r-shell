@@ -53,6 +53,112 @@ beforeEach(async () => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('PortForwardingPanel', () => {
+  it('reads traffic and error history only for the expanded run and stops polling on collapse', async () => {
+    runs = [{ ...run, lastError: 'Connection refused' }];
+    await mount([rule]);
+    const details = {
+      bytesSent: 1536, bytesReceived: 0, uptimeSeconds: 90061,
+      recentErrors: [
+        { timestampMs: 1700000001000, message: 'Connection refused' },
+        { timestampMs: 1700000000000, message: 'Timed out' },
+      ],
+    };
+    const reads = () => mocks.invoke.mock.calls.filter(([cmd]) => cmd === 'get_forward_details');
+    expect(reads()).toHaveLength(0);
+    vi.useFakeTimers();
+    try {
+      mocks.invoke.mockResolvedValueOnce(details);
+      await click('Run details');
+      expect(reads()).toEqual([['get_forward_details', { runId: run.runId }]]);
+      expect(screen.getByText('1.5 KiB').title).toBe('1,536 B');
+      expect(screen.getByText('0 B')).toBeDefined();
+      expect(screen.getByText('25:01:01')).toBeDefined();
+      expect(screen.getAllByText(/Connection refused/)).toHaveLength(1);
+      expect(screen.getAllByRole('listitem').map(row => row.querySelector('p')?.textContent))
+        .toEqual(['Connection refused', 'Timed out']);
+      mocks.invoke.mockResolvedValueOnce({ ...details, bytesReceived: 345 });
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      expect(screen.getByText('345 B')).toBeDefined();
+      await click('Run details');
+      expect(screen.queryByText('345 B')).toBeNull();
+      expect(screen.getByText(/Connection refused/)).toBeDefined();
+      await act(() => vi.advanceTimersByTimeAsync(3000));
+      expect(reads()).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('pauses detail reads while the sidebar panel is hidden and resumes on visibility', async () => {
+    let visible: (...changes: boolean[]) => void;
+    const disconnect = vi.fn();
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+        visible = (...changes) => callback(changes.map(isIntersecting => ({ isIntersecting })));
+      }
+      observe() {}
+      disconnect = disconnect;
+    });
+    runs = [run];
+    await mount([rule]);
+    vi.useFakeTimers();
+    try {
+      await click('Run details');
+      expect(mocks.invoke).not.toHaveBeenCalledWith('get_forward_details', expect.anything());
+      mocks.invoke.mockRejectedValueOnce(new Error('IPC failure'));
+      await act(async () => visible(true));
+      expect(screen.getByText('Run details are unavailable.')).toBeDefined();
+      await act(async () => visible(true, false));
+      await act(() => vi.advanceTimersByTimeAsync(3000));
+      expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === 'get_forward_details')).toHaveLength(1);
+      mocks.invoke.mockResolvedValueOnce({ bytesSent: 42, bytesReceived: 0, uptimeSeconds: 1, recentErrors: [] });
+      await act(async () => visible(false, true));
+      expect(screen.getByText('42 B')).toBeDefined();
+      await click('Run details');
+      expect(disconnect).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('updates repeated remote cancellation errors even when the status stays unconfirmed', async () => {
+    const message = 'Cancellation denied';
+    runs = [{ ...run, rule: { ...rule, kind: 'remote' }, state: 'releaseUnconfirmed', lastError: message }];
+    await mount([rule]);
+    vi.useFakeTimers();
+    try {
+      const error = { timestampMs: 1700000000000, message };
+      const snapshot = { bytesSent: 10, bytesReceived: 20, uptimeSeconds: 60, recentErrors: [error] };
+      mocks.invoke.mockResolvedValueOnce(snapshot);
+      await click('Run details');
+      expect(screen.getAllByText(message)).toHaveLength(1);
+      mocks.invoke.mockResolvedValueOnce({ ...snapshot, recentErrors: [{ ...error, timestampMs: error.timestampMs + 1000 }, error] });
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      expect(screen.getAllByText(message)).toHaveLength(2);
+      expect(screen.getByText('00:01:00')).toBeDefined();
+      await click('Run details');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('discards a late snapshot when a saved rule restarts with a new run id', async () => {
+    runs = [run];
+    await mount([rule]);
+    let resolve: (value: unknown) => void;
+    mocks.invoke.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    await click('Run details');
+    runs = [{ ...run, runId: 'replacement' }];
+    await act(async () => { invalidate(); });
+    expect(button('Run details').getAttribute('aria-expanded')).toBe('false');
+    mocks.invoke.mockResolvedValueOnce({ bytesSent: 0, bytesReceived: 0, uptimeSeconds: 2, recentErrors: [] });
+    await click('Run details');
+    await act(async () => resolve({ bytesSent: 99, bytesReceived: 20, uptimeSeconds: 10, recentErrors: [] }));
+    expect(screen.queryByText('99 B')).toBeNull();
+    expect(screen.getByText('00:00:02')).toBeDefined();
+    expect(mocks.invoke).toHaveBeenCalledWith('get_forward_details', { runId: 'replacement' });
+  });
+
   it('starts a temporary SOCKS listener, restores the active list on remount and stops by run id', async () => {
     const view = await mount();
     await click('New rule');

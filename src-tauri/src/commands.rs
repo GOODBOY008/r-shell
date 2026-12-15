@@ -4823,6 +4823,14 @@ pub(crate) async fn list_forwards(
     Ok(state.list_forwards().await)
 }
 
+#[tauri::command]
+pub(crate) fn get_forward_details(
+    run_id: String,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Option<crate::forwarding::ForwardDetails> {
+    state.get_forward_details(&run_id)
+}
+
 // ========== SOCKS Proxy Commands ==========
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -1,7 +1,7 @@
 //! Remote (`-R`) TCP listeners for one authenticated SSH transport.
 
 use super::Client;
-use crate::forwarding::{Activity, ForwardRule};
+use crate::forwarding::{error_summary, Activity, ForwardRule};
 use anyhow::{Context, Result};
 use russh::client::{ChannelOpenHandle, Handle, Msg};
 use russh::{Channel, ChannelOpenFailure};
@@ -74,12 +74,14 @@ impl RemoteForwards {
         let port = u32::from(rule.bind_port);
         {
             let mut routes = self.routes.write().await;
-            anyhow::ensure!(!self.closed.is_cancelled(), "SSH session closed");
+            if self.closed.is_cancelled() {
+                return Err(russh::Error::Disconnect).context("SSH session closed");
+            }
             routes.insert(rule.bind_port, Arc::new(route));
         }
         let granted = tokio::select! {
             biased;
-            _ = self.closed() => anyhow::bail!("SSH session closed"),
+            _ = self.closed() => return Err(russh::Error::Disconnect).context("SSH session closed"),
             result = timeout(REQUEST_TIMEOUT, handle.tcpip_forward(&rule.bind_address, port)) => result,
         };
         // RFC 4254 permits an empty success payload for a fixed port.
@@ -161,7 +163,7 @@ impl RemoteForwards {
                 Err(error) => {
                     route
                         .activity
-                        .error(format!("Target connection failed: {error}"));
+                        .error(error_summary("Target connection failed", &error.into()));
                     reply.reject(ChannelOpenFailure::ConnectFailed).await;
                     return;
                 }
@@ -171,9 +173,17 @@ impl RemoteForwards {
             }
             reply.accept().await;
             let _stream = route.activity.stream();
-            if let Err(error) = crate::socks_proxy::relay_with_cancel(socket, channel, cancel).await
+            if let Err(error) = crate::socks_proxy::relay_with_cancel(
+                socket,
+                channel,
+                cancel,
+                &route.activity.traffic,
+            )
+            .await
             {
-                route.activity.error(error);
+                route
+                    .activity
+                    .error(error_summary("Payload relay failed", &error));
             }
         });
     }
