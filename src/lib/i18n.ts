@@ -54,6 +54,7 @@ function resolveCode(raw: string): string | undefined {
     case 'zh': return 'zh-CN';
     case 'pl': return 'pl';
     case 'pt': return 'pt-BR';
+    case 'ar': return 'ar-EG';
     default: return undefined;
   }
 }
@@ -89,6 +90,7 @@ const LOCALE_LOADERS: Record<string, () => Promise<LocaleModule>> = {
   'zh-CN': () => import('@/locales/zh-CN.json'),
   pl: () => import('@/locales/pl.json'),
   'pt-BR': () => import('@/locales/pt-BR.json'),
+  'ar-EG': () => import('@/locales/ar-EG.json'),
 };
 const loadedLocales = new Set(['en']);
 const pendingLocales = new Map<string, Promise<void>>();

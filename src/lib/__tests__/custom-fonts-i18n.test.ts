@@ -21,6 +21,7 @@ it.each([
   ['zh-CN', '字体'],
   ['pl', 'Czcionki'],
   ['pt-BR', 'Fontes'],
+  ['ar-EG', 'الخطوط'],
 ])('uses the selected %s language in the native font picker', async (locale, filterName) => {
   await changeLanguage(locale);
   await pickFontFile();

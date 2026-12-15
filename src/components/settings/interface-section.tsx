@@ -10,6 +10,14 @@ import type { ThemeMode } from '@/lib/utils';
 import { MAX_CONNECTION_LIST_FONT_SIZE, MIN_CONNECTION_LIST_FONT_SIZE } from '@/lib/connection-list-appearance';
 import { englishText, settingMatchesQuery } from './shared';
 
+const LANGUAGE_OPTIONS = [
+  { value: 'en', label: 'settings.language.en', nativeName: 'English' },
+  { value: 'zh-CN', label: 'settings.language.zhCN', nativeName: '简体中文' },
+  { value: 'pl', label: 'settings.language.pl', nativeName: 'Polski' },
+  { value: 'pt-BR', label: 'settings.language.ptBR', nativeName: 'Português (Brasil)' },
+  { value: 'ar-EG', label: 'settings.language.arEG', nativeName: 'العربية' },
+] as const;
+
 interface InterfaceSectionProps {
   theme: ThemeMode;
   languagePref: string;
@@ -46,7 +54,11 @@ export function InterfaceSection({
     settingMatchesQuery(query, [tt(labelKey), englishText(labelKey), ...aliases]);
   const showListFont = show('settings.interface.connectionListFontSize', 'sidebar saved hosts font size');
   const showListHost = show('settings.interface.showConnectionHost', 'sidebar saved hosts address hostname ip compact');
-  const showLanguage = show('settings.language.label', 'language locale english chinese polish portuguese português brazil brasil pt-br');
+  const showLanguage = show(
+    'settings.language.label',
+    'locale',
+    ...LANGUAGE_OPTIONS.flatMap(({ value, label, nativeName }) => [value, t(label), englishText(label), nativeName]),
+  );
 
   // In search mode, hide the section entirely when nothing in it matches.
   const searching = query.trim().length > 0;
@@ -132,10 +144,9 @@ export function InterfaceSection({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value={AUTO}>{t('settings.language.auto')}</SelectItem>
-                <SelectItem value="en">{t('settings.language.en')}</SelectItem>
-                <SelectItem value="zh-CN">{t('settings.language.zhCN')}</SelectItem>
-                <SelectItem value="pl">{t('settings.language.pl')}</SelectItem>
-                <SelectItem value="pt-BR">{t('settings.language.ptBR')}</SelectItem>
+                {LANGUAGE_OPTIONS.map(({ value, label }) => (
+                  <SelectItem key={value} value={value}>{t(label)}</SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </div>

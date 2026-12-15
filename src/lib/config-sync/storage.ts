@@ -229,7 +229,7 @@ export function captureConfig(image = readStorageImage(), includeCredentials = f
     for (const [name, value] of Object.entries(preferences(json(image, key, {}), defaults))) records[`${prefix}/${name}`] = value;
   }
   const language = image[CONFIG_KEYS[7]] ?? 'auto';
-  if (!['auto', 'en', 'zh-CN', 'pl', 'pt-BR'].includes(language)) throw new Error('SYNC_INVALID_DATA');
+  if (!['auto', 'en', 'zh-CN', 'pl', 'pt-BR', 'ar-EG'].includes(language)) throw new Error('SYNC_INVALID_DATA');
   records['language/preference'] = language;
   const monitors = object(json(image, CONFIG_KEYS[8], { version: 1, global: defaultMonitorConfig(), overrides: {} }));
   if (monitors.version !== 1) throw new Error('SYNC_VERSION');
@@ -444,7 +444,7 @@ export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, 
   const background = text(terminalDefaults.backgroundImage);
   if (background && (!/^data:image\/(png|jpeg|gif|webp|bmp|svg\+xml|x-icon);base64,[A-Za-z0-9+/=]+$/.test(background) || background.split(',')[1].length > Math.ceil(5 * 1024 * 1024 / 3) * 4)) throw new Error('SYNC_TOO_LARGE');
   const language = text(records['language/preference'] ?? 'auto');
-  if (!['auto', 'en', 'zh-CN', 'pl', 'pt-BR'].includes(language)) throw new Error('SYNC_INVALID_DATA');
+  if (!['auto', 'en', 'zh-CN', 'pl', 'pt-BR', 'ar-EG'].includes(language)) throw new Error('SYNC_INVALID_DATA');
   const oldMonitor = object(json(before, CONFIG_KEYS[8], { global: defaultMonitorConfig(), overrides: {} }));
   const oldOverrides = object(oldMonitor.overrides);
   const changedTargets = new Set(connections.filter(c => {

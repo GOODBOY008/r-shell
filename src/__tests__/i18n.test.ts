@@ -7,6 +7,7 @@ import en from '../locales/en.json';
 import zhCN from '../locales/zh-CN.json';
 import pl from '../locales/pl.json';
 import ptBR from '../locales/pt-BR.json';
+import arEG from '../locales/ar-EG.json';
 import { invoke } from '@tauri-apps/api/core';
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -110,6 +111,7 @@ describe('i18n', () => {
       'zh-CN': flatten(zhCN),
       pl: flatten(pl),
       'pt-BR': flatten(ptBR),
+      'ar-EG': flatten(arEG),
     };
 
     const suffixes = ['one', 'other', 'zero', 'two', 'few', 'many', 'plural'];
@@ -202,7 +204,7 @@ describe('i18n language preference', () => {
     expect(i18n.language).toBe('pt-BR');
   });
 
-  it.each([['zh-CN', 'zh-CN'], ['pt-BR', 'pt-BR'], ['pt', 'pt-BR'], ['de-DE', 'en']])(
+  it.each([['zh-CN', 'zh-CN'], ['pt-BR', 'pt-BR'], ['pt', 'pt-BR'], ['ar', 'ar-EG'], ['ar-SA', 'ar-EG'], ['de-DE', 'en']])(
     'resolves AUTO from browser locale %s when the Tauri bridge is unavailable',
     async (locale, expected) => {
       const language = vi.spyOn(navigator, 'language', 'get').mockReturnValue(locale);
@@ -216,7 +218,19 @@ describe('i18n language preference', () => {
     },
   );
 
-  it.each(['zh-CN', 'pt-BR'])('re-applies the stored %s preference on startup', async locale => {
+  it('uses the six Arabic plural forms', async () => {
+    await changeLanguage('ar-EG');
+    expect([0, 1, 2, 3, 11, 100].map(count => i18n.t('app.quitSessionsTitle', { count }))).toEqual([
+      'لا توجد جلسات نشطة',
+      'جلسة نشطة واحدة',
+      'جلستان نشطتان',
+      '3 جلسات نشطة',
+      '11 جلسة نشطة',
+      '100 جلسة نشطة',
+    ]);
+  });
+
+  it.each(['zh-CN', 'pt-BR', 'ar-EG'])('re-applies the stored %s preference on startup', async locale => {
     await changeLanguage(locale);
     expect(localStorage.getItem('r-shell-language')).toBe(locale);
     await i18n.changeLanguage('en');

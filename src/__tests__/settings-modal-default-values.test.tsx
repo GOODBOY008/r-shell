@@ -90,6 +90,13 @@ describe('SettingsModal default values', () => {
     selectValue('Update Channel', 'Stable (recommended)');
   });
 
+  it.each(['Arabic', 'ar-EG', 'العربية'])('finds the Arabic language option when searching for "%s"', (query) => {
+    render(<SettingsModal open onOpenChange={vi.fn()} />);
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search settings' }), { target: { value: query } });
+    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Language' }), { key: 'ArrowDown' });
+    expect(screen.getByRole('option', { name: 'Arabic' })).toBeTruthy();
+  });
+
   it('keeps the prior language when a pack fails and lets the user retry the same selection', async () => {
     localStorage.setItem('r-shell-language', 'auto');
     const loadBundle = vi.spyOn(i18n, 'addResourceBundle').mockImplementationOnce(() => {

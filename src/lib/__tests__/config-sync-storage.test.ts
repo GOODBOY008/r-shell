@@ -52,6 +52,15 @@ describe('portable configuration projection', () => {
     expect(ConnectionStorageManager.getConnection('a')?.terminalOnly).toBe(true);
   });
 
+  it('round trips the Arabic preference', () => {
+    localStorage.setItem('r-shell-language', 'ar-EG');
+    const records = captureConfig();
+    expect(records['language/preference']).toBe('ar-EG');
+    localStorage.clear();
+    writeStorageImage(buildStorageImage(snapshot(records), readStorageImage(), false));
+    expect(localStorage.getItem('r-shell-language')).toBe('ar-EG');
+  });
+
   it('round trips the Brazilian Portuguese preference', () => {
     localStorage.setItem('r-shell-language', 'pt-BR');
     const records = captureConfig();

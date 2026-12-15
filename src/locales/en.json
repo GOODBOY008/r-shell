@@ -601,7 +601,8 @@
       "en": "English",
       "zhCN": "Chinese (Simplified)",
       "pl": "Polish",
-      "ptBR": "Portuguese (Brazil)"
+      "ptBR": "Portuguese (Brazil)",
+      "arEG": "Arabic"
     },
     "button": {
       "resetToDefaults": "Reset to Defaults",
