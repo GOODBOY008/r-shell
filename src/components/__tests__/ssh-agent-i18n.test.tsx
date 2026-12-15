@@ -42,11 +42,12 @@ describe('SSH Agent language switching', () => {
     const path = '/tmp/Bitwarden 测试/agent.sock';
     fireEvent.change(screen.getByRole('textbox', { name: 'SSH Agent' }), { target: { value: path } });
 
-    for (const locale of ['en', 'zh-CN', 'pl', 'en']) {
+    for (const locale of ['en', 'zh-CN', 'pl', 'pt-BR', 'ar-EG', 'en']) {
       await act(() => changeLanguage(locale));
       const agent = screen.getByRole<HTMLInputElement>('textbox', { name: i18n.t('openSsh.fields.identityAgent') });
       expect(agent.value).toBe(path);
       expect(agent.placeholder).toBe(i18n.t('openSsh.editor.agentHint'));
+      expect(agent.placeholder).toMatch(/\bnone\b/);
       const description = document.getElementById(agent.getAttribute('aria-describedby') ?? '');
       expect(description?.textContent).toBe(i18n.t('openSsh.editor.agentDescription'));
       expect(description?.textContent).toContain('Bitwarden');
