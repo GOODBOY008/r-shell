@@ -1,7 +1,7 @@
 import { useId, useState, type FormEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle } from 'lucide-react';
-import { isLoopbackAddress, isValidBindAddress, type ForwardRule } from '@/lib/port-forwarding';
+import { defaultForwardRuleName, isLoopbackAddress, isValidBindAddress, type ForwardRule } from '@/lib/port-forwarding';
 import { Button } from './ui/button';
 import { Checkbox } from './ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
@@ -50,7 +50,7 @@ export function ForwardRuleEditor({ initial, mode, onClose, onSubmit }: ForwardR
     if (external && !confirmed) return;
     onSubmit({
       ruleId: initial?.ruleId ?? crypto.randomUUID(),
-      name: name.trim() || `${kind === 'dynamic' ? 'SOCKS' : remote ? '-R' : '-L'} ${port}`,
+      name: name.trim() || defaultForwardRuleName(kind, port),
       kind,
       bindAddress,
       bindPort: Number(port),

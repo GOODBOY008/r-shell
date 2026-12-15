@@ -365,3 +365,155 @@ describe('PortForwardingPanel', () => {
     expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
   });
 });
+
+describe('Copying saved forwarding rules', () => {
+  const sourceId = 'source';
+  const database = { ...rule, startOnConnect: true };
+  const proxy: ForwardRule = {
+    ruleId: 'proxy', name: 'Browser proxy', kind: 'dynamic', bindAddress: '127.0.0.1',
+    bindPort: 1080, startOnConnect: true,
+  };
+  const draft = { ...rule, ruleId: 'draft', name: 'Unsaved changes', bindPort: 8081 };
+  const sourceSelect = () => screen.getByRole<HTMLSelectElement>('combobox', { name: 'Source connection' });
+  const choose = (id: string) => fireEvent.change(sourceSelect(), { target: { value: id } });
+  const checkbox = (name: string) => screen.getByRole('checkbox', { name });
+  const saveSource = (id: string, rules: ForwardRule[], protocol = 'SSH') => {
+    storage.saveConnectionWithId(id, { ...host, protocol, name: id, forwardRules: rules });
+  };
+
+  it('adds selected definitions to a new offline draft with fresh IDs and manual startup', async () => {
+    saveSource(sourceId, [database, proxy]);
+    saveSource('empty', []);
+    saveSource('sftp', [database], 'SFTP');
+    const onChange = vi.fn<(rules: ForwardRule[]) => void>();
+    render(<ForwardRuleList rules={[draft]} onChange={onChange} />);
+    await click('Copy from…');
+    expect(Array.from(sourceSelect().options, option => option.value).filter(Boolean)).toEqual([sourceId]);
+    choose(sourceId);
+    fireEvent.click(checkbox(database.name));
+    fireEvent.click(checkbox(proxy.name));
+    await click('Copy rules');
+
+    expect(onChange).toHaveBeenCalledOnce();
+    const [next] = onChange.mock.calls[0];
+    expect(next).toEqual([
+      draft,
+      { ...database, ruleId: expect.any(String), startOnConnect: false },
+      { ...proxy, ruleId: expect.any(String), startOnConnect: false },
+    ]);
+    expect(new Set([database.ruleId, proxy.ruleId, ...next.map(item => item.ruleId)]).size).toBe(5);
+    expect(storage.getConnection(sourceId)?.forwardRules).toEqual([database, proxy]);
+    expect(storage.getConnections()).toHaveLength(3);
+    expect(mocks.invoke.mock.calls.every(([cmd]) => cmd === 'list_forwards')).toBe(true);
+  });
+
+  it('clears selections on source change and cancels without changing saved rules', async () => {
+    saveSource(sourceId, [database]);
+    saveSource('second', [{ ...database, name: 'Other database' }]);
+    await mount([draft]);
+    await click('Copy from…');
+    expect(Array.from(sourceSelect().options, option => option.value)).not.toContain(host.id);
+    choose(sourceId);
+    fireEvent.click(checkbox(database.name));
+    choose('second');
+    expect(button('Copy rules').hasAttribute('disabled')).toBe(true);
+    fireEvent.click(checkbox('Other database'));
+    await click('Cancel');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(storage.getConnection(host.id)?.forwardRules).toEqual([draft]);
+  });
+
+  it('blocks colliding local and dynamic listens but permits a remote listen on the same port', async () => {
+    const taken = { ...proxy, ruleId: 'taken', name: 'Already used', bindPort: draft.bindPort };
+    const alternate = { ...database, ruleId: 'alternate', name: 'Alternative', bindPort: proxy.bindPort };
+    const remote = { ...database, ruleId: 'remote', name: 'Remote database', kind: 'remote' as const, bindPort: draft.bindPort };
+    saveSource(sourceId, [taken, proxy, alternate, remote]);
+    const onChange = vi.fn();
+    render(<ForwardRuleList rules={[draft]} onChange={onChange} />);
+    await click('Copy from…');
+    choose(sourceId);
+    expect(checkbox(taken.name).hasAttribute('disabled')).toBe(true);
+    fireEvent.click(checkbox(proxy.name));
+    expect(checkbox(alternate.name).hasAttribute('disabled')).toBe(true);
+    fireEvent.click(checkbox(proxy.name));
+    expect(checkbox(alternate.name).hasAttribute('disabled')).toBe(false);
+    fireEvent.click(checkbox(remote.name));
+    await click('Copy rules');
+    expect(onChange).toHaveBeenCalledWith([draft, { ...remote, ruleId: expect.any(String), startOnConnect: false }]);
+  });
+
+  it('retains the selection on save failure and retries without asking the user to select again', async () => {
+    saveSource(sourceId, [database]);
+    const onChange = vi.fn().mockReturnValueOnce(false);
+    render(<ForwardRuleList rules={[]} onChange={onChange} />);
+    await click('Copy from…');
+    choose(sourceId);
+    fireEvent.click(checkbox(database.name));
+    await click('Copy rules');
+    expect(screen.getByRole('dialog')).toBeDefined();
+    expect(button('Copy rules').hasAttribute('disabled')).toBe(false);
+    await click('Copy rules');
+    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(onChange).toHaveBeenLastCalledWith([{ ...database, ruleId: expect.any(String), startOnConnect: false }]);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('requires approval to copy an external bind and keeps the saved copy stopped', async () => {
+    const external = { ...database, bindAddress: '0.0.0.0' };
+    saveSource(sourceId, [external]);
+    runs = [{ ...run, ownerSessionId: 'tab-2', savedConnectionId: sourceId, rule: { ...external, targetHost: 'previous.internal' } }];
+    await mount();
+    await click('Copy from…');
+    choose(sourceId);
+    fireEvent.click(checkbox(external.name));
+    expect(button('Copy rules').hasAttribute('disabled')).toBe(true);
+    fireEvent.click(checkbox('Allow external access'));
+    await click('Copy rules');
+    expect(storage.getConnection(host.id)?.forwardRules).toEqual([
+      { ...external, ruleId: expect.any(String), startOnConnect: false },
+    ]);
+    await click('Start');
+    expect(screen.getByRole('alertdialog').textContent).toMatch(/external access/i);
+    expect(mocks.invoke.mock.calls.every(([cmd]) => cmd === 'list_forwards')).toBe(true);
+  });
+
+  it('clears selections when a source changes and rechecks edits to the open destination draft', async () => {
+    saveSource(sourceId, [database]);
+    const onChange = vi.fn();
+    const view = render(<ForwardRuleList rules={[]} onChange={onChange} />);
+    await click('Copy from…');
+    choose(sourceId);
+    fireEvent.click(checkbox(database.name));
+    act(() => { storage.updateConnection(sourceId, { forwardRules: [{ ...database, targetHost: 'new.example' }] }); });
+    expect(button('Copy rules').hasAttribute('disabled')).toBe(true);
+    fireEvent.click(checkbox(database.name));
+    view.rerender(<ForwardRuleList rules={[{ ...draft, bindPort: database.bindPort }]} onChange={onChange} />);
+    expect(button('Copy rules').hasAttribute('disabled')).toBe(true);
+    await click('Cancel');
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('skips malformed source records and supplies the editor default for an unnamed rule', async () => {
+    const source = { ...host, id: sourceId, forwardRules: [{ ...proxy, name: '   ' }] };
+    localStorage.setItem('r-shell-connections', JSON.stringify([
+      null, { ...source, id: 12 }, { ...source, id: 'blank-name', name: '   ' },
+      { ...source, id: 'bad-host', host: {} }, { ...source, id: 'bad-port', port: 'bad' }, source,
+    ]));
+    const onChange = vi.fn();
+    render(<ForwardRuleList rules={[]} onChange={onChange} />);
+    await click('Copy from…');
+    expect(Array.from(sourceSelect().options, option => option.value).filter(Boolean)).toEqual([sourceId]);
+    choose(sourceId);
+    fireEvent.click(checkbox('SOCKS 1080'));
+    await click('Copy rules');
+    expect(onChange).toHaveBeenCalledWith([
+      { ...proxy, ruleId: expect.any(String), name: 'SOCKS 1080', startOnConnect: false },
+    ]);
+  });
+
+  it('omits copying into an unsaved live session', async () => {
+    saveSource(sourceId, [database]);
+    await act(async () => { render(<PortForwardingPanel {...session} savedConnectionId={null} />); });
+    expect(screen.queryByRole('button', { name: 'Copy from…' })).toBeNull();
+  });
+});

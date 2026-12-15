@@ -1968,6 +1968,16 @@
     }
   },
   "portForwarding": {
+    "copy": {
+      "action": "Copy from…",
+      "title": "Copy forwarding rules",
+      "hint": "Choose saved rules to add to this connection. Copied rules start manually.",
+      "source": "Source connection",
+      "chooseSource": "Choose a connection",
+      "emptySources": "No other saved SSH connection has forwarding rules.",
+      "conflict": "This listen address and port are already in use by another rule.",
+      "submit": "Copy rules"
+    },
     "title": "Port Forwarding",
     "current": "Current",
     "all": "All running",

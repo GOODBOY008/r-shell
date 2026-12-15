@@ -2032,6 +2032,16 @@
     }
   },
   "portForwarding": {
+    "copy": {
+      "action": "Kopiuj z…",
+      "title": "Kopiuj reguły przekazywania portów",
+      "hint": "Wybierz zapisane reguły, które chcesz dodać do tego połączenia. Skopiowane reguły uruchamia się ręcznie.",
+      "source": "Połączenie źródłowe",
+      "chooseSource": "Wybierz połączenie",
+      "emptySources": "Żadne inne zapisane połączenie SSH nie ma reguł przekazywania portów.",
+      "conflict": "Inna reguła używa już tego adresu i portu nasłuchu.",
+      "submit": "Kopiuj reguły"
+    },
     "title": "Przekazywanie portów",
     "current": "Bieżące",
     "all": "Wszystkie aktywne",

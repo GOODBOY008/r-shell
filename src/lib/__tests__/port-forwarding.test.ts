@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  getForwards, initForwardStore, isLoopbackAddress, isValidBindAddress,
+  forwardListenersOverlap, getForwards, initForwardStore, isLoopbackAddress, isValidBindAddress,
   refreshForwards, startForward, stopForward, type ForwardRun,
 } from '../port-forwarding';
 
@@ -83,4 +83,20 @@ it('recognizes strict IPv4 and IPv6 loopback literals and warns on non-loopback 
   for (const ip of ['127.1', '127.0.0.01', '0x7f.0.0.1', '127.1.1.256', 'localhost', '[::1]', '1::1::']) {
     expect(isValidBindAddress(ip)).toBe(false);
   }
+});
+
+it('checks equivalent addresses, wildcards and remote listener reservations before copying', () => {
+  const listener = (address: string, kind: ForwardRun['rule']['kind'] = 'dynamic') =>
+    ({ ...proxy.rule, bindAddress: address, kind });
+  for (const [a, b] of [
+    ['127.0.0.1', '::ffff:7f00:1'], ['::1', '0:0:0:0:0:0:0:1'],
+    ['127.0.0.1', '0.0.0.0'], ['::', '192.0.2.1'], ['::', '2001:db8::1'],
+  ]) {
+    expect(forwardListenersOverlap(listener(a), listener(b, 'local'))).toBe(true);
+    expect(forwardListenersOverlap(listener(b), listener(a))).toBe(true);
+  }
+  expect(forwardListenersOverlap(listener('127.0.0.1'), listener('127.0.0.2'))).toBe(false);
+  expect(forwardListenersOverlap(listener('0.0.0.0'), listener('::1'))).toBe(false);
+  expect(forwardListenersOverlap(listener('127.0.0.1', 'remote'), listener('::1', 'remote'))).toBe(true);
+  expect(forwardListenersOverlap(listener('::1', 'local'), listener('::1', 'remote'))).toBe(false);
 });

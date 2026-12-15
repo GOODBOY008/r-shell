@@ -2003,6 +2003,16 @@
     }
   },
   "portForwarding": {
+    "copy": {
+      "action": "Copiar de…",
+      "title": "Copiar regras de encaminhamento",
+      "hint": "Escolha as regras salvas que deseja adicionar a esta conexão. As regras copiadas precisam ser iniciadas manualmente.",
+      "source": "Conexão de origem",
+      "chooseSource": "Escolha uma conexão",
+      "emptySources": "Nenhuma outra conexão SSH salva tem regras de encaminhamento.",
+      "conflict": "Outra regra já usa este endereço e esta porta de escuta.",
+      "submit": "Copiar regras"
+    },
     "title": "Encaminhamento de portas",
     "current": "Atual",
     "all": "Em execução",

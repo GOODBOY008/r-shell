@@ -62,6 +62,7 @@ Save an SSH connection, then open **Dashboards → Browse templates** to create 
 - **TCP port forwarding** — Run local, remote, or SOCKS listeners and inspect traffic, uptime, and recent errors. [Port forwarding guide](docs/port-forwarding.md)
 - **SSH authentication and gateways** — [Choose a sign-in method and set up a menu gateway](docs/ssh-authentication.md)
 - **Connection Profiles** — Save, import/export (JSON), duplicate, and edit connections
+- **Copy SSH forwarding rules** — In the destination connection’s **Port Forwarding** tab, choose **Copy from…**, select a saved SSH connection and its rules, then choose **Copy rules**. Copies start manually. Review the destination and listener before enabling **Start on connect**.
 - **Session Restore** — Chrome-style lazy restore: reopens your workspace on launch, reconnects the tab you were on, and reconnects the rest as you open them
 - **Quick Connect** — Toolbar dropdown with recent connections
 - **Auto Reconnect** — Exponential backoff reconnection (up to 5 attempts)

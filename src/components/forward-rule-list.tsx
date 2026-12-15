@@ -1,12 +1,13 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowRight, ExternalLink, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
+import { ArrowRight, Copy, ExternalLink, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
 import { notify } from '@/lib/notifications';
 import {
-  getForwards, isLoopbackAddress, startForward, stopForward, useForwards,
+  formatForwardEndpoint, getForwards, isLoopbackAddress, startForward, stopForward, useForwards,
   type ForwardRule, type ForwardRun,
 } from '@/lib/port-forwarding';
 import { cn } from '@/lib/utils';
+import { ForwardRuleCopyDialog } from './forward-rule-copy-dialog';
 import { ForwardRuleEditor } from './forward-rule-editor';
 import { ForwardRunDetails } from './forward-run-details';
 import { Button } from './ui/button';
@@ -33,10 +34,6 @@ interface Row {
   run?: ForwardRun;
 }
 
-function endpoint(host: string, port: number) {
-  return host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
-}
-
 function RuleSummary({ rule, run, saved }: Row) {
   const { t } = useTranslation();
   const remote = rule.kind === 'remote';
@@ -50,14 +47,14 @@ function RuleSummary({ rule, run, saved }: Row) {
       <div className="flex flex-wrap items-center gap-x-1 gap-y-0.5 text-xs">
         <span className="break-all">
           {t(remote ? 'portForwarding.remote' : 'portForwarding.local')}{' '}
-          <span className="font-mono select-text">{endpoint(rule.bindAddress, run?.actualPort || rule.bindPort)}</span>
+          <span className="font-mono select-text">{formatForwardEndpoint(rule.bindAddress, run?.actualPort || rule.bindPort)}</span>
         </span>
         <ArrowRight className="size-3 shrink-0 text-muted-foreground" aria-hidden />
         {rule.kind === 'dynamic'
           ? <span>SOCKS4/5</span>
           : <span className="break-all">
               {t(remote ? 'portForwarding.local' : 'portForwarding.remote')}{' '}
-              <span className="font-mono select-text">{endpoint(rule.targetHost!, rule.targetPort!)}</span>
+              <span className="font-mono select-text">{formatForwardEndpoint(rule.targetHost!, rule.targetPort!)}</span>
             </span>}
       </div>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
@@ -84,10 +81,12 @@ export function ForwardRuleList({ rules, onChange, savedConnectionId, session }:
   const { t } = useTranslation();
   const runs = useForwards();
   const [showAll, setShowAll] = useState(false);
+  const [copying, setCopying] = useState(false);
   const [editor, setEditor] = useState<{ initial?: ForwardRule }>();
   const [confirm, setConfirm] = useState<Confirmation>();
   const sessionId = session?.connectionId;
   const all = !!session && (!sessionId || showAll);
+  const canCopy = !session || (!!sessionId && !!savedConnectionId && !all);
   const matches = (run: ForwardRun, rule: ForwardRule) =>
     !!savedConnectionId && run.savedConnectionId === savedConnectionId && run.rule.ruleId === rule.ruleId;
   const rows: Row[] = all ? [] : rules.map(rule => {
@@ -180,8 +179,14 @@ export function ForwardRuleList({ rules, onChange, savedConnectionId, session }:
             ))}
           </div>
         )}
+        {canCopy && (
+          <Button type="button" variant="outline" size="sm" className="ms-auto h-7 text-xs"
+            onClick={() => setCopying(true)}>
+            <Copy className="size-3.5" aria-hidden />{t('portForwarding.copy.action')}
+          </Button>
+        )}
         <Button
-          type="button" size="sm" className="ml-auto h-7 text-xs"
+          type="button" size="sm" className={cn('h-7 text-xs', !canCopy && 'ms-auto')}
           disabled={!!session && !sessionId}
           title={session && !sessionId ? t('portForwarding.noConnection') : undefined}
           onClick={() => setEditor({})}
@@ -251,6 +256,20 @@ export function ForwardRuleList({ rules, onChange, savedConnectionId, session }:
           );
         })}
       </div>
+      {copying && (
+        <ForwardRuleCopyDialog
+          destinationId={savedConnectionId}
+          rules={rules}
+          onClose={() => setCopying(false)}
+          onCopy={copies => {
+            if (onChange([...rules, ...copies]) === false) {
+              notify.error(t('portForwarding.saveFailed'));
+              return;
+            }
+            setCopying(false);
+          }}
+        />
+      )}
       {editor && (
         <ForwardRuleEditor
           initial={editor.initial}
