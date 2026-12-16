@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowRight, ArrowUpRight, FolderTree, History, Keyboard, LayoutGrid, MonitorDot, Plus, Server, Settings, Terminal } from 'lucide-react';
+import { ArrowRight, ArrowUpRight, FolderTree, Globe, History, Keyboard, LayoutGrid, MonitorDot, Plus, Server, Settings, Terminal } from 'lucide-react';
 import { Button } from './ui/button';
 import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { formatKeyboardShortcut } from '@/lib/keyboard-shortcuts';
@@ -103,20 +103,24 @@ export function WelcomeScreen({ onNewConnection, onNewLocalTerminal, onOpenSetti
                 <button
                   key={connection.id}
                   type="button"
-                  onClick={() => quickConnectConnection(connection.id)}
-                  aria-label={t('welcome.connectTo', { name: connection.name })}
+                  onClick={(event) => {
+                    if (event.detail <= 1) quickConnectConnection(connection.id);
+                  }}
+                  aria-label={t(connection.protocol === 'WEB' ? 'webConnection.tree.openNamed' : 'welcome.connectTo', { name: connection.name })}
                   className="group flex w-full items-center gap-3 border-b border-border/70 px-4 py-4 text-left transition-colors last:border-b-0 hover:bg-accent/50 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 >
                   <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border bg-background text-muted-foreground transition-colors group-hover:border-primary/30 group-hover:text-primary">
-                    <Server className="size-4" aria-hidden="true" />
+                    {connection.protocol === 'WEB' ? <Globe className="size-4" aria-hidden="true" /> : <Server className="size-4" aria-hidden="true" />}
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="flex items-center gap-2">
                       <span className="truncate text-sm font-medium">{connection.name}</span>
                       <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[9px] text-muted-foreground">{connection.protocol}</span>
                     </span>
-                    <span className="mt-1 block truncate font-mono text-[11px] text-muted-foreground">
-                      {connection.username}@{connection.host}{connection.port && connection.port !== 22 ? `:${connection.port}` : ''}
+                    <span className="mt-1 block truncate font-mono text-[11px] text-muted-foreground" dir="ltr">
+                      {connection.protocol === 'WEB' ? connection.webOrigin : (
+                        <>{connection.username}@{connection.host}{connection.port && connection.port !== 22 ? `:${connection.port}` : ''}</>
+                      )}
                     </span>
                   </span>
                   <span className="workspace-recent-time shrink-0 text-[11px] text-muted-foreground">{formatLastConnected(connection.lastConnected)}</span>
@@ -169,7 +173,7 @@ export function WelcomeScreen({ onNewConnection, onNewLocalTerminal, onOpenSetti
         <footer className="mt-10 flex flex-wrap items-center justify-between gap-4 border-t border-border pt-5 text-[11px] text-muted-foreground">
           <div className="flex flex-wrap items-center gap-3" aria-label={t('welcome.supportedProtocols')}>
             <span className="size-1.5 rounded-full bg-primary" aria-hidden="true" />
-            {['SSH', 'SFTP', 'FTP', 'FTPS', 'RDP', 'VNC'].map(protocol => <span key={protocol} className="font-mono">{protocol}</span>)}
+            {['SSH', 'SFTP', 'FTP', 'FTPS', 'RDP', 'VNC', 'WEB'].map(protocol => <span key={protocol} className="font-mono">{protocol}</span>)}
           </div>
           <button type="button" onClick={onOpenSettings} className="flex items-center gap-1.5 rounded text-xs transition-colors hover:text-foreground">
             <LayoutGrid className="size-3.5" aria-hidden="true" />{t('welcome.makeItYours')}<ArrowRight className="size-3" aria-hidden="true" />

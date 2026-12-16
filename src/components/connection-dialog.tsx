@@ -22,8 +22,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/
 
 import { Separator } from './ui/separator';
 import { ConnectionProfileManager, type ConnectionProfile } from '../lib/connection-profiles';
-import { ConnectionStorageManager, forwardingRouteKey, type X11Config } from '../lib/connection-storage';
+import { ConnectionStorageManager, forwardingRouteKey, type ConnectionData, type X11Config } from '../lib/connection-storage';
 import { getForwards, type ForwardRule } from '../lib/port-forwarding';
+import { WebConnectionForm } from './web-connection-form';
 import { ForwardRuleList } from './forward-rule-list';
 import { SECRET_FIELDS, CONNECT_SECRET_FIELDS, isSealed, sealSecret, openSecret, openConnectionSecrets, sealJumpHosts, isPasswordSavingAllowed, type SecretField } from '../lib/credential-crypto';
 import { buildSshConnectRequest } from '../lib/ssh-connect-request';
@@ -54,6 +55,9 @@ interface ConnectionDialogProps {
   onConnect: (config: ConnectionConfig) => void;
   onSave?: (config: ConnectionConfig) => void | Promise<void>;
   editingConnection?: ConnectionConfig | null;
+  editingWebConnection?: ConnectionData | null;
+  onWebSaved?: (id: string, url: string) => void;
+  onOpenWeb?: (id: string, url: string) => void;
   pendingLogin?: boolean;
   initialFolder?: string;
 }
@@ -268,11 +272,32 @@ function getDefaultKeepAliveIntervalSetting(): number {
   }
 }
 
-export function ConnectionDialog({
+export function ConnectionDialog(props: ConnectionDialogProps) {
+  // A saved website never needs the session editor's credentials or SSH defaults.
+  if (props.editingWebConnection) {
+    if (!props.open) return null;
+    return (
+      <Dialog open={props.open} onOpenChange={props.onOpenChange}>
+        <WebConnectionForm
+          key={props.editingWebConnection.id}
+          entry={props.editingWebConnection}
+          onClose={() => props.onOpenChange(false)}
+          onWebSaved={props.onWebSaved}
+          onOpenWeb={props.onOpenWeb}
+        />
+      </Dialog>
+    );
+  }
+  return <SessionConnectionDialog {...props} />;
+}
+
+function SessionConnectionDialog({
   open,
   onOpenChange,
   onConnect,
   onSave,
+  onWebSaved,
+  onOpenWeb,
   editingConnection,
   pendingLogin = false,
   initialFolder
@@ -315,6 +340,7 @@ export function ConnectionDialog({
     serverAliveCountMax: 3
   };
 
+  const [webMode, setWebMode] = useState(false);
   const [formConfig, setConfig] = useState<ConnectionConfig>(defaultConfig);
   const credentials = useSharedCredentials();
   const [suggestion, setSuggestion] = useState<ReturnType<typeof folderSuggestion>>();
@@ -487,6 +513,7 @@ export function ConnectionDialog({
     } else {
       // Reset connection state when dialog closes
       resetConnectionState();
+      setWebMode(false);
       setPreviousSecrets(EMPTY_STORED_SECRETS);
       setRemovedSecrets([]);
     }
@@ -1139,6 +1166,77 @@ const handleCancelConnectionAttempt = async () => {
     onOpenChange(newOpen);
   };
 
+  const protocolPicker = (
+    <div className="space-y-2">
+      <Label htmlFor="protocol">{t('connectionDialog.label.protocol')}</Label>
+      <Select
+        value={webMode ? 'WEB' : config.protocol}
+        disabled={isConnecting}
+        onValueChange={(value: ConnectionConfig['protocol'] | 'WEB') => {
+          if (value === 'WEB') {
+            setWebMode(true);
+            return;
+          }
+          setWebMode(false);
+          if (value === config.protocol) return;
+          const validAuthMethods = getAuthMethods(value);
+          const currentAuthValid = validAuthMethods.includes(config.authMethod);
+          const defaultPort = getDefaultPort(value);
+          updateConfig({
+            protocol: value,
+            credentialId: undefined,
+            vncCredentialId: undefined,
+            askForPassword: undefined,
+            ...(config.askForPassword && { password: '' }),
+            ...(value !== 'SSH' && { sudoCredentialId: undefined }),
+            ...(value !== 'SSH' && value !== 'VNC' && { proxyCredentialId: undefined }),
+            ...(value !== 'SSH' && value !== 'SFTP' && {
+              tunnelCredentialId: undefined,
+              jumpHosts: config.jumpHosts?.map(h => ({ ...h, credentialId: undefined })),
+            }),
+            ...(!currentAuthValid && { managedKeyId: undefined }),
+            port: defaultPort,
+            ...(!currentAuthValid && { authMethod: validAuthMethods[0] }),
+            ...(value !== 'FTP' && {
+              ftpsEnabled: undefined,
+              ftpsVerifyCert: undefined,
+            }),
+          });
+          setDisplayValues(prev => ({ ...prev, port: defaultPort }));
+        }}
+      >
+        <SelectTrigger id="protocol">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="SSH">SSH</SelectItem>
+          <SelectItem value="SFTP">SFTP</SelectItem>
+          <SelectItem value="FTP">FTP</SelectItem>
+          <SelectItem value="RDP">RDP</SelectItem>
+          <SelectItem value="VNC">VNC</SelectItem>
+          {!editingConnection && <SelectItem value="WEB">Web</SelectItem>}
+          <SelectItem value="Telnet">Telnet</SelectItem>
+          <SelectItem value="Raw">Raw</SelectItem>
+          <SelectItem value="Serial">Serial</SelectItem>
+        </SelectContent>
+      </Select>
+    </div>
+  );
+
+  if (webMode && !editingConnection) {
+    return (
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <WebConnectionForm
+          initial={{ name: config.name, folder: connectionFolder, notes: config.notes }}
+          protocolPicker={protocolPicker}
+          onClose={() => onOpenChange(false)}
+          onWebSaved={onWebSaved}
+          onOpenWeb={onOpenWeb}
+        />
+      </Dialog>
+    );
+  }
+
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="inset-0! m-auto! translate-x-0! translate-y-0! w-[min(900px,calc(100vw-2rem))] max-w-none h-[min(720px,calc(100dvh-2rem))] flex flex-col overflow-hidden p-0 gap-0">
@@ -1226,52 +1324,7 @@ const handleCancelConnectionAttempt = async () => {
                       onChange={(e) => updateConfig({ name: e.target.value })}
                     />
                   </div>
-                  <div className="space-y-2">
-                    <Label htmlFor="protocol">{t('connectionDialog.label.protocol')}</Label>
-                    <Select
-                      value={config.protocol}
-                      onValueChange={(value: ConnectionConfig['protocol']) => {
-                        const validAuthMethods = getAuthMethods(value);
-                        const currentAuthValid = validAuthMethods.includes(config.authMethod);
-                        const defaultPort = getDefaultPort(value);
-                        updateConfig({
-                          protocol: value,
-                          credentialId: undefined,
-                          vncCredentialId: undefined,
-                          askForPassword: undefined,
-                          ...(config.askForPassword && { password: '' }),
-                          ...(value !== 'SSH' && { sudoCredentialId: undefined }),
-                          ...(value !== 'SSH' && value !== 'VNC' && { proxyCredentialId: undefined }),
-                          ...(value !== 'SSH' && value !== 'SFTP' && {
-                            tunnelCredentialId: undefined,
-                            jumpHosts: config.jumpHosts?.map(h => ({ ...h, credentialId: undefined })),
-                          }),
-                          ...(!currentAuthValid && { managedKeyId: undefined }),
-                          port: defaultPort,
-                          ...(!currentAuthValid && { authMethod: validAuthMethods[0] }),
-                          ...(value !== 'FTP' && {
-                            ftpsEnabled: undefined,
-                            ftpsVerifyCert: undefined,
-                          }),
-                        });
-                        setDisplayValues(prev => ({ ...prev, port: defaultPort }));
-                      }}
-                    >
-                      <SelectTrigger id="protocol">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="SSH">SSH</SelectItem>
-                        <SelectItem value="SFTP">SFTP</SelectItem>
-                        <SelectItem value="FTP">FTP</SelectItem>
-                        <SelectItem value="RDP">RDP</SelectItem>
-                        <SelectItem value="VNC">VNC</SelectItem>
-                        <SelectItem value="Telnet">Telnet</SelectItem>
-                        <SelectItem value="Raw">Raw</SelectItem>
-                        <SelectItem value="Serial">Serial</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
+                  {protocolPicker}
                 </div>
 
                 <div className="grid grid-cols-3 gap-4">

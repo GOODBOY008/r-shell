@@ -57,6 +57,7 @@ Save an SSH connection, then open **Dashboards → Browse templates** to create 
 | **VNC** | Standard VNC password or None | RFB 3.3, 3.7, and 3.8 over TCP |
 
 - **Connection Manager** — Tree-view sidebar with folders, favorites, tags, and drag-and-drop reordering
+- **[Web connections](docs/web-connections.md)** — Save management pages alongside your servers and open them in the system browser.
 - **OpenSSH import** — Preview hosts and jump chains from `~/.ssh/config` and save them as editable connections. [OpenSSH import guide](docs/openssh-import.md)
 - **SSH Tunnel (Jump Host)** — Route connections through a bastion or jump server
 - **TCP port forwarding** — Run local, remote, or SOCKS listeners and inspect traffic, uptime, and recent errors. [Port forwarding guide](docs/port-forwarding.md)

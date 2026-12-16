@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useCallback, useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronRight, ChevronDown, Folder, FolderOpen, FolderSync, FolderLock, Monitor, MonitorUp, ScreenShare, Server, HardDrive, Plus, Pencil, Copy, Trash2, FolderPlus, FolderEdit, Zap, Clock, Search, X, ArrowUpRight, FileDown, KeyRound } from 'lucide-react';
+import { ChevronRight, ChevronDown, Folder, FolderOpen, FolderSync, FolderLock, Globe, Link, Star, Monitor, MonitorUp, ScreenShare, Server, HardDrive, Plus, Pencil, Copy, Trash2, FolderPlus, FolderEdit, Zap, Clock, Search, X, ArrowUpRight, FileDown, KeyRound } from 'lucide-react';
 import { Button } from './ui/button';
 import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { Badge } from './ui/badge';
@@ -34,7 +34,10 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from './ui/alert-dialog';
-import { ConnectionStorageManager } from '../lib/connection-storage';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
+import { ConnectionStorageManager, type ConnectionTreeNode as ConnectionNode } from '../lib/connection-storage';
+import type { RecentConnection } from '../lib/use-recent-connections';
+import { savedWebAddress } from '../lib/use-web-launcher';
 import { SshConfigImportDialog } from './ssh-config-import-dialog';
 import { SharedCredentialManager } from './shared-credential-manager';
 import { FolderCredentialMenu } from './folder-credential-menu';
@@ -68,23 +71,6 @@ export interface DetachedSession {
   detachedAt?: number;
 }
 
-interface ConnectionNode {
-  id: string;
-  name: string;
-  type: 'folder' | 'connection';
-  path?: string; // For folders
-  protocol?: string;
-  host?: string;
-  port?: number;
-  username?: string;
-  profileId?: string;
-  lastConnected?: string;
-  isConnected?: boolean;
-  notes?: string;
-  children?: ConnectionNode[];
-  isExpanded?: boolean;
-}
-
 interface ConnectionManagerProps {
   onConnectionSelect: (connection: ConnectionNode) => void;
   onConnectionConnect?: (connection: ConnectionNode) => void;
@@ -95,7 +81,7 @@ interface ConnectionManagerProps {
   onEditConnection?: (connection: ConnectionNode) => void;
   onDeleteConnection?: (connectionId: string) => void;
   onDuplicateConnection?: (connection: ConnectionNode) => void;
-  recentConnections?: { id: string; name: string; host: string; username: string; port?: number; lastConnected?: string }[];
+  recentConnections?: RecentConnection[];
   onQuickConnect?: (connectionId: string) => void;
   /** Xshell-style detached (background) sessions — reattach or terminate. */
   detachedSessions?: DetachedSession[];
@@ -110,7 +96,7 @@ export function ConnectionManager({
   onConnectionSelect,
   onConnectionConnect,
   selectedConnectionId,
-  activeConnections = new Set(),
+  activeConnections,
   refreshTrigger = 0,
   onNewConnection,
   onEditConnection,
@@ -135,10 +121,10 @@ export function ConnectionManager({
   // Load connections from storage
   // The storage backend returns every folder expanded; reapply the folders
   // the user collapsed so the tree survives rebuilds and app restarts.
-  const loadConnections = (): ConnectionNode[] => {
+  const loadConnections = useCallback((): ConnectionNode[] => {
     const tree = ConnectionStorageManager.buildConnectionTree(activeConnections);
     return tree.length > 0 ? applyCollapsedState(tree, loadCollapsedFolderIds()) : [];
-  };
+  }, [activeConnections]);
 
   // Relative "n min/hours ago" (shared with the welcome screen) for recent
   // timestamps; a fixed YYYY-MM-DD HH:mm date beyond a day — locale-default
@@ -157,7 +143,7 @@ export function ConnectionManager({
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   };
 
-  const [connections, setConnections] = useState<ConnectionNode[]>(loadConnections());
+  const [connections, setConnections] = useState<ConnectionNode[]>(loadConnections);
 
   const [sshImportOpen, setSshImportOpen] = useState(false);
   const [credentialsOpen, setCredentialsOpen] = useState(false);
@@ -211,7 +197,7 @@ export function ConnectionManager({
       window.removeEventListener('rshell-connections-changed', refresh);
       window.removeEventListener('storage', refresh);
     };
-  }, [activeConnections, refreshTrigger]);
+  }, [loadConnections, refreshTrigger]);
 
   // Handle connection deletion
   const handleDelete = (connectionId: string) => {
@@ -223,6 +209,22 @@ export function ConnectionManager({
       }
     } else {
       notify.error(t('connectionManager.failedToDeleteConnection'));
+    }
+  };
+
+  const copyWebUrl = async (id: string) => {
+    // Only explicit copies expose the full address. Re-read it in case the
+    // record was changed or removed while the menu was open.
+    try {
+      const url = savedWebAddress(id);
+      if (!url) {
+        notify.error(t('webConnection.launch.invalid'));
+        return;
+      }
+      await writeText(url);
+      notify.success(t('webConnection.tree.copied'));
+    } catch {
+      notify.error(t('webConnection.tree.copyFailed'));
     }
   };
 
@@ -626,6 +628,7 @@ export function ConnectionManager({
   };
 
   const selectedConnection = getSelectedConnection(connections);
+  const selectedWeb = selectedConnection?.protocol === 'WEB';
 
   const toggleExpanded = (nodeId: string) => {
     const updateNode = (nodes: ConnectionNode[]): ConnectionNode[] => {
@@ -651,6 +654,8 @@ export function ConnectionManager({
     }
 
     switch (node.protocol) {
+      case 'WEB':
+        return <Globe className="w-4 h-4 text-primary" />;
       case 'SSH':
         return <Server className="w-4 h-4 text-primary" />;
       case 'RDP':
@@ -680,8 +685,9 @@ export function ConnectionManager({
   // Filter a derived tree so searching never overwrites saved folder expansion.
   const query = searchQuery.trim().toLocaleLowerCase();
   const filterNodes = (nodes: ConnectionNode[]): ConnectionNode[] => nodes.flatMap(node => {
-    const matches = [nodeLabel(node), node.name, node.host, node.username, node.protocol]
-      .some(value => value?.toLocaleLowerCase().includes(query));
+    const tags = Array.isArray(node.tags) ? node.tags : [];
+    const matches = [nodeLabel(node), node.name, node.host, node.username, node.protocol, node.webOrigin, ...tags]
+      .some(value => typeof value === 'string' && value.toLocaleLowerCase().includes(query));
     const children = node.children ? filterNodes(node.children) : undefined;
     if (matches) return [{ ...node, children: node.children?.map(expandForSearch), isExpanded: true }];
     if (children?.length) return [{ ...node, children, isExpanded: true }];
@@ -694,6 +700,9 @@ export function ConnectionManager({
 
   const renderNode = (node: ConnectionNode, level: number = 0) => {
     const label = nodeLabel(node);
+    const isWeb = node.protocol === 'WEB';
+    const address = isWeb ? node.webOrigin : node.host;
+    const openLabel = t(isWeb ? 'webConnection.tree.openNamed' : 'welcome.connectTo', { name: node.name });
     const isSelected = selectedConnectionId === node.id;
     const isConnected = node.type === 'connection' && node.isConnected;
     const isDragging = draggedItem?.node.id === node.id;
@@ -709,9 +718,8 @@ export function ConnectionManager({
       onConnectionSelect(node);
     };
 
-    const handleNodeDoubleClick = () => {
+    const handleOpenNode = () => {
       if (node.type === 'connection') {
-        // Double click to connect
         if (onConnectionConnect) {
           onConnectionConnect(node);
         } else {
@@ -728,7 +736,7 @@ export function ConnectionManager({
         } ${isDragging ? 'opacity-50' : ''} ${isDropInside ? 'bg-accent/60 ring-1 ring-primary/50 rounded-sm' : ''}`}
         style={{ paddingLeft: `${level * 16 + 8}px` }}
         onClick={handleNodeClick}
-        onDoubleClick={handleNodeDoubleClick}
+        onDoubleClick={handleOpenNode}
         onPointerDown={(e) => { if (!query) handleNodePointerDown(e, node); }}
         draggable={false}
         onDragStart={(e) => e.preventDefault()}
@@ -758,25 +766,29 @@ export function ConnectionManager({
             }
           </Button>
         )}
-        {node.type === 'connection' && <div className="w-5 shrink-0" />}
         <button
           type="button"
           className="flex min-w-0 flex-1 items-center gap-2 rounded text-left"
           aria-label={label}
-          title={node.host ? `${label} · ${node.host}` : label}
+          title={address ? `${label} · ${address}` : label}
           aria-pressed={isSelected}
           onKeyDown={(event) => {
             if (event.key === 'Enter' && node.type === 'connection') {
               event.preventDefault();
-              handleNodeDoubleClick();
+              if (!event.repeat) handleOpenNode();
             }
           }}
         >
+          {node.type === 'connection' && (
+            <span className="flex w-5 shrink-0 justify-center" aria-hidden="true">
+              {node.favorite && <Star className="size-3 fill-current text-amber-500" />}
+            </span>
+          )}
           <span className="shrink-0 text-muted-foreground">{getIcon(node)}</span>
           <span className="min-w-0 flex-1">
             <span className="block truncate font-medium" style={connectionNameStyle}>{label}</span>
-            {showConnectionHost && node.type === 'connection' && node.host && (
-              <span className="block truncate font-mono text-muted-foreground" style={connectionHostStyle}>{node.host}</span>
+            {showConnectionHost && node.type === 'connection' && address && (
+              <span className="block truncate font-mono text-muted-foreground" dir="ltr" style={connectionHostStyle}>{address}</span>
             )}
           </span>
         </button>
@@ -785,8 +797,8 @@ export function ConnectionManager({
             variant="ghost"
             size="icon"
             className="size-6 shrink-0 text-muted-foreground hover:text-primary"
-            aria-label={t('welcome.connectTo', { name: node.name })}
-            title={t('welcome.connectTo', { name: node.name })}
+            aria-label={openLabel}
+            title={openLabel}
             onPointerDown={(event) => event.stopPropagation()}
             onDoubleClick={(event) => event.stopPropagation()}
             onClick={(event) => {
@@ -813,17 +825,15 @@ export function ConnectionManager({
               {nodeContent}
             </ContextMenuTrigger>
             <ContextMenuContent>
-              <ContextMenuItem
-                onClick={() => {
-                  if (onConnectionConnect) {
-                    onConnectionConnect(node);
-                  } else {
-                    onConnectionSelect(node);
-                  }
-                }}
-              >
-                {isConnected ? t('connectionManager.switchToConnection') : t('connectionManager.connect')}
+              <ContextMenuItem onClick={handleOpenNode}>
+                {isWeb ? t('webConnection.launch.open') : isConnected ? t('connectionManager.switchToConnection') : t('connectionManager.connect')}
               </ContextMenuItem>
+              {isWeb && (
+                <ContextMenuItem onClick={() => void copyWebUrl(node.id)}>
+                  <Link className="w-4 h-4 mr-2" />
+                  {t('webConnection.tree.copyUrl')}
+                </ContextMenuItem>
+              )}
               {onEditConnection && (
                 <ContextMenuItem
                   onClick={() => onEditConnection(node)}
@@ -954,12 +964,14 @@ export function ConnectionManager({
                       onClick={() => onQuickConnect?.(conn.id)}
                       className="flex min-h-7 items-start gap-2 py-1 cursor-pointer"
                     >
-                      <Server className="w-3.5 h-3.5 mt-0.5 text-muted-foreground shrink-0" />
+                      {conn.protocol === 'WEB'
+                        ? <Globe className="size-3.5 mt-0.5 text-muted-foreground shrink-0" />
+                        : <Server className="size-3.5 mt-0.5 text-muted-foreground shrink-0" />}
                       <div className="flex-1 min-w-0">
                         <div className="font-medium truncate" style={connectionNameStyle}>{conn.name}</div>
                         {showConnectionHost && (
-                          <div className="text-muted-foreground truncate" style={connectionHostStyle}>
-                            {conn.username}@{conn.host}
+                          <div className="text-muted-foreground truncate" dir="ltr" style={connectionHostStyle}>
+                            {conn.protocol === 'WEB' ? conn.webOrigin : `${conn.username}@${conn.host}`}
                           </div>
                         )}
                       </div>
@@ -1121,7 +1133,7 @@ export function ConnectionManager({
 
                 {selectedConnection.lastConnected && (
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium">{t('connectionDetails.lastConnected')}</span>
+                    <span className="text-xs font-medium">{t(selectedWeb ? 'webConnection.tree.lastOpened' : 'connectionDetails.lastConnected')}</span>
                     <span className="text-xs">
                       {formatLastConnected(selectedConnection.lastConnected)}
                     </span>
@@ -1129,7 +1141,24 @@ export function ConnectionManager({
                 )}
               </div>
 
-              {selectedConnection.host && (
+              {selectedWeb ? (
+                <>
+                  <Separator />
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="break-all font-mono text-xs" dir="ltr">{selectedConnection.webOrigin}</span>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="size-6 shrink-0"
+                      aria-label={t('webConnection.tree.copyUrl')}
+                      title={t('webConnection.tree.copyUrl')}
+                      onClick={() => void copyWebUrl(selectedConnection.id)}
+                    >
+                      <Link className="size-3.5" />
+                    </Button>
+                  </div>
+                </>
+              ) : selectedConnection.host && (
                 <>
                   <Separator />
                   <div className="space-y-2">
@@ -1158,9 +1187,9 @@ export function ConnectionManager({
               <Separator />
 
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium">{t('connectionManager.protocol')}</span>
-                  <span className="text-xs">{selectedConnection.protocol}</span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="shrink-0 text-xs font-medium">{t(selectedWeb ? 'webConnection.tree.access' : 'connectionManager.protocol')}</span>
+                  <span className="text-end text-xs">{selectedWeb ? t('webConnection.tree.direct') : selectedConnection.protocol}</span>
                 </div>
 
                 <ConnectionNotes notes={selectedConnection.notes} />

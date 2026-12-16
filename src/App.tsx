@@ -4,6 +4,7 @@ import { LayoutDashboard, Server } from 'lucide-react';
 import type { PanelImperativeHandle } from 'react-resizable-panels';
 import { useTranslation } from 'react-i18next';
 import { folderPathFromArg } from './lib/connection-folder';
+import { rememberWebAddress, useWebLauncher } from './lib/use-web-launcher';
 import { useRecentConnections } from './lib/use-recent-connections';
 import { useLazyTabs } from './lib/use-lazy-tabs';
 import { isSshTerminalTab, reconcileSessionHealth } from './lib/session-health';
@@ -212,6 +213,8 @@ function AppContent() {
   // `confirm-quit-sessions` with the active session count when quitting
   // would tear down live SSH or remote desktop work (quit_guard.rs).
   const [sessionQuitCount, setSessionQuitCount] = useState<number | null>(null);
+  const { openWeb, confirmation: webConfirmation } = useWebLauncher();
+  const [editingWebConnection, setEditingWebConnection] = useState<ConnectionData | null>(null);
   const [editingConnection, setEditingConnection] = useState<ConnectionConfig | null>(null);
   // Track whether the edit dialog was opened due to a failed connection attempt (double-click)
   // vs. direct edit (right-click). When non-null and matches saved config id, auto-connect after save.
@@ -972,7 +975,8 @@ function AppContent() {
       // from reusing a stale session from a previously closed tab that was never
       // disconnected. This guarantees a fresh TCP connection with the latest config.
       const connectionData = ConnectionStorageManager.getConnection(connection.id);
-      if (!connectionData || connectionData.protocol === 'WEB') return;
+      if (!connectionData) return;
+      if (connectionData.protocol === 'WEB') return openWeb(connectionData.id);
 
       const hasCredentials = await prepareSavedConnection(connectionData);
 
@@ -1150,6 +1154,7 @@ function AppContent() {
     setConnectionInitialFolder(folderPathFromArg(folderPath));
     setConnectionDialogOpen(true);
     setEditingConnection(null);
+    setEditingWebConnection(null);
     setPendingConnectionId(null);
     setPendingReconnectTabId(null);
   }, []);
@@ -1919,8 +1924,10 @@ function AppContent() {
   const handleEditConnection = useCallback((connection: ConnectionNode) => {
     if (connection.type === 'connection') {
       const connectionData = ConnectionStorageManager.getConnection(connection.id);
-      if (connectionData && connectionData.protocol !== 'WEB') {
-        setEditingConnection(toConnectionConfig(connectionData));
+      if (connectionData) {
+        const web = connectionData.protocol === 'WEB';
+        setEditingWebConnection(web ? connectionData : null);
+        setEditingConnection(web ? null : toConnectionConfig(connectionData));
         setConnectionDialogOpen(true);
         setPendingConnectionId(null);
         setPendingReconnectTabId(null);
@@ -2134,17 +2141,7 @@ function AppContent() {
   }, [state.groups, state.activeGroupId, allTabs, dispatch, t, pendingConnectionId, pendingReconnectTabId]);
 
   // Get recent connections for quick connect
-  const recent = useRecentConnections(8);
-  const recentConnections = useMemo(() => {
-    return recent.map(connection => ({
-      id: connection.id,
-      name: connection.name,
-      host: connection.host,
-      username: connection.username,
-      port: connection.port,
-      lastConnected: connection.lastConnected,
-    }));
-  }, [recent]);
+  const recentConnections = useRecentConnections(8);
 
   // Quick connect handler. Guarded against double triggers (double-click on
   // a Recent Connections row): the existing-tab check below cannot see a
@@ -2152,6 +2149,9 @@ function AppContent() {
   // handshake — so without the guard two clicks race into two backend
   // connects for one id and two tabs sharing it.
   const runQuickConnect = useCallback(async (connectionId: string) => {
+    const connectionData = ConnectionStorageManager.getConnection(connectionId);
+    if (connectionData?.protocol === 'WEB') return openWeb(connectionId);
+
     const existingTab = allTabs.find(tab => tab.tabType !== 'editor' && tab.tabType !== 'dashboard' &&
       (tab.id === connectionId || tab.originalConnectionId === connectionId));
     if (existingTab) {
@@ -2170,8 +2170,7 @@ function AppContent() {
       return;
     }
 
-    const connectionData = ConnectionStorageManager.getConnection(connectionId);
-    if (!connectionData || connectionData.protocol === 'WEB') {
+    if (!connectionData) {
       notify.error(t('app.connectionNotFound'), {
         description: t('app.connectionNotFoundDesc2'),
       });
@@ -2235,7 +2234,7 @@ function AppContent() {
         });
       }
     }
-  }, [allTabs, detachedSessions, runReattachSession, handleTabSelect, handleConnectionDialogConnect, t]);
+  }, [allTabs, detachedSessions, runReattachSession, handleTabSelect, handleConnectionDialogConnect, openWeb, t]);
 
   const handleQuickConnect = useCallback(async (connectionId: string) => {
     if (!beginConnect(connectionId)) return;
@@ -2293,6 +2292,7 @@ function AppContent() {
 
       {/* Web menu bar – on macOS shows only layout controls (native system menu handles File/Edit); on Windows/Linux shows full menus */}
       <MenuBar
+        onRecentConnectionSelect={connection => void handleQuickConnect(connection.id)}
         onNewConnection={() => { dispatchShortcutCommand('newSession'); }}
         onNewTab={() => { dispatchShortcutCommand('newSession'); }}
         onCloseConnection={() => { dispatchShortcutCommand('closeSession'); }}
@@ -2532,13 +2532,18 @@ function AppContent() {
       <HostKeyChangedDialog />
       <SshKeyUnlockDialog />
       <SshAuthPromptDialog />
+      {webConfirmation}
       <ConnectionDialog
+        onWebSaved={rememberWebAddress}
+        onOpenWeb={openWeb}
+        editingWebConnection={editingWebConnection}
         open={connectionDialogOpen}
         onOpenChange={(open) => {
           setConnectionDialogOpen(open);
           if (!open) {
             setConnectionInitialFolder(undefined);
             setEditingConnection(null);
+            setEditingWebConnection(null);
             setConnectionSaveTrigger(t => t + 1);
           }
         }}
