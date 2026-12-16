@@ -164,6 +164,12 @@ function resolvedPublicSnapshot(preview: SyncPreview, choices: SyncChoices) {
     } else if (value === null || value === undefined) delete snapshot.records[conflict.key];
     else snapshot.records[conflict.key] = value;
   }
+  // Resolving a conflict can introduce the first Web connection. Mirror the
+  // version Rust will select for this choice when validating the local draft.
+  if (preview.upgradeRequired && snapshot.version < 4 && Object.entries(snapshot.records).some(([key, row]) =>
+    key.startsWith('connections/') && row && typeof row === 'object' && 'protocol' in row && row.protocol === 'WEB')) {
+    snapshot.version = 4;
+  }
   return snapshot;
 }
 

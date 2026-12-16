@@ -138,12 +138,27 @@ pub fn binding_matches(records: &Records, owner: &str, previous: &Value) -> bool
     previous == binding(records, owner)
 }
 
+// The same record set must select the same format during capture, review
+// and publication. The cloud's existing version is a floor when merging.
+pub(super) fn record_version(records: &Records) -> u32 {
+    if super::web::needs_v4(records) {
+        4
+    } else if super::shared::needs_v3(records) {
+        3
+    } else if super::managed::needs_v2(records) {
+        2
+    } else {
+        1
+    }
+}
+
 pub fn validate(snapshot: &Snapshot) -> Result<(), String> {
-    if !matches!(snapshot.version, 1..=3) {
+    if !matches!(snapshot.version, 1..=4) {
         return Err("SYNC_VERSION".into());
     }
     super::managed::validate_records(snapshot)?;
     super::shared::validate(snapshot)?;
+    super::web::validate(snapshot)?;
     if snapshot.vault_id.is_empty()
         || snapshot.vault_id.len() > 128
         || snapshot.records.len() > 50_000
@@ -190,8 +205,13 @@ pub fn validate_references(records: &Records) -> Result<(), String> {
     if !records.contains_key(ROOT) {
         return Err("SYNC_REFERENCES".into());
     }
+    // A browser destination cannot own credentials or run monitor commands.
+    let session_target = |key: &str| records.get(key).is_some_and(|row| row["protocol"] != "WEB");
     for (key, value) in records {
-        if key.starts_with("credentials/") {
+        if let Some(owner) = key.strip_prefix("credentials/") {
+            if !session_target(owner) {
+                return Err("SYNC_REFERENCES".into());
+            }
             if let Some(values) = value.get("values") {
                 super::shared::validate_links(records, values)?;
             }
@@ -225,7 +245,7 @@ pub fn validate_references(records: &Records) -> Result<(), String> {
         }
         if key.starts_with("monitors/")
             && key != "monitors/$global"
-            && !records.contains_key(&key.replacen("monitors/", "connections/", 1))
+            && !session_target(&key.replacen("monitors/", "connections/", 1))
         {
             return Err("SYNC_REFERENCES".into());
         }
@@ -240,7 +260,7 @@ pub fn validate_references(records: &Records) -> Result<(), String> {
                     .and_then(Value::as_array)
                     .ok_or("SYNC_INVALID_DATA")?
                 {
-                    if !records.contains_key(&format!(
+                    if !session_target(&format!(
                         "connections/{}",
                         id.as_str().ok_or("SYNC_INVALID_DATA")?
                     )) {
@@ -491,6 +511,156 @@ mod tests {
             ..Default::default()
         }
     }
+
+    fn web_record() -> Value {
+        json!({
+            "name":"PVE", "protocol":"WEB", "host":"[::1]", "port":8006, "username":"",
+            "folderId":"$root", "sortOrder":1, "favorite":true, "tags":["site"],
+            "web":{"url":"https://[::1]:8006/ui?view=nodes#cluster","route":{"kind":"direct"}}
+        })
+    }
+
+    #[test]
+    fn web_requires_v4_and_only_accepts_public_direct_destinations() {
+        let mut snapshot = fixture();
+        let key = "connections/site";
+        snapshot.records.insert(key.into(), web_record());
+        for version in [1, 2, 3, 5] {
+            snapshot.version = version;
+            assert_eq!(validate(&snapshot).unwrap_err(), "SYNC_VERSION");
+        }
+        snapshot.version = 4;
+        validate(&snapshot).unwrap();
+        for (path, value) in [
+            ("/protocol", json!("SSH")),
+            ("/name", json!("  ")),
+            ("/username", json!("user")),
+            ("/port", json!(443)),
+            ("/sortOrder", json!(-1)),
+            ("/sortOrder", json!(1_u64 << 53)),
+            ("/host", json!("other.test")),
+            ("/web/url", json!("ftp://[::1]:8006/")),
+            ("/web/url", json!("https://user:pass@[::1]:8006/")),
+            ("/web/route", json!({"kind":"ssh"})),
+            (
+                "/web/route",
+                json!({"kind":"direct","credentialId":"hidden"}),
+            ),
+        ] {
+            let mut row = web_record();
+            *row.pointer_mut(path).unwrap() = value;
+            snapshot.records.insert(key.into(), row);
+            assert_eq!(
+                validate(&snapshot).unwrap_err(),
+                "SYNC_INVALID_DATA",
+                "{path}"
+            );
+        }
+        for field in [
+            "profileId",
+            "managedKeyId",
+            "password",
+            "credentialId",
+            "authMethod",
+        ] {
+            let mut row = web_record();
+            row[field] = json!("forbidden");
+            snapshot.records.insert(key.into(), row);
+            assert_eq!(
+                validate(&snapshot).unwrap_err(),
+                "SYNC_INVALID_DATA",
+                "{field}"
+            );
+        }
+        snapshot.records.remove(key);
+        snapshot.records.insert("profiles/a".into(), web_record());
+        assert_eq!(validate(&snapshot).unwrap_err(), "SYNC_INVALID_DATA");
+        snapshot.records.remove("profiles/a");
+        snapshot.records.get_mut("connections/a").unwrap()["jumpHosts"] = json!([web_record()]);
+        assert_eq!(validate(&snapshot).unwrap_err(), "SYNC_INVALID_DATA");
+    }
+
+    #[test]
+    fn web_rejects_sensitive_parameters_in_queries_fragments_and_spa_callbacks() {
+        let mut snapshot = fixture();
+        snapshot.version = 4;
+        for suffix in [
+            "?view=nodes&access_token=hidden",
+            "?API%2Dkey=hidden",
+            "?X-Amz-Signature=hidden",
+            "#idtoken=hidden",
+            "#?refresh-token=hidden",
+            "#/login?%63ode=hidden",
+            "#/login?state=ok&Client_Secret=hidden",
+        ] {
+            let mut site = web_record();
+            site["web"]["url"] = json!(format!("https://[::1]:8006/{suffix}"));
+            snapshot.records.insert("connections/site".into(), site);
+            assert_eq!(validate(&snapshot).unwrap_err(), "SYNC_INVALID_DATA");
+        }
+    }
+
+    #[test]
+    fn web_cannot_own_credentials_or_run_monitors() {
+        let mut snapshot = fixture();
+        snapshot.version = 4;
+        snapshot
+            .records
+            .insert("connections/site".into(), web_record());
+        for (key, value) in [
+            ("credentials/connections/site", json!({"values":{}})),
+            ("monitors/site", json!({})),
+            (
+                "dashboards/a",
+                json!({"sources":[{"connectionIds":["site"]}]}),
+            ),
+        ] {
+            snapshot.records.insert(key.into(), value);
+            assert_eq!(validate(&snapshot).unwrap_err(), "SYNC_REFERENCES");
+            snapshot.records.remove(key);
+        }
+    }
+
+    #[test]
+    fn selecting_a_conflicting_web_record_upgrades_once_even_when_the_site_is_later_deleted() {
+        use super::super::managed;
+
+        let mut remote = fixture();
+        remote.version = 3;
+        remote.tombstones.insert("sharedCredentials/old".into());
+        remote.records.insert(
+            "profiles/work".into(),
+            json!({"managedKeyId":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}),
+        );
+        let mut local = remote.records.clone();
+        local.insert("connections/a".into(), web_record());
+        assert_eq!(record_version(&local), 4);
+        let (preview, conflicts) =
+            managed::merge(None, &local, &remote, &BTreeMap::new(), None, false);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(preview.version, 3);
+        let choices = BTreeMap::from([("connections/a".into(), Choice::Local)]);
+        let (upgraded, conflicts) = managed::merge(None, &local, &remote, &choices, None, false);
+        assert!(conflicts.is_empty());
+        assert_eq!(upgraded.version, 4);
+        validate(&upgraded).unwrap();
+
+        local.remove("connections/a");
+        assert_eq!(record_version(&local), 2);
+        let (deleted, conflicts) = managed::merge(
+            Some(&upgraded),
+            &local,
+            &upgraded,
+            &BTreeMap::new(),
+            None,
+            false,
+        );
+        assert!(conflicts.is_empty());
+        assert_eq!(deleted.version, 4);
+        assert!(deleted.tombstones.contains("connections/a"));
+        validate(&deleted).unwrap();
+    }
+
     #[test]
     fn independent_edits_converge_and_replay_is_idempotent() {
         let base = fixture();

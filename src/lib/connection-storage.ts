@@ -1,3 +1,4 @@
+import { normalizeWebConnection, rejectWebData, webOrigin, type WebConfig } from './web-connection';
 import { credentialError, displayCredentials, stripLinkedSecrets, withCredentialNames } from './credential-links';
 import { removeFolderCredentials } from './folder-credentials';
 import { transferLinks } from './credential-transfer';
@@ -33,6 +34,8 @@ export interface ConnectionData extends SshExtendedOptions {
   port: number;
   username: string;
   protocol: string;
+  /** WEB destinations open outside the native session manager. */
+  web?: WebConfig;
   folder?: string; // Path to parent folder (e.g., 'All Connections/Work')
   profileId?: string; // Link to connection profile if created from one
   createdAt: string;
@@ -101,6 +104,7 @@ export interface ConnectionFolder {
 }
 
 export function connectionHasCredentials(data: ConnectionData): boolean {
+  if (data.protocol === 'WEB') return false;
   if (data.askForPassword && data.authMethod !== 'keyboard-interactive') return false;
   const authMethod = data.authMethod || 'password';
 
@@ -420,6 +424,40 @@ function readForwardRules(value: unknown): ForwardRule[] {
   return rules;
 }
 
+type ConnectionArchive = { connections: ConnectionData[]; folders?: ConnectionFolder[] };
+
+function checkedConnection(row: ConnectionData): ConnectionData {
+  if (row.protocol === 'WEB') return normalizeWebConnection(row);
+  rejectWebData(row);
+  return row;
+}
+
+// The old importer accepts any object with a connections array. Use a
+// different envelope so it cannot interpret a Web destination as SSH.
+export function serializeConnections(payload: ConnectionArchive): string {
+  const connections = payload.connections.map(row => {
+    const checked = checkedConnection(row);
+    if (checked.protocol === 'WEB') delete checked.lastConnected;
+    return checked;
+  });
+  const data = { ...payload, connections };
+  return JSON.stringify(connections.some(c => c.protocol === 'WEB')
+    ? { kind: 'r-shell-connections', version: 4, configuration: data } : data, null, 2);
+}
+
+function parseConnections(json: string): ConnectionArchive {
+  const bundle = JSON.parse(json) as Partial<ConnectionArchive> & {
+    kind?: string; version?: number; configuration?: ConnectionArchive;
+  };
+  const current = bundle?.kind === 'r-shell-connections' && bundle.version === 4
+    && !('connections' in bundle);
+  const payload = current ? bundle.configuration : bundle;
+  if (!Array.isArray(payload?.connections) || (!current && (
+    bundle.kind !== undefined || bundle.version !== undefined || payload.connections.some(c => c.protocol === 'WEB')
+  ))) throw new Error('Invalid connection archive');
+  return { ...payload, connections: payload.connections.map(checkedConnection) };
+}
+
 export class ConnectionStorageManager {
   static applyCredentialBindings(updates: ConnectionData[]): void {
     const rows = this.getConnections();
@@ -528,7 +566,11 @@ export class ConnectionStorageManager {
   static getConnections(): ConnectionData[] {
     const connections = readStoredArray<ConnectionData>(CONNECTIONS_STORAGE_KEY, 'Saved connections');
     for (const connection of connections) {
-      if (connection?.forwardRules !== undefined) {
+      if (connection?.protocol === 'WEB') {
+        // An invalid entry stays visible for repair, but cannot be launched.
+        try { Object.assign(connection, normalizeWebConnection(connection)); }
+        catch { connection.host = ''; connection.port = 0; }
+      } else if (connection?.forwardRules !== undefined) {
         connection.forwardRules = readForwardRules(connection.forwardRules);
       }
     }
@@ -580,10 +622,15 @@ export class ConnectionStorageManager {
       folder: connection.folder || 'All Connections',
     };
 
-    connections.push(newConnection);
+    const saved = checkedConnection(newConnection);
+    if (saved.protocol === 'WEB') {
+      if (getStorageCorruption().connections) throw new Error('Cannot write saved connections');
+      delete saved.lastConnected;
+    }
+    connections.push(saved);
     persistConnections(connections);
 
-    return newConnection;
+    return saved;
   }
 
   /**
@@ -593,8 +640,11 @@ export class ConnectionStorageManager {
   static saveConnectionWithId(id: string, connection: Omit<ConnectionData, 'id' | 'createdAt'>): ConnectionData {
     const connections = this.getConnections();
 
-    // Check if connection with this ID already exists
+    // This method is reserved for sessions that have already connected.
     const existingIndex = connections.findIndex(c => c.id === id);
+    if (connection.protocol === 'WEB' || connection.web !== undefined || connections[existingIndex]?.protocol === 'WEB') {
+      throw new Error('Web entries cannot own a session');
+    }
 
     const newConnection: ConnectionData = {
       ...connection,
@@ -627,7 +677,11 @@ export class ConnectionStorageManager {
     if (index === -1) return null;
 
     const previous = connections[index];
-    const next = { ...previous, ...updates };
+    const next = checkedConnection({ ...previous, ...updates });
+    if ((previous.protocol === 'WEB') !== (next.protocol === 'WEB')) {
+      throw new Error('Cannot convert a session to or from a web entry');
+    }
+    if (previous.web?.url !== next.web?.url) delete next.lastConnected;
     // A new SSH route must not inherit permission to open listeners for
     // the previous target, including during a save-and-reconnect.
     if (previous.forwardRules?.length && next.forwardRules && !sameForwardingRoute(previous, next)) {
@@ -957,6 +1011,7 @@ export class ConnectionStorageManager {
                 name: c.name,
                 type: 'connection' as const,
                 protocol: c.protocol,
+                webOrigin: webOrigin(c),
                 host: c.host,
                 username: c.username,
                 port: c.port,
@@ -1010,10 +1065,10 @@ export class ConnectionStorageManager {
   static exportConnections(): string {
     const credentials = displayCredentials();
     const connections = this.getConnections().map(connection =>
-      transferLinks(withoutSecrets(withCredentialNames(connection, credentials)))
+      connection.protocol === 'WEB' ? connection : transferLinks(withoutSecrets(withCredentialNames(connection, credentials)))
     );
     const folders = this.getFolders();
-    return JSON.stringify({ connections, folders }, null, 2);
+    return serializeConnections({ connections, folders });
   }
 
   /**
@@ -1038,14 +1093,7 @@ export class ConnectionStorageManager {
         );
       }
 
-      const imported = JSON.parse(json) as {
-        connections: ConnectionData[];
-        folders?: ConnectionFolder[];
-      };
-
-      if (!imported.connections || !Array.isArray(imported.connections)) {
-        throw new Error('Invalid JSON format');
-      }
+      const imported = parseConnections(json);
 
       const connections = merge ? [...existingConnections] : [];
       const folders = merge ? [...existingFolders] : [];
@@ -1065,6 +1113,12 @@ export class ConnectionStorageManager {
 
       // Import connections with new IDs
       imported.connections.forEach(connection => {
+        if (connection.protocol === 'WEB') {
+          if (locallySealedCredentials?.has(connection.id)) throw new Error('Unexpected web credentials');
+          const { lastConnected: _last, ...entry } = connection;
+          connections.push({ ...entry, folder: entry.folder || 'All Connections', id: crypto.randomUUID(), createdAt: new Date().toISOString() });
+          return;
+        }
         const importedConnection = transferLinks(withoutSecrets(connection), importedCredentialIds);
         // A backup may describe a listener but cannot authorize it on this machine.
         if (importedConnection.forwardRules !== undefined) {
@@ -1122,6 +1176,7 @@ export interface ConnectionTreeNode {
   type: 'folder' | 'connection';
   path?: string;
   protocol?: string;
+  webOrigin?: string;
   host?: string;
   port?: number;
   username?: string;

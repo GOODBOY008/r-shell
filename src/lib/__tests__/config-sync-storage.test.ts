@@ -314,6 +314,88 @@ describe('portable configuration projection', () => {
   });
 });
 
+describe('Web connections in sync v4', () => {
+  const web = { url: 'https://example.org:8443/console?tab=hosts#list', route: { kind: 'direct' } };
+  const fields = { protocol: 'WEB', name: 'Console', host: 'example.org', port: 8443, username: '', web,
+    favorite: true, tags: ['ops'], description: 'Hosts', sortOrder: 5 };
+  const local = { ...fields, id: 'a', createdAt: '2025-01-01', lastConnected: '2026-02-02', folder: 'All Connections' };
+  const remote = { ...fields, folderId: '$root' };
+  const v4 = (extra: SyncRecords = {}): SyncSnapshot => ({
+    ...snapshot({ ...captureConfig(), 'connections/a': remote, ...extra }), version: 4,
+  });
+
+  it('projects only public fields and keeps device history only for an unchanged URL', () => {
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...local, host: 'stale', port: 80 }]));
+    const before = readStorageImage();
+    const records = captureConfig(before, true);
+    expect(records['connections/a']).toEqual(remote);
+    expect(records['credentials/connections/a']).toBeUndefined();
+    const apply = () => JSON.parse(buildStorageImage({ ...snapshot(records), version: 4 }, before, true)['r-shell-connections']!);
+    expect(apply()).toEqual([local]);
+    records['connections/a'] = { ...remote, web: { ...web, url: 'https://example.org:8443/other' } };
+    expect(apply()[0]).not.toHaveProperty('lastConnected');
+    localStorage.clear();
+    writeStorageImage(buildStorageImage({ ...snapshot(records), version: 4 }, readStorageImage(), false));
+    expect(captureConfig()).toEqual(records);
+  });
+
+  it('does not move SSH credentials or forwarding rules to Web connections that reuse an ID', () => {
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...conn(), password: 'v1:n:c', credentialId: 'user',
+      privateKeyPath: '/key', forwardRules: [{ startOnConnect: true }], lastConnected: local.lastConnected }]));
+    const after = buildStorageImage(v4(), readStorageImage(), false);
+    expect(JSON.parse(after['r-shell-connections']!)).toEqual([{ ...fields, id: 'a', folder: local.folder, createdAt: expect.any(String) }]);
+  });
+
+  it.each([1, 2, 3] as const)('fails closed on a Web connection in a v%i snapshot', version => {
+    expect(() => buildStorageImage({ ...v4(), version }, readStorageImage(), false)).toThrow('SYNC_VERSION');
+  });
+
+  it('rejects unsupported routes, mismatched projections, unsafe URLs and non-Web fields', () => {
+    const before = readStorageImage();
+    const apply = (changes: object) => buildStorageImage(v4({ 'connections/a': { ...remote, ...changes } }), before, false);
+    for (const changes of [{ host: 'other' }, { port: 443 }, { username: 'someone' }, { protocol: 'SSH' },
+      { web: null }, { web: { ...web, route: { kind: 'ssh' } } }, { web: { ...web, url: 'https://user:pw@example.org:8443/' } },
+      { web: { ...web, url: 'https://example.org:8443/?token=secret' } }, { credentialId: 'id' }, { authMethod: 'password' },
+      { forwardRules: [] }, { profileId: 'profile' }, { lastConnected: local.lastConnected }]) {
+      expect(() => apply(changes)).toThrow(/^SYNC_/);
+    }
+    expect(() => buildStorageImage(v4({ 'profiles/p': fields }), before, false)).toThrow();
+    expect(readStorageImage()).toEqual(before);
+    for (const changes of [{ password: 'v1:n:c' }, { protocol: 'SSH' }, { web: undefined }]) {
+      localStorage.setItem('r-shell-connections', JSON.stringify([{ ...local, ...changes }]));
+      expect(() => captureConfig(undefined, true)).toThrow(/^SYNC_/);
+    }
+  });
+
+  it('rejects credential, monitor and dashboard references to a Web destination', () => {
+    const before = readStorageImage();
+    const attempts = [
+      { 'credentials/connections/a': { values: { password: 'v1:n:c' } } },
+      { 'monitors/a': captureConfig()['monitors/$global'] },
+      { 'dashboards/b': { sources: [{ connectionIds: ['a'] }] } },
+    ];
+    for (const extra of attempts) {
+      expect(() => buildStorageImage(v4(extra), before, false)).toThrow('SYNC_REFERENCES');
+    }
+  });
+
+  it('drops stale Web targets and leaves existing SSH monitor commands enabled', () => {
+    const global = { ...defaultMonitorConfig(), modules: [{ ...newCommandMonitor(), name: 'Load', command: 'uptime' }] };
+    const board = newDashboard('Status');
+    board.sources = [{ ...newDashboardSource(), name: 'Load', command: 'uptime', connectionIds: ['a', 'ssh'] }];
+    localStorage.setItem('r-shell-connections', JSON.stringify([conn('ssh')]));
+    localStorage.setItem('r-shell-monitor-config', JSON.stringify({ version: 1, global, overrides: { a: global } }));
+    localStorage.setItem('r-shell-dashboards', JSON.stringify({ version: 3, dashboards: [board] }));
+    const before = readStorageImage();
+    localStorage.setItem('r-shell-connections', JSON.stringify([conn('ssh'), local]));
+    const records = captureConfig();
+    expect(records['monitors/a']).toBeUndefined();
+    expect(records[`dashboards/${board.id}`]).toMatchObject({ sources: [{ connectionIds: ['ssh'] }] });
+    const after = buildStorageImage({ ...snapshot(records), version: 4 }, before, false);
+    expect(JSON.parse(after['r-shell-monitor-config']!).global.modules[0].enabled).toBe(true);
+  });
+});
+
 describe('shared credential sync projection', () => {
   const store = 'r-shell-shared-credentials';
   const account = { id: 'account-id', name: 'Fleet account', username: 'user', domain: 'corp', updatedAt: '2026-01-01', password: 'v1:device:sealed' };
@@ -328,7 +410,7 @@ describe('shared credential sync projection', () => {
     localStorage.setItem('r-shell-connection-profiles', JSON.stringify([{ ...conn('profile'), credentialId: account.id }]));
   });
 
-  it('transfers each account once and binds references to its authenticated owner', () => {
+  it.each([3, 4] as const)('transfers each account once and binds references to its authenticated owner in v%i', version => {
     const records = captureConfig(undefined, true);
     expect(stable(records).match(/v1:device:sealed/g)).toHaveLength(1);
     expect(records['credentials/connections/a']).toMatchObject({ values: {
@@ -338,7 +420,7 @@ describe('shared credential sync projection', () => {
     expect(records['credentials/profiles/profile']).toEqual({ values: { credentialId: account.id } });
     expect(stable(records['connections/a'])).not.toContain(account.id);
     localStorage.clear();
-    const after = buildStorageImage({ ...snapshot(records), version: 3 }, readStorageImage(), true);
+    const after = buildStorageImage({ ...snapshot(records), version }, readStorageImage(), true);
     expect(JSON.parse(after[store]!)).toEqual([account, vnc]);
     const [target, screen] = JSON.parse(after['r-shell-connections']!);
     expect(target).toMatchObject({ credentialId: account.id, jumpHosts: [hop] });

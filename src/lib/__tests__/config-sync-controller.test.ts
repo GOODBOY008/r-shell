@@ -44,6 +44,25 @@ describe('sync commit coordination', () => {
     expect(invoke).toHaveBeenCalledWith('config_sync_commit', expect.objectContaining({ allowUpgrade: true }));
   });
 
+  it('validates a conflict choice introducing the first Web connection before approving v4', async () => {
+    const web = { protocol: 'WEB', name: 'Console', host: 'example.org', port: 443, username: '', folderId: '$root',
+      web: { url: 'https://example.org/app', route: { kind: 'direct' } } };
+    preview.upgradeRequired = true;
+    preview.snapshot.version = 3;
+    preview.conflicts = [{ key: 'connections/web', local: web, remote: null }];
+    const sync = await controller();
+    await sync.prepareSync(false);
+    expect(called('config_sync_commit')).toBe(false);
+    // The backend resolves the choice and returns the upgraded snapshot.
+    preview.snapshot.version = 4;
+    preview.snapshot.records['connections/web'] = web;
+    const choices = { 'connections/web': 'local' } as const;
+    await sync.commitSync(choices);
+    expect(invoke).toHaveBeenCalledWith('config_sync_commit', expect.objectContaining({ choices, allowUpgrade: true }));
+    expect(sync.getSyncView().phase).toBe('synced');
+    expect(captureConfig()['connections/web']).toMatchObject(web);
+  });
+
   it('recovers the old apply journal before switching storage and clears its displayed sync time', async () => {
     localStorage.setItem('rshell-config-sync-last-success', 'old time');
     const before = readStorageImage();

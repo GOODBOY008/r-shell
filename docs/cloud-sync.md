@@ -80,6 +80,16 @@ survive when the authentication route is unchanged. Folder defaults stay local.
 Shared credentials and prompt requirements use format v3. Review the upgrade
 before applying it. Older devices need a compatible R-Shell to sync again.
 
+Direct Web connections require format v4. Review the upgrade before the first
+upload and update every device that uses this sync location. Removing the last
+Web connection does not downgrade the remote format. Backups without Web
+entries continue to use the earlier formats.
+
+The entire URL, including the path, query and fragment, is connection metadata.
+It travels even when credential sync is off and can appear in a plain export.
+Use a stable address without tokens or other secrets. Browser cookies, sign-in
+state, local open history and approvals stay on the device.
+
 Each device can separately enable **Sync managed SSH private keys on this device**.
 Import keys in **Settings → Security → SSH keys** and mark individual keys as
 portable. Managed keys and key references require at least format v2. Confirm

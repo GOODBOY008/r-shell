@@ -8,6 +8,7 @@ import { SHORTCUT_DEFINITIONS, findConflicts, migrateLegacyShortcutBindings } fr
 import { parseKeyboardShortcut, SHORTCUT_BINDINGS_VERSION } from '../keyboard-shortcut-model';
 import { defaultMonitorConfig, validCommandMonitor, BUILTIN_MONITORS } from '../monitor-config';
 import { validDashboard } from '../dashboard-config';
+import { normalizeWebConnection } from '../web-connection';
 import type { SyncRecords, SyncSnapshot } from './types';
 
 type Row = Record<string, unknown>;
@@ -19,6 +20,8 @@ export const CONFIG_KEYS = [
 ] as const;
 const APP_FIELDS = ['defaultProtocol', 'connectionTimeout', 'keepAliveInterval', 'autoReconnect',
   'theme', 'connectionListFontSize', 'showConnectionHost'] as const;
+const WEB_FIELDS = ['name', 'protocol', 'web', 'host', 'port', 'username', 'favorite', 'color', 'tags',
+  'description', 'notes', 'sortOrder'] as const;
 const CONNECTION_FIELDS = ['askForPassword', 'proxyCredentialId', 'tunnelCredentialId', 'name', 'host', 'port', 'username', 'protocol', 'authMethod', 'favorite', 'color',
   'managedKeyId', 'tunnelManagedKeyId', 'tags', 'description', 'notes', 'profileId', 'terminalOnly', 'compression', 'keepAlive', 'keepAliveInterval',
   'serverAliveCountMax', 'ftpsEnabled', 'ftpsVerifyCert', 'proxyType', 'proxyHost', 'proxyPort',
@@ -82,7 +85,21 @@ function keyFlags(value: unknown): KeyFlags {
   return flags as KeyFlags;
 }
 const anyFlag = (flags: KeyFlags) => flags.target || flags.tunnel || flags.hops.some(Boolean);
+
+// A browser bookmark cannot own SSH options, credentials or device bindings.
+// Validate before projection so a malformed row cannot lose its destination.
+function webConnection(row: Row, incoming: boolean): Row {
+  allowed(row, [...WEB_FIELDS, ...(incoming ? ['folderId'] : ['id', 'createdAt', 'lastConnected', 'folder'])]);
+  let result: Row;
+  const { folderId: _folder, ...entry } = row;
+  try { result = normalizeWebConnection(entry); }
+  catch { throw new Error('SYNC_INVALID_DATA'); }
+  if (incoming && stable(entry) !== stable(result)) throw new Error('SYNC_INVALID_DATA');
+  return pick(result, WEB_FIELDS);
+}
+
 function connection(row: Row, hop = false): Row {
+  if (row.protocol === 'WEB' || row.web !== undefined) throw new Error('SYNC_INVALID_DATA');
   // Never publish a usable vault ID outside its bound, opted-in credentials
   // record. A receiving device without that record must ask or require repair.
   const result = pick(transferLinks(row, undefined, hop), hop ? HOP_FIELDS : CONNECTION_FIELDS);
@@ -204,8 +221,13 @@ export function captureConfig(image = readStorageImage(), includeCredentials = f
   for (const [prefix, key] of [['connections', CONFIG_KEYS[0]], ['profiles', CONFIG_KEYS[2]]] as const) {
     for (const [index, row] of unique(array(json(image, key, []))).entries()) {
       const name = `${prefix}/${id(row.id)}`;
+      const position = prefix === 'connections' ? { folderId: folderId(row.folder), sortOrder: row.sortOrder ?? index } : {};
+      if (prefix === 'connections' && row.protocol === 'WEB') {
+        records[name] = { ...webConnection(row, false), ...position };
+        continue;
+      }
       const owner = withCredentialNames(row, shared);
-      records[name] = { ...connection(owner), ...(prefix === 'connections' ? { folderId: folderId(row.folder), sortOrder: row.sortOrder ?? index } : {}) };
+      records[name] = { ...connection(owner), ...position };
       if (includeCredentials) {
         const values = secrets(stripLinkedSecrets(row));
         if (Object.keys(values).length) records[`credentials/${name}`] = { values };
@@ -237,14 +259,14 @@ export function captureConfig(image = readStorageImage(), includeCredentials = f
   for (const [name, config] of Object.entries(object(monitors.overrides))) {
     // Deleted connections can leave device-local overrides behind. Omitting
     // them here lets the merge retire their previous synchronized records.
-    if (records[`connections/${id(name)}`]) records[`monitors/${name}`] = monitor(config);
+    if (isSessionTarget(records, name)) records[`monitors/${name}`] = monitor(config);
   }
   const dashboards = object(json(image, CONFIG_KEYS[9], { version: 3, dashboards: [] }));
   if (![1, 2, 3].includes(dashboards.version as number)) throw new Error('SYNC_VERSION');
   for (const row of unique(array(dashboards.dashboards))) {
     const projected = dashboard(row); // Validate before retiring stale local references.
     const sources: Row[] = array(projected.sources).map(source => ({ ...source,
-      connectionIds: (source.connectionIds as string[]).filter(connectionId => !!records[`connections/${id(connectionId)}`]),
+      connectionIds: (source.connectionIds as string[]).filter(connectionId => isSessionTarget(records, connectionId)),
     })).filter(source => source.connectionIds.length > 0);
     const sourceIds = new Set(sources.map(source => source.id));
     records[`dashboards/${id(row.id)}`] = { ...projected, sources,
@@ -255,11 +277,17 @@ export function captureConfig(image = readStorageImage(), includeCredentials = f
   return records;
 }
 
+function isSessionTarget(records: SyncRecords, connectionId: unknown): boolean {
+  const row = records[`connections/${id(connectionId)}`];
+  return !!row && object(row).protocol !== 'WEB';
+}
+
 function validateReferences(records: SyncRecords): void {
   const paths = new Set<string>();
   for (const [key, value] of Object.entries(records)) {
     if (key.startsWith('credentials/')) {
-      if (!records[key.slice(12)]) throw new Error('SYNC_REFERENCES');
+      const owner = records[key.slice(12)];
+      if (!owner || object(owner).protocol === 'WEB') throw new Error('SYNC_REFERENCES');
       const values = object(object(value).values);
       for (const scope of [values, ...array(values.jumpHosts ?? [])]) {
         for (const field of LINK_FIELDS) if (scope[field] !== undefined) {
@@ -280,9 +308,9 @@ function validateReferences(records: SyncRecords): void {
       const row = object(value);
       if (!records[`folders/${text(row.folderId)}`] || (row.profileId !== undefined && !records[`profiles/${text(row.profileId)}`])) throw new Error('SYNC_REFERENCES');
     }
-    if (key.startsWith('monitors/') && key !== 'monitors/$global' && !records[`connections/${key.slice(9)}`]) throw new Error('SYNC_REFERENCES');
+    if (key.startsWith('monitors/') && key !== 'monitors/$global' && !isSessionTarget(records, key.slice(9))) throw new Error('SYNC_REFERENCES');
     if (key.startsWith('dashboards/')) for (const source of array(object(value).sources)) {
-      if (!Array.isArray(source.connectionIds) || source.connectionIds.some(connectionId => !records[`connections/${id(connectionId)}`])) throw new Error('SYNC_REFERENCES');
+      if (!Array.isArray(source.connectionIds) || source.connectionIds.some(connectionId => !isSessionTarget(records, connectionId))) throw new Error('SYNC_REFERENCES');
     }
   }
 }
@@ -321,13 +349,13 @@ export function validateShortcutRecords(records: SyncRecords): Record<string, st
 
 /** Build the entire write set first; no partial applies or default-on remote commands. */
 export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, includeCredentials: boolean): StorageImage {
-  if (![1, 2, 3].includes(snapshot.version)) throw new Error('SYNC_VERSION');
+  if (![1, 2, 3, 4].includes(snapshot.version)) throw new Error('SYNC_VERSION');
   const records = object(snapshot.records);
   if (stable(records).length > 16 * 1024 * 1024) throw new Error('SYNC_TOO_LARGE');
   for (const key of Object.keys(records)) {
     const [prefix, ...parts] = key.split('/');
     if (prefix === 'sharedCredentials') {
-      if (snapshot.version !== 3 || parts.length !== 1) throw new Error('SYNC_VERSION');
+      if (snapshot.version < 3 || parts.length !== 1) throw new Error('SYNC_VERSION');
       id(parts[0]);
     } else if (prefix === 'credentials') {
       if (!['connections', 'profiles'].includes(parts[0]) || parts.length !== 2) throw new Error('SYNC_INVALID_DATA');
@@ -360,7 +388,18 @@ export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, 
   const oldProfiles = previousOwners(CONFIG_KEYS[2]);
   const newProfiles = entries('profiles').map(([key, value]) => ({ ...object(value), id: key.slice(9) }));
   const applyConnection = (prefix: string, key: string, value: unknown, old: Row[]): Row => {
-    const row = object(value); allowed(row, [...CONNECTION_FIELDS, 'jumpHosts', 'localKeyRequirements', ...(prefix === 'connections' ? ['folderId'] : [])]);
+    const row = object(value);
+    const identity = key.slice(prefix.length + 1);
+    const previous = old.find(c => c.id === identity && (c.protocol === 'WEB') === (row.protocol === 'WEB'));
+    const metadata = { id: identity, createdAt: previous?.createdAt ?? new Date().toISOString(),
+      ...(prefix === 'connections' ? { folder: folderPath(records, text(row.folderId)) } : { updatedAt: previous?.updatedAt ?? new Date().toISOString() }) };
+    if (row.protocol === 'WEB') {
+      if (snapshot.version < 4 || prefix !== 'connections') throw new Error('SYNC_VERSION');
+      const shared = webConnection(row, true);
+      const sameUrl = previous && stable(previous.web) === stable(shared.web);
+      return { ...shared, ...metadata, ...(sameUrl ? pick(previous, ['lastConnected']) : {}) };
+    }
+    allowed(row, [...CONNECTION_FIELDS, 'jumpHosts', 'localKeyRequirements', ...(prefix === 'connections' ? ['folderId'] : [])]);
     const shared = connection(row);
     if ((row.proxyCredentialId !== undefined && row.proxyCredentialId !== '?') ||
         (row.tunnelCredentialId !== undefined && row.tunnelCredentialId !== '?') ||
@@ -374,10 +413,8 @@ export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, 
     const ended = keyFlags(object(keyRequirements ?? {}).ended);
     const device = (source: Row, withoutKey: boolean): Row => Object.fromEntries(Object.entries(pick(source, DEVICE_FIELDS)).filter(([field, v]) =>
       !withoutKey || !(field === 'privateKey' || field === 'privateKeyPath' || (field === 'identityFiles' && keyFiles(v)))));
-    const identity = key.slice(prefix.length + 1); const previous = old.find(c => c.id === identity);
     const same = previous && authBinding(previous, oldProfiles) === authBinding(row, newProfiles);
-    const merged: Row = { ...shared, ...(keyRequirements ? { syncKeyRequirements: keyRequirements } : {}), id: identity, createdAt: previous?.createdAt ?? new Date().toISOString(),
-      ...(prefix === 'connections' ? { folder: folderPath(records, text(row.folderId)) } : { updatedAt: previous?.updatedAt ?? new Date().toISOString() }),
+    const merged: Row = { ...shared, ...(keyRequirements ? { syncKeyRequirements: keyRequirements } : {}), ...metadata,
       ...(previous ? pick(previous, ['lastConnected', 'rdpLastScalingMode']) : {}), ...(same ? device(previous, ended.target) : {}) };
     // A synchronized server change must not give the new server access to
     // local services. Retain this device's definitions for manual review.
@@ -448,7 +485,8 @@ export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, 
   const oldMonitor = object(json(before, CONFIG_KEYS[8], { global: defaultMonitorConfig(), overrides: {} }));
   const oldOverrides = object(oldMonitor.overrides);
   const changedTargets = new Set(connections.filter(c => {
-    const old = oldConnections.find(o => o.id === c.id);
+    if (c.protocol === 'WEB') return false;
+    const old = oldConnections.find(o => o.id === c.id && o.protocol !== 'WEB');
     return !old || authBinding(old, oldProfiles) !== authBinding(c, profiles);
   }).map(c => text(c.id)));
   const monitors: Row = { version: 1, global: defaultMonitorConfig(), overrides: {} };

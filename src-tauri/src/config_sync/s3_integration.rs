@@ -627,7 +627,32 @@ async fn credentials_roundtrip(store: &dyn ObjectStore) -> Result<(), String> {
     desktop.apply(store, &first, &choices).await?;
     let published = store.read(FILE).await?.unwrap();
     assert!(!published.body.contains("first-password"));
+
+    // Upgrading an existing vault is a separate decision. Public-only
+    // devices receive the site even when they opt out of secrets.
+    let site = json!({
+        "name":"Website", "protocol":"WEB", "host":"site.test", "port":443,
+        "username":"", "folderId":"$root",
+        "web":{"url":"https://site.test/#/nodes","route":{"kind":"direct"}}
+    });
+    desktop
+        .records
+        .insert("connections/site".into(), site.clone());
+    let mut upgrade = desktop.preview(store).await?;
+    assert_eq!(upgrade.snapshot.version, 4);
+    assert!(upgrade.upgrade_required);
+    upgrade.upgrade_required = false;
+    assert_eq!(
+        desktop.apply(store, &upgrade, &choices).await.unwrap_err(),
+        "SYNC_VERSION"
+    );
+    assert_eq!(store.read(FILE).await?.unwrap().etag, published.etag);
+    upgrade.upgrade_required = true;
+    desktop.apply(store, &upgrade, &choices).await?;
     let public = laptop.preview(store).await?;
+    assert_eq!(public.snapshot.records["connections/site"], site);
+    assert_eq!(public.snapshot.version, 4);
+    assert!(!public.upgrade_required);
     assert!(!public
         .snapshot
         .records

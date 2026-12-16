@@ -673,7 +673,7 @@ function AppContent() {
 
     const connectionIdToLoad = tab.originalConnectionId || tab.id;
     const connectionData = ConnectionStorageManager.getConnection(connectionIdToLoad);
-    if (!connectionData) {
+    if (!connectionData || connectionData.protocol === 'WEB') {
       console.warn(`[Restore] Connection ${connectionIdToLoad} not found in storage`);
       markFailed();
       return false;
@@ -972,7 +972,7 @@ function AppContent() {
       // from reusing a stale session from a previously closed tab that was never
       // disconnected. This guarantees a fresh TCP connection with the latest config.
       const connectionData = ConnectionStorageManager.getConnection(connection.id);
-      if (!connectionData) return;
+      if (!connectionData || connectionData.protocol === 'WEB') return;
 
       const hasCredentials = await prepareSavedConnection(connectionData);
 
@@ -1176,7 +1176,7 @@ function AppContent() {
     }
     const originalConnectionId = tabToDuplicate.originalConnectionId || tabId;
     const connectionData = ConnectionStorageManager.getConnection(originalConnectionId);
-    if (!connectionData) {
+    if (!connectionData || connectionData.protocol === 'WEB') {
       notify.error(t('app.cannotDuplicate'), {
         description: t('app.cannotDuplicateDesc'),
       });
@@ -1328,7 +1328,7 @@ function AppContent() {
 
     const originalConnectionId = tabToReconnect.originalConnectionId || tabId;
     const connectionData = ConnectionStorageManager.getConnection(originalConnectionId);
-    if (!connectionData) {
+    if (!connectionData || connectionData.protocol === 'WEB') {
       clearReconnectRetry(tabId);
       notify.error(t('app.cannotReconnect'), {
         description: t('app.cannotReconnectDesc'),
@@ -1919,7 +1919,7 @@ function AppContent() {
   const handleEditConnection = useCallback((connection: ConnectionNode) => {
     if (connection.type === 'connection') {
       const connectionData = ConnectionStorageManager.getConnection(connection.id);
-      if (connectionData) {
+      if (connectionData && connectionData.protocol !== 'WEB') {
         setEditingConnection(toConnectionConfig(connectionData));
         setConnectionDialogOpen(true);
         setPendingConnectionId(null);
@@ -2171,7 +2171,7 @@ function AppContent() {
     }
 
     const connectionData = ConnectionStorageManager.getConnection(connectionId);
-    if (!connectionData) {
+    if (!connectionData || connectionData.protocol === 'WEB') {
       notify.error(t('app.connectionNotFound'), {
         description: t('app.connectionNotFoundDesc2'),
       });
