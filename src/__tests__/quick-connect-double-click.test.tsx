@@ -20,12 +20,13 @@
  */
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, act } from '@testing-library/react';
+import { cleanup, render, act, screen, fireEvent, within, waitFor } from '@testing-library/react';
 import type { TerminalGroupState } from '../lib/terminal-group-types';
 import App from '../App';
 
 const lifecycle = vi.hoisted(() => ({
   invoke: vi.fn(),
+  openUrl: vi.fn(),
   toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() },
   stateHistory: [] as TerminalGroupState[],
 }));
@@ -84,6 +85,7 @@ vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async () => vi.fn()),
 }));
 
+vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: lifecycle.openUrl }));
 vi.mock('sonner', () => ({ toast: lifecycle.toast }));
 
 vi.mock('../components/terminal/grid-renderer', async () => {
@@ -163,6 +165,25 @@ describe('double-click on a Recent Connections connect row', () => {
   afterEach(() => {
     cleanup();
     localStorage.clear();
+  });
+
+  it('opens Web recents in the browser after confirmation without creating a session', async () => {
+    const { webConnectionFields } = await import('../lib/web-connection');
+    const url = 'https://pve1.lan:8006/#console';
+    localStorage.setItem('r-shell-connections', JSON.stringify([{
+      ...webConnectionFields(url), name: 'Proxmox', id: 'web-1', folder: 'All Connections',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    }]));
+    lifecycle.invoke.mockImplementation(async cmd => cmd === 'get_system_locale' ? 'en-US' : {});
+    render(<App />);
+    await act(async () => { fireQuickConnect('web-1'); });
+    const dialog = await screen.findByRole('alertdialog');
+    expect(lifecycle.openUrl).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Open in browser' }));
+    await waitFor(() => expect(lifecycle.openUrl).toHaveBeenCalledWith(url));
+    expect(JSON.parse(localStorage.getItem('r-shell-connections')!)[0].lastConnected).toBeTruthy();
+    expect(lifecycle.invoke.mock.calls.map(([cmd]) => cmd)).not.toContain('ssh_connect');
+    expect(lifecycle.stateHistory.every(s => s.groups['group-1'].tabs.length === 0)).toBe(true);
   });
 
   it('starts only one backend connect and ends with a single tab', async () => {

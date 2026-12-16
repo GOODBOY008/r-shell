@@ -1,4 +1,42 @@
 {
+  "webConnection": {
+    "form": {
+      "new": "Nova conexão Web",
+      "edit": "Editar conexão Web",
+      "hint": "Abra o site e faça login no navegador padrão.",
+      "address": "URL do site",
+      "destination": "Site de destino",
+      "publicAddress": "As URLs podem ser exportadas e sincronizadas. Não inclua senhas, tokens ou links temporários neste campo.",
+      "invalid": "Insira uma URL HTTP ou HTTPS completa sem credenciais ou tokens de acesso.",
+      "favorite": "Adicionar aos favoritos",
+      "tags": "Tags",
+      "tagsHint": "Separe as tags com vírgulas",
+      "saveOpen": "Salvar e abrir",
+      "changed": "Esta conexão foi alterada ou excluída. Abra-a novamente antes de salvar.",
+      "missingFolder": "Esta pasta não existe mais. Escolha outra pasta.",
+      "unsupported": "Esta conexão está incompleta ou usa uma rota incompatível. Crie uma conexão Web para abrir o site diretamente.",
+      "saveFailed": "Não foi possível salvar esta conexão Web. Verifique o armazenamento local e tente de novo."
+    },
+    "tree": {
+      "openNamed": "Abrir {{name}} no navegador",
+      "copyUrl": "Copiar URL",
+      "copied": "URL copiada para a área de transferência",
+      "copyFailed": "Não foi possível copiar a URL",
+      "lastOpened": "Última abertura",
+      "access": "Acesso",
+      "direct": "Direto (navegador do sistema)"
+    },
+    "launch": {
+      "open": "Abrir no navegador",
+      "title": "Abrir este site?",
+      "hint": "Confira o endereço antes de abrir. O navegador do sistema pode usar sua sessão atual.",
+      "remember": "Lembrar deste endereço neste dispositivo",
+      "invalid": "Endereço inválido. Edite a conexão e tente novamente.",
+      "failed": "Não foi possível abrir o navegador do sistema.",
+      "cancel": "Cancelar",
+      "changed": "O endereço mudou. Abra a conexão novamente."
+    }
+  },
   "folderCredentials": {
     "title": "Credencial padrão",
     "hint": "Para novas conexões neste dispositivo",

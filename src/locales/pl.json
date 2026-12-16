@@ -1,4 +1,42 @@
 {
+  "webConnection": {
+    "form": {
+      "new": "Nowe połączenie WWW",
+      "edit": "Edytuj połączenie WWW",
+      "hint": "Otwórz stronę i zaloguj się w domyślnej przeglądarce.",
+      "address": "Adres URL witryny",
+      "destination": "Witryna docelowa",
+      "publicAddress": "Adresy URL mogą trafić do eksportu i synchronizacji. Nie wpisuj haseł, tokenów ani tymczasowych odnośników.",
+      "invalid": "Wpisz pełny adres HTTP lub HTTPS bez danych logowania i tokenów.",
+      "favorite": "Dodaj do ulubionych",
+      "tags": "Tagi",
+      "tagsHint": "Oddziel tagi przecinkami",
+      "saveOpen": "Zapisz i otwórz",
+      "changed": "Połączenie zostało zmienione lub usunięte. Otwórz je ponownie przed zapisaniem.",
+      "missingFolder": "Ten folder już nie istnieje. Wybierz inny folder.",
+      "unsupported": "Połączenie jest niekompletne lub używa nieobsługiwanej trasy. Aby otworzyć stronę bezpośrednio, utwórz nowe połączenie WWW.",
+      "saveFailed": "Nie udało się zapisać połączenia WWW. Sprawdź pamięć lokalną i spróbuj ponownie."
+    },
+    "tree": {
+      "openNamed": "Otwórz {{name}} w przeglądarce",
+      "copyUrl": "Kopiuj adres URL",
+      "copied": "Skopiowano adres URL do schowka",
+      "copyFailed": "Nie udało się skopiować adresu URL",
+      "lastOpened": "Ostatnio otwarto",
+      "access": "Dostęp",
+      "direct": "Bezpośrednio (przeglądarka systemowa)"
+    },
+    "launch": {
+      "open": "Otwórz w przeglądarce",
+      "title": "Otworzyć tę witrynę?",
+      "hint": "Sprawdź adres przed otwarciem. Przeglądarka systemowa może użyć bieżącej sesji logowania.",
+      "remember": "Zapamiętaj ten adres na tym urządzeniu",
+      "invalid": "Nieprawidłowy adres witryny. Edytuj połączenie i spróbuj ponownie.",
+      "failed": "Nie udało się otworzyć przeglądarki systemowej.",
+      "cancel": "Anuluj",
+      "changed": "Adres uległ zmianie. Otwórz połączenie ponownie."
+    }
+  },
   "folderCredentials": {
     "title": "Domyślne dane logowania",
     "hint": "Dla nowych połączeń na tym urządzeniu",

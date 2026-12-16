@@ -1,4 +1,42 @@
 {
+  "webConnection": {
+    "form": {
+      "new": "New Web Connection",
+      "edit": "Edit Web Connection",
+      "hint": "Open this site and sign in with your default browser.",
+      "address": "Website URL",
+      "destination": "Destination",
+      "publicAddress": "URLs can appear in exports and sync. Keep passwords, tokens and temporary links out of this field.",
+      "invalid": "Enter a full HTTP or HTTPS URL without credentials or sign-in tokens.",
+      "favorite": "Add to favorites",
+      "tags": "Tags",
+      "tagsHint": "Separate tags with commas",
+      "saveOpen": "Save and open",
+      "changed": "This connection changed or was deleted. Reopen it before saving.",
+      "missingFolder": "This folder no longer exists. Choose another folder.",
+      "unsupported": "This connection is incomplete or uses an unsupported route. Create a new Web connection to open the site directly.",
+      "saveFailed": "Could not save this Web connection. Check your local storage and try again."
+    },
+    "tree": {
+      "openNamed": "Open {{name}} in browser",
+      "copyUrl": "Copy URL",
+      "copied": "URL copied to clipboard",
+      "copyFailed": "Could not copy URL",
+      "lastOpened": "Last opened",
+      "access": "Access",
+      "direct": "Direct (system browser)"
+    },
+    "launch": {
+      "open": "Open in browser",
+      "title": "Open this website?",
+      "hint": "Check the address before you open it. The system browser may use your existing login.",
+      "remember": "Remember this address on this device",
+      "invalid": "This website address is invalid. Edit the connection and try again.",
+      "failed": "Could not open the system browser.",
+      "cancel": "Cancel",
+      "changed": "The address changed. Open the connection again."
+    }
+  },
   "folderCredentials": {
     "title": "Default credential",
     "hint": "For new connections on this device",

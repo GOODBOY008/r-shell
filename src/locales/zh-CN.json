@@ -1,4 +1,42 @@
 {
+  "webConnection": {
+    "form": {
+      "new": "新建 Web 连接",
+      "edit": "编辑 Web 连接",
+      "hint": "在默认浏览器中打开网站并登录。",
+      "address": "网址",
+      "destination": "目标站点",
+      "publicAddress": "网址可能随配置一起导出和同步，请勿填写密码、令牌或临时链接。",
+      "invalid": "请输入完整的 HTTP 或 HTTPS 网址，请勿包含凭据或登录令牌。",
+      "favorite": "添加到收藏夹",
+      "tags": "标签",
+      "tagsHint": "使用逗号分隔多个标签",
+      "saveOpen": "保存并打开",
+      "changed": "此连接已更改或删除，请重新打开后再保存。",
+      "missingFolder": "此文件夹已不存在，请选择其他文件夹。",
+      "unsupported": "此连接信息不完整或使用了不支持的路由。如要直连此网站，请新建 Web 连接。",
+      "saveFailed": "无法保存此 Web 连接，请检查本地存储后重试。"
+    },
+    "tree": {
+      "openNamed": "在浏览器中打开 {{name}}",
+      "copyUrl": "复制网址",
+      "copied": "网址已复制到剪贴板",
+      "copyFailed": "无法复制网址",
+      "lastOpened": "最近打开",
+      "access": "访问方式",
+      "direct": "直连（系统浏览器）"
+    },
+    "launch": {
+      "open": "在浏览器中打开",
+      "title": "打开此网站？",
+      "hint": "打开前请核对地址。系统浏览器可能会使用你现有的登录状态。",
+      "remember": "在此设备上记住此地址",
+      "invalid": "网站地址无效，请编辑连接后重试。",
+      "failed": "无法打开系统浏览器。",
+      "cancel": "取消",
+      "changed": "地址已更改，请重新打开连接。"
+    }
+  },
   "folderCredentials": {
     "title": "默认凭据",
     "hint": "仅用于本机在此文件夹中新建的连接",

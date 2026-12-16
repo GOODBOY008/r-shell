@@ -27,7 +27,7 @@ import {
   DropdownMenuLabel
 } from './ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from './ui/tooltip';
-import { ConnectionStorageManager, type ConnectionData } from '@/lib/connection-storage';
+import { useRecentConnections, type RecentConnection } from '@/lib/use-recent-connections';
 import { formatKeyboardShortcut, focusedFindCommand, terminalShortcutBinding } from '@/lib/keyboard-shortcuts';
 import { useShortcutBindings, type ShortcutCommandId } from '@/lib/shortcut-registry';
 import type { UpdateAnnouncement } from './update-checker';
@@ -47,6 +47,7 @@ import {
   Scissors,
   ArrowRight,
   ArrowLeft,
+  Globe,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
@@ -86,7 +87,7 @@ interface MenuBarProps {
   findCommand?: ShortcutCommandId;
   onNextTab?: () => void;
   onPreviousTab?: () => void;
-  onRecentConnectionSelect?: (connection: ConnectionData) => void;
+  onRecentConnectionSelect?: (connection: RecentConnection) => void;
   hasActiveConnection?: boolean;
   hasActiveTerminal?: boolean;
   hasActiveLocalShell?: boolean;
@@ -155,26 +156,7 @@ export function MenuBar({
   const [menuFindCommand, setMenuFindCommand] = useState(findCommand);
   const terminalActionsAvailable = hasActiveTerminal ?? hasActiveConnection;
 
-  // Load recent connections
-  const [recentConnections, setRecentConnections] = useState<ConnectionData[]>([]);
-
-  useEffect(() => {
-    // Load recent connections on mount and whenever the component updates
-    const loadRecentConnections = () => {
-      const connections = ConnectionStorageManager.getRecentConnections(5); // Get top 5 recent connections
-      setRecentConnections(connections);
-    };
-
-    loadRecentConnections();
-
-    // Listen for storage changes to update recent connections
-    const handleStorageChange = () => {
-      loadRecentConnections();
-    };
-
-    window.addEventListener('storage', handleStorageChange);
-    return () => window.removeEventListener('storage', handleStorageChange);
-  }, []);
+  const recentConnections = useRecentConnections(5);
 
   const handleDragRegionDoubleClick = useCallback(() => {
     // On non-macOS, data-tauri-drag-region doesn't zoom on double-click, so we do it manually
@@ -236,8 +218,11 @@ export function MenuBar({
                     onClick={() => onRecentConnectionSelect?.(connection)}
                   >
                     <span className="flex items-center gap-2">
+                      {connection.protocol === 'WEB' && <Globe className="size-4" aria-hidden="true" />}
                       <span className="font-medium">{connection.name}</span>
-                      <span className="text-xs text-muted-foreground">({connection.username}@{connection.host})</span>
+                      <span className="text-xs text-muted-foreground" dir="ltr">
+                        ({connection.protocol === 'WEB' ? connection.webOrigin : `${connection.username}@${connection.host}`})
+                      </span>
                     </span>
                   </DropdownMenuItem>
                 ))
