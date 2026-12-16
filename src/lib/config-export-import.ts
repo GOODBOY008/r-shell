@@ -17,9 +17,11 @@ import { version as packageVersion } from '../../package.json';
 import { readLocalTextFile, writeLocalTextFile } from './local-file-access';
 import {
   ConnectionStorageManager,
+  serializeConnections,
   type ConnectionData,
   type ConnectionFolder,
 } from './connection-storage';
+import { normalizeWebConnection, rejectWebData } from './web-connection';
 import {
   SECRET_FIELDS,
   isBackupSealed,
@@ -166,6 +168,23 @@ function referencesManagedKey(value: unknown): boolean {
   return !!value.managedKeyId || !!value.tunnelManagedKeyId || referencesManagedKey(value.jumpHosts);
 }
 
+// Only top-level connections in a v4 archive can launch a browser. Validate
+// before staging any changes, including when a caller skips the file picker.
+// Keep the original public metadata intact until the archive is authenticated.
+function validateBundle(bundle: ConfigBundle): ConfigBundle {
+  const { version, data } = bundle;
+  if (![1, 2, 3, 4].includes(version)) throw new Error('Unsupported configuration backup.');
+  if (data.connections) {
+    if (!Array.isArray(data.connections.connections)) throw new Error('Invalid connections list.');
+    for (const row of data.connections.connections) {
+      if (version === 4 && row?.protocol === 'WEB') normalizeWebConnection(row);
+      else rejectWebData(row);
+    }
+  }
+  for (const profile of data.profiles ?? []) rejectWebData(profile);
+  return bundle;
+}
+
 // v3.4.2 accepts any numeric version with a data field. The new envelope
 // makes it reject an unsupported backup before applying any configuration.
 function serializeBundle(bundle: ConfigBundle): string {
@@ -191,12 +210,15 @@ export async function exportAllConfig(options: ExportOptions = {}): Promise<bool
     const archiveIds = options.credentialsPassphrase
       ? new Map(shared.map(entry => [entry.id, crypto.randomUUID()])) : undefined;
     const connections = ConnectionStorageManager.getConnections()
-      .map(connection => withCredentialNames(stripLinkedSecrets(connection), shared));
+      .map(connection => connection.protocol === 'WEB'
+        ? normalizeWebConnection(connection)
+        : withCredentialNames(stripLinkedSecrets(connection), shared));
     const folders = ConnectionStorageManager.getFolders();
     if (connections.length || folders.length) {
       bundle.data.connections = {
         connections: connections.map((c) => {
           const clone = transferLinks(withoutSecrets({ ...c }), archiveIds) as Record<string, unknown>;
+          if (c.protocol === 'WEB') delete clone.lastConnected;
           for (const field of EXPORT_STRIPPED_FIELDS) {
             delete clone[field];
           }
@@ -246,6 +268,8 @@ export async function exportAllConfig(options: ExportOptions = {}): Promise<bool
     if (archiveIds?.size || [...connections, ...profiles].some(c => c.askForPassword || LINK_FIELDS.some(field => c[field]) || c.jumpHosts?.some(h => h.credentialId))) {
       bundle.version = 3;
     }
+    if (connections.some(c => c.protocol === 'WEB')) bundle.version = 4;
+    validateBundle(bundle);
 
     // 2. Ask where to save -----------------------------------------------------
     const dateStr = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
@@ -358,9 +382,9 @@ export async function pickConfigBundle(): Promise<ConfigBundle | null> {
     const raw = await readLocalTextFile(filePath);
     const value: unknown = JSON.parse(raw);
     if (!isRecord(value)) throw new Error('Invalid config file');
-    if ((value.version === 2 || value.version === 3) && value.kind === 'r-shell-config' && isRecord(value.configuration) && !('data' in value)) {
-      return { version: value.version, exportedAt: String(value.exportedAt), appVersion: String(value.appVersion),
-        data: value.configuration };
+    if (typeof value.version === 'number' && value.version >= 2 && value.kind === 'r-shell-config' && isRecord(value.configuration) && !('data' in value)) {
+      return validateBundle({ version: value.version, exportedAt: String(value.exportedAt), appVersion: String(value.appVersion),
+        data: value.configuration });
     }
     if (typeof value.version !== 'number' || !isRecord(value.data)) {
       throw new Error('Invalid config file: missing version or data block.');
@@ -370,7 +394,7 @@ export async function pickConfigBundle(): Promise<ConfigBundle | null> {
         referencesManagedKey(value.data.profiles)) {
       throw new Error('Unsupported configuration backup.');
     }
-    return value as unknown as ConfigBundle;
+    return validateBundle(value as unknown as ConfigBundle);
   } catch (error) {
     console.error('[config-import] Failed:', error);
     throw error;
@@ -497,11 +521,11 @@ export async function applyConfigBundle(
       language: false,
     };
 
-    const { data } = bundle;
+    const { data } = validateBundle(bundle);
     // Manual imports allocate new profile IDs. Rebind the host reference so
     // this restored configuration can subsequently join a cloud space.
     const profileIds = new Map<string, string>();
-    if (bundle.version === 2 || bundle.version === 3) {
+    if (bundle.version >= 2) {
       for (const profile of data.profiles ?? []) {
         if (!profile.id || profileIds.has(profile.id)) throw new Error('Invalid profile identity');
         profileIds.set(profile.id, crypto.randomUUID());
@@ -524,7 +548,11 @@ export async function applyConfigBundle(
         try {
           const decrypted = parseCredentialsBlock(await openFromBackup(credentialsPassphrase, block.sealed));
           if (decrypted.metadata !== credentialMetadata(bundle)) throw new WrongPassphraseError();
-          if (decrypted.shared && (bundle.version !== 3 ||
+          if (data.connections?.connections.some(c => c.protocol === 'WEB' &&
+              Object.prototype.hasOwnProperty.call(decrypted.connections, c.id))) {
+            throw new WrongPassphraseError();
+          }
+          if (decrypted.shared && (bundle.version < 3 ||
               decrypted.shared.some(entry => typeof entry.id !== 'string' || !/^[a-zA-Z0-9_$:.-]{1,128}$/.test(entry.id)))) {
             throw new WrongPassphraseError();
           }
@@ -557,7 +585,7 @@ export async function applyConfigBundle(
       }
     }
 
-    if (bundle.version === 2 || bundle.version === 3) {
+    if (bundle.version >= 2) {
       const include = 'managedKeys' in data && !skipCredentials;
       if (include && (!credentialsPassphrase || !isBackupSealed(data.managedKeys))) {
         throw new WrongPassphraseError();
@@ -580,7 +608,6 @@ export async function applyConfigBundle(
     if (data.connections) {
       // Re-seal restored secrets with this machine's master key separately
       // from the untrusted JSON, whose secret fields are stripped on import.
-      // A malformed list is left for importConnections to reject.
       const payload = profileIds.size ? {
         ...data.connections,
         connections: data.connections.connections.map(connection => connection.profileId && profileIds.has(connection.profileId)
@@ -616,7 +643,7 @@ export async function applyConfigBundle(
         }
       }
       result.connections = ConnectionStorageManager.importConnections(
-        JSON.stringify(payload),
+        serializeConnections(payload),
         merge,
         locallySealedCredentials,
         importedIds,

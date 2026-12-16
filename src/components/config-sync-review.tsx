@@ -4,7 +4,20 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { Button } from './ui/button';
 import { closeSyncReview, commitSync, discardSyncPreview, getSyncView, openSyncReview, prepareSync, startConfigSync, subscribeSync } from '@/lib/config-sync/controller';
 import { notify } from '@/lib/notifications';
+import { parseWebUrl } from '@/lib/web-connection';
 import type { SyncChoices, SyncConflict } from '@/lib/config-sync/types';
+
+// A relationship conflict can contain several nested connections. Keep paths
+// distinguishable without rendering potentially private queries or fragments.
+function reviewField(key: string, value: unknown) {
+  if (key !== 'web' || !value || typeof value !== 'object' || !('url' in value)) return value;
+  try {
+    const url = parseWebUrl(typeof value.url === 'string' ? value.url : '');
+    return { ...value, url: url.origin + url.pathname + (url.search ? '?…' : '') + (url.hash ? '#…' : '') };
+  } catch {
+    return { url: '…' };
+  }
+}
 
 function ConflictRow({ conflict, choice, onChange, disabled }: { conflict: SyncConflict; choice?: 'local' | 'remote'; onChange: (choice: 'local' | 'remote') => void; disabled: boolean }) {
   const { t } = useTranslation();
@@ -21,7 +34,7 @@ function ConflictRow({ conflict, choice, onChange, disabled }: { conflict: SyncC
       return [data.name, updatedAt, t('cloudSync.credentialChanged')].filter(Boolean).join(' · ');
     }
     if (fingerprint || conflict.key.startsWith('credentials/')) return t('cloudSync.credentialChanged');
-    return JSON.stringify(data, null, 2);
+    return JSON.stringify(data, reviewField, 2);
   };
   return <fieldset disabled={disabled} className="rounded-lg border p-3 space-y-3 min-w-0">
     <legend className="px-1 text-sm font-medium">{title} {fingerprint}</legend>

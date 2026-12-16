@@ -10,6 +10,7 @@ mod s3;
 mod s3_integration;
 mod settings;
 mod shared;
+mod web;
 
 use provider::ObjectStore;
 use settings::{Options, Target};
@@ -386,13 +387,7 @@ fn local_plain(raw: &Records, key: &[u8], enabled: bool) -> Result<Records, Stri
         value["binding"] = model::binding(raw, owner);
     }
     let validation = Snapshot {
-        version: if shared::needs_v3(&records) {
-            3
-        } else if managed::needs_v2(&records) {
-            2
-        } else {
-            1
-        },
+        version: model::record_version(&records),
         vault_id: "local".into(),
         records: records.clone(),
         ..Default::default()
@@ -911,11 +906,10 @@ async fn prepare(
     let preview = Preview {
         plan_id: id.clone(),
         first_sync: runtime.stored.base.is_none(),
-        // A conflicting host can introduce the first managed reference only if
-        // the user selects its local side. Request consent on that preview too.
+        // The preview uses the remote side of unresolved conflicts. Consent
+        // must also cover upgrades introduced by selecting a local record.
         upgrade_required: candidate.version > remote.version
-            || (remote.version == 1 && managed::needs_v2(&local))
-            || (remote.version < 3 && shared::needs_v3(&local)),
+            || model::record_version(&local) > remote.version,
         snapshot: for_device(
             &candidate,
             &records,
