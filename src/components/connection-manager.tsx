@@ -38,6 +38,7 @@ import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { ConnectionStorageManager, type ConnectionTreeNode as ConnectionNode } from '../lib/connection-storage';
 import type { RecentConnection } from '../lib/use-recent-connections';
 import { savedWebAddress } from '../lib/use-web-launcher';
+import { DEFAULT_BAUD_RATE, isStreamProtocol, isSupportedProtocol } from '../lib/protocol-config';
 import { SshConfigImportDialog } from './ssh-config-import-dialog';
 import { SharedCredentialManager } from './shared-credential-manager';
 import { FolderCredentialMenu } from './folder-credential-menu';
@@ -629,6 +630,7 @@ export function ConnectionManager({
 
   const selectedConnection = getSelectedConnection(connections);
   const selectedWeb = selectedConnection?.protocol === 'WEB';
+  const isSerial = selectedConnection?.protocol === 'Serial';
 
   const toggleExpanded = (nodeId: string) => {
     const updateNode = (nodes: ConnectionNode[]): ConnectionNode[] => {
@@ -971,7 +973,7 @@ export function ConnectionManager({
                         <div className="font-medium truncate" style={connectionNameStyle}>{conn.name}</div>
                         {showConnectionHost && (
                           <div className="text-muted-foreground truncate" dir="ltr" style={connectionHostStyle}>
-                            {conn.protocol === 'WEB' ? conn.webOrigin : `${conn.username}@${conn.host}`}
+                            {conn.protocol === 'WEB' ? conn.webOrigin : conn.username ? `${conn.username}@${conn.host}` : conn.host}
                           </div>
                         )}
                       </div>
@@ -1162,12 +1164,12 @@ export function ConnectionManager({
                 <>
                   <Separator />
                   <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-medium">{t('connectionManager.host')}</span>
-                      <span className="text-xs">{selectedConnection.host}</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="shrink-0 text-xs font-medium">{t(isSerial ? 'terminalStream.serialDevice' : 'connectionManager.host')}</span>
+                      <span className="break-all text-end text-xs" dir="ltr">{selectedConnection.host}</span>
                     </div>
 
-                    {selectedConnection.username && (
+                    {!isStreamProtocol(selectedConnection.protocol) && selectedConnection.username && (
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-medium">{t('connectionManager.username')}</span>
                         <span className="text-xs">{selectedConnection.username}</span>
@@ -1175,9 +1177,11 @@ export function ConnectionManager({
                     )}
 
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-medium">{t('connectionManager.port')}</span>
+                      <span className="text-xs font-medium">{t(isSerial ? 'terminalStream.baudRate' : 'connectionManager.port')}</span>
                       <span className="text-xs">
-                        {selectedConnection.port || (selectedConnection.protocol === 'SSH' ? 22 : 23)}
+                        {isSerial
+                          ? selectedConnection.baudRate ?? DEFAULT_BAUD_RATE
+                          : selectedConnection.port ?? (selectedConnection.protocol === 'SSH' ? 22 : 23)}
                       </span>
                     </div>
                   </div>
@@ -1189,7 +1193,12 @@ export function ConnectionManager({
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="shrink-0 text-xs font-medium">{t(selectedWeb ? 'webConnection.tree.access' : 'connectionManager.protocol')}</span>
-                  <span className="text-end text-xs">{selectedWeb ? t('webConnection.tree.direct') : selectedConnection.protocol}</span>
+                  <span className="text-end text-xs">
+                    {selectedWeb ? t('webConnection.tree.direct')
+                      : selectedConnection.protocol && !isSupportedProtocol(selectedConnection.protocol)
+                      ? t('connectionDialog.unsupportedProtocol', { protocol: selectedConnection.protocol })
+                      : selectedConnection.protocol}
+                  </span>
                 </div>
 
                 <ConnectionNotes notes={selectedConnection.notes} />

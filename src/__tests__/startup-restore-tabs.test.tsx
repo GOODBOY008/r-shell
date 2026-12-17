@@ -19,6 +19,8 @@ import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import App from '../App';
+import { ConnectionStorageManager } from '../lib/connection-storage';
+import { closeTerminalStream } from '../lib/terminal-stream';
 import { setRestoreTimingForTests } from '../lib/restore-timing';
 import { APP_SETTINGS_STORAGE_KEY } from '../lib/keyboard-shortcuts';
 import { RESTORE_SESSIONS_ON_STARTUP_KEY } from '../lib/startup-restore';
@@ -102,7 +104,7 @@ vi.mock('sonner', () => ({ toast: lifecycle.toast }));
 vi.mock('@/components/connection-dialog', async () => {
   const ReactModule = await import('react');
   return {
-    ConnectionDialog: () => ReactModule.createElement('div'),
+    ConnectionDialog: ({ open }: { open: boolean }) => open ? ReactModule.createElement('div', { role: 'dialog' }) : null,
   };
 });
 vi.mock('@/components/connection-manager', async () => {
@@ -222,8 +224,9 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     lifecycle.clearActiveConnectionsCalls = 0;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     cleanup();
+    await closeTerminalStream(TAB_IDS[0]);
     setRestoreTimingForTests({ connectTimeoutMs: 15_000, overallTimeoutMs: 60_000 });
   });
 
@@ -259,6 +262,35 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     const secondId = (sshConnectCalls()[1][1] as { request: { connection_id: string } }).request.connection_id;
     expect(secondId).toBe('conn-2');
     expect(lifecycle.toast.info).not.toHaveBeenCalled();
+  });
+
+  it('offers a retry when restoring a busy Serial device, then opens it without SSH (#402)', async () => {
+    const layout = makeSavedLayout();
+    layout.groups['group-1'].tabs[0].protocol = 'Serial';
+    saveState(layout);
+    lifecycle.activeConnections[0].protocol = 'Serial';
+    const request = { protocol: 'Serial', serialDevice: '/dev/ttyUSB0', baudRate: 57600 };
+    ConnectionStorageManager.updateConnection(TAB_IDS[0], {
+      ...request, host: request.serialDevice, port: 0, username: '', password: undefined,
+    });
+    const invoke = lifecycle.invoke.getMockImplementation()!;
+    const open = vi.fn().mockRejectedValueOnce('Device is busy').mockResolvedValue(undefined);
+    lifecycle.invoke.mockImplementation((command, args) =>
+      command === 'terminal_stream_open' ? open(args) : invoke(command, args));
+
+    render(<App />);
+    const connect = await screen.findByRole('button', { name: 'Connect' });
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledWith({ runId: expect.stringMatching(/^stream-[\da-f-]{36}$/i), request });
+    expect(screen.queryByTestId('pty')).toBeNull();
+
+    fireEvent.click(connect);
+    expect(await screen.findByTestId('pty')).toBeTruthy();
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(open.mock.calls[1][0].request).toEqual(request);
+    expect(open.mock.calls[1][0].runId).not.toBe(open.mock.calls[0][0].runId);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd.startsWith('ssh_'))).toHaveLength(0);
   });
 
   it('reopens no tabs and starts no connection when the setting is off', async () => {

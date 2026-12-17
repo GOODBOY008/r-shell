@@ -39,7 +39,8 @@ import { beginConnect, endConnect, nextDuplicateId } from './lib/connect-guard';
 import { ConnectionProfileManager } from './lib/connection-profiles';
 import { openConnectionSecrets, sealLegacySecrets, sealSecret, isLegacyPlaintext, CONNECT_SECRET_FIELDS, SECRET_FIELDS } from './lib/credential-crypto';
 import type { DetachedSession } from './components/connection-manager';
-import { isDesktopProtocol } from './lib/protocol-config';
+import { isDesktopProtocol, isStreamProtocol, isSupportedProtocol } from './lib/protocol-config';
+import { closeTerminalStream, getStreamSource, openTerminalStream, type StreamSource } from './lib/terminal-stream';
 import { buildSftpConnectRequest, buildSshConnectRequest, getConnectionTimeoutSetting } from './lib/ssh-connect-request';
 import { sshConnect } from '@/lib/ssh-connect';
 import { sftpConnect, cancelSshConnect, sshRouteTimeoutMs, SshConnectionError } from '@/lib/ssh-auth-flow';
@@ -158,6 +159,12 @@ async function prepareSavedConnection(connection: ConnectionData, interactive = 
   if (!connectionHasCredentials(opened)) return false;
   Object.assign(connection, opened);
   return true;
+}
+
+function tabConnection({ name, host, username, protocol, terminalOnly }: ConnectionConfig) {
+  const tabType: TerminalTab['tabType'] = isDesktopProtocol(protocol) ? 'desktop'
+    : protocol === 'SFTP' || protocol === 'FTP' ? 'file-browser' : 'terminal';
+  return { name, host, username, protocol, tabType, terminalOnly: !!terminalOnly };
 }
 
 function AppContent() {
@@ -426,6 +433,10 @@ function AppContent() {
   // connection.
   const disconnectTabBackend = useCallback((tab: TerminalTab, remainingTabs: TerminalTab[], released: Set<string>) => {
     if (tab.tabType === 'dashboard') return;
+    if (isStreamProtocol(tab.protocol)) {
+      void closeTerminalStream(tab.id).catch(error => notify.error(t('terminalStream.ioError', { message: String(error) })));
+      return;
+    }
     if (tab.tabType === 'local-terminal') {
       void closeLocalShell(tab.id).catch(error => notify.error(t('localShell.closeFailed'), { description: String(error) }));
       return;
@@ -664,6 +675,58 @@ function AppContent() {
     })();
   }, []);
 
+  // Older SSH tabs may omit protocol. Never route unknown imports to SSH.
+  const checkProtocol = useCallback((protocol: string | undefined, tabProtocol?: string) => {
+    for (const value of [protocol, tabProtocol]) {
+      if (value !== undefined && !isSupportedProtocol(value)) {
+        notify.error(t('connectionDialog.unsupportedProtocol', { protocol: value }));
+        return false;
+      }
+    }
+    return true;
+  }, [t]);
+
+  // Stream sessions have no credential phase. A pending tab gives the user a
+  // way to cancel even while DNS or a serial device open is still in flight.
+  const connectStream = useCallback(async (
+    source: StreamSource, tabId: string, options: { existing?: boolean; originalConnectionId?: string } = {},
+  ): Promise<boolean> => {
+    const { name, protocol } = source;
+    const host = protocol === 'Serial' ? source.serialDevice ?? source.host : source.host;
+    const connection = { name, protocol, host, username: '', tabType: 'terminal' as const, terminalOnly: false };
+    if (options.existing) {
+      dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'pending' });
+      dispatch({ type: 'UPDATE_TAB_CONNECTION', tabId, connection });
+    } else {
+      dispatch({ type: 'ADD_TAB', groupId: stateRef.current.activeGroupId, tab: {
+        ...connection, id: tabId, originalConnectionId: options.originalConnectionId,
+        connectionStatus: 'pending', reconnectCount: 0,
+      } });
+    }
+    setFailedPendingTabIds(prev => {
+      if (!prev.has(tabId)) return prev;
+      const next = new Set(prev);
+      next.delete(tabId);
+      return next;
+    });
+    try {
+      if (!await openTerminalStream(tabId, source)) return false;
+    } catch (error) {
+      setFailedPendingTabIds(prev => new Set(prev).add(tabId));
+      notify.error(t('app.connectionFailed'), {
+        description: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+    dispatch({ type: 'RECONNECT_TAB', tabId });
+    try {
+      ConnectionStorageManager.updateLastConnected(options.originalConnectionId ?? tabId);
+    } catch (error) {
+      console.warn('Unable to update the last connection time', error);
+    }
+    return true;
+  }, [dispatch, t]);
+
   // Reconnect one tab restored from the previous session. The tab already
   // exists in the restored layout, so this never ADD_TABs. On failure the tab
   // stays `pending` and is marked failed so its placeholder offers a Connect
@@ -678,6 +741,21 @@ function AppContent() {
     const connectionData = ConnectionStorageManager.getConnection(connectionIdToLoad);
     if (!connectionData || connectionData.protocol === 'WEB') {
       console.warn(`[Restore] Connection ${connectionIdToLoad} not found in storage`);
+      markFailed();
+      return false;
+    }
+    if (!checkProtocol(connectionData.protocol, tab.protocol)) {
+      markFailed();
+      return false;
+    }
+    if (isStreamProtocol(connectionData.protocol)) {
+      if (tab.tabType === 'editor') return false;
+      return connectStream(connectionData, tab.id, { existing: true, originalConnectionId: tab.originalConnectionId });
+    }
+    if (isStreamProtocol(tab.protocol)) {
+      // A saved profile changed transport since this tab was last used.
+      // Show the new identity and wait for an explicit Connect before login.
+      dispatch({ type: 'UPDATE_TAB_CONNECTION', tabId: tab.id, connection: tabConnection(toConnectionConfig(connectionData)) });
       markFailed();
       return false;
     }
@@ -755,7 +833,7 @@ function AppContent() {
       markFailed();
       return false;
     }
-  }, [dispatch]);
+  }, [dispatch, checkProtocol, connectStream]);
 
   // Chrome-style lazy restore: a background tab from the previous session
   // reconnects the first time it becomes the active tab, not at startup.
@@ -977,6 +1055,11 @@ function AppContent() {
       const connectionData = ConnectionStorageManager.getConnection(connection.id);
       if (!connectionData) return;
       if (connectionData.protocol === 'WEB') return openWeb(connectionData.id);
+      if (!checkProtocol(connectionData.protocol)) return;
+      if (isStreamProtocol(connectionData.protocol)) {
+        await connectStream(connectionData, nextDuplicateId(connection.id), { originalConnectionId: connection.id });
+        return;
+      }
 
       const hasCredentials = await prepareSavedConnection(connectionData);
 
@@ -1181,12 +1264,18 @@ function AppContent() {
     }
     const originalConnectionId = tabToDuplicate.originalConnectionId || tabId;
     const connectionData = ConnectionStorageManager.getConnection(originalConnectionId);
-    if (!connectionData || connectionData.protocol === 'WEB') {
+    const stream = getStreamSource(tabId, connectionData);
+    if (stream) {
+      await connectStream(stream, nextDuplicateId(originalConnectionId), { originalConnectionId });
+      return;
+    }
+    if (!connectionData || connectionData.protocol === 'WEB' || isStreamProtocol(tabToDuplicate.protocol)) {
       notify.error(t('app.cannotDuplicate'), {
         description: t('app.cannotDuplicateDesc'),
       });
       return;
     }
+    if (!checkProtocol(connectionData.protocol, tabToDuplicate.protocol)) return;
 
     const hasCredentials = await prepareSavedConnection(connectionData);
 
@@ -1278,7 +1367,7 @@ function AppContent() {
         description: error instanceof Error ? error.message : t('app.duplicationErrorDesc'),
       });
     }
-  }, [allTabs, state.activeGroupId, dispatch, t, openLocalTerminal]);
+  }, [allTabs, state.activeGroupId, dispatch, t, openLocalTerminal, checkProtocol, connectStream]);
 
   // Automatic full-reconnect retry
   //
@@ -1333,11 +1422,25 @@ function AppContent() {
 
     const originalConnectionId = tabToReconnect.originalConnectionId || tabId;
     const connectionData = ConnectionStorageManager.getConnection(originalConnectionId);
-    if (!connectionData || connectionData.protocol === 'WEB') {
+    const stream = getStreamSource(tabId, connectionData);
+    if (stream) {
+      clearReconnectRetry(tabId);
+      if (tabToReconnect.tabType === 'editor') return;
+      if (!isStreamProtocol(tabToReconnect.protocol)) {
+        disconnectTabBackend(tabToReconnect, allTabs.filter(tab => tab.id !== tabId), new Set());
+      }
+      await connectStream(stream, tabId, { existing: true, originalConnectionId: tabToReconnect.originalConnectionId });
+      return;
+    }
+    if (!connectionData || connectionData.protocol === 'WEB' || isStreamProtocol(tabToReconnect.protocol)) {
       clearReconnectRetry(tabId);
       notify.error(t('app.cannotReconnect'), {
         description: t('app.cannotReconnectDesc'),
       });
+      return;
+    }
+    if (!checkProtocol(connectionData.protocol, tabToReconnect.protocol)) {
+      clearReconnectRetry(tabId);
       return;
     }
 
@@ -1520,7 +1623,7 @@ function AppContent() {
         description: error instanceof Error ? error.message : t('app.reconnectionErrorDesc'),
       });
     }
-  }, [allTabs, dispatch, t, clearReconnectRetry]);
+  }, [allTabs, dispatch, t, clearReconnectRetry, checkProtocol, connectStream, disconnectTabBackend]);
 
   // A double-click on a placeholder's Connect button (or a retry timer
   // firing while a manual reconnect is still running) would start two
@@ -1716,10 +1819,8 @@ function AppContent() {
   }, [dispatch]);
 
   const handleConnectionDialogConnect = useCallback(async (config: ConnectionConfig) => {
+    if (!checkProtocol(config.protocol)) return;
     const tabId = config.id || `connection-${Date.now()}`;
-    // Both the new-connection dialog and quick connect arrive here after
-    // authenticating. Existing-tab activation alone bypasses this callback.
-    startSavedForwards(tabId, config);
     const isSftp = config.protocol === 'SFTP';
     const isFtp = config.protocol === 'FTP';
     const isFileBrowser = isSftp || isFtp;
@@ -1729,6 +1830,14 @@ function AppContent() {
     const current = stateRef.current;
     const existingTab = current.tabToGroupMap[tabId];
 
+    if (isStreamProtocol(config.protocol)) {
+      await connectStream(config, tabId, { existing: !!existingTab });
+      return;
+    }
+
+    // Both the new-connection dialog and quick connect arrive here after
+    // authenticating. Existing-tab activation alone bypasses this callback.
+    startSavedForwards(tabId, config);
     if (existingTab) {
       // Tab exists - activate it and update status
       for (const group of Object.values(current.groups)) {
@@ -1770,7 +1879,7 @@ function AppContent() {
           });
         }
       } else {
-        // SSH / Telnet / Raw / Serial reconnect. The backend SSH session was
+        // SSH reconnect. The backend SSH session was
         // already (re-)established by the dialog's own ssh_connect invoke, so
         // remount PtyTerminal to open a fresh WebSocket/PTY session on it.
         // (RECONNECT_TAB increments reconnectCount, changing PtyTerminal's key
@@ -1836,7 +1945,7 @@ function AppContent() {
           });
         }
       } else {
-        // SSH/Telnet: create terminal tab (existing behavior)
+        // SSH: create a terminal tab
         const newTab: TerminalTab = {
           id: tabId,
           name: config.name,
@@ -1850,7 +1959,7 @@ function AppContent() {
         dispatch({ type: 'ADD_TAB', groupId: current.activeGroupId, tab: newTab });
       }
     }
-  }, [dispatch, t]);
+  }, [dispatch, t, checkProtocol, connectStream]);
 
   const handleOpenSettings = useCallback(() => {
     setShowLocalShellSettings(false);
@@ -1954,12 +2063,21 @@ function AppContent() {
   }, [handleEditConnection, handleNewTab]);
 
   const handleSaveConnection = useCallback(async (config: ConnectionConfig) => {
-    if (!config.id) return;
+    if (!config.id || !checkProtocol(config.protocol)) return;
 
     // Editor tabs share the saved connection identity, but their names are filenames.
     for (const group of Object.values(state.groups)) {
       for (const tab of group.tabs) {
         if (tab.tabType !== 'editor' && tab.tabType !== 'dashboard' && (tab.id === config.id || tab.originalConnectionId === config.id)) {
+          // Only migrate inactive placeholders. A pending tab can also be an
+          // in-flight connection that still owns its original transport.
+          if (tab.connectionStatus === 'pending' && tab.protocol !== config.protocol &&
+              (failedPendingTabIds.has(tab.id) || lazyRestoreTabIdsRef.current.has(tab.id)) &&
+              (isStreamProtocol(tab.protocol) || isStreamProtocol(config.protocol))) {
+            if (isStreamProtocol(tab.protocol)) await closeTerminalStream(tab.id);
+            dispatch({ type: 'UPDATE_TAB_CONNECTION', tabId: tab.id, connection: tabConnection(config) });
+            continue;
+          }
           dispatch({ type: 'UPDATE_TAB_NAME', tabId: tab.id, name: config.name });
         }
       }
@@ -1970,6 +2088,25 @@ function AppContent() {
       setPendingConnectionId(null);
       const targetTabId = pendingReconnectTabId;
       setPendingReconnectTabId(null);
+
+      // Reuse the existing disconnected/pending tab (created by the initial failed
+      // connection attempt) instead of creating a new one. This avoids leaving a
+      // dead tab behind after the user saves a fix and auto-connects. Prefer the
+      // exact tab that opened the dialog: a primary tab has no
+      // originalConnectionId, and several duplicates would be ambiguous.
+      const pendingTab =
+        (targetTabId ? allTabs.find(tab => tab.tabType !== 'editor' && tab.tabType !== 'dashboard' && tab.id === targetTabId) : undefined) ??
+        allTabs.find(tab =>
+          tab.tabType !== 'editor' && tab.tabType !== 'dashboard' &&
+          tab.originalConnectionId === config.id &&
+          (tab.connectionStatus === 'disconnected' || tab.connectionStatus === 'pending')
+        );
+      const sessionId = pendingTab ? pendingTab.id : nextDuplicateId(config.id);
+
+      if (isStreamProtocol(config.protocol)) {
+        await connectStream(config, sessionId, { existing: !!pendingTab, originalConnectionId: config.id });
+        return;
+      }
 
       // Only a pending login needs secrets. Read the freshly saved links so
       // a rotation made in the nested manager takes effect immediately. An
@@ -1994,20 +2131,6 @@ function AppContent() {
         return;
       }
       Object.assign(config, connect);
-
-      // Reuse the existing disconnected/pending tab (created by the initial failed
-      // connection attempt) instead of creating a new one. This avoids leaving a
-      // dead tab behind after the user saves a fix and auto-connects. Prefer the
-      // exact tab that opened the dialog: a primary tab has no
-      // originalConnectionId, and several duplicates would be ambiguous.
-      const pendingTab =
-        (targetTabId ? allTabs.find(tab => tab.tabType !== 'editor' && tab.tabType !== 'dashboard' && tab.id === targetTabId) : undefined) ??
-        allTabs.find(tab =>
-          tab.tabType !== 'editor' && tab.tabType !== 'dashboard' &&
-          tab.originalConnectionId === config.id &&
-          (tab.connectionStatus === 'disconnected' || tab.connectionStatus === 'pending')
-        );
-      const sessionId = pendingTab ? pendingTab.id : nextDuplicateId(config.id);
 
       const isSftp = config.protocol === 'SFTP';
       const isFtp = config.protocol === 'FTP';
@@ -2082,7 +2205,7 @@ function AppContent() {
           });
         }
       } else {
-        // SSH / Telnet / Raw — connect then create/reuse tab
+        // SSH — connect then create/reuse tab
         try {
           const result = await sshConnect(buildSshConnectRequest(sessionId, config));
 
@@ -2138,7 +2261,7 @@ function AppContent() {
         }
       }
     }
-  }, [state.groups, state.activeGroupId, allTabs, dispatch, t, pendingConnectionId, pendingReconnectTabId]);
+  }, [state.groups, state.activeGroupId, allTabs, dispatch, t, pendingConnectionId, pendingReconnectTabId, failedPendingTabIds, checkProtocol, connectStream]);
 
   // Get recent connections for quick connect
   const recentConnections = useRecentConnections(8);
@@ -2155,6 +2278,7 @@ function AppContent() {
     const existingTab = allTabs.find(tab => tab.tabType !== 'editor' && tab.tabType !== 'dashboard' &&
       (tab.id === connectionId || tab.originalConnectionId === connectionId));
     if (existingTab) {
+      if (!checkProtocol(existingTab.protocol)) return;
       handleTabSelect(existingTab.id);
       notify.info(t('app.alreadyConnected'), {
         description: t('app.alreadyConnectedDesc', { name: existingTab.name }),
@@ -2174,6 +2298,11 @@ function AppContent() {
       notify.error(t('app.connectionNotFound'), {
         description: t('app.connectionNotFoundDesc2'),
       });
+      return;
+    }
+    if (!checkProtocol(connectionData.protocol)) return;
+    if (isStreamProtocol(connectionData.protocol)) {
+      await connectStream(connectionData, connectionId);
       return;
     }
 
@@ -2234,7 +2363,7 @@ function AppContent() {
         });
       }
     }
-  }, [allTabs, detachedSessions, runReattachSession, handleTabSelect, handleConnectionDialogConnect, openWeb, t]);
+  }, [allTabs, detachedSessions, runReattachSession, handleTabSelect, handleConnectionDialogConnect, openWeb, t, checkProtocol, connectStream]);
 
   const handleQuickConnect = useCallback(async (connectionId: string) => {
     if (!beginConnect(connectionId)) return;
@@ -2273,7 +2402,7 @@ function AppContent() {
   const isDesktopTab = activeTab?.tabType === 'desktop';
   // Keep the file list available while editing so users can open the next file.
   const hideExtraPanels = activeSshTab?.terminalOnly || activeTab?.tabType === 'local-terminal' || isFileBrowserTab || isDesktopTab || activeTab?.tabType === 'dashboard'
-    || activeConnection?.protocol === 'SFTP' || activeConnection?.protocol === 'FTP';
+    || isStreamProtocol(activeConnection?.protocol) || activeConnection?.protocol === 'SFTP' || activeConnection?.protocol === 'FTP';
   const showRightSidebar = layout.rightSidebarVisible && hasAnyTabs && !hideExtraPanels;
 
   return (
@@ -2292,8 +2421,8 @@ function AppContent() {
 
       {/* Web menu bar – on macOS shows only layout controls (native system menu handles File/Edit); on Windows/Linux shows full menus */}
       <MenuBar
-        onRecentConnectionSelect={connection => void handleQuickConnect(connection.id)}
         onNewConnection={() => { dispatchShortcutCommand('newSession'); }}
+        onRecentConnectionSelect={connection => void handleQuickConnect(connection.id)}
         onNewTab={() => { dispatchShortcutCommand('newSession'); }}
         onCloseConnection={() => { dispatchShortcutCommand('closeSession'); }}
         onNextTab={() => { dispatchShortcutCommand('nextTab'); }}

@@ -34,17 +34,8 @@ describe('Connection Dialog protocol-specific behavior', () => {
       expect(methods).toEqual(['password', 'anonymous']);
     });
 
-    it('Telnet has only password', () => {
-      const methods = getAuthMethods('Telnet');
-      expect(methods).toEqual(['password']);
-    });
-
-    it('Raw has no auth methods', () => {
-      expect(getAuthMethods('Raw')).toEqual([]);
-    });
-
-    it('Serial has no auth methods', () => {
-      expect(getAuthMethods('Serial')).toEqual([]);
+    it.each(['Telnet', 'Raw', 'Serial'] as const)('%s handles authentication in the terminal', protocol => {
+      expect(getAuthMethods(protocol)).toEqual([]);
     });
   });
 

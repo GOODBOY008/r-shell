@@ -221,7 +221,7 @@ export function MenuBar({
                       {connection.protocol === 'WEB' && <Globe className="size-4" aria-hidden="true" />}
                       <span className="font-medium">{connection.name}</span>
                       <span className="text-xs text-muted-foreground" dir="ltr">
-                        ({connection.protocol === 'WEB' ? connection.webOrigin : `${connection.username}@${connection.host}`})
+                        ({connection.protocol === 'WEB' ? connection.webOrigin : connection.username ? `${connection.username}@${connection.host}` : connection.host})
                       </span>
                     </span>
                   </DropdownMenuItem>

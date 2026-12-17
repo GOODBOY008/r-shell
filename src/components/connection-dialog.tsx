@@ -9,6 +9,7 @@ import { Textarea } from './ui/textarea';
 import { ManagedKeyPicker } from './managed-key-picker';
 import { SharedCredentialPicker } from './shared-credential-picker';
 import { getCredentials, stripLinkedSecrets, withCredentialNames } from '@/lib/credential-links';
+import { LINK_FIELDS } from '@/lib/credential-transfer';
 import { getFolderCredential } from '@/lib/folder-credentials';
 import { useSharedCredentials } from '@/lib/shared-credentials';
 import { KeyPathInput } from './key-path-input';
@@ -28,6 +29,7 @@ import { WebConnectionForm } from './web-connection-form';
 import { ForwardRuleList } from './forward-rule-list';
 import { SECRET_FIELDS, CONNECT_SECRET_FIELDS, isSealed, sealSecret, openSecret, openConnectionSecrets, sealJumpHosts, isPasswordSavingAllowed, type SecretField } from '../lib/credential-crypto';
 import { buildSshConnectRequest } from '../lib/ssh-connect-request';
+import { validateStreamEndpoint } from '@/lib/terminal-stream';
 import { editedKeyRequirements } from '../lib/config-sync/key-bindings';
 import { folderPathFromArg } from '../lib/connection-folder';
 import { APP_SETTINGS_STORAGE_KEY } from '../lib/keyboard-shortcuts';
@@ -46,7 +48,10 @@ import {
   Waypoints,
   ArrowLeftRight,
 } from 'lucide-react';
-import { getDefaultPort, getAuthMethods, getHiddenFields, isDesktopProtocol } from '@/lib/protocol-config';
+import {
+  getDefaultPort, getAuthMethods, getHiddenFields, isDesktopProtocol, isStreamProtocol,
+  isSupportedProtocol, DEFAULT_BAUD_RATE, MAX_BAUD_RATE, SUPPORTED_PROTOCOLS, TERMINAL_PROTOCOLS, type Protocol,
+} from '@/lib/protocol-config';
 import { normalizeRdpScalingPreference, type DesktopScalingMode, type RdpScalingPreference } from '@/lib/desktop-utils';
 
 interface ConnectionDialogProps {
@@ -65,9 +70,11 @@ interface ConnectionDialogProps {
 export interface ConnectionConfig extends SshExtendedOptions {
   id?: string;
   name: string;
-  protocol: 'SSH' | 'Telnet' | 'Raw' | 'Serial' | 'SFTP' | 'FTP' | 'RDP' | 'VNC';
+  protocol: Protocol;
   host: string;
   port: number;
+  serialDevice?: string;
+  baudRate?: number;
   username: string;
   authMethod: 'password' | 'publickey' | 'auto' | 'keyboard-interactive' | 'anonymous';
   password?: string;
@@ -236,6 +243,19 @@ const EMPTY_STORED_SECRETS: StoredSecrets = {
   sudoPassword: '',
 };
 
+const CONNECTION_TABS = [
+  { value: 'connection', label: 'connectionDialog.tab.connection', icon: Server },
+  { value: 'authentication', label: 'connectionDialog.tab.auth', icon: Shield },
+  { value: 'proxy', label: 'connectionDialog.tab.proxy', icon: Network },
+  { value: 'tunnel', label: 'connectionDialog.tab.tunnel', icon: Waypoints },
+  { value: 'forwarding', label: 'portForwarding.title', icon: ArrowLeftRight },
+  { value: 'advanced', label: 'connectionDialog.tab.advanced', icon: TerminalIcon },
+] as const;
+
+function defaultPortInput(protocol: Protocol): number | '' {
+  return protocol === 'Raw' ? '' : getDefaultPort(protocol);
+}
+
 /**
  * Default protocol for NEW connections, from the Settings "Default Protocol"
  * dropdown. Only values the dropdown offers are honored; anything else keeps
@@ -248,7 +268,7 @@ function getDefaultProtocolSetting(): ConnectionConfig['protocol'] {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return 'SSH';
     const value = (parsed as Record<string, unknown>).defaultProtocol;
-    return value === 'SSH' || value === 'Telnet' || value === 'Raw' ? value : 'SSH';
+    return TERMINAL_PROTOCOLS.find(protocol => protocol === value) ?? 'SSH';
   } catch {
     return 'SSH';
   }
@@ -304,7 +324,7 @@ function SessionConnectionDialog({
   pendingLogin = false,
   initialFolder
 }: ConnectionDialogProps) {
-  const prefilledProtocol = getDefaultProtocolSetting();
+  const prefilledProtocol = editingConnection ? 'SSH' : getDefaultProtocolSetting();
   const defaultConfig: ConnectionConfig = {
     name: '',
     protocol: prefilledProtocol,
@@ -344,19 +364,21 @@ function SessionConnectionDialog({
 
   const [webMode, setWebMode] = useState(false);
   const [formConfig, setConfig] = useState<ConnectionConfig>(defaultConfig);
+  const stream = isStreamProtocol(formConfig.protocol);
   const credentials = useSharedCredentials();
   const [suggestion, setSuggestion] = useState<ReturnType<typeof folderSuggestion>>();
   const applySuggestion = !editingConnection && suggestion && formConfig.authMethod === 'password' &&
     (suggestion.account ? ['SSH', 'SFTP', 'FTP', 'RDP'].includes(formConfig.protocol) : formConfig.protocol === 'VNC');
   // Every save and connect below reads this, so removing a key here also ends
   // the synchronized requirement for that key (#344).
-  const config: ConnectionConfig = withCredentialNames({
+  const config: ConnectionConfig = stream ? formConfig : withCredentialNames({
     ...formConfig,
     ...(applySuggestion && (suggestion.account ? { credentialId: suggestion.id } : { vncCredentialId: suggestion.id })),
     syncKeyRequirements: editedKeyRequirements(formConfig, editingConnection),
   }, credentials);
   const isVnc = config.protocol === 'VNC';
   const targetCredential = isVnc ? config.vncCredentialId : config.credentialId;
+  const serial = config.protocol === 'Serial';
   // Sealed secrets of the connection being edited (empty for a new one). A
   // blank form field on save resolves back to these — plaintext is never
   // echoed into the form.
@@ -385,7 +407,8 @@ function SessionConnectionDialog({
   // the field to be empty while editing — React controlled inputs need
   // value="" to render empty, but ConnectionConfig uses strict number types.
   const initialDisplayValues = {
-    port: getDefaultPort(prefilledProtocol) as number | '',
+    port: defaultPortInput(prefilledProtocol),
+    baudRate: DEFAULT_BAUD_RATE as number | '',
     proxyPort: 8080 as number | '',
     tunnelPort: 22 as number | '',
     keepAliveInterval: getDefaultKeepAliveIntervalSetting() as number | '',
@@ -403,7 +426,7 @@ function SessionConnectionDialog({
       setDisplayValues(prev => ({ ...prev, [field]: '' }));
       return;
     }
-    const parsed = parseInt(rawValue, 10);
+    const parsed = stream ? Number(rawValue) : parseInt(rawValue, 10);
     if (!Number.isNaN(parsed)) {
       setDisplayValues(prev => ({ ...prev, [field]: parsed }));
       onValid(parsed);
@@ -421,6 +444,35 @@ function SessionConnectionDialog({
   const [_showSaveProfile, setShowSaveProfile] = useState(false);
   const [saveAsConnection, setSaveAsConnection] = useState(true);
   const { t } = useTranslation();
+  const protocolSupported = isSupportedProtocol(config.protocol);
+  // Validate the displayed numbers. Empty fields retain their previous value
+  // in config, and must not silently reconnect to that old port or baud rate.
+  const endpoint = stream ? validateStreamEndpoint({
+    name: config.name,
+    protocol: config.protocol,
+    host: config.host,
+    port: Number(displayValues.port),
+    serialDevice: config.serialDevice ?? '',
+    baudRate: Number(displayValues.baudRate),
+  }) : null;
+  const endpointError = !protocolSupported
+    ? t('connectionDialog.unsupportedProtocol', { protocol: config.protocol })
+    : endpoint && 'error' in endpoint && endpoint.error;
+  // Keep SSH, proxy and jump credentials out of stream profiles.
+  const streamProfile: ConnectionConfig | null = endpoint && !('error' in endpoint) ? {
+    ...endpoint,
+    name: config.name.trim(),
+    host: endpoint.protocol === 'Serial' ? endpoint.serialDevice : endpoint.host,
+    port: endpoint.protocol === 'Serial' ? 0 : endpoint.port,
+    username: '',
+    authMethod: 'password',
+    notes: config.notes,
+  } : null;
+  const canSubmit = protocolSupported && (!stream || !!streamProfile?.name);
+  const clearsCredentials = stream && editingConnection && (
+    !isStreamProtocol(editingConnection.protocol) || SECRET_FIELDS.some(field => !!previousSecrets[field])
+    || LINK_FIELDS.some(field => !!editingConnection[field]) || !!editingConnection.jumpHosts?.length
+  );
   const [connectionFolder, setConnectionFolder] = useState('All Connections');
   const [availableFolders, setAvailableFolders] = useState<string[]>([]);
   const connectionIdRef = useRef<string | null>(null);
@@ -482,6 +534,11 @@ function SessionConnectionDialog({
         merged.forwardRules = (latest ?? editingConnection).forwardRules;
         originalRules.current = merged.forwardRules ?? [];
         originalForwardRoute.current = latest && forwardingRouteKey(latest);
+        if (merged.protocol === 'Serial') {
+          // Older serial profiles stored the device in the only address field.
+          merged.serialDevice ??= editingConnection.host;
+          merged.host = '';
+        }
         // Stored secrets are never echoed back into the form: the values stay
         // empty and StoredSecretInput shows a fixed mask with Change / Remove.
         merged.password = '';
@@ -494,7 +551,8 @@ function SessionConnectionDialog({
         merged.jumpHosts = merged.jumpHosts?.map(h => ({ ...h, password: '', passphrase: '' }));
         setConfig(merged);
         syncDisplayValues({
-          port: editingConnection.port ?? 22,
+          port: editingConnection.port ?? defaultPortInput(merged.protocol),
+          baudRate: editingConnection.baudRate ?? DEFAULT_BAUD_RATE,
           proxyPort: editingConnection.proxyPort ?? 8080,
           tunnelPort: editingConnection.tunnelPort ?? 22,
           keepAliveInterval: editingConnection.keepAliveInterval ?? 60,
@@ -705,7 +763,7 @@ function SessionConnectionDialog({
   }
 
   const handleConnect = async () => {
-    if (isConnecting) {
+    if (isConnecting || !canSubmit) {
       return;
     }
 
@@ -716,6 +774,19 @@ function SessionConnectionDialog({
     // local bridge, so they must not be guessable (issue #138).
     const connectionId = editingConnection?.id || crypto.randomUUID();
     connectionIdRef.current = connectionId;
+
+    if (streamProfile) {
+      try {
+        if (saveAsConnection) {
+          ConnectionStorageManager.saveConnectionWithId(connectionId, { ...streamProfile, folder: connectionFolder });
+        }
+        onConnect({ ...streamProfile, id: connectionId });
+        onOpenChange(false);
+      } finally {
+        resetConnectionState();
+      }
+      return;
+    }
 
     // Basic validation — anonymous FTP doesn't require a username
     // VNC also doesn't require a username
@@ -787,10 +858,7 @@ function SessionConnectionDialog({
 
     // For SFTP/FTP/RDP/VNC protocols, delegate connection to App.tsx (via onConnect)
     // which calls the appropriate Tauri commands.
-    const isSftpOrFtp = config.protocol === 'SFTP' || config.protocol === 'FTP';
-    const isDesktop = config.protocol === 'RDP' || config.protocol === 'VNC';
-
-    if (isSftpOrFtp || isDesktop) {
+    if (config.protocol !== 'SSH') {
       try {
         // Save connection if requested
         if (editingConnection?.id) {
@@ -894,7 +962,7 @@ function SessionConnectionDialog({
       return;
     }
 
-    // SSH / Telnet / Raw / Serial — connect via ssh_connect
+    // SSH — connect via ssh_connect
     // Save connection config FIRST (consistent with SFTP/FTP/Desktop),
     // so the config is preserved even if the remote server is temporarily unreachable.
     if (editingConnection?.id) {
@@ -1063,8 +1131,8 @@ const handleCancelConnectionAttempt = async () => {
   };
 
   const handleSave = async () => {
-    if (!editingConnection?.id) return;
-    if (pendingLogin && config.askForPassword && !config.password) {
+    if (!editingConnection?.id || !canSubmit) return;
+    if (!stream && pendingLogin && config.askForPassword && !config.password) {
       notify.error(t('connectionDialog.toast.passwordRequired'), {
         description: t('connectionDialog.toast.passwordRequiredDesc'),
       });
@@ -1074,7 +1142,7 @@ const handleCancelConnectionAttempt = async () => {
     // Encrypt secrets for persistence (blank field = keep stored value).
     let sealed: SavedSecrets;
     try {
-      sealed = await resolveSecretsForSave();
+      sealed = streamProfile ? {} : await resolveSecretsForSave();
     } catch {
       notify.error(t('connectionDialog.toast.credentialSyncFailed'));
       return;
@@ -1089,10 +1157,41 @@ const handleCancelConnectionAttempt = async () => {
     }
     const changes = forwardingEdits(editingConnection.id);
     if (!changes) return;
+
+    if (streamProfile) {
+      // updateConnection merges fields. Remove obsolete secrets and key
+      // references when converting a saved connection to a stream.
+      const updates: ConnectionConfig = {
+        ...streamProfile,
+        serialDevice: streamProfile.serialDevice,
+        baudRate: streamProfile.baudRate,
+        ...sshExtendedOptions({}),
+        privateKeyPath: undefined,
+        proxyType: 'none',
+        proxyUsername: undefined,
+        tunnelEnabled: false,
+        tunnelUsername: undefined,
+        tunnelKeyPath: undefined,
+        domain: undefined,
+        x11: undefined,
+        ...changes,
+      };
+      for (const field of SECRET_FIELDS) updates[field] = undefined;
+      ConnectionStorageManager.updateConnection(editingConnection.id, updates);
+      // Saving can resume a pending connection. Let the user close its tab
+      // to cancel while the endpoint is opening.
+      onOpenChange(false);
+      resetConnectionState();
+      await onSave?.({ ...streamProfile, id: editingConnection.id });
+      return;
+    }
+
     // Save updated connection to storage
     ConnectionStorageManager.updateConnection(editingConnection.id, {
       name: config.name,
       host: config.host,
+      serialDevice: undefined,
+      baudRate: undefined,
       port: config.port || 22,
       username: config.username,
       protocol: config.protocol,
@@ -1212,28 +1311,23 @@ const handleCancelConnectionAttempt = async () => {
             }),
             ...(!currentAuthValid && { managedKeyId: undefined }),
             port: defaultPort,
-            ...(!currentAuthValid && { authMethod: validAuthMethods[0] }),
+            ...(!currentAuthValid && { authMethod: validAuthMethods[0] ?? 'password' }),
             ...(value !== 'FTP' && {
               ftpsEnabled: undefined,
               ftpsVerifyCert: undefined,
             }),
           });
-          setDisplayValues(prev => ({ ...prev, port: defaultPort }));
+          setDisplayValues(prev => ({ ...prev, port: defaultPortInput(value) }));
         }}
       >
         <SelectTrigger id="protocol">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value="SSH">SSH</SelectItem>
-          <SelectItem value="SFTP">SFTP</SelectItem>
-          <SelectItem value="FTP">FTP</SelectItem>
-          <SelectItem value="RDP">RDP</SelectItem>
-          <SelectItem value="VNC">VNC</SelectItem>
+          {SUPPORTED_PROTOCOLS.map(protocol => (
+            <SelectItem key={protocol} value={protocol}>{protocol}</SelectItem>
+          ))}
           {!editingConnection && <SelectItem value="WEB">Web</SelectItem>}
-          <SelectItem value="Telnet">Telnet</SelectItem>
-          <SelectItem value="Raw">Raw</SelectItem>
-          <SelectItem value="Serial">Serial</SelectItem>
         </SelectContent>
       </Select>
     </div>
@@ -1264,58 +1358,28 @@ const handleCancelConnectionAttempt = async () => {
             <div>
               <DialogTitle>{editingConnection ? t('connectionDialog.title.edit') : t('connectionDialog.title.new')}</DialogTitle>
               <DialogDescription className="mt-1">
-                {t('connectionDialog.description')}
+                {t(stream ? 'terminalStream.description' : 'connectionDialog.description')}
               </DialogDescription>
             </div>
           </div>
         </DialogHeader>
 
-        <Tabs defaultValue={editingConnection?.askForPassword ? 'authentication' : 'connection'} className="min-h-0 flex-1 flex flex-col overflow-hidden">
+        <Tabs defaultValue={editingConnection?.askForPassword && !isStreamProtocol(editingConnection.protocol) ? 'authentication' : 'connection'} className="min-h-0 flex-1 flex flex-col overflow-hidden">
           <TabsList className="w-full shrink-0 justify-start rounded-none border-b border-border bg-sidebar/30 h-auto p-0 px-4 overflow-x-auto">
-            <TabsTrigger
-              value="connection"
-              className="flex-none items-center gap-2 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:shadow-none px-2.5 py-2.5 text-sm whitespace-nowrap"
-            >
-              <Server className="h-3.5 w-3.5" />
-              <span>{t('connectionDialog.tab.connection')}</span>
-            </TabsTrigger>
-            <TabsTrigger
-              value="authentication"
-              className="flex-none items-center gap-2 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:shadow-none px-2.5 py-2.5 text-sm whitespace-nowrap"
-            >
-              <Shield className="h-3.5 w-3.5" />
-              <span>{t('connectionDialog.tab.auth')}</span>
-            </TabsTrigger>
-            <TabsTrigger
-              value="proxy"
-              className="flex-none items-center gap-2 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:shadow-none px-2.5 py-2.5 text-sm whitespace-nowrap"
-            >
-              <Network className="h-3.5 w-3.5" />
-              <span>{t('connectionDialog.tab.proxy')}</span>
-            </TabsTrigger>
-            <TabsTrigger
-              value="tunnel"
-              className="flex-none items-center gap-2 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:shadow-none px-2.5 py-2.5 text-sm whitespace-nowrap"
-            >
-              <Waypoints className="h-3.5 w-3.5" />
-              <span>{t('connectionDialog.tab.tunnel')}</span>
-            </TabsTrigger>
-            {config.protocol === 'SSH' && (
-              <TabsTrigger
-                value="forwarding"
-                className="flex-none items-center gap-2 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:shadow-none px-2.5 py-2.5 text-sm whitespace-nowrap"
-              >
-                <ArrowLeftRight className="h-3.5 w-3.5" />
-                <span>{t('portForwarding.title')}</span>
-              </TabsTrigger>
-            )}
-            <TabsTrigger
-              value="advanced"
-              className="flex-none items-center gap-2 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:shadow-none px-2.5 py-2.5 text-sm whitespace-nowrap"
-            >
-              <TerminalIcon className="h-3.5 w-3.5" />
-              <span>{t('connectionDialog.tab.advanced')}</span>
-            </TabsTrigger>
+            {CONNECTION_TABS.map(({ value, label, icon: Icon }) => {
+              if (value !== 'connection' && (stream || !protocolSupported)) return null;
+              if (value === 'forwarding' && config.protocol !== 'SSH') return null;
+              return (
+                <TabsTrigger
+                  key={value}
+                  value={value}
+                  className="flex-none items-center gap-2 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:shadow-none px-2.5 py-2.5 text-sm whitespace-nowrap"
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  <span>{t(label)}</span>
+                </TabsTrigger>
+              );
+            })}
           </TabsList>
 
           <TabsContent value="connection" className="configuration-content min-h-0 flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-4 mt-0 bg-background/50">
@@ -1343,26 +1407,53 @@ const handleCancelConnectionAttempt = async () => {
                   {protocolPicker}
                 </div>
 
-                <div className="grid grid-cols-3 gap-4">
-                  <div className="col-span-2 space-y-2">
-                    <Label htmlFor="host">{t('connectionDialog.label.host')}</Label>
-                    <Input
-                      id="host"
-                      placeholder={t('connectionDialog.placeholder.host')}
-                      value={config.host}
-                      onChange={(e) => updateConfig({ host: e.target.value })}
-                    />
+                {serial ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div className="sm:col-span-2 space-y-2">
+                      <Label htmlFor="serial-device">{t('terminalStream.serialDevice')}</Label>
+                      <Input
+                        id="serial-device"
+                        placeholder={t('terminalStream.devicePlaceholder')}
+                        value={config.serialDevice ?? ''}
+                        onChange={(e) => updateConfig({ serialDevice: e.target.value })}
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label htmlFor="baud-rate">{t('terminalStream.baudRate')}</Label>
+                      <Input
+                        id="baud-rate"
+                        type="number"
+                        min={1}
+                        max={MAX_BAUD_RATE}
+                        value={displayValues.baudRate}
+                        onChange={(e) => handleNumberInput('baudRate', e.target.value, baudRate => updateConfig({ baudRate }))}
+                      />
+                    </div>
                   </div>
-                  <div className="space-y-2">
-                    <Label htmlFor="port">{t('connectionDialog.label.port')}</Label>
-                    <Input
-                      id="port"
-                      type="number"
-                      value={displayValues.port}
-                      onChange={(e) => handleNumberInput('port', e.target.value, (n) => updateConfig({ port: n }))}
-                    />
+                ) : (
+                  <div className="grid grid-cols-3 gap-4">
+                    <div className="col-span-2 space-y-2">
+                      <Label htmlFor="host">{t('connectionDialog.label.host')}</Label>
+                      <Input
+                        id="host"
+                        placeholder={t('connectionDialog.placeholder.host')}
+                        value={config.host}
+                        onChange={(e) => updateConfig({ host: e.target.value })}
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label htmlFor="port">{t('connectionDialog.label.port')}</Label>
+                      <Input
+                        id="port"
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={displayValues.port}
+                        onChange={(e) => handleNumberInput('port', e.target.value, (n) => updateConfig({ port: n }))}
+                      />
+                    </div>
                   </div>
-                </div>
+                )}
 
                 {applySuggestion && (
                   <div className="flex min-w-0 items-center gap-2 rounded-md bg-muted px-3 py-1.5 text-sm">
@@ -1380,8 +1471,15 @@ const handleCancelConnectionAttempt = async () => {
                   </div>
                 )}
 
-                {/* Username — hidden for VNC (VNC uses password-only auth) */}
-                {config.protocol !== 'VNC' && (
+                {stream && (
+                  <p className="rounded-lg bg-muted p-3 text-sm">
+                    {serial ? t('terminalStream.serialHint') : config.protocol === 'Telnet'
+                      ? t('terminalStream.telnetWarning')
+                      : t('terminalStream.rawWarning')}
+                  </p>
+                )}
+
+                {!stream && config.protocol !== 'VNC' && (
                   <div className="space-y-2">
                     <Label htmlFor="username">{t('connectionDialog.label.username')}</Label>
                     <Input
@@ -1544,7 +1642,7 @@ const handleCancelConnectionAttempt = async () => {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      {getAuthMethods(config.protocol).map((method) => (
+                      {protocolSupported && getAuthMethods(config.protocol).map((method) => (
                         <SelectItem key={method} value={method}>
                           {method === 'auto' ? t('openSsh.editor.auto') :
                            method === 'password' ? t('connectionDialog.authMethod.password') :
@@ -2243,9 +2341,20 @@ const handleCancelConnectionAttempt = async () => {
                 )}
               </div>
             )}
-            {isPasswordSavingAllowed() ? null : (
+            {!stream && !isPasswordSavingAllowed() && (
               <p className="text-xs text-muted-foreground">
                 {t('connectionDialog.passwordSavingDisabledHint')}
+              </p>
+            )}
+
+            {clearsCredentials && (
+              <p role="status" className="text-sm text-muted-foreground">
+                {t('terminalStream.clearsCredentials')}
+              </p>
+            )}
+            {endpointError && (
+              <p role="status" className="text-sm text-muted-foreground">
+                {endpointError}
               </p>
             )}
 
@@ -2259,11 +2368,11 @@ const handleCancelConnectionAttempt = async () => {
                 {isConnecting ? (isCancelling ? t('connectionDialog.button.cancelling') : t('connectionDialog.button.stop')) : t('connectionDialog.button.cancel')}
               </Button>
               {editingConnection ? (
-                <Button onClick={handleSave} className="min-w-[140px]">
-                  {t(pendingLogin && config.askForPassword ? 'connectionDialog.button.connect' : 'connectionDialog.button.save')}
+                <Button onClick={handleSave} disabled={!canSubmit} className="min-w-[140px]">
+                  {t(!stream && pendingLogin && config.askForPassword ? 'connectionDialog.button.connect' : 'connectionDialog.button.save')}
                 </Button>
               ) : (
-                <Button onClick={handleConnect} disabled={isConnecting || isCancelling} className="min-w-[140px]">
+                <Button onClick={handleConnect} disabled={!canSubmit || isConnecting || isCancelling} className="min-w-[140px]">
                   {isConnecting ? t('connectionDialog.button.connecting') : t('connectionDialog.button.connect')}
                 </Button>
               )}

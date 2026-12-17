@@ -8,6 +8,7 @@ import type { LocalKeyRequirements } from '../config-sync/key-bindings';
 import { ConnectionStorageManager } from '../connection-storage';
 
 const conn = (id = 'a') => ({ id, name: 'Server', host: 'server', port: 22, username: 'user', protocol: 'SSH', authMethod: 'password', folder: 'All Connections', createdAt: '2020-01-01' });
+const serial = { protocol: 'Serial', host: '/dev/ttyUSB0', port: 0, username: '', serialDevice: '/dev/ttyUSB0', baudRate: 115200 };
 const snapshot = (records: SyncRecords): SyncSnapshot => ({ version: 1, vaultId: 'test', revision: 1, records, tombstones: [] });
 beforeEach(() => localStorage.clear());
 
@@ -68,6 +69,29 @@ describe('portable configuration projection', () => {
     localStorage.clear();
     writeStorageImage(buildStorageImage(snapshot(records), readStorageImage(), false));
     expect(localStorage.getItem('r-shell-language')).toBe('pt-BR');
+  });
+
+  it('round trips Serial endpoints with no network port or credentials', () => {
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...conn(), ...serial }]));
+    const records = captureConfig();
+    expect(records['connections/a']).toMatchObject(serial);
+    localStorage.clear();
+    writeStorageImage(buildStorageImage(snapshot(records), readStorageImage(), false));
+    expect(ConnectionStorageManager.getConnection('a')).toMatchObject(serial);
+    expect(captureConfig()).toEqual(records);
+  });
+
+  it.each([
+    { baudRate: 0 }, { baudRate: 1.5 }, { baudRate: 0x1_0000_0000 }, { serialDevice: '  ' },
+    { protocol: 'SSH' }, { proxyPort: 0 }, { tunnelPort: 0 },
+    { jumpHosts: [{ host: 'jump', port: 0, username: 'user' }] },
+  ])('rejects invalid Serial settings and zero network ports on capture and apply: %j', changes => {
+    const endpoint = { ...serial, ...changes };
+    const records = captureConfig();
+    records['connections/a'] = { ...endpoint, name: 'Console', folderId: '$root' };
+    expect(() => buildStorageImage(snapshot(records), readStorageImage(), false)).toThrow('SYNC_INVALID_DATA');
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...conn(), ...endpoint }]));
+    expect(() => captureConfig()).toThrow('SYNC_INVALID_DATA');
   });
 
   it('syncs the RDP scaling preference while preserving the device last-used mode', () => {
@@ -381,6 +405,7 @@ describe('Web connections in sync v4', () => {
     for (const changes of [{ host: 'other' }, { port: 443 }, { username: 'someone' }, { protocol: 'SSH' },
       { web: null }, { web: { ...web, route: { kind: 'ssh' } } }, { web: { ...web, url: 'https://user:pw@example.org:8443/' } },
       { web: { ...web, url: 'https://example.org:8443/?token=secret' } }, { credentialId: 'id' }, { authMethod: 'password' },
+      { serialDevice: '/dev/ttyUSB0' }, { baudRate: 9600 },
       { forwardRules: [] }, { profileId: 'profile' }, { lastConnected: local.lastConnected }]) {
       expect(() => apply(changes)).toThrow(/^SYNC_/);
     }

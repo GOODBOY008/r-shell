@@ -37,14 +37,14 @@ vi.mock('../components/pty-terminal', async () => {
   const ReactModule = await import('react');
 
   return {
-    PtyTerminal: ({ connectionId, appearanceKey }: { connectionId: string; appearanceKey?: number }) => {
+    PtyTerminal: ({ connectionId, appearanceKey, protocol }: { connectionId: string; appearanceKey?: number; protocol?: string }) => {
       ReactModule.useEffect(() => {
         lifecycle.mounted(connectionId);
         return () => lifecycle.unmounted(connectionId);
       }, [connectionId]);
       lifecycle.ptyProps(connectionId, appearanceKey);
 
-      return <div data-testid={`pty-${connectionId}`} />;
+      return <div data-testid={`pty-${connectionId}`} data-protocol={protocol} />;
     },
   };
 });
@@ -211,6 +211,17 @@ describe('TerminalTabPortalProvider', () => {
     expect(viewer(tabA.id).rdpScalingMode).toBe('native');
     expect(viewer(tabB.id).rdpScalingMode).toBe('fit');
     expect(ConnectionStorageManager.getConnection(tabA.id)).toBeUndefined();
+  });
+
+  it('waits for a native stream before mounting its terminal with the selected protocol', () => {
+    mockState.groups['1'].tabs[0] = { ...tabA, protocol: 'Telnet', connectionStatus: 'pending' };
+    const view = render(<PortalHosts split={false} />);
+    expect(screen.getByText('Opening connection…')).toBeTruthy();
+    expect(lifecycle.mounted).not.toHaveBeenCalledWith(tabA.id);
+    mockState.groups['1'].tabs[0] = { ...tabA, protocol: 'Telnet', connectionStatus: 'connecting' };
+    mockState = { ...mockState, groups: { ...mockState.groups } };
+    view.rerender(<PortalHosts split={false} />);
+    expect(screen.getByTestId('pty-tab-a').dataset.protocol).toBe('Telnet');
   });
 
   it('starts a pending local tab only when visible and keeps it mounted after switching away', () => {

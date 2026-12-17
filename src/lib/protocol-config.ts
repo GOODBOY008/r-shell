@@ -5,7 +5,22 @@
  * and field visibility rules.
  */
 
-export type Protocol = 'SSH' | 'Telnet' | 'Raw' | 'Serial' | 'SFTP' | 'FTP' | 'RDP' | 'VNC';
+const STREAM_PROTOCOLS = ['Telnet', 'Raw', 'Serial'] as const;
+export const TERMINAL_PROTOCOLS = ['SSH', ...STREAM_PROTOCOLS] as const;
+export const SUPPORTED_PROTOCOLS = ['SSH', 'SFTP', 'FTP', 'RDP', 'VNC', ...STREAM_PROTOCOLS] as const;
+export const DEFAULT_BAUD_RATE = 9600;
+export const MAX_BAUD_RATE = 0xffff_ffff;
+
+export type StreamProtocol = (typeof STREAM_PROTOCOLS)[number];
+export type Protocol = (typeof SUPPORTED_PROTOCOLS)[number];
+
+export function isStreamProtocol(value: unknown): value is StreamProtocol {
+  return STREAM_PROTOCOLS.some(protocol => protocol === value);
+}
+
+export function isSupportedProtocol(value: unknown): value is Protocol {
+  return SUPPORTED_PROTOCOLS.some(protocol => protocol === value);
+}
 
 export type AuthMethod = 'password' | 'publickey' | 'auto' | 'keyboard-interactive' | 'anonymous';
 
@@ -24,7 +39,7 @@ const AUTH_METHODS: Record<Protocol, AuthMethod[]> = {
   SSH: ['password', 'publickey', 'auto', 'keyboard-interactive'],
   SFTP: ['password', 'publickey', 'auto'],
   FTP: ['password', 'anonymous'],
-  Telnet: ['password'],
+  Telnet: [],
   Raw: [],
   Serial: [],
   RDP: ['password'],

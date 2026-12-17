@@ -2,12 +2,12 @@
  * Regression test for: SSH existing-tab reconnect stuck on "connecting".
  *
  * Root cause (App.tsx handleConnectionDialogConnect): the existing-tab branch
- * only handled SFTP/FTP and RDP/VNC. SSH/Telnet/Raw/Serial tabs were set to
+ * only handled SFTP/FTP and RDP/VNC. SSH tabs were set to
  * 'connecting' and never progressed — the terminal was never remounted, so no
  * fresh WebSocket/PTY session was started.
  *
- * Fix: dispatch RECONNECT_TAB in the existing-tab branch for SSH-family
- * protocols. RECONNECT_TAB increments reconnectCount, which changes the
+ * Fix: dispatch RECONNECT_TAB in the existing-tab branch for SSH.
+ * RECONNECT_TAB increments reconnectCount, which changes the
  * PtyTerminal key (`${tab.id}-${reconnectCount}`) in terminal-tab-portals,
  * forcing a remount that opens a fresh WebSocket/PTY on the newly established
  * backend SSH session.
@@ -20,7 +20,7 @@
  */
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import type { TerminalGroupState, TerminalTab } from '../lib/terminal-group-types';
 import App from '../App';
 import type { ConnectionConfig } from '../components/connection-dialog';
@@ -329,6 +329,40 @@ describe('App connection dialog and reconnect', () => {
     fireEvent.click(screen.getByTestId('trigger-onconnect'));
     expect(await screen.findByTestId('session-files')).toBeTruthy();
     expect(await screen.findByTestId('session-monitor')).toBeTruthy();
+  });
+
+  it('opens independent Raw streams from the dialog and Duplicate Tab, closing only the duplicate (#402)', async () => {
+    mockState.groups['group-1'].tabs = [];
+    mockState.groups['group-1'].activeTabId = null;
+    mockState.tabToGroupMap = {};
+    mockDialogConfig = {
+      id: 'raw-1', name: 'Raw console', protocol: 'Raw', host: 'example.com', port: 9000,
+      username: '', authMethod: 'password',
+    };
+    localStorage.setItem('r-shell-connections', JSON.stringify([mockDialogConfig]));
+    lifecycle.invoke.mockResolvedValue(undefined);
+    render(<App />);
+    fireEvent.click(screen.getByTestId('trigger-onconnect'));
+    expect(await screen.findByTestId('pty-raw-1')).toBeTruthy();
+
+    const group = within(screen.getByTestId('terminal-group-view-group-1'));
+    fireEvent.contextMenu(group.getByText('Raw console'));
+    fireEvent.click(await screen.findByText('Duplicate Tab'));
+    await vi.waitFor(() => expect(lifecycle.ptyMounts).toHaveLength(2));
+    const opens = lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'terminal_stream_open');
+    expect(opens).toHaveLength(2);
+    for (const [, { runId, request }] of opens) {
+      expect(runId).toMatch(/^stream-[\da-f-]{36}$/i);
+      expect(request).toMatchObject({ protocol: 'Raw', host: 'example.com', port: 9000 });
+    }
+    const [original, duplicate] = opens.map(([, args]) => args.runId);
+    expect(duplicate).not.toBe(original);
+
+    fireEvent.click(group.getAllByRole('button', { name: 'Close' })[1]);
+    await vi.waitFor(() => expect(lifecycle.invoke).toHaveBeenCalledWith('terminal_stream_close', { runId: duplicate }));
+    expect(lifecycle.invoke).not.toHaveBeenCalledWith('terminal_stream_close', { runId: original });
+    expect(screen.getByTestId('pty-raw-1')).toBeTruthy();
+    expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd.startsWith('ssh_'))).toHaveLength(0);
   });
 
   it('leaves a cancelled RDP attempt disconnected without an error toast', async () => {

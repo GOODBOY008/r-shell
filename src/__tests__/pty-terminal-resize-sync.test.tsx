@@ -5,7 +5,9 @@ import { PtyTerminal } from '../components/pty-terminal';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { closeLocalShell } from '../lib/local-shell-runtime';
-import { dispatchTerminalText } from '../lib/terminal-commands';
+import { getStreamRunId } from '../lib/terminal-stream';
+import { requestDetach } from '../lib/terminal-detach-registry';
+import { dispatchTerminalCommand, dispatchTerminalText } from '../lib/terminal-commands';
 import { OPEN_SETTINGS_EVENT } from '../lib/app-events';
 
 // Issue #88 regression tests: a terminal resize must never be lost between
@@ -187,6 +189,10 @@ vi.mock('../lib/restoration-manager', () => ({
   signalReady: vi.fn(),
 }));
 
+vi.mock('../lib/terminal-stream', () => ({
+  getStreamRunId: vi.fn(() => 'native-stream'),
+}));
+
 vi.mock('../lib/terminal-callbacks-context', () => ({
   useTerminalCallbacks: () => mocks.terminalCallbacks,
 }));
@@ -356,6 +362,98 @@ describe('PtyTerminal transport lifecycle and resize synchronization', () => {
     expect(mocks.terminals[0].options.disableStdin).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
     expect(mocks.terminalCallbacks.onReconnectTab).toHaveBeenCalledExactlyOnceWith('connection-1');
+  });
+
+  it.each(['Telnet', 'Raw', 'Serial'])('attaches %s to its native run, preserves input order and offers reconnect on EOF', async (protocol) => {
+    const onStatus = vi.fn();
+    const onOutput = vi.fn();
+    render(<PtyTerminal connectionId="stream-tab" connectionName="Device" protocol={protocol}
+      onConnectionStatusChange={onStatus} onOutput={onOutput} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60); });
+    expect(getStreamRunId).toHaveBeenCalledWith('stream-tab');
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('get_websocket_endpoint');
+    expect(Boolean(screen.queryByText(/Plaintext/))).toBe(protocol !== 'Serial');
+    const [socket] = mocks.webSockets;
+    const [term] = mocks.terminals;
+    const id = 'native-stream';
+    const bytes = new TextEncoder().encode(id);
+    const deliver = (message: SentMessage) => socket.onmessage({ data: JSON.stringify({ connection_id: id, ...message }) });
+    act(() => {
+      socket.onopen();
+      deliver({ type: 'PtyStarted', generation: 2 });
+      mocks.resizeHandlers[0]({ cols: 120, rows: 40 });
+    });
+    expect(sentJsonMessages(socket)).toEqual([
+      { type: 'AttachLocalPty', connection_id: id, cols: 80, rows: 24 },
+      { type: 'Resume', connection_id: id },
+      { type: 'Resume', connection_id: id },
+      { type: 'Resize', connection_id: id, cols: 120, rows: 40 },
+    ]);
+    expect(onStatus).toHaveBeenLastCalledWith('stream-tab', 'connected');
+    expect(term.parser.registerOscHandler).not.toHaveBeenCalled();
+    expect(requestDetach('stream-tab')).toBe(false);
+    dispatchTerminalCommand('stream-tab', 'send-sudo-password');
+    expect(toast.info).not.toHaveBeenCalled();
+
+    const input = term.onData.mock.calls[0][0];
+    input('A');
+    input('B');
+    deliver({ type: 'LocalPtyInputAck', generation: 1 });
+    expect(socket.send).toHaveBeenLastCalledWith(new Uint8Array([0, 0, bytes.length, ...bytes, 65]));
+    deliver({ type: 'LocalPtyInputAck', generation: 2 });
+    expect(socket.send).toHaveBeenLastCalledWith(new Uint8Array([0, 0, bytes.length, ...bytes, 66]));
+    deliver({ type: 'LocalPtyInputAck', generation: 2 });
+    act(() => {
+      socket.onmessage({ data: new Uint8Array([1, 0, bytes.length, ...bytes, 79, 75]).buffer });
+      deliver({ type: 'LocalPtyExited', exit_code: null });
+      socket.onclose();
+    });
+    expect(onOutput).toHaveBeenCalledWith('stream-tab');
+    expect(term.write).toHaveBeenCalledWith('OK', expect.any(Function));
+    expect(term.options.disableStdin).toBe(true);
+    expect(onStatus).toHaveBeenLastCalledWith('stream-tab', 'disconnected');
+    expect(screen.getByRole('status').textContent).toBe('Connection closed');
+    expect(mocks.terminalCallbacks.onShellExit).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+    expect(mocks.terminalCallbacks.onReconnectTab).toHaveBeenCalledExactlyOnceWith('stream-tab');
+  });
+
+  it('reattaches the stream after a bridge drop and stops on a native I/O error', async () => {
+    const onStatus = vi.fn();
+    render(<PtyTerminal connectionId="stream-tab" connectionName="Device" protocol="Raw" onConnectionStatusChange={onStatus} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60); });
+    const [first] = mocks.webSockets;
+    const attach = (socket: typeof first, generation: number) => {
+      socket.onopen();
+      expect(sentJsonMessages(socket)[0]).toMatchObject({ type: 'AttachLocalPty', connection_id: 'native-stream' });
+      socket.onmessage({ data: JSON.stringify({ type: 'PtyStarted', connection_id: 'native-stream', generation }) });
+    };
+    act(() => {
+      attach(first, 1);
+      first.onclose();
+    });
+    expect(onStatus).toHaveBeenLastCalledWith('stream-tab', 'connecting');
+    await act(async () => { await vi.advanceTimersByTimeAsync(251); });
+    const second = mocks.webSockets[1];
+    act(() => {
+      attach(second, 2);
+      second.onmessage({ data: JSON.stringify({ type: 'Error', code: 'local_pty_io', message: 'Broken pipe' }) });
+      second.onclose();
+    });
+    expect(screen.getByRole('status').textContent).toContain('Connection failed: Broken pipe');
+    expect(onStatus).toHaveBeenLastCalledWith('stream-tab', 'disconnected');
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(mocks.webSockets).toHaveLength(2);
+    expect(mocks.terminalCallbacks.onReconnectTab).not.toHaveBeenCalled();
+  });
+
+  it('does not start a shell when the stream run is unavailable', () => {
+    vi.mocked(getStreamRunId).mockReturnValueOnce(undefined);
+    render(<PtyTerminal connectionId="stream-tab" connectionName="Device" protocol="Serial" />);
+    expect(invoke).not.toHaveBeenCalled();
+    expect(mocks.webSockets).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+    expect(mocks.terminalCallbacks.onReconnectTab).toHaveBeenCalledExactlyOnceWith('stream-tab');
   });
 
   it('reattaches a local shell by native ID and drains its final output without respawning', async () => {

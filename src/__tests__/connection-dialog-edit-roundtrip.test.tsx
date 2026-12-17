@@ -169,6 +169,66 @@ it('does not restore an old automatic rule on a credential-only save', async () 
   expect(ConnectionStorageManager.getConnection(saved.id)?.forwardRules).toEqual([]);
 });
 
+it('drops shared credentials and automatic SSH forwarding rules when switching to Telnet', async () => {
+  const saved = ConnectionStorageManager.saveConnectionWithId('linked', {
+    name: 'Console', host: 'example.com', port: 22, protocol: 'SSH', username: 'operator',
+    authMethod: 'password', credentialId: 'operator', sudoCredentialId: 'sudo', terminalOnly: true,
+    forwardRules: [{ ruleId: 'old', kind: 'dynamic', name: 'Browser', bindAddress: '127.0.0.1', bindPort: 1080, startOnConnect: true }],
+  });
+  vi.mocked(invoke).mockClear();
+  const onSave = vi.fn();
+  render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={vi.fn()} onSave={onSave} editingConnection={toConnectionConfig(saved)} />);
+  fireEvent.keyDown(screen.getByLabelText('Protocol'), { key: 't' });
+  expect(await screen.findByText(/Saving removes stored credentials/)).toBeTruthy();
+  expect(screen.getAllByRole('tab')).toHaveLength(1);
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+  for (const row of [ConnectionStorageManager.getConnection(saved.id), onSave.mock.calls[0][0]]) {
+    expect(row).toMatchObject({ protocol: 'Telnet', port: 23, username: '' });
+    for (const field of ['credentialId', 'sudoCredentialId', 'terminalOnly', 'forwardRules']) {
+      expect(row).not.toHaveProperty(field);
+    }
+  }
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+it.each([['Telnet', 23], ['Raw', 0], ['Serial', 0]] as const)(
+  'edits a saved %s profile without reusing obsolete credentials', async (protocol, port) => {
+    const saved = ConnectionStorageManager.saveConnectionWithId('legacy', {
+      name: 'Legacy', host: protocol === 'Serial' ? 'COM3' : 'example.com', port, protocol,
+      username: 'operator', authMethod: 'password', password: 'v1:nonce:password',
+      askForPassword: protocol === 'Raw' ? true : undefined,
+      jumpHosts: [{ host: 'proxy', port: 22, username: 'ops', authMethod: 'password', password: 'v1:nonce:jump' }],
+    });
+    vi.mocked(invoke).mockClear();
+    const onSave = vi.fn();
+    render(<ConnectionDialog open pendingLogin onOpenChange={vi.fn()} onConnect={vi.fn()} onSave={onSave} editingConnection={toConnectionConfig(saved)} />);
+
+    const save = screen.getByRole('button', { name: 'Save' });
+    expect(screen.getByRole('combobox', { name: 'Protocol' }).textContent).toBe(protocol);
+    expect(screen.getByText(/Saving removes stored credentials/)).toBeTruthy();
+    if (protocol === 'Serial') {
+      expect(screen.getByLabelText('Serial device')).toHaveProperty('value', 'COM3');
+      fireEvent.change(screen.getByLabelText('Baud rate'), { target: { value: '57600' } });
+    } else if (protocol === 'Raw') {
+      expect(save).toHaveProperty('disabled', true);
+      fireEvent.change(screen.getByLabelText('Port'), { target: { value: '1234' } });
+    }
+    fireEvent.click(save);
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    const stored = ConnectionStorageManager.getConnection(saved.id)!;
+    expect(stored).toMatchObject({ protocol, port: protocol === 'Raw' ? 1234 : port, username: '' });
+    expect(stored.password).toBeUndefined();
+    expect(stored.askForPassword).toBeUndefined();
+    expect(stored.jumpHosts).toBeUndefined();
+    expect(onSave.mock.calls[0][0]).not.toHaveProperty('password');
+    expect(invoke).not.toHaveBeenCalled();
+    if (protocol === 'Serial') {
+      expect(toConnectionConfig(stored)).toMatchObject({ host: 'COM3', serialDevice: 'COM3', baudRate: 57600 });
+    }
+  },
+);
+
 it('saves the default RDP scaling and shows it when the connection is reopened', async () => {
   const saved = ConnectionStorageManager.saveConnectionWithId('rdp-scaling', {
     name: 'Remote Desktop', host: 'example.com', port: 3389, protocol: 'RDP',

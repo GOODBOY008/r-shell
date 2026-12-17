@@ -108,6 +108,55 @@ async fn answer_initial_cursor_query(socket: &mut Socket, id: &str) {
 }
 
 #[tokio::test]
+async fn raw_stream_roundtrip_over_authenticated_websocket() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let manager = Arc::new(LocalShells::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let id = "stream-9d71456e-7955-4f5a-8762-8bd5772f09d6";
+        let request = serde_json::from_value(serde_json::json!({
+            "protocol": "Raw", "host": "127.0.0.1", "port": listener.local_addr().unwrap().port()
+        })).unwrap();
+        manager.open_stream(id.into(), request).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (url, server) = serve(manager.clone(), 2).await;
+        let mut first = connect(&url, id, 1).await;
+
+        // NUL, IAC, and CR must pass through without negotiation or translation.
+        let bytes = [0, 0xff, b'\r', b'\n', b'x'];
+        first.send(input(id, &bytes)).await.unwrap();
+        expect_input_ack(&mut first, id, 1).await;
+        let mut received = [0; 5];
+        peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, bytes);
+        first.close(None).await.unwrap();
+
+        // Replacing the WebSocket must preserve the original TCP connection.
+        let mut socket = connect(&url, id, 2).await;
+        peer.write_all(&bytes).await.unwrap();
+        peer.shutdown().await.unwrap();
+        let mut output = Vec::new();
+        loop {
+            socket.send(control(WsMessage::Resume { connection_id: id.into() })).await.unwrap();
+            match socket.next().await.unwrap().unwrap() {
+                Message::Binary(frame) => output.extend_from_slice(output_payload(&frame, id)),
+                Message::Text(text) => {
+                    assert!(matches!(serde_json::from_str(&text).unwrap(),
+                        WsMessage::LocalPtyExited { connection_id, exit_code: None } if connection_id == id));
+                    break;
+                }
+                frame => panic!("unexpected frame: {frame:?}"),
+            }
+        }
+        assert_eq!(output, bytes);
+        socket.close(None).await.unwrap();
+        server.await.unwrap();
+        manager.shutdown().await;
+    }).await.expect("raw stream roundtrip timed out");
+}
+
+#[tokio::test]
 async fn local_shell_roundtrip_over_authenticated_websocket() {
     let manager = Arc::new(LocalShells::default());
     #[cfg(unix)]

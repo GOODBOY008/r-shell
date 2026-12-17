@@ -5738,6 +5738,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "serial2",
  "smallvec",
  "socket2",
  "softbuffer",

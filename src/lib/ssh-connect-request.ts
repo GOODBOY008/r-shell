@@ -4,6 +4,7 @@ import { type SshExtendedOptions, type SshIdentityRequest, sshIdentityRequest } 
 import { getHostKeyPolicy, type HostKeyPolicy } from './host-key';
 import type { X11Config } from './connection-storage';
 import { APP_SETTINGS_STORAGE_KEY } from './keyboard-shortcuts';
+import i18n from './i18n';
 /**
  * Builds the `ssh_connect` and `sftp_connect` invoke request payloads.
  *
@@ -69,6 +70,7 @@ export function buildProxyConnectFields(source: ProxyConnectSource): ProxyConnec
 
 /** Subset of ConnectionConfig / ConnectionData that the SSH connect request needs. */
 export interface SshConnectRequestSource extends SshExtendedOptions, ProxyConnectSource {
+  protocol?: string;
   host: string;
   port: number;
   username: string;
@@ -140,6 +142,10 @@ export function buildSshConnectRequest(
   connectionId: string,
   input: SshConnectRequestSource,
 ): SshConnectRequest {
+  // The IPC request carries no protocol, so reject mismatches before building it.
+  if (input.protocol !== undefined && input.protocol !== 'SSH') {
+    throw new Error(i18n.t('connectionDialog.sshProtocolMismatch', { protocol: input.protocol }));
+  }
   const source = { ...input };
   clearInteractiveCredentials(source);
   assertLocalKeyBindings(source);

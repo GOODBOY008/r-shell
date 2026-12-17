@@ -181,6 +181,8 @@ describe('SettingsModal default values', () => {
       theme: 'unknown', updateChannel: 'unknown', autoReconnect: 'false', checkUpdates: 1,
     }));
     render(<SettingsModal open onOpenChange={vi.fn()} />);
+    section('Connection');
+    selectValue('Default Protocol', 'SSH');
     fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
     expect(JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY)!)).toMatchObject(DEFAULT_SETTINGS);
   });

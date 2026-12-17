@@ -278,12 +278,31 @@
     "terminal": "终端",
     "fileBrowser": "文件浏览器"
   },
+  "terminalStream": {
+    "closed": "连接已关闭",
+    "ioError": "连接失败：{{message}}",
+    "invalidEndpoint": "请输入主机和介于 1 到 65535 之间的端口号。",
+    "invalidSerial": "请输入串口设备和有效的波特率。",
+    "plaintext": "明文",
+    "opening": "正在建立连接…",
+    "inputOverflow": "输入缓冲区已满，部分输入未发送。",
+    "description": "配置终端连接。",
+    "serialDevice": "串口设备",
+    "devicePlaceholder": "/dev/ttyUSB0、/dev/cu.usbserial 或 COM3",
+    "baudRate": "波特率",
+    "serialHint": "串口使用 8 个数据位、无校验、1 个停止位（8N1），不使用流量控制。",
+    "telnetWarning": "Telnet 以明文传输所有数据，包括密码。请根据终端提示登录。",
+    "clearsCredentials": "保存后，此连接中存储的凭据和跳板机会被移除。",
+    "rawWarning": "Raw TCP 以明文传输所有数据。请输入设备使用的 TCP 端口。"
+  },
   "connectionDialog": {
     "title": {
       "new": "新建连接",
       "edit": "编辑连接"
     },
     "description": "配置连接设置和身份验证选项",
+    "unsupportedProtocol": "不支持的协议：{{protocol}}",
+    "sshProtocolMismatch": "无法为 {{protocol}} 连接打开 SSH 终端。",
     "tab": {
       "connection": "连接",
       "auth": "认证",

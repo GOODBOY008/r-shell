@@ -19,6 +19,8 @@ export function toConnectionConfig(data: ConnectionData): ConnectionConfig {
     id: data.id,
     name: data.name,
     protocol: data.protocol as ConnectionConfig['protocol'],
+    serialDevice: data.serialDevice,
+    baudRate: data.baudRate,
     host: data.host,
     port: data.port,
     username: data.username,

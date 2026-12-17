@@ -3,6 +3,7 @@ import type { ThemeMode } from '@/lib/utils';
 import { DEFAULT_CONNECTION_LIST_APPEARANCE, normalizeConnectionListAppearance, type ConnectionListAppearance } from '@/lib/connection-list-appearance';
 import { APP_SETTINGS_STORAGE_KEY, stripRemovedSettingsKeys } from '@/lib/keyboard-shortcuts';
 import { enumSetting, numberSetting, withSettingDefaults } from '@/lib/settings-validation';
+import { TERMINAL_PROTOCOLS } from '@/lib/protocol-config';
 
 /**
  * Shared shape of the Settings modal's persisted app-settings state
@@ -61,7 +62,7 @@ export function normalizeSettings(value: unknown): SettingsState {
   return {
     ...settings,
     ...normalizeConnectionListAppearance(settings),
-    defaultProtocol: enumSetting(settings.defaultProtocol, ['SSH', 'Telnet', 'Raw'], DEFAULT_SETTINGS.defaultProtocol),
+    defaultProtocol: enumSetting(settings.defaultProtocol, TERMINAL_PROTOCOLS, DEFAULT_SETTINGS.defaultProtocol),
     connectionTimeout: numberSetting(settings.connectionTimeout, DEFAULT_SETTINGS.connectionTimeout, 5, 120, true),
     keepAliveInterval: numberSetting(settings.keepAliveInterval, DEFAULT_SETTINGS.keepAliveInterval, 30, 300, true),
     theme: enumSetting(settings.theme, ['auto', 'dark', 'light'], DEFAULT_SETTINGS.theme),

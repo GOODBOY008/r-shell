@@ -87,6 +87,15 @@ describe('connectionHasCredentials', () => {
 });
 
 describe('connectionRestoresUnattended', () => {
+  it.each(['Telnet', 'Raw', 'Serial'])('ignores old SSH login prompts and jump hosts for %s', protocol => {
+    const stream = makeConnection({
+      protocol, username: '', askForPassword: true,
+      jumpHosts: [{ host: 'gateway', port: 22, username: 'user', authMethod: 'keyboard-interactive' }],
+    });
+    expect(connectionHasCredentials(stream)).toBe(true);
+    expect(connectionRestoresUnattended(stream)).toBe(true);
+  });
+
   it('restores password and key logins that need nothing typed', () => {
     expect(connectionRestoresUnattended(makeConnection({ authMethod: 'password', password: 'secret' }))).toBe(true);
     expect(connectionRestoresUnattended(makeConnection({ authMethod: 'publickey' }))).toBe(true);

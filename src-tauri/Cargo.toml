@@ -95,6 +95,7 @@ smallvec = "1"
 softbuffer = "0.4"
 raw-window-handle = "0.6"
 portable-pty = "0.9.0"
+serial2 = "0.2.39"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

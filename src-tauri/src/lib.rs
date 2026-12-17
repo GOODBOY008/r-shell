@@ -27,6 +27,7 @@ mod sftp_transfer;
 mod socks_proxy;
 mod ssh;
 mod ssh_config;
+mod terminal_stream;
 mod update_sources;
 mod vnc_client;
 mod websocket_server;
@@ -589,6 +590,8 @@ pub fn run() {
             commands::get_websocket_endpoint,
             local_shell::local_shell_start,
             local_shell::local_shell_close,
+            local_shell::terminal_stream_open,
+            local_shell::terminal_stream_close,
             // Standalone SFTP/FTP commands
             commands::sftp_connect,
             commands::sftp_standalone_disconnect,

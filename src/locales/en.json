@@ -278,12 +278,31 @@
     "terminal": "Terminal",
     "fileBrowser": "File Browser"
   },
+  "terminalStream": {
+    "closed": "Connection closed",
+    "ioError": "Connection failed: {{message}}",
+    "invalidEndpoint": "Enter a host and a port between 1 and 65535.",
+    "invalidSerial": "Enter a serial device and a valid baud rate.",
+    "plaintext": "Plaintext",
+    "opening": "Opening connection…",
+    "inputOverflow": "Some input was not sent because the input buffer is full.",
+    "description": "Configure the terminal connection.",
+    "serialDevice": "Serial device",
+    "devicePlaceholder": "/dev/ttyUSB0, /dev/cu.usbserial or COM3",
+    "baudRate": "Baud rate",
+    "serialHint": "Serial uses 8 data bits, no parity, 1 stop bit (8N1) and no flow control.",
+    "telnetWarning": "Telnet sends all data, including passwords, in plaintext. Sign in at the terminal prompt.",
+    "clearsCredentials": "Saving removes stored credentials and jump hosts from this connection.",
+    "rawWarning": "Raw TCP sends all data in plaintext. Enter the TCP port used by the device."
+  },
   "connectionDialog": {
     "title": {
       "new": "New Connection",
       "edit": "Edit Connection"
     },
     "description": "Configure connection settings and authentication options",
+    "unsupportedProtocol": "Unsupported protocol: {{protocol}}",
+    "sshProtocolMismatch": "Cannot open an SSH terminal for a {{protocol}} connection.",
     "tab": {
       "connection": "Connection",
       "auth": "Auth",
