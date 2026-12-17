@@ -111,9 +111,11 @@ jobs:
         shell: pwsh
         run: |
           Write-Host "::group::Test binary DLL dependencies"
-          $exe = Get-ChildItem -Path "target\debug\deps\r_shell_lib-*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          # Cargo can place the test runner in deps or build\r-shell\<hash>\out.
+          $exe = Get-ChildItem -Path "target\debug" -Filter "r_shell_lib-*.exe" -File -Recurse -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if (-not $exe) {
-            Write-Host "No r_shell_lib-*.exe found in target\debug\deps — build may not have produced a binary."
+            Write-Host "No r_shell_lib-*.exe found under target\debug — build may not have produced a binary."
             Write-Host "::endgroup::"
             return
           }
