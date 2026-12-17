@@ -80,10 +80,22 @@ survive when the authentication route is unchanged. Folder defaults stay local.
 Shared credentials and prompt requirements use format v3. Review the upgrade
 before applying it. Older devices need a compatible R-Shell to sync again.
 
-Direct Web connections require format v4. Review the upgrade before the first
-upload and update every device that uses this sync location. Removing the last
-Web connection does not downgrade the remote format. Backups without Web
-entries continue to use the earlier formats.
+Direct Web connections, Serial connections and saved RDP audio preferences
+require format v4. This includes Serial settings and explicitly saved audio
+preferences in profiles, even when audio is off. An RDP connection without
+an audio preference and device-only clipboard permission do not require v4.
+
+Update every device before choosing **Apply and sync**. Until you approve
+the upgrade, the entire batch stays pending, including ordinary SSH edits.
+Choose **Review later** to leave the cloud snapshot unchanged. After approval,
+v3.5.0 cannot receive any changes until you update it. Removing the last
+v4 setting does not downgrade the space.
+
+Some development builds saved Serial or RDP audio in v1–v3 snapshots.
+The next review can show zero changes if only the format needs upgrading.
+Confirm to migrate the existing snapshot in place. Full backups and
+connection-only exports also use v4 when they contain these settings.
+Older exports remain readable by current clients.
 
 The entire URL, including the path, query and fragment, is connection metadata.
 It travels even when credential sync is off and can appear in a plain export.

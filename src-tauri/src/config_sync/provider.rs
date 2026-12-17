@@ -336,6 +336,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_connection_format_requires_review_before_rewriting_webdav() {
+        let (dav, server) = fixture(false).await;
+        super::super::s3_integration::exercise_legacy_connection_upgrade(&dav)
+            .await
+            .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn two_devices_sync_shared_credentials_through_webdav() {
         let (dav, server) = fixture(false).await;
         super::super::s3_integration::exercise_shared_credentials(&dav).await;

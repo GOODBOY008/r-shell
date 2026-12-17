@@ -2753,7 +2753,7 @@
     "localOnly": "External key files, local paths, trusted hosts, active sessions and collected history stay on this device. Incoming monitor commands need to be enabled here.",
     "managedKeys": "Sync managed SSH private keys on this device",
     "managedKeysHint": "Publish and restore keys marked as portable. To include their saved passphrases, also enable connection credentials.",
-    "upgradeManagedKeys": "Applying this change upgrades this sync space. Devices running an older R-Shell must upgrade before they can sync again.",
+    "formatUpgrade": "Update R-Shell on all devices before applying these changes. The format upgrade affects the entire sync space. Older clients will stop receiving changes, including SSH edits.",
     "webdavUrl": "WebDAV directory URL",
     "urlHint": "Use an existing HTTPS directory with read, write and delete access. The connection test creates and removes a temporary file.",
     "username": "WebDAV username",

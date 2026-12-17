@@ -1,14 +1,8 @@
 //! Web entries have no authentication record. Only the direct browser
 //! destination and display metadata can travel in the public configuration.
-use super::model::{Records, Snapshot};
+use super::model::Snapshot;
 use serde_json::{json, Value};
 use tauri::Url;
-
-pub(super) fn needs_v4(records: &Records) -> bool {
-    records
-        .iter()
-        .any(|(key, row)| key.starts_with("connections/") && row["protocol"] == "WEB")
-}
 
 pub(super) fn validate(snapshot: &Snapshot) -> Result<(), String> {
     for (key, row) in &snapshot.records {

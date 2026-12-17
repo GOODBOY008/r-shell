@@ -289,12 +289,78 @@ describe('exportAllConfig', () => {
   });
 });
 
-describe('Web connection backups', () => {
+describe('versioned connection backups', () => {
   beforeEach(() => {
     mockInvoke.mockReset();
-    mockSave.mockResolvedValue('/tmp/web.json');
-    mockOpen.mockResolvedValue('/tmp/web.json');
+    mockSave.mockResolvedValue('/tmp/config.json');
+    mockOpen.mockResolvedValue('/tmp/config.json');
     mockWriteTextFile.mockResolvedValue(undefined);
+  });
+
+  const serial = { protocol: 'Serial', host: 'COM4', port: 0, username: '' };
+  const rdp = { protocol: 'RDP', host: 'desktop.test', port: 3389, username: 'ops' };
+
+  it('keeps RDP without audio in the original formats and omits clipboard consent', async () => {
+    const { exportAllConfig } = await import('../lib/config-export-import');
+    ConnectionStorageManager.saveConnection({ name: 'Target', ...rdp, rdpClipboard: true });
+    await exportAllConfig();
+    const full = JSON.parse(mockWriteTextFile.mock.calls[0][1]);
+    expect(full.version).toBe(1);
+    expect(full.data.connections.connections.at(-1)).not.toHaveProperty('rdpClipboard');
+    expect(JSON.parse(ConnectionStorageManager.exportConnections())).toEqual(full.data.connections);
+  });
+
+  it('still imports connections-only files written before the format change', () => {
+    const saved = ConnectionStorageManager.saveConnection({ name: 'Console', ...serial });
+    localStorage.clear();
+    expect(ConnectionStorageManager.importConnections(JSON.stringify({ connections: [saved] }))).toBe(1);
+    expect(ConnectionStorageManager.getConnections()[0]).toMatchObject(serial);
+  });
+
+  it.each([
+    serial, { ...serial, serialDevice: 'COM4', baudRate: 115200 },
+    { ...rdp, rdpAudio: true }, { ...rdp, rdpAudio: false },
+  ])('protects mixed full and connections-only archives with the v4 envelope (%#)', async fields => {
+    const { exportAllConfig, importAllConfig } = await import('../lib/config-export-import');
+    ConnectionStorageManager.saveConnection({ name: 'Target', ...fields });
+    await exportAllConfig();
+    const raw = mockWriteTextFile.mock.calls[0][1];
+    const full = JSON.parse(raw);
+    expect(full).toMatchObject({ version: 4, kind: 'r-shell-config' });
+    expect(full).not.toHaveProperty('data');
+    const standalone = ConnectionStorageManager.exportConnections();
+    expect(JSON.parse(standalone)).toEqual({ version: 4, kind: 'r-shell-connections', configuration: full.configuration.connections });
+
+    localStorage.clear();
+    expect(ConnectionStorageManager.importConnections(standalone)).toBe(3);
+    expect(ConnectionStorageManager.getConnections().at(-1)).toMatchObject(fields);
+    localStorage.clear();
+    mockReadTextFile.mockResolvedValue(raw);
+    expect(await importAllConfig()).toMatchObject({ connections: 3, profiles: 1 });
+    expect(ConnectionStorageManager.getConnections().at(-1)).toMatchObject(fields);
+  });
+
+  it('selects v4 for a profile carrying an explicit audio preference', async () => {
+    const { exportAllConfig } = await import('../lib/config-export-import');
+    const profile = { ...ConnectionProfileManager.getProfiles()[0], rdpAudio: false };
+    localStorage.setItem('r-shell-connection-profiles', JSON.stringify([profile]));
+    await exportAllConfig();
+    expect(JSON.parse(mockWriteTextFile.mock.calls[0][1])).toMatchObject({
+      version: 4, configuration: { profiles: [{ rdpAudio: false }] },
+    });
+  });
+
+  it.each([1, 2, 3])('still reads Serial and RDP audio from pre-release v%i backups', async version => {
+    const { importAllConfig } = await import('../lib/config-export-import');
+    const rows = [serial, { ...rdp, rdpAudio: false }].map(row => ({
+      ...row, name: row.protocol, id: row.protocol, createdAt: '2026-01-02',
+    }));
+    const data = { connections: { connections: rows, folders: [] } };
+    const header = { version, appVersion: 'fixture', exportedAt: '2026-01-02' };
+    mockReadTextFile.mockResolvedValue(JSON.stringify(version === 1 ? { ...header, data }
+      : { ...header, kind: 'r-shell-config', configuration: data }));
+    expect(await importAllConfig()).toMatchObject({ connections: 2 });
+    expect(ConnectionStorageManager.getConnections()).toMatchObject([serial, { ...rdp, rdpAudio: false }]);
   });
 
   it('round-trips a mixed configuration in the v4 envelope under a fresh connection ID', async () => {

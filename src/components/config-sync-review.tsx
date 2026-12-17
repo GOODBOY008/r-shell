@@ -60,7 +60,8 @@ export function ConfigSyncRuntime() {
     if (!marker || marker === announced.current || state.reviewOpen) return;
     announced.current = marker;
     if (attention) notify.warning(t('cloudSync.status.conflict'), {
-      description: t('cloudSync.reviewHint'), action: { label: t('cloudSync.openReview'), onClick: openSyncReview },
+      description: state.preview?.upgradeRequired ? t('cloudSync.formatUpgrade') : t('cloudSync.reviewHint'),
+      action: { label: t('cloudSync.openReview'), onClick: openSyncReview },
     });
     else if (state.error) notify.warning(t('cloudSync.status.error'));
   }, [state.preview, state.error, state.reviewOpen, t]);
@@ -74,7 +75,7 @@ export function ConfigSyncRuntime() {
         <DialogDescription>{t('cloudSync.reviewHint')}</DialogDescription></DialogHeader>
       <div className="min-h-0 flex-1 overflow-y-auto space-y-4">
         {preview && <>
-          {preview.upgradeRequired && <p className="text-sm font-medium">{t('cloudSync.upgradeManagedKeys')}</p>}
+          {preview.upgradeRequired && <p className="text-sm font-medium">{t('cloudSync.formatUpgrade')}</p>}
           <p className="text-sm">{t('cloudSync.changes', { count: preview.changes.length })}</p>
           {!!preview.changes.length && <ul className="text-sm space-y-1">
             {preview.changes.map(change => {

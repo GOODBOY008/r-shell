@@ -1,4 +1,5 @@
 import { normalizeWebConnection, rejectWebData, webOrigin, type WebConfig } from './web-connection';
+import { requiresConnectionV4 } from './connection-format';
 import { credentialError, displayCredentials, stripLinkedSecrets, withCredentialNames } from './credential-links';
 import { removeFolderCredentials } from './folder-credentials';
 import { transferLinks } from './credential-transfer';
@@ -441,8 +442,8 @@ function checkedConnection(row: ConnectionData): ConnectionData {
   return row;
 }
 
-// The old importer accepts any object with a connections array. Use a
-// different envelope so it cannot interpret a Web destination as SSH.
+// Older importers accept any top-level connections array. Wrap records
+// whose destinations or preferences they cannot safely interpret.
 export function serializeConnections(payload: ConnectionArchive): string {
   const connections = payload.connections.map(row => {
     const { rdpClipboard: _clipboard, ...checked } = checkedConnection(row);
@@ -450,7 +451,7 @@ export function serializeConnections(payload: ConnectionArchive): string {
     return checked;
   });
   const data = { ...payload, connections };
-  return JSON.stringify(connections.some(c => c.protocol === 'WEB')
+  return JSON.stringify(connections.some(requiresConnectionV4)
     ? { kind: 'r-shell-connections', version: 4, configuration: data } : data, null, 2);
 }
 

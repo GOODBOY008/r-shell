@@ -1,5 +1,6 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import { requiresConnectionV4 } from '../connection-format';
 import { isPasswordSavingAllowed } from '../credential-crypto';
 import { applyLanguageFromPreference } from '../i18n';
 import { applyTheme, getSavedTheme } from '../utils';
@@ -164,10 +165,10 @@ function resolvedPublicSnapshot(preview: SyncPreview, choices: SyncChoices) {
     } else if (value === null || value === undefined) delete snapshot.records[conflict.key];
     else snapshot.records[conflict.key] = value;
   }
-  // Resolving a conflict can introduce the first Web connection. Mirror the
-  // version Rust will select for this choice when validating the local draft.
+  // The preview defaults to the remote side of conflicts. Mirror Rust's
+  // format selection after resolving individual or relationship choices.
   if (preview.upgradeRequired && snapshot.version < 4 && Object.entries(snapshot.records).some(([key, row]) =>
-    key.startsWith('connections/') && row && typeof row === 'object' && 'protocol' in row && row.protocol === 'WEB')) {
+    (key.startsWith('connections/') || key.startsWith('profiles/')) && requiresConnectionV4(row))) {
     snapshot.version = 4;
   }
   return snapshot;
