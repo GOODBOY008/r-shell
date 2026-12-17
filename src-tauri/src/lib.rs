@@ -406,6 +406,7 @@ pub fn run() {
             let _ = app.emit("menu-action", event.id().0.as_str());
         })
         .on_window_event(|window, event| {
+            crate::rdp::clipboard::window_event(window.label(), event);
             #[cfg(target_os = "macos")]
             if let tauri::WindowEvent::Focused(focused) = event {
                 crate::rdp::keyboard_capture::window_focus_changed(window.label(), *focused);
@@ -620,6 +621,8 @@ pub fn run() {
             commands::desktop_disconnect,
             commands::desktop_send_key,
             commands::rdp_set_keyboard_capture,
+            commands::rdp_set_audio_muted,
+            commands::rdp_set_clipboard_active,
             commands::desktop_send_pointer,
             commands::desktop_request_frame,
             commands::desktop_set_clipboard,
@@ -692,6 +695,7 @@ pub fn run() {
                 let _ = api;
             }
             tauri::RunEvent::Exit => {
+                crate::rdp::clipboard::shutdown();
                 let shells = app.state::<Arc<local_shell::LocalShells>>();
                 tauri::async_runtime::block_on(shells.shutdown());
             }

@@ -394,6 +394,9 @@
       "keepAliveDesc": "إرسال رسائل إبقاء الاتصال لمنع انتهاء مهلة الاتصال"
     },
     "rdp": {
+      "playAudio": "تشغيل صوت سطح المكتب البعيد على هذا الجهاز",
+      "shareClipboard": "مشاركة الحافظة",
+      "clipboardHint": "اسمح لهذا الخادم بقراءة النصوص والصور من الحافظة والكتابة إليها، وكذلك الملفات والمجلدات على نظامَي macOS وWindows. تسري التغييرات عند الاتصال التالي.",
       "fitToWindow": "تلقائي متوازن (حتى 1080p)",
       "fitScaling": "ملاءمة النافذة",
       "rememberScaling": "تذكّر آخر إعداد مستخدم",
@@ -1683,6 +1686,8 @@
     "lastConnected": "آخر اتصال"
   },
   "desktopToolbar": {
+    "muteAudio": "كتم صوت سطح المكتب البعيد",
+    "unmuteAudio": "إلغاء كتم صوت سطح المكتب البعيد",
     "controls": "أدوات تحكم سطح المكتب البعيد",
     "showControls": "إظهار أدوات تحكم سطح المكتب البعيد",
     "switchTo11": "التبديل إلى 1:1",
@@ -2048,6 +2053,7 @@
     "clipboardAccessDenied": "تم رفض الوصول إلى الحافظة",
     "clipboardAccessDeniedDesc": "اسمح بأذونات الحافظة للصق في سطح المكتب البعيد.",
     "clipboardPasteUnavailable": "اللصق من الحافظة غير متاح",
+    "audioChangeFailed": "تعذّر تغيير إعداد تشغيل صوت سطح المكتب البعيد",
     "keyboardCaptureFailed": "تعذّر التقاط لوحة مفاتيح RDP",
     "failedToEnterFullScreen": "فشل دخول ملء الشاشة",
     "failedToDisconnect": "فشل قطع الاتصال",

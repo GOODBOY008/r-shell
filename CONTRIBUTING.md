@@ -45,6 +45,7 @@ Use [Ideas](https://github.com/GOODBOY008/r-shell/discussions/categories/ideas) 
 - pnpm
 - Rust (latest stable)
 - Tauri CLI dependencies
+- On Linux, pkg-config and ALSA development headers (`libasound2-dev` on Debian/Ubuntu)
 
 ### Installation
 

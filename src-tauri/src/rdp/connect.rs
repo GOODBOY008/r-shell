@@ -412,7 +412,11 @@ fn build_ironrdp_config(cfg: &RdpConfig, enable_credssp: bool, enable_tls: bool)
         request_data: None,
         autologon: false,
         enable_audio_capture: false,
-        audio_playback_mode: Some(ironrdp_connector::AudioPlaybackMode::Disabled),
+        audio_playback_mode: Some(if cfg.audio.is_some() {
+            ironrdp_connector::AudioPlaybackMode::Client
+        } else {
+            ironrdp_connector::AudioPlaybackMode::Disabled
+        }),
         #[expect(deprecated, reason = "IronRDP 0.13 still requires this field")]
         enable_audio_playback: false,
         performance_flags: PerformanceFlags::default(),
@@ -425,8 +429,7 @@ fn build_ironrdp_config(cfg: &RdpConfig, enable_credssp: bool, enable_tls: bool)
     }
 }
 
-/// Build a `ClientConnector` with the Display Control dynamic virtual channel
-/// registered, enabling server-side display resize via `encode_resize`.
+/// Build fresh channels on every attempt, including TLS and NLA fallback.
 fn new_connector(
     config: &RdpConfig,
     client_addr: SocketAddr,
@@ -436,15 +439,34 @@ fn new_connector(
     use ironrdp_displaycontrol::client::DisplayControlClient;
     use ironrdp_dvc::DrdynvcClient;
 
-    ClientConnector::new(
+    let mut connector = ClientConnector::new(
         build_ironrdp_config(config, enable_credssp, enable_tls),
         client_addr,
-    )
-    .with_static_channel(
-        DrdynvcClient::new()
-            .with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new()))),
-    )
+    );
+    let mut dynamic = DrdynvcClient::new()
+        .with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new())));
+    if let Some(audio) = &config.audio {
+        let (legacy, reliable, lossy) = audio.channels();
+        connector.attach_static_channel(legacy);
+        dynamic = dynamic
+            .with_max_transport_message_size(super::audio::MAX_AUDIO_MESSAGE)
+            .with_dynamic_channel(reliable)
+            .with_dynamic_channel(lossy);
+    }
+    connector.attach_static_channel(dynamic);
+    if config.clipboard_enabled {
+        connector.attach_static_channel(super::clipboard::channel());
+        // Bound fragmented messages before reassembly. Native backends
+        // accept up to 100 MiB of format data plus the CLIPRDR header.
+        connector
+            .static_channels
+            .set_max_message_size(100 * 1024 * 1024 + 8);
+    }
+    connector
 }
+
+#[cfg(test)]
+mod audio_tests;
 
 #[cfg(test)]
 mod tests {
@@ -477,6 +499,8 @@ mod tests {
                 width: 720,
                 height: 1280,
                 desktop_scale_factor: scale,
+                clipboard_enabled: false,
+                audio: None,
             };
             let config = build_ironrdp_config(&cfg, true, true);
             let layout = DisplayControlMonitorLayout::new_single_primary_monitor(
@@ -693,6 +717,7 @@ mod tests {
         let (event_tx, mut event_rx) = crate::desktop_frames::desktop_event_channel();
         let cancel = CancellationToken::new();
         let state = SessionState {
+            connection_id: "test".into(),
             framed: ironrdp_tokio::TokioFramed::new(Box::new(client) as ErasedStream),
             connection_result: mock_connection_result(mock_config()),
             input_rx,
@@ -813,6 +838,7 @@ mod tests {
         let (event_tx, mut event_rx) = crate::desktop_frames::desktop_event_channel();
         let cancel = CancellationToken::new();
         let state = SessionState {
+            connection_id: "test".into(),
             framed: ironrdp_tokio::TokioFramed::new(Box::new(client) as ErasedStream),
             connection_result: mock_connection_result(mock_config()),
             input_rx,
@@ -957,21 +983,23 @@ mod tests {
         result.unwrap();
     }
 
+    fn mock_rdp_config(clipboard_enabled: bool) -> RdpConfig {
+        RdpConfig {
+            host: "unused.test".into(),
+            port: 3389,
+            username: "test".into(),
+            password: String::new(),
+            domain: None,
+            width: 640,
+            height: 480,
+            desktop_scale_factor: 100,
+            clipboard_enabled,
+            audio: None,
+        }
+    }
+
     fn mock_config() -> IronRdpConfig {
-        build_ironrdp_config(
-            &RdpConfig {
-                host: "unused.test".into(),
-                port: 3389,
-                username: "test".into(),
-                password: String::new(),
-                domain: None,
-                width: 640,
-                height: 480,
-                desktop_scale_factor: 100,
-            },
-            true,
-            true,
-        )
+        build_ironrdp_config(&mock_rdp_config(false), true, true)
     }
 
     fn mock_connection_result(config: IronRdpConfig) -> ConnectionResult {
@@ -1001,6 +1029,192 @@ mod tests {
         }
     }
 
+    #[test]
+    fn playback_and_clipboard_are_independent_on_both_auth_paths() {
+        use crate::rdp::audio::StaticAudio;
+        use ironrdp_cliprdr::CliprdrClient;
+        use ironrdp_displaycontrol::client::DisplayControlClient;
+        use ironrdp_dvc::DrdynvcClient;
+        use ironrdp_rdpsnd::client::{DVC_CHANNEL_NAME, LOSSY_DVC_CHANNEL_NAME};
+
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        for credssp in [true, false] {
+            for (clipboard, audio) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut config = mock_rdp_config(clipboard);
+                config.audio = audio.then(Default::default);
+                let mut client = new_connector(&config, addr, credssp, true);
+                let mode = if audio {
+                    ironrdp_connector::AudioPlaybackMode::Client
+                } else {
+                    ironrdp_connector::AudioPlaybackMode::Disabled
+                };
+                assert_eq!(client.config.audio_playback_mode(), mode);
+                assert!(!client.config.enable_audio_capture);
+                let dynamic = client
+                    .get_static_channel_processor::<DrdynvcClient>()
+                    .unwrap();
+                assert!(dynamic.has_registered_dvc::<DisplayControlClient>());
+                assert_eq!(dynamic.has_channel_name(DVC_CHANNEL_NAME), audio);
+                assert_eq!(dynamic.has_channel_name(LOSSY_DVC_CHANNEL_NAME), audio);
+                assert_eq!(
+                    client
+                        .get_static_channel_processor::<StaticAudio>()
+                        .is_some(),
+                    audio
+                );
+                assert_eq!(
+                    client
+                        .get_static_channel_processor::<CliprdrClient>()
+                        .is_some(),
+                    clipboard
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clipboard_negotiates_and_renders_unicode_only_on_request() {
+        use crate::rdp::input::{encode_slow_path_input_pdus, map_input};
+        use crate::rdp::session::{rdp_session_loop, RenderMode, SessionState};
+        use ironrdp_cliprdr::{pdu::*, CliprdrClient};
+        use ironrdp_core::{decode, decode_cursor, encode_vec, ReadCursor};
+        use ironrdp_pdu::mcs::{SendDataIndication, SendDataRequest};
+        use ironrdp_pdu::rdp::vc::{ChannelControlFlags as Flags, ChannelPduHeader};
+        use ironrdp_pdu::x224::X224;
+        use ironrdp_tokio::{FramedWrite as _, TokioFramed};
+        use tokio::io::DuplexStream;
+        use tokio_util::sync::CancellationToken;
+
+        const CLIPRDR: u16 = 1005;
+        fn packet(pdu: ClipboardPdu<'_>) -> Vec<u8> {
+            let data = encode_vec(&pdu).unwrap();
+            let mut payload = encode_vec(&ChannelPduHeader {
+                length: data.len() as u32,
+                flags: Flags::FLAG_FIRST | Flags::FLAG_LAST | Flags::FLAG_SHOW_PROTOCOL,
+            })
+            .unwrap();
+            payload.extend(data);
+            encode_vec(&X224(SendDataIndication {
+                initiator_id: 1002,
+                channel_id: CLIPRDR,
+                user_data: payload.into(),
+            }))
+            .unwrap()
+        }
+
+        async fn receive(server: &mut TokioFramed<DuplexStream>) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            loop {
+                let (_, frame) = server.read_pdu().await.unwrap();
+                let X224(request) = decode::<X224<SendDataRequest<'_>>>(&frame).unwrap();
+                assert_eq!(request.channel_id, CLIPRDR);
+                let mut cursor = ReadCursor::new(&request.user_data);
+                let header = decode_cursor::<ChannelPduHeader>(&mut cursor).unwrap();
+                assert_eq!(header.flags.contains(Flags::FLAG_FIRST), bytes.is_empty());
+                bytes.extend_from_slice(cursor.remaining());
+                if header.flags.contains(Flags::FLAG_LAST) {
+                    assert_eq!(header.length as usize, bytes.len());
+                    return bytes;
+                }
+            }
+        }
+
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        let connector = new_connector(&mock_rdp_config(true), addr, true, true);
+        let mut connection_result = mock_connection_result(connector.config);
+        connection_result.static_channels = connector.static_channels;
+        connection_result
+            .static_channels
+            .attach_channel_id(std::any::TypeId::of::<CliprdrClient>(), CLIPRDR);
+        let (client, server) = tokio::io::duplex(4096);
+        let mut server = TokioFramed::new(server);
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (_signal_tx, signal_rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let session = rdp_session_loop(
+            SessionState {
+                connection_id: "test".into(),
+                framed: TokioFramed::new(Box::new(client) as ErasedStream),
+                connection_result,
+                input_rx,
+                enable_server_pointer: true,
+                desktop_scale_factor: 100,
+            },
+            RenderMode::Noop,
+            signal_rx,
+            cancel.clone(),
+            std::sync::Arc::new(std::sync::Mutex::new((640, 480))),
+        );
+        let scenario = async {
+            // A policy-disabled server can leave the channel silent indefinitely.
+            // Do not send any clipboard data or hold up ordinary keyboard input.
+            input_tx
+                .send(InputCommand::Clipboard("private".into()))
+                .unwrap();
+            let key = InputCommand::Key {
+                scancode: 0x1e,
+                down: true,
+            };
+            let expected = encode_slow_path_input_pdus(1001, 1003, 1, &map_input(&key)).concat();
+            input_tx.send(key).unwrap();
+            assert_eq!(&server.read_pdu().await.unwrap().1[..], expected);
+
+            let caps = ClipboardPdu::Capabilities(Capabilities::new(
+                ClipboardProtocolVersion::V2,
+                ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES,
+            ));
+            server.write_all(&packet(caps.clone())).await.unwrap();
+            server
+                .write_all(&packet(ClipboardPdu::MonitorReady))
+                .await
+                .unwrap();
+            assert_eq!(receive(&mut server).await, encode_vec(&caps).unwrap());
+            assert!(matches!(
+                decode::<ClipboardPdu<'_>>(&receive(&mut server).await).unwrap(),
+                ClipboardPdu::TemporaryDirectory(_)
+            ));
+            let empty = ClipboardPdu::FormatList(FormatList::new_unicode(&[], true).unwrap());
+            assert_eq!(receive(&mut server).await, encode_vec(&empty).unwrap());
+
+            // Await the reply to a server offer so the client has processed the
+            // initial acknowledgement before we enqueue input on a separate channel.
+            let ok = ClipboardPdu::FormatListResponse(FormatListResponse::Ok);
+            server.write_all(&packet(ok.clone())).await.unwrap();
+            server.write_all(&packet(empty.clone())).await.unwrap();
+            assert_eq!(receive(&mut server).await, encode_vec(&ok).unwrap());
+
+            // Span multiple static-channel chunks and include a surrogate pair.
+            let text = "文🌍\nline\r\n".repeat(200);
+            input_tx.send(InputCommand::Clipboard(text)).unwrap();
+            let format = ClipboardFormatId::CF_UNICODETEXT;
+            let offer = ClipboardPdu::FormatList(
+                FormatList::new_unicode(&[ClipboardFormat::new(format)], true).unwrap(),
+            );
+            assert_eq!(receive(&mut server).await, encode_vec(&offer).unwrap());
+            server.write_all(&packet(ok.clone())).await.unwrap();
+            let request = ClipboardPdu::FormatDataRequest(FormatDataRequest { format });
+            server.write_all(&packet(request.clone())).await.unwrap();
+            let response = ClipboardPdu::FormatDataResponse(
+                FormatDataResponse::new_unicode_string(&"文🌍\r\nline\r\n".repeat(200)),
+            );
+            assert_eq!(receive(&mut server).await, encode_vec(&response).unwrap());
+
+            // A new remote copy revokes the previous offer.
+            server.write_all(&packet(empty)).await.unwrap();
+            assert_eq!(receive(&mut server).await, encode_vec(&ok).unwrap());
+            server.write_all(&packet(request)).await.unwrap();
+            let denied = ClipboardPdu::FormatDataResponse(FormatDataResponse::new_error());
+            assert_eq!(receive(&mut server).await, encode_vec(&denied).unwrap());
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(session, scenario)
+        })
+        .await
+        .expect("CLIPRDR negotiation or delayed rendering stalled");
+        result.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn idle_session_does_not_inject_keys_and_preserves_user_shift() {
         use crate::rdp::input::{encode_slow_path_input_pdus, map_input};
@@ -1014,6 +1228,7 @@ mod tests {
         let (_signal_tx, signal_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
         let state = SessionState {
+            connection_id: "test".into(),
             framed: ironrdp_tokio::TokioFramed::new(Box::new(client) as ErasedStream),
             connection_result,
             input_rx,

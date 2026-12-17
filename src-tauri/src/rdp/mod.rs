@@ -9,7 +9,9 @@ pub(crate) mod keyboard_state;
 pub mod native_input;
 pub mod native_render;
 
+pub(crate) mod audio;
 pub mod cert_store;
+pub(crate) mod clipboard;
 mod connect;
 pub mod diagnostics;
 pub(crate) mod display;
@@ -87,10 +89,11 @@ pub struct RdpClient {
 impl RdpClient {
     #[cfg(test)]
     pub async fn connect(config: &RdpConfig) -> Result<Self> {
-        Self::connect_with_progress(config, std::sync::Arc::new(|_| {})).await
+        Self::connect_with_progress("test", config, std::sync::Arc::new(|_| {})).await
     }
 
     pub async fn connect_with_progress(
+        connection_id: &str,
         config: &RdpConfig,
         progress: ConnectProgress,
     ) -> Result<Self> {
@@ -107,6 +110,7 @@ impl RdpClient {
         }
 
         let cfg = config.clone();
+        let connection_id = connection_id.to_owned();
         let size: SizeHandle = std::sync::Arc::new(std::sync::Mutex::new((0, 0)));
         let (input_tx, input_rx) = mpsc::unbounded_channel();
 
@@ -142,6 +146,7 @@ impl RdpClient {
                         *size_thread.lock().unwrap() = (desktop_size.width, desktop_size.height);
                         let _ = result_tx.send(Ok((desktop_size.width, desktop_size.height)));
                         SessionState {
+                            connection_id,
                             framed,
                             connection_result,
                             input_rx: new_input_rx,
@@ -407,17 +412,22 @@ impl DesktopProtocol for RdpClient {
         Ok(())
     }
 
-    async fn set_clipboard(&self, _text: String) -> Result<()> {
-        // Honest failure instead of a silent no-op: CLIPRDR (RDP clipboard
-        // virtual channel) is not implemented yet, so a Ctrl+V in the viewer
-        // must surface as unsupported rather than pretend to succeed.
-        Err(anyhow::anyhow!(
-            "clipboard sync is not implemented for RDP yet (CLIPRDR virtual channel)"
-        ))
+    async fn set_clipboard(&self, text: String) -> Result<()> {
+        anyhow::ensure!(
+            self.config.clipboard_enabled,
+            "RDP clipboard sharing is disabled"
+        );
+        self.input_tx
+            .send(InputCommand::Clipboard(text))
+            .map_err(|_| anyhow::anyhow!("RDP session has ended"))
     }
 
     fn desktop_size(&self) -> (u16, u16) {
         *self.size.lock().unwrap()
+    }
+
+    fn audio_playback(&self) -> Option<&audio::Playback> {
+        self.config.audio.as_ref()
     }
 
     /// Ask the remote server to resize via the Display Control channel.
@@ -551,6 +561,8 @@ mod e2e_tests {
             width: 1920,
             height: 1080,
             desktop_scale_factor: 100,
+            clipboard_enabled: false,
+            audio: None,
         }
     }
 

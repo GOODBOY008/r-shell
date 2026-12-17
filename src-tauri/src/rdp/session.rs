@@ -3,6 +3,7 @@
 //! through `RenderMode` — either a channel (WebSocket path) or a native
 //! softbuffer window.
 
+use super::clipboard;
 use super::native_render::NativeRenderer;
 use super::ErasedStream;
 use super::SessionSignal;
@@ -36,6 +37,7 @@ pub(super) enum RenderMode {
 
 /// State captured during `connect` and consumed once by the session loop.
 pub(super) struct SessionState {
+    pub(super) connection_id: String,
     pub(super) framed: ironrdp_tokio::TokioFramed<ErasedStream>,
     pub(super) connection_result: ConnectionResult,
     pub(super) input_rx: mpsc::UnboundedReceiver<InputCommand>,
@@ -115,6 +117,7 @@ pub(super) async fn rdp_session_loop(
     size: super::SizeHandle,
 ) -> Result<()> {
     let SessionState {
+        connection_id,
         mut framed,
         connection_result,
         mut input_rx,
@@ -153,6 +156,7 @@ pub(super) async fn rdp_session_loop(
         pointer_software_rendering: connection_result.pointer_software_rendering,
     }
     .build();
+    let mut clipboard = clipboard::Session::start(&mut active_stage, connection_id);
 
     // Notify the frontend of the actual negotiated size (channel mode only).
     if let RenderMode::Channel(ref tx) = mode {
@@ -301,6 +305,12 @@ pub(super) async fn rdp_session_loop(
                 all_outputs
             }
 
+            // Use the same SVC encoder and transport as the display channel.
+            // Pause outbound clipboard traffic during DeactivateAll as for input.
+            event = clipboard::Session::next(&mut clipboard), if reactivation.is_none() => {
+                clipboard.as_mut().map_or_else(Vec::new, |c| c.process(&mut active_stage, event))
+            }
+
             // Handle input commands from the frontend
             cmd = input_rx.recv(), if reactivation.is_none() => {
                 let cmd = match cmd {
@@ -309,6 +319,11 @@ pub(super) async fn rdp_session_loop(
                 };
                 tracing::debug!("RDP input arm: {:?}", std::mem::discriminant(&cmd));
                 match cmd {
+                    InputCommand::Clipboard(text) => {
+                        clipboard.as_mut().map_or_else(Vec::new, |c| {
+                            c.process(&mut active_stage, clipboard::Event::Text(text))
+                        })
+                    }
                     InputCommand::Resize { width, height, scale_factor } => {
                         if let Some(scale) = scale_factor { desktop_scale_factor = scale.clamp(100, 500); }
                         tracing::info!("RDP resize requested: {}x{}", width, height);

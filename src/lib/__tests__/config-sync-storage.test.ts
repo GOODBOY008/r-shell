@@ -80,6 +80,31 @@ describe('portable configuration projection', () => {
     expect(JSON.parse(after['r-shell-connections']!)[0]).toMatchObject({ rdpScalingMode: 'fit', rdpLastScalingMode: 'native' });
   });
 
+  it('syncs RDP audio playback as a boolean to other devices', () => {
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...conn(), protocol: 'RDP', port: 3389, rdpAudio: true }]));
+    const records = captureConfig();
+    localStorage.clear();
+    const apply = () => buildStorageImage(snapshot(records), readStorageImage(), false);
+    expect(JSON.parse(apply()['r-shell-connections']!)[0].rdpAudio).toBe(true);
+    (records['connections/a'] as Record<string, unknown>).rdpAudio = 'true';
+    expect(apply).toThrow('SYNC_INVALID_DATA');
+  });
+
+  it('keeps clipboard consent on this device for the same RDP target only', () => {
+    const remote = { ...conn(), protocol: 'RDP', port: 3389, rdpClipboard: true };
+    localStorage.setItem('r-shell-connections', JSON.stringify([remote]));
+    const before = readStorageImage();
+    const records = captureConfig(before);
+    expect(records['connections/a']).not.toHaveProperty('rdpClipboard');
+    const applied = () => JSON.parse(buildStorageImage(snapshot(records), before, false)['r-shell-connections']!)[0];
+    expect(applied().rdpClipboard).toBe(true);
+    (records['connections/a'] as Record<string, unknown>).host = 'another-server';
+    expect(applied().rdpClipboard).toBeUndefined();
+
+    ConnectionStorageManager.importConnections(JSON.stringify({ connections: [remote] }));
+    expect(ConnectionStorageManager.getConnections()[0].rdpClipboard).toBeUndefined();
+  });
+
   it('round trips all defaults without change and preserves device-only preferences', () => {
     localStorage.setItem('sshClientSettings', JSON.stringify({ autostart: true, hostKeyVerification: false, updateProxy: 'http://127.0.0.1:8080' }));
     const before = readStorageImage(); const records = captureConfig(before);

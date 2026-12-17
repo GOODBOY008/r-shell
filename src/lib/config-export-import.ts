@@ -219,6 +219,7 @@ export async function exportAllConfig(options: ExportOptions = {}): Promise<bool
         connections: connections.map((c) => {
           const clone = transferLinks(withoutSecrets({ ...c }), archiveIds) as Record<string, unknown>;
           if (c.protocol === 'WEB') delete clone.lastConnected;
+          delete clone.rdpClipboard;
           for (const field of EXPORT_STRIPPED_FIELDS) {
             delete clone[field];
           }

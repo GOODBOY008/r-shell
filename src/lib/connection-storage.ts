@@ -76,6 +76,10 @@ export interface ConnectionData extends SshExtendedOptions {
   domain?: string;
   rdpResolution?: string;
   rdpScalingMode?: RdpScalingPreference;
+  /** Play remote audio locally. Off unless explicitly enabled. */
+  rdpAudio?: boolean;
+  /** Local opt-in to clipboard sharing with this RDP host. */
+  rdpClipboard?: boolean;
   /** The most recent toolbar selection in Remember Last Used mode. */
   rdpLastScalingMode?: DesktopScalingMode;
   // VNC-specific
@@ -436,7 +440,7 @@ function checkedConnection(row: ConnectionData): ConnectionData {
 // different envelope so it cannot interpret a Web destination as SSH.
 export function serializeConnections(payload: ConnectionArchive): string {
   const connections = payload.connections.map(row => {
-    const checked = checkedConnection(row);
+    const { rdpClipboard: _clipboard, ...checked } = checkedConnection(row);
     if (checked.protocol === 'WEB') delete checked.lastConnected;
     return checked;
   });
@@ -1125,6 +1129,8 @@ export class ConnectionStorageManager {
           importedConnection.forwardRules = readForwardRules(importedConnection.forwardRules)
             .map(rule => ({ ...rule, startOnConnect: false }));
         }
+        // A connection file cannot grant access to this device's clipboard.
+        delete importedConnection.rdpClipboard;
         const localSecrets = locallySealedCredentials?.get(connection.id);
         for (const field of SECRET_FIELDS) {
           const value = localSecrets?.[field];

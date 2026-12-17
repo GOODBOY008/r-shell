@@ -390,6 +390,9 @@
       "keepAliveDesc": "Send keep-alive messages to prevent connection timeout"
     },
     "rdp": {
+      "playAudio": "Play remote audio on this device",
+      "shareClipboard": "Share Clipboard",
+      "clipboardHint": "Allow this server to read and write text and images, plus files and folders on macOS and Windows. Changes apply on the next connection.",
       "fitToWindow": "Balanced Auto (up to 1080p)",
       "fitScaling": "Fit to Window",
       "rememberScaling": "Remember Last Used",
@@ -1564,6 +1567,8 @@
     "lastConnected": "Last Connected"
   },
   "desktopToolbar": {
+    "muteAudio": "Mute remote audio",
+    "unmuteAudio": "Unmute remote audio",
     "controls": "Remote desktop controls",
     "showControls": "Show remote desktop controls",
     "switchTo11": "Switch to 1:1",
@@ -1914,6 +1919,7 @@
     "backToFiles": "Back to files"
   },
   "desktopViewer": {
+    "audioChangeFailed": "Couldn't change remote audio playback",
     "clipboardAccessDenied": "Clipboard access denied",
     "clipboardAccessDeniedDesc": "Allow clipboard permissions to paste into the remote desktop.",
     "clipboardPasteUnavailable": "Clipboard paste isn't available",

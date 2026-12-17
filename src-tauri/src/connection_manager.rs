@@ -55,6 +55,12 @@ pub const SOCKS_PROXIES_CHANGED_EVENT: &str = "socks-proxies-changed";
 /// struct field so the manager's type stays tauri-free.
 static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 
+/// The native clipboard needs the application event loop. Unit tests
+/// can exercise the protocol without creating a Tauri application.
+pub(crate) fn app_handle() -> Option<tauri::AppHandle> {
+    APP_HANDLE.get().cloned()
+}
+
 /// Emit `x11-local-server-unreachable` for a connection. Lives here rather
 /// than in the ssh layer so `ssh/mod.rs` instantiates no tauri types — a
 /// Windows-only loader failure (0xc0000139, see PR #33) follows tauri type
@@ -1087,7 +1093,12 @@ impl ConnectionManager {
         let connect = async {
             let client: Box<dyn DesktopProtocol> = match protocol.as_str() {
                 "RDP" => Box::new(
-                    RdpClient::connect_with_progress(&request.to_rdp_config(), progress).await?,
+                    RdpClient::connect_with_progress(
+                        &connection_id,
+                        &request.to_rdp_config(),
+                        progress,
+                    )
+                    .await?,
                 ),
                 "VNC" => Box::new(VncClient::connect(&request.to_vnc_config()?, progress).await?),
                 _ => return Err(anyhow::anyhow!("Unknown desktop protocol: {}", protocol)),

@@ -4631,6 +4631,52 @@ pub async fn desktop_disconnect(
         .map_err(|e| e.to_string())
 }
 
+/// Mute just this session without changing the remote or system mixer.
+#[tauri::command]
+pub async fn rdp_set_audio_muted(
+    connection_id: String,
+    muted: bool,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<(), String> {
+    let client = state
+        .get_desktop_connection(&connection_id)
+        .await
+        .ok_or_else(|| format!("Desktop connection not found: {}", connection_id))?;
+    // Muting joins the device thread. Serialize it with reattachment and
+    // disconnect without blocking an async runtime worker.
+    tokio::task::spawn_blocking(move || {
+        let client = client.blocking_write();
+        if !client.is_connected() {
+            return Err("RDP session is disconnected".into());
+        }
+        client
+            .audio_playback()
+            .ok_or("RDP audio playback is disabled")?
+            .set_muted(muted);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Only the active RDP view may own the shared system clipboard. The
+/// connection must also have opted in and completed CLIPRDR negotiation.
+#[tauri::command]
+pub fn rdp_set_clipboard_active(
+    window: tauri::Window,
+    connection_id: String,
+    owner: String,
+    active: bool,
+) -> Result<(), String> {
+    let app = window.app_handle().clone();
+    app.run_on_main_thread(move || {
+        if !active || window.is_focused().unwrap_or(false) {
+            crate::rdp::clipboard::set_active(window.label(), connection_id, owner, active);
+        }
+    })
+    .map_err(|e| e.to_string())
+}
+
 /// Capture a focused embedded RDP surface before native menu accelerators.
 /// The invoking window supplies its own identity; a stale focus cleanup can
 /// release only its own lease, never a different session's capture.

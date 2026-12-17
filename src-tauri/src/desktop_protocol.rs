@@ -124,6 +124,11 @@ pub trait DesktopProtocol: Send + Sync {
     /// Send clipboard text to the remote session.
     async fn set_clipboard(&self, text: String) -> Result<()>;
 
+    /// Local playback controls, available only if audio redirection was requested.
+    fn audio_playback(&self) -> Option<&crate::rdp::audio::Playback> {
+        None
+    }
+
     /// Get the remote desktop dimensions (width, height).
     fn desktop_size(&self) -> (u16, u16);
 
@@ -185,6 +190,12 @@ pub struct DesktopConnectRequest {
     /// RDP: a fixed resolution, "fit" (Balanced Auto), or "retina".
     pub resolution: Option<String>,
     pub desktop_scale_factor: Option<u32>,
+    /// Sharing is opt-in, including for profiles saved before CLIPRDR support.
+    #[serde(default)]
+    pub clipboard_enabled: bool,
+    /// Keep existing connections silent until the user opts in.
+    #[serde(default)]
+    pub audio_enabled: bool,
     /// VNC color depth: 24, 16, or 8
     pub color_depth: Option<u8>,
     /// Proxy options for VNC.
@@ -213,6 +224,8 @@ pub struct RdpConfig {
     pub width: u16,
     pub height: u16,
     pub desktop_scale_factor: u32,
+    pub clipboard_enabled: bool,
+    pub audio: Option<crate::rdp::audio::Playback>,
 }
 
 #[derive(Debug, Clone)]
@@ -248,6 +261,8 @@ impl DesktopConnectRequest {
             width: w,
             height: h,
             desktop_scale_factor: self.desktop_scale_factor.unwrap_or(100).clamp(100, 500),
+            clipboard_enabled: self.clipboard_enabled,
+            audio: self.audio_enabled.then(Default::default),
         }
     }
 
@@ -276,10 +291,42 @@ mod display_tests {
             domain: None,
             resolution: resolution.map(str::to_string),
             desktop_scale_factor: scale,
+            clipboard_enabled: false,
+            audio_enabled: false,
             color_depth: None,
             proxy: ProxyRequest::default(),
         }
     }
+    #[test]
+    fn rdp_clipboard_requires_explicit_consent() {
+        let mut json = serde_json::json!({"protocol": "rdp", "host": "example.org", "port": 3389});
+        let parse = |value| {
+            serde_json::from_value::<DesktopConnectRequest>(value)
+                .unwrap()
+                .to_rdp_config()
+        };
+        assert!(!parse(json.clone()).clipboard_enabled);
+        json["clipboard_enabled"] = true.into();
+        assert!(parse(json).clipboard_enabled);
+    }
+
+    #[test]
+    fn rdp_audio_defaults_off_and_mute_is_scoped_to_a_single_session() {
+        let mut json = serde_json::json!({"protocol": "rdp", "host": "example.org", "port": 3389});
+        let parse = |value| serde_json::from_value::<DesktopConnectRequest>(value).unwrap();
+        assert!(parse(json.clone()).to_rdp_config().audio.is_none());
+        json["audio_enabled"] = true.into();
+        let request = parse(json);
+        let audio = request.to_rdp_config().audio.unwrap();
+        let worker = audio.clone();
+        assert!(!worker.muted());
+        audio.set_muted(true);
+        assert!(worker.muted());
+        assert!(!request.to_rdp_config().audio.unwrap().muted());
+        audio.set_muted(false);
+        assert!(!worker.muted());
+    }
+
     #[test]
     fn default_and_auto_start_at_1080p_and_retina_preserves_text_scale() {
         for mode in [None, Some("fit"), Some("retina")] {

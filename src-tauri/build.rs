@@ -1,10 +1,27 @@
 fn main() {
+    let mut attributes = tauri_build::Attributes::new();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        // Tauri embeds Common Controls v6 only in binary targets. The library
+        // test executable also links the native clipboard's window subclass
+        // APIs and can fail to load (0xc0000139) without that manifest.
+        // Let MSVC embed it once for every target, including the app.
+        attributes = attributes
+            .windows_attributes(tauri_build::WindowsAttributes::new_without_app_manifest());
+        let manifest =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("windows-app-manifest.xml");
+        println!("cargo:rerun-if-changed=windows-app-manifest.xml");
+        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
+    }
+
     // Declare the app's own commands as an ACL manifest. Without it Tauri 2
     // leaves application commands unrestricted, so every window (including the
     // file-viewer popups) can call every command. The list is kept in sync
     // with the `invoke_handler!` block in src/lib.rs.
-    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
-        tauri_build::AppManifest::new().commands(&[
+    tauri_build::try_build(
+        attributes.app_manifest(tauri_build::AppManifest::new().commands(&[
             "config_sync_status",
             "config_sync_test",
             "config_sync_configure",
@@ -100,6 +117,8 @@ fn main() {
             "open_in_os",
             "rdp_close_native_window",
             "rdp_open_native_window",
+            "rdp_set_audio_muted",
+            "rdp_set_clipboard_active",
             "rdp_set_keyboard_capture",
             "read_file_content",
             "read_log",
@@ -132,7 +151,7 @@ fn main() {
             "updater_check",
             "updater_download_and_install",
             "upload_remote_file",
-        ]),
-    ))
+        ])),
+    )
     .expect("failed to build the tauri app");
 }

@@ -20,12 +20,14 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 
 const lifecycle = vi.hoisted(() => ({
   invoke: vi.fn(),
+  isTauri: vi.fn(() => false),
   getEndpoint: vi.fn(),
   readClipboard: vi.fn<() => Promise<string>>(),
+  writeClipboard: vi.fn(async (_text: string) => {}),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
-  isTauri: () => false,
+  isTauri: lifecycle.isTauri,
   invoke: (command: string, ...args: unknown[]) => command === 'get_websocket_endpoint'
     ? lifecycle.getEndpoint()
     : lifecycle.invoke(command, ...args),
@@ -35,7 +37,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 }));
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({
   readText: lifecycle.readClipboard,
-  writeText: async () => {},
+  writeText: lifecycle.writeClipboard,
 }));
 vi.mock('@/lib/notifications', () => ({
   notify: { error: vi.fn(), info: vi.fn(), success: vi.fn(), warning: vi.fn() },
@@ -43,6 +45,7 @@ vi.mock('@/lib/notifications', () => ({
 
 import { DesktopViewer } from '../components/desktop-viewer';
 import { useKeyboardShortcuts } from '../lib/keyboard-shortcuts';
+import { notify } from '../lib/notifications';
 
 interface ROEntry { contentRect: { width: number; height: number } }
 
@@ -84,6 +87,16 @@ function resizeRequests() {
   return lifecycle.invoke.mock.calls.filter(([command]) => command === 'desktop_resize').map(([, request]) => request);
 }
 
+function clipboardRequests() {
+  return lifecycle.invoke.mock.calls.filter(([command]) => command === 'rdp_set_clipboard_active').map(([, request]) => request);
+}
+
+function desktopStarted(ws: FakeWebSocket, muted?: unknown, connectionId = 'conn-1') {
+  act(() => ws.onmessage?.({
+    data: JSON.stringify({ type: 'DesktopStarted', connection_id: connectionId, audio_muted: muted }),
+  }));
+}
+
 function sentKeys(ws: FakeWebSocket) {
   return ws.send.mock.calls.map(([message]) => JSON.parse(message))
     .filter(event => event.type === 'DesktopKeyEvent')
@@ -112,6 +125,8 @@ describe('DesktopViewer window-fit scaling', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     lifecycle.invoke.mockReset();
+    lifecycle.isTauri.mockReturnValue(false);
+    lifecycle.writeClipboard.mockClear();
     lifecycle.getEndpoint.mockReset().mockResolvedValue({ port: 9999, token: 'test-token' });
     lifecycle.readClipboard.mockReset().mockResolvedValue('');
     // Call sites chain .catch() on the returned value.
@@ -239,6 +254,132 @@ describe('DesktopViewer window-fit scaling', () => {
     view.rerender(<DesktopViewer {...viewerProps({ isActive: false })} />);
     expect(document.activeElement).not.toBe(surface);
     expect(JSON.parse(ws.send.mock.lastCall![0])).toMatchObject({ type: 'DesktopKeyEvent', key_code: 17, down: false });
+  });
+
+  it('shows audio controls only for the current RDP session with local playback enabled', async () => {
+    const view = render(<DesktopViewer {...viewerProps()} />);
+    await measure(800, 450);
+    const ws = FakeWebSocket.instances[0];
+    const button = () => screen.queryByRole('button', { name: /remote audio/i });
+    expect(button()).toBeNull();
+    desktopStarted(ws, false, 'another-connection');
+    expect(button()).toBeNull();
+    for (const value of [undefined, null, 'true']) {
+      desktopStarted(ws, value);
+      expect(button()).toBeNull();
+    }
+    desktopStarted(ws, false);
+    expect(button()).toBeTruthy();
+    view.rerender(<DesktopViewer {...viewerProps({ isConnected: false })} />);
+    expect(button()).toBeNull();
+    await act(async () => view.rerender(<DesktopViewer {...viewerProps({ protocol: 'VNC' })} />));
+    desktopStarted(ws, true);
+    desktopStarted(FakeWebSocket.instances[1], true);
+    expect(button()).toBeNull();
+  });
+
+  it('toggles local playback in the toolbar and native window controller, then resyncs on reattach', async () => {
+    render(<DesktopViewer {...viewerProps()} />);
+    await measure(800, 450);
+    const ws = FakeWebSocket.instances[0];
+    ws.readyState = FakeWebSocket.OPEN;
+    desktopStarted(ws, false);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Mute remote audio' })));
+    expect(lifecycle.invoke).toHaveBeenLastCalledWith('rdp_set_audio_muted', { connectionId: 'conn-1', muted: true });
+    expect(ws.send).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Open in Separate Window' })));
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Unmute remote audio' })));
+    expect(lifecycle.invoke).toHaveBeenLastCalledWith('rdp_set_audio_muted', { connectionId: 'conn-1', muted: false });
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Show in Tab' })));
+    desktopStarted(ws, true);
+    expect(screen.getByRole('button', { name: 'Unmute remote audio' })).toBeTruthy();
+    desktopStarted(ws);
+    expect(screen.queryByRole('button', { name: /remote audio/i })).toBeNull();
+  });
+
+  it('disables duplicate mute attempts, ignores stale replies and allows retry on failure', async () => {
+    render(<DesktopViewer {...viewerProps()} />);
+    await measure(800, 450);
+    const ws = FakeWebSocket.instances[0];
+    desktopStarted(ws, false);
+    let finish!: () => void;
+    lifecycle.invoke.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    const mute = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Mute remote audio' });
+    fireEvent.click(mute());
+    expect(mute().disabled).toBe(true);
+    desktopStarted(ws, false);
+    await act(async () => finish());
+    expect(mute().disabled).toBe(false);
+    lifecycle.invoke.mockRejectedValueOnce('device unavailable');
+    await act(async () => fireEvent.click(mute()));
+    expect(notify.error).toHaveBeenCalledWith("Couldn't change remote audio playback", { description: 'device unavailable' });
+    expect(mute().disabled).toBe(false);
+    await act(async () => fireEvent.click(mute()));
+    expect(screen.getByRole('button', { name: 'Unmute remote audio' })).toBeTruthy();
+  });
+
+  it('keeps the RDP clipboard through occlusion and releases it on native pop-out', async () => {
+    lifecycle.isTauri.mockReturnValue(true);
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    const view = render(<DesktopViewer {...viewerProps({ isActive: false })} />);
+    await act(async () => { fireEvent(window, new Event('focus')); });
+    expect(clipboardRequests()).toEqual([]);
+    await act(async () => view.rerender(<DesktopViewer {...viewerProps()} />));
+    const [first] = clipboardRequests();
+    expect(first).toEqual({ connectionId: 'conn-1', owner: expect.any(String), active: true });
+    await act(async () => { fireEvent(window, new Event('blur')); });
+    expect(clipboardRequests()).toEqual([first]);
+    await act(async () => { fireEvent(window, new Event('focus')); });
+    expect(clipboardRequests()).toEqual([first, first]);
+    await act(async () => { fireEvent.focus(view.container.querySelector('[data-remote-desktop-input]')!); });
+    expect(clipboardRequests()).toEqual([first, first, first]);
+    hidden.mockReturnValue(true);
+    await act(async () => { fireEvent(document, new Event('visibilitychange')); });
+    expect(clipboardRequests()).toEqual([first, first, first]);
+    hidden.mockReturnValue(false);
+    await act(async () => { fireEvent(document, new Event('visibilitychange')); });
+    expect(clipboardRequests().at(-1)).toEqual(first);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Open in Separate Window' })));
+    expect(clipboardRequests().at(-1)).toEqual({ ...first, active: false });
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Show in Tab' })));
+    const returned = clipboardRequests().at(-1);
+    expect(returned.active).toBe(true);
+    expect(returned.owner).not.toBe(first.owner);
+    await act(async () => view.rerender(<DesktopViewer {...viewerProps({ isConnected: false })} />));
+    expect(clipboardRequests().at(-1)).toEqual({ ...returned, active: false });
+  });
+
+  it('orders an in-flight clipboard activation before release and the next tab', async () => {
+    lifecycle.isTauri.mockReturnValue(true);
+    let finish!: () => void;
+    lifecycle.invoke.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    const view = render(<DesktopViewer {...viewerProps()} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { fireEvent(window, new Event('focus')); });
+    await act(async () => view.rerender(<DesktopViewer {...viewerProps({ connectionId: 'conn-2' })} />));
+    expect(clipboardRequests()).toHaveLength(1);
+    await act(async () => finish());
+    const [first, release, second] = clipboardRequests();
+    expect(clipboardRequests()).toHaveLength(3);
+    expect(release).toEqual({ ...first, active: false });
+    expect(second).toEqual({ connectionId: 'conn-2', owner: expect.any(String), active: true });
+    expect(second.owner).not.toBe(first.owner);
+    await act(async () => view.unmount());
+    expect(clipboardRequests().at(-1)).toEqual({ ...second, active: false });
+  });
+
+  it.each(['RDP', 'VNC'])('keeps WebSocket clipboard writes exclusive to VNC (%s)', async protocol => {
+    lifecycle.isTauri.mockReturnValue(true);
+    await act(async () => { render(<DesktopViewer {...viewerProps({ protocol })} />); });
+    FakeWebSocket.instances[0].onmessage?.({
+      data: JSON.stringify({ type: 'ClipboardUpdate', connection_id: 'conn-1', text: 'sample' }),
+    });
+    if (protocol === 'VNC') {
+      expect(clipboardRequests()).toEqual([]);
+      expect(lifecycle.writeClipboard).toHaveBeenCalledWith('sample');
+    } else {
+      expect(lifecycle.writeClipboard).not.toHaveBeenCalled();
+    }
   });
 
   it('sends VNC keysyms and releases the original keysym after Shift changes', async () => {
