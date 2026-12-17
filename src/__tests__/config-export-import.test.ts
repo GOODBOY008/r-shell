@@ -782,7 +782,7 @@ describe('credentials block', () => {
     it('exports current linked usernames and RDP domains without opening or copying secrets', async () => {
       const [target] = ConnectionStorageManager.getConnections();
       localStorage.setItem('r-shell-connections', JSON.stringify([
-        { ...target, protocol: 'RDP', domain: 'old-domain', username: 'old-login' },
+        { ...target, protocol: 'RDP', domain: 'old-domain', username: 'old-login', rdpClipboard: true },
         { ...target, id: 'ssh', tunnelCredentialId: entry.id, tunnelUsername: 'old-tunnel' },
       ]));
       localStorage.setItem(store, JSON.stringify([{ ...entry, username: 'current-login', domain: 'new-domain' }]));
@@ -797,6 +797,8 @@ describe('credentials block', () => {
       expect(mockInvoke).not.toHaveBeenCalledWith('credential_open', expect.anything());
       const config = JSON.parse(plain).configuration;
       expect(config.credentials).toBeUndefined();
+      expect(config.connections.connections[0]).not.toHaveProperty('rdpClipboard');
+      expect(ConnectionStorageManager.getConnections()[0].rdpClipboard).toBe(true);
       expect(JSON.parse(connections)).toEqual(config.connections);
       expect(JSON.parse(profiles)).toEqual(config.profiles);
       expect(ConnectionStorageManager.getConnections()[0].username).toBe('old-login');

@@ -103,4 +103,12 @@ describe('desktop connection permission UX', () => {
       ...source, protocol: 'RDP', proxyType: 'http', proxyHost: 'proxy.local', proxyPassword: 'proxy-pass',
     })).not.toHaveProperty('proxy_password');
   });
+
+  it('only requests RDP clipboard redirection after explicit opt-in', () => {
+    const source = { host: 'localhost', port: 0, username: '', protocol: 'RDP' };
+    expect(buildDesktopConnectRequest(source).clipboard_enabled).toBe(false);
+    expect(buildDesktopConnectRequest({ ...source, rdpClipboard: false }).clipboard_enabled).toBe(false);
+    expect(buildDesktopConnectRequest({ ...source, rdpClipboard: true }).clipboard_enabled).toBe(true);
+    expect(buildDesktopConnectRequest({ ...source, protocol: 'VNC', rdpClipboard: true })).not.toHaveProperty('clipboard_enabled');
+  });
 });

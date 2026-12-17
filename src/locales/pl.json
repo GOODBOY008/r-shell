@@ -392,6 +392,8 @@
       "keepAliveDesc": "Wysyłaj pakiety podtrzymujące, aby zapobiec zerwaniu połączenia"
     },
     "rdp": {
+      "shareClipboard": "Udostępniaj schowek",
+      "clipboardHint": "Zezwól serwerowi na odczyt i zapis tekstu oraz obrazów, a w systemach macOS i Windows również plików i folderów. Zmiany zaczną obowiązywać przy następnym połączeniu.",
       "fitToWindow": "Automatycznie — tryb zrównoważony (do 1080p)",
       "fitScaling": "Dopasuj do okna",
       "rememberScaling": "Zapamiętaj ostatnie skalowanie",

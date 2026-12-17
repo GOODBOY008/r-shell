@@ -14,6 +14,7 @@ import { Button } from './ui/button';
 import { RdpSessionStatus } from './rdp-session-status';
 import { parseRdpSessionInfo, type RdpSessionInfo } from '@/lib/rdp-session-info';
 import { installRdpKeyboardCapture } from '@/lib/rdp-keyboard-capture';
+import { trackRdpClipboard } from '@/lib/rdp-clipboard';
 import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { isVncModifierKey, isVncModifierKeysym, vncKeysym } from '@/lib/vnc-keysym';
 
@@ -224,8 +225,9 @@ export function DesktopViewer({
             } else if (msg.type === 'DesktopSessionInfo' && msg.connection_id === connectionId) {
               const info = parseRdpSessionInfo(msg.info);
               if (info) setSessionInfo(info);
-            } else if (msg.type === 'ClipboardUpdate' && msg.connection_id === connectionId && typeof msg.text === 'string') {
-              // Write incoming remote clipboard text to local clipboard
+            } else if (msg.type === 'ClipboardUpdate' && protocol.toUpperCase() === 'VNC'
+                       && msg.connection_id === connectionId && typeof msg.text === 'string') {
+              // RDP clipboard data stays in the native session.
               writeClipboardText(msg.text).catch(() => {
                 // Clipboard write denied — silently ignore
               });
@@ -330,7 +332,7 @@ export function DesktopViewer({
       }
       wsRef.current = null;
     };
-  }, [connectionId, isConnected, sendStartDesktop]);
+  }, [connectionId, isConnected, protocol, sendStartDesktop]);
 
   // The backend emits this when the RDP native window is destroyed — whether
   // the user closed it directly, we closed it programmatically, or a
@@ -575,6 +577,12 @@ export function DesktopViewer({
       notify.error(t('desktopViewer.keyboardCaptureFailed'), { description: String(error) });
     });
   }, [connectionId, isActive, isConnected, sessionMissing, isPoppedOut, protocol, t]);
+
+  useEffect(() => {
+    const surface = containerRef.current;
+    if (!surface || !isActive || !isConnected || sessionMissing || isPoppedOut || !isRdp) return;
+    return trackRdpClipboard(surface, connectionId);
+  }, [connectionId, isActive, isConnected, sessionMissing, isPoppedOut, isRdp]);
 
   // Helper to get remote coords from any mouse event (works on container or canvas)
   const getRemoteCoordsFromEvent = useCallback((clientX: number, clientY: number) => {

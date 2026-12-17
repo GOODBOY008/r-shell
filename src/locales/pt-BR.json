@@ -391,6 +391,8 @@
       "keepAliveDesc": "Envia mensagens periódicas para evitar que a conexão expire"
     },
     "rdp": {
+      "shareClipboard": "Compartilhar área de transferência",
+      "clipboardHint": "Permita que o servidor leia e grave textos e imagens, além de arquivos e pastas no macOS e no Windows. As alterações valem a partir da próxima conexão.",
       "fitToWindow": "Auto equilibrado (até 1080p)",
       "fitScaling": "Ajustar à janela",
       "rememberScaling": "Lembrar a última escala usada",

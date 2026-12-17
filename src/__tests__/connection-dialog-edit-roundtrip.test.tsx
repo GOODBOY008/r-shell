@@ -193,6 +193,55 @@ it('saves the default RDP scaling and shows it when the connection is reopened',
   expect(screen.getByRole('combobox', { name: 'Default Scaling' }).textContent).toBe('1:1');
 });
 
+it('connects and saves a new RDP connection with the selected clipboard setting', async () => {
+  const onConnect = vi.fn();
+  render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={onConnect} />);
+  expect(screen.queryByRole('switch', { name: 'Share Clipboard' })).toBeNull();
+  fireEvent.keyDown(screen.getByRole('combobox', { name: 'Protocol' }), { key: 'ArrowDown' });
+  fireEvent.click(await screen.findByRole('option', { name: 'RDP' }));
+  fireEvent.change(screen.getByLabelText('Connection Name'), { target: { value: 'Remote Desktop' } });
+  fireEvent.change(screen.getByLabelText('Host'), { target: { value: 'example.com' } });
+  fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'operator' } });
+  fireEvent.click(screen.getByRole('switch', { name: 'Share Clipboard' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+  await waitFor(() => expect(onConnect).toHaveBeenCalledWith(expect.objectContaining({ protocol: 'RDP', rdpClipboard: true })));
+  expect(ConnectionStorageManager.getConnection(onConnect.mock.calls[0][0].id)?.rdpClipboard).toBe(true);
+});
+
+it('keeps RDP clipboard sharing off until enabled and persists both choices', async () => {
+  const saved = ConnectionStorageManager.saveConnectionWithId('rdp-clipboard', {
+    name: 'Remote Desktop', host: 'example.com', port: 3389, protocol: 'RDP',
+    username: 'operator', authMethod: 'password',
+  });
+  for (const enabled of [true, false]) {
+    const onSave = vi.fn();
+    const editing = toConnectionConfig(ConnectionStorageManager.getConnection(saved.id)!);
+    const dialog = render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={vi.fn()} onSave={onSave} editingConnection={editing} />);
+    const toggle = screen.getByRole('switch', { name: 'Share Clipboard' });
+    expect(toggle.getAttribute('aria-checked')).toBe(String(!enabled));
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ rdpClipboard: enabled })));
+    expect(ConnectionStorageManager.getConnection(saved.id)?.rdpClipboard).toBe(enabled);
+    dialog.unmount();
+  }
+});
+
+it('requires fresh clipboard consent if the RDP server changes', () => {
+  const saved = ConnectionStorageManager.saveConnectionWithId('rdp-clipboard', {
+    name: 'Remote Desktop', host: 'example.com', port: 3389, protocol: 'RDP',
+    username: 'operator', authMethod: 'password', rdpClipboard: true,
+  });
+  render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={vi.fn()} editingConnection={toConnectionConfig(saved)} />);
+  const toggle = screen.getByRole('switch', { name: 'Share Clipboard' });
+  expect(toggle.getAttribute('aria-checked')).toBe('true');
+  fireEvent.change(screen.getByLabelText('Host'), { target: { value: 'other.example.com' } });
+  expect(toggle.getAttribute('aria-checked')).toBe('false');
+  fireEvent.click(toggle);
+  fireEvent.change(screen.getByLabelText('Port'), { target: { value: '3390' } });
+  expect(toggle.getAttribute('aria-checked')).toBe('false');
+});
+
 it('ends a synchronized key requirement only when the edit removes the key (#344)', async () => {
   const required = { target: true, tunnel: false, hops: [] };
   const stored = () => ConnectionStorageManager.getConnection('synced-key')!;

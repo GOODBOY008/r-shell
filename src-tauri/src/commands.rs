@@ -4631,6 +4631,24 @@ pub async fn desktop_disconnect(
         .map_err(|e| e.to_string())
 }
 
+/// Only the active RDP view may own the shared system clipboard. The
+/// connection must also have opted in and completed CLIPRDR negotiation.
+#[tauri::command]
+pub fn rdp_set_clipboard_active(
+    window: tauri::Window,
+    connection_id: String,
+    owner: String,
+    active: bool,
+) -> Result<(), String> {
+    let app = window.app_handle().clone();
+    app.run_on_main_thread(move || {
+        if !active || window.is_focused().unwrap_or(false) {
+            crate::rdp::clipboard::set_active(window.label(), connection_id, owner, active);
+        }
+    })
+    .map_err(|e| e.to_string())
+}
+
 /// Capture a focused embedded RDP surface before native menu accelerators.
 /// The invoking window supplies its own identity; a stale focus cleanup can
 /// release only its own lease, never a different session's capture.

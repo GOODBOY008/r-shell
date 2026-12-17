@@ -390,6 +390,8 @@
       "keepAliveDesc": "Send keep-alive messages to prevent connection timeout"
     },
     "rdp": {
+      "shareClipboard": "Share Clipboard",
+      "clipboardHint": "Allow this server to read and write text and images, plus files and folders on macOS and Windows. Changes apply on the next connection.",
       "fitToWindow": "Balanced Auto (up to 1080p)",
       "fitScaling": "Fit to Window",
       "rememberScaling": "Remember Last Used",

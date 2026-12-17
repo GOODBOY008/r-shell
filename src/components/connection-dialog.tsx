@@ -114,6 +114,7 @@ export interface ConnectionConfig extends SshExtendedOptions {
   domain?: string;
   rdpResolution?: '1024x768' | '1280x720' | '1920x1080' | '2560x1440' | 'fit' | 'retina';
   rdpScalingMode?: RdpScalingPreference;
+  rdpClipboard?: boolean;
   rdpLastScalingMode?: DesktopScalingMode;
 
   // VNC specific
@@ -829,6 +830,7 @@ function SessionConnectionDialog({
             domain: config.domain,
             rdpResolution: config.rdpResolution,
             rdpScalingMode: config.rdpScalingMode,
+            rdpClipboard: config.rdpClipboard,
             vncColorDepth: config.vncColorDepth,
             lastConnected: new Date().toISOString(),
           });
@@ -871,6 +873,7 @@ function SessionConnectionDialog({
             domain: config.domain,
             rdpResolution: config.rdpResolution,
             rdpScalingMode: config.rdpScalingMode,
+            rdpClipboard: config.rdpClipboard,
             vncColorDepth: config.vncColorDepth,
           });
         }
@@ -1122,6 +1125,7 @@ const handleCancelConnectionAttempt = async () => {
       domain: config.domain,
       rdpResolution: config.rdpResolution,
       rdpScalingMode: config.rdpScalingMode,
+      rdpClipboard: config.rdpClipboard,
       vncColorDepth: config.vncColorDepth,
     });
 
@@ -1143,7 +1147,13 @@ const handleCancelConnectionAttempt = async () => {
       'username' in updates || 'domain' in updates || 'authMethod' in updates ||
       'password' in updates || 'credentialId' in updates || 'vncCredentialId' in updates
     )) setSuggestion(undefined);
-    setConfig(prev => ({ ...prev, ...updates }));
+    setConfig(prev => {
+      const next = { ...prev, ...updates };
+      if (prev.rdpClipboard && (prev.host !== next.host || prev.port !== next.port)) {
+        next.rdpClipboard = false;
+      }
+      return next;
+    });
   };
 
   // Switching authentication sources is explicit. In particular, switching
@@ -1184,6 +1194,7 @@ const handleCancelConnectionAttempt = async () => {
           const defaultPort = getDefaultPort(value);
           updateConfig({
             protocol: value,
+            rdpClipboard: undefined,
             credentialId: undefined,
             vncCredentialId: undefined,
             askForPassword: undefined,
@@ -1378,7 +1389,7 @@ const handleCancelConnectionAttempt = async () => {
                   </div>
                 )}
 
-                {/* RDP-specific: domain and display */}
+                {/* RDP-specific: domain, display and clipboard */}
                 {config.protocol === 'RDP' && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="space-y-2">
@@ -1428,6 +1439,20 @@ const handleCancelConnectionAttempt = async () => {
                           <SelectItem value="native">{t('desktopToolbar.oneToOne')}</SelectItem>
                         </SelectContent>
                       </Select>
+                    </div>
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <Label htmlFor="rdp-clipboard">{t('connectionDialog.rdp.shareClipboard')}</Label>
+                        <Switch
+                          id="rdp-clipboard"
+                          aria-describedby="rdp-clipboard-hint"
+                          checked={config.rdpClipboard === true}
+                          onCheckedChange={(checked) => updateConfig({ rdpClipboard: checked })}
+                        />
+                      </div>
+                      <p id="rdp-clipboard-hint" className="text-xs leading-relaxed text-muted-foreground">
+                        {t('connectionDialog.rdp.clipboardHint')}
+                      </p>
                     </div>
                   </div>
                 )}

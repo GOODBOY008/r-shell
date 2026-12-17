@@ -349,6 +349,7 @@ describe('"Reconnect Sessions on Startup" setting', () => {
       protocol: 'RDP',
       rdpScalingMode: 'remember',
       rdpLastScalingMode: 'native',
+      rdpClipboard: true,
       authMethod: 'password',
       password: 'secret',
       createdAt: '2026-01-01T00:00:00.000Z',
@@ -379,7 +380,7 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     const request = (args as { request: Record<string, unknown> }).request;
     expect(request.connection_id).toBeUndefined();
     expect(request).toEqual(
-      expect.objectContaining({ host: '192.168.64.2', protocol: 'rdp', port: 3389 }),
+      expect.objectContaining({ host: '192.168.64.2', protocol: 'rdp', port: 3389, clipboard_enabled: true }),
     );
     await vi.waitFor(() => expect(lifecycle.desktopProps).toHaveBeenLastCalledWith(expect.objectContaining({
       connectionId: 'rdp-1', isConnected: true, rdpScalingMode: 'native',

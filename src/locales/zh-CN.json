@@ -390,6 +390,8 @@
       "keepAliveDesc": "发送保持连接的消息以防止连接超时"
     },
     "rdp": {
+      "shareClipboard": "共享剪贴板",
+      "clipboardHint": "允许此服务器读写剪贴板中的文本和图像。在 macOS 和 Windows 上，还会共享文件和文件夹。更改将在下次连接时生效。",
       "fitToWindow": "自动均衡（最高 1080p）",
       "fitScaling": "适应窗口",
       "rememberScaling": "记住上次使用的缩放",
