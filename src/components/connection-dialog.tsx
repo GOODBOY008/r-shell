@@ -114,6 +114,7 @@ export interface ConnectionConfig extends SshExtendedOptions {
   domain?: string;
   rdpResolution?: '1024x768' | '1280x720' | '1920x1080' | '2560x1440' | 'fit' | 'retina';
   rdpScalingMode?: RdpScalingPreference;
+  rdpAudio?: boolean;
   rdpClipboard?: boolean;
   rdpLastScalingMode?: DesktopScalingMode;
 
@@ -830,6 +831,7 @@ function SessionConnectionDialog({
             domain: config.domain,
             rdpResolution: config.rdpResolution,
             rdpScalingMode: config.rdpScalingMode,
+            rdpAudio: config.rdpAudio,
             rdpClipboard: config.rdpClipboard,
             vncColorDepth: config.vncColorDepth,
             lastConnected: new Date().toISOString(),
@@ -873,6 +875,7 @@ function SessionConnectionDialog({
             domain: config.domain,
             rdpResolution: config.rdpResolution,
             rdpScalingMode: config.rdpScalingMode,
+            rdpAudio: config.rdpAudio,
             rdpClipboard: config.rdpClipboard,
             vncColorDepth: config.vncColorDepth,
           });
@@ -1125,6 +1128,7 @@ const handleCancelConnectionAttempt = async () => {
       domain: config.domain,
       rdpResolution: config.rdpResolution,
       rdpScalingMode: config.rdpScalingMode,
+      rdpAudio: config.rdpAudio,
       rdpClipboard: config.rdpClipboard,
       vncColorDepth: config.vncColorDepth,
     });
@@ -1194,6 +1198,7 @@ const handleCancelConnectionAttempt = async () => {
           const defaultPort = getDefaultPort(value);
           updateConfig({
             protocol: value,
+            rdpAudio: undefined,
             rdpClipboard: undefined,
             credentialId: undefined,
             vncCredentialId: undefined,
@@ -1389,7 +1394,7 @@ const handleCancelConnectionAttempt = async () => {
                   </div>
                 )}
 
-                {/* RDP-specific: domain, display and clipboard */}
+                {/* RDP-specific: domain, display, audio and clipboard */}
                 {config.protocol === 'RDP' && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="space-y-2">
@@ -1439,6 +1444,14 @@ const handleCancelConnectionAttempt = async () => {
                           <SelectItem value="native">{t('desktopToolbar.oneToOne')}</SelectItem>
                         </SelectContent>
                       </Select>
+                      <div className="flex items-center justify-between gap-2 pt-2">
+                        <Label htmlFor="rdp-audio">{t('connectionDialog.rdp.playAudio')}</Label>
+                        <Switch
+                          id="rdp-audio"
+                          checked={config.rdpAudio === true}
+                          onCheckedChange={(checked) => updateConfig({ rdpAudio: checked })}
+                        />
+                      </div>
                     </div>
                     <div className="space-y-2">
                       <div className="flex items-center justify-between gap-2">

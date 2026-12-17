@@ -193,23 +193,31 @@ it('saves the default RDP scaling and shows it when the connection is reopened',
   expect(screen.getByRole('combobox', { name: 'Default Scaling' }).textContent).toBe('1:1');
 });
 
-it('connects and saves a new RDP connection with the selected clipboard setting', async () => {
+it('connects and saves a new RDP connection with the selected audio and clipboard settings', async () => {
   const onConnect = vi.fn();
   render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={onConnect} />);
   expect(screen.queryByRole('switch', { name: 'Share Clipboard' })).toBeNull();
+  expect(screen.queryByRole('switch', { name: 'Play remote audio on this device' })).toBeNull();
   fireEvent.keyDown(screen.getByRole('combobox', { name: 'Protocol' }), { key: 'ArrowDown' });
   fireEvent.click(await screen.findByRole('option', { name: 'RDP' }));
   fireEvent.change(screen.getByLabelText('Connection Name'), { target: { value: 'Remote Desktop' } });
   fireEvent.change(screen.getByLabelText('Host'), { target: { value: 'example.com' } });
   fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'operator' } });
+  const audio = screen.getByRole('switch', { name: 'Play remote audio on this device' });
+  expect(audio.getAttribute('aria-checked')).toBe('false');
+  fireEvent.click(audio);
   fireEvent.click(screen.getByRole('switch', { name: 'Share Clipboard' }));
   fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
-  await waitFor(() => expect(onConnect).toHaveBeenCalledWith(expect.objectContaining({ protocol: 'RDP', rdpClipboard: true })));
-  expect(ConnectionStorageManager.getConnection(onConnect.mock.calls[0][0].id)?.rdpClipboard).toBe(true);
+  const expected = { protocol: 'RDP', rdpAudio: true, rdpClipboard: true };
+  await waitFor(() => expect(onConnect).toHaveBeenCalledWith(expect.objectContaining(expected)));
+  expect(ConnectionStorageManager.getConnection(onConnect.mock.calls[0][0].id)).toMatchObject(expected);
 });
 
-it('keeps RDP clipboard sharing off until enabled and persists both choices', async () => {
-  const saved = ConnectionStorageManager.saveConnectionWithId('rdp-clipboard', {
+it.each([
+  ['rdpClipboard', 'Share Clipboard'],
+  ['rdpAudio', 'Play remote audio on this device'],
+] as const)('keeps %s off until enabled and persists both choices', async (field, name) => {
+  const saved = ConnectionStorageManager.saveConnectionWithId('rdp-options', {
     name: 'Remote Desktop', host: 'example.com', port: 3389, protocol: 'RDP',
     username: 'operator', authMethod: 'password',
   });
@@ -217,12 +225,12 @@ it('keeps RDP clipboard sharing off until enabled and persists both choices', as
     const onSave = vi.fn();
     const editing = toConnectionConfig(ConnectionStorageManager.getConnection(saved.id)!);
     const dialog = render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={vi.fn()} onSave={onSave} editingConnection={editing} />);
-    const toggle = screen.getByRole('switch', { name: 'Share Clipboard' });
+    const toggle = screen.getByRole('switch', { name });
     expect(toggle.getAttribute('aria-checked')).toBe(String(!enabled));
     fireEvent.click(toggle);
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-    await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ rdpClipboard: enabled })));
-    expect(ConnectionStorageManager.getConnection(saved.id)?.rdpClipboard).toBe(enabled);
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ [field]: enabled })));
+    expect(ConnectionStorageManager.getConnection(saved.id)?.[field]).toBe(enabled);
     dialog.unmount();
   }
 });

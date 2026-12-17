@@ -8,7 +8,7 @@ import { normalizeRdpScalingPreference } from './desktop-utils';
 import { buildProxyConnectFields, type ProxyConnectFields, type ProxyConnectSource } from './ssh-connect-request';
 
 type DesktopConnectSource = Pick<ConnectionData,
-  'host' | 'port' | 'protocol' | 'username' | 'password' | 'domain' | 'rdpResolution' | 'rdpClipboard' | 'vncColorDepth'
+  'host' | 'port' | 'protocol' | 'username' | 'password' | 'domain' | 'rdpResolution' | 'rdpAudio' | 'rdpClipboard' | 'vncColorDepth'
 > & ProxyConnectSource;
 
 interface DesktopConnectRequest extends Partial<ProxyConnectFields> {
@@ -20,6 +20,7 @@ interface DesktopConnectRequest extends Partial<ProxyConnectFields> {
   domain: string | null;
   resolution: string;
   desktop_scale_factor: number;
+  audio_enabled?: boolean;
   clipboard_enabled?: boolean;
   color_depth: number;
 }
@@ -34,7 +35,10 @@ export function buildDesktopConnectRequest(source: DesktopConnectSource): Deskto
     password: source.password || '',
     domain: source.domain || null,
     ...rdpConnectDisplay(source.rdpResolution),
-    ...(protocol === 'rdp' && { clipboard_enabled: source.rdpClipboard === true }),
+    ...(protocol === 'rdp' && {
+      audio_enabled: source.rdpAudio === true,
+      clipboard_enabled: source.rdpClipboard === true,
+    }),
     color_depth: source.vncColorDepth ? Number.parseInt(source.vncColorDepth, 10) : 24,
     ...(protocol === 'vnc' ? buildProxyConnectFields(source) : {}),
   };

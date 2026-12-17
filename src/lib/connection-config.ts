@@ -33,6 +33,7 @@ export function toConnectionConfig(data: ConnectionData): ConnectionConfig {
     domain: data.domain,
     rdpResolution: data.rdpResolution as ConnectionConfig['rdpResolution'],
     rdpScalingMode: data.rdpScalingMode,
+    rdpAudio: data.rdpAudio,
     rdpClipboard: data.rdpClipboard,
     rdpLastScalingMode: data.rdpLastScalingMode,
     vncColorDepth: data.vncColorDepth as ConnectionConfig['vncColorDepth'],

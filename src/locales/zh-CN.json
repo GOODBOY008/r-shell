@@ -390,6 +390,7 @@
       "keepAliveDesc": "发送保持连接的消息以防止连接超时"
     },
     "rdp": {
+      "playAudio": "在此设备上播放远程音频",
       "shareClipboard": "共享剪贴板",
       "clipboardHint": "允许此服务器读写剪贴板中的文本和图像。在 macOS 和 Windows 上，还会共享文件和文件夹。更改将在下次连接时生效。",
       "fitToWindow": "自动均衡（最高 1080p）",
@@ -1560,6 +1561,8 @@
     "lastConnected": "上次连接时间"
   },
   "desktopToolbar": {
+    "muteAudio": "将远程音频静音",
+    "unmuteAudio": "取消远程音频静音",
     "controls": "远程桌面控制栏",
     "showControls": "显示远程桌面控制栏",
     "switchTo11": "切换为 1:1",
@@ -1907,6 +1910,7 @@
     "backToFiles": "返回文件列表"
   },
   "desktopViewer": {
+    "audioChangeFailed": "无法更改远程音频播放状态",
     "clipboardAccessDenied": "剪贴板访问被拒绝",
     "clipboardAccessDeniedDesc": "允许剪贴板权限以粘贴到远程桌面。",
     "clipboardPasteUnavailable": "剪贴板粘贴暂不可用",

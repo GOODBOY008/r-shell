@@ -45,6 +45,7 @@ vi.mock('@/lib/notifications', () => ({
 
 import { DesktopViewer } from '../components/desktop-viewer';
 import { useKeyboardShortcuts } from '../lib/keyboard-shortcuts';
+import { notify } from '../lib/notifications';
 
 interface ROEntry { contentRect: { width: number; height: number } }
 
@@ -88,6 +89,12 @@ function resizeRequests() {
 
 function clipboardRequests() {
   return lifecycle.invoke.mock.calls.filter(([command]) => command === 'rdp_set_clipboard_active').map(([, request]) => request);
+}
+
+function desktopStarted(ws: FakeWebSocket, muted?: unknown, connectionId = 'conn-1') {
+  act(() => ws.onmessage?.({
+    data: JSON.stringify({ type: 'DesktopStarted', connection_id: connectionId, audio_muted: muted }),
+  }));
 }
 
 function sentKeys(ws: FakeWebSocket) {
@@ -247,6 +254,68 @@ describe('DesktopViewer window-fit scaling', () => {
     view.rerender(<DesktopViewer {...viewerProps({ isActive: false })} />);
     expect(document.activeElement).not.toBe(surface);
     expect(JSON.parse(ws.send.mock.lastCall![0])).toMatchObject({ type: 'DesktopKeyEvent', key_code: 17, down: false });
+  });
+
+  it('shows audio controls only for the current RDP session with local playback enabled', async () => {
+    const view = render(<DesktopViewer {...viewerProps()} />);
+    await measure(800, 450);
+    const ws = FakeWebSocket.instances[0];
+    const button = () => screen.queryByRole('button', { name: /remote audio/i });
+    expect(button()).toBeNull();
+    desktopStarted(ws, false, 'another-connection');
+    expect(button()).toBeNull();
+    for (const value of [undefined, null, 'true']) {
+      desktopStarted(ws, value);
+      expect(button()).toBeNull();
+    }
+    desktopStarted(ws, false);
+    expect(button()).toBeTruthy();
+    view.rerender(<DesktopViewer {...viewerProps({ isConnected: false })} />);
+    expect(button()).toBeNull();
+    await act(async () => view.rerender(<DesktopViewer {...viewerProps({ protocol: 'VNC' })} />));
+    desktopStarted(ws, true);
+    desktopStarted(FakeWebSocket.instances[1], true);
+    expect(button()).toBeNull();
+  });
+
+  it('toggles local playback in the toolbar and native window controller, then resyncs on reattach', async () => {
+    render(<DesktopViewer {...viewerProps()} />);
+    await measure(800, 450);
+    const ws = FakeWebSocket.instances[0];
+    ws.readyState = FakeWebSocket.OPEN;
+    desktopStarted(ws, false);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Mute remote audio' })));
+    expect(lifecycle.invoke).toHaveBeenLastCalledWith('rdp_set_audio_muted', { connectionId: 'conn-1', muted: true });
+    expect(ws.send).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Open in Separate Window' })));
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Unmute remote audio' })));
+    expect(lifecycle.invoke).toHaveBeenLastCalledWith('rdp_set_audio_muted', { connectionId: 'conn-1', muted: false });
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Show in Tab' })));
+    desktopStarted(ws, true);
+    expect(screen.getByRole('button', { name: 'Unmute remote audio' })).toBeTruthy();
+    desktopStarted(ws);
+    expect(screen.queryByRole('button', { name: /remote audio/i })).toBeNull();
+  });
+
+  it('disables duplicate mute attempts, ignores stale replies and allows retry on failure', async () => {
+    render(<DesktopViewer {...viewerProps()} />);
+    await measure(800, 450);
+    const ws = FakeWebSocket.instances[0];
+    desktopStarted(ws, false);
+    let finish!: () => void;
+    lifecycle.invoke.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    const mute = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Mute remote audio' });
+    fireEvent.click(mute());
+    expect(mute().disabled).toBe(true);
+    desktopStarted(ws, false);
+    await act(async () => finish());
+    expect(mute().disabled).toBe(false);
+    lifecycle.invoke.mockRejectedValueOnce('device unavailable');
+    await act(async () => fireEvent.click(mute()));
+    expect(notify.error).toHaveBeenCalledWith("Couldn't change remote audio playback", { description: 'device unavailable' });
+    expect(mute().disabled).toBe(false);
+    await act(async () => fireEvent.click(mute()));
+    expect(screen.getByRole('button', { name: 'Unmute remote audio' })).toBeTruthy();
   });
 
   it('keeps the RDP clipboard through occlusion and releases it on native pop-out', async () => {

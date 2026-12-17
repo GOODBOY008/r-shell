@@ -412,7 +412,11 @@ fn build_ironrdp_config(cfg: &RdpConfig, enable_credssp: bool, enable_tls: bool)
         request_data: None,
         autologon: false,
         enable_audio_capture: false,
-        audio_playback_mode: Some(ironrdp_connector::AudioPlaybackMode::Disabled),
+        audio_playback_mode: Some(if cfg.audio.is_some() {
+            ironrdp_connector::AudioPlaybackMode::Client
+        } else {
+            ironrdp_connector::AudioPlaybackMode::Disabled
+        }),
         #[expect(deprecated, reason = "IronRDP 0.13 still requires this field")]
         enable_audio_playback: false,
         performance_flags: PerformanceFlags::default(),
@@ -438,11 +442,18 @@ fn new_connector(
     let mut connector = ClientConnector::new(
         build_ironrdp_config(config, enable_credssp, enable_tls),
         client_addr,
-    )
-    .with_static_channel(
-        DrdynvcClient::new()
-            .with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new()))),
     );
+    let mut dynamic = DrdynvcClient::new()
+        .with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new())));
+    if let Some(audio) = &config.audio {
+        let (legacy, reliable, lossy) = audio.channels();
+        connector.attach_static_channel(legacy);
+        dynamic = dynamic
+            .with_max_transport_message_size(super::audio::MAX_AUDIO_MESSAGE)
+            .with_dynamic_channel(reliable)
+            .with_dynamic_channel(lossy);
+    }
+    connector.attach_static_channel(dynamic);
     if config.clipboard_enabled {
         connector.attach_static_channel(super::clipboard::channel());
         // Bound fragmented messages before reassembly. Native backends
@@ -453,6 +464,9 @@ fn new_connector(
     }
     connector
 }
+
+#[cfg(test)]
+mod audio_tests;
 
 #[cfg(test)]
 mod tests {
@@ -486,6 +500,7 @@ mod tests {
                 height: 1280,
                 desktop_scale_factor: scale,
                 clipboard_enabled: false,
+                audio: None,
             };
             let config = build_ironrdp_config(&cfg, true, true);
             let layout = DisplayControlMonitorLayout::new_single_primary_monitor(
@@ -979,6 +994,7 @@ mod tests {
             height: 480,
             desktop_scale_factor: 100,
             clipboard_enabled,
+            audio: None,
         }
     }
 
@@ -1014,24 +1030,43 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_is_opt_in_and_keeps_display_control_on_both_auth_paths() {
+    fn playback_and_clipboard_are_independent_on_both_auth_paths() {
+        use crate::rdp::audio::StaticAudio;
         use ironrdp_cliprdr::CliprdrClient;
         use ironrdp_displaycontrol::client::DisplayControlClient;
         use ironrdp_dvc::DrdynvcClient;
+        use ironrdp_rdpsnd::client::{DVC_CHANNEL_NAME, LOSSY_DVC_CHANNEL_NAME};
 
         let addr = "127.0.0.1:1234".parse().unwrap();
         for credssp in [true, false] {
-            for enabled in [false, true] {
-                let mut client = new_connector(&mock_rdp_config(enabled), addr, credssp, true);
-                assert!(client
+            for (clipboard, audio) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut config = mock_rdp_config(clipboard);
+                config.audio = audio.then(Default::default);
+                let mut client = new_connector(&config, addr, credssp, true);
+                let mode = if audio {
+                    ironrdp_connector::AudioPlaybackMode::Client
+                } else {
+                    ironrdp_connector::AudioPlaybackMode::Disabled
+                };
+                assert_eq!(client.config.audio_playback_mode(), mode);
+                assert!(!client.config.enable_audio_capture);
+                let dynamic = client
                     .get_static_channel_processor::<DrdynvcClient>()
-                    .unwrap()
-                    .has_registered_dvc::<DisplayControlClient>());
+                    .unwrap();
+                assert!(dynamic.has_registered_dvc::<DisplayControlClient>());
+                assert_eq!(dynamic.has_channel_name(DVC_CHANNEL_NAME), audio);
+                assert_eq!(dynamic.has_channel_name(LOSSY_DVC_CHANNEL_NAME), audio);
+                assert_eq!(
+                    client
+                        .get_static_channel_processor::<StaticAudio>()
+                        .is_some(),
+                    audio
+                );
                 assert_eq!(
                     client
                         .get_static_channel_processor::<CliprdrClient>()
                         .is_some(),
-                    enabled
+                    clipboard
                 );
             }
         }

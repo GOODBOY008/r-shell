@@ -111,4 +111,12 @@ describe('desktop connection permission UX', () => {
     expect(buildDesktopConnectRequest({ ...source, rdpClipboard: true }).clipboard_enabled).toBe(true);
     expect(buildDesktopConnectRequest({ ...source, protocol: 'VNC', rdpClipboard: true })).not.toHaveProperty('clipboard_enabled');
   });
+
+  it('only requests audio playback for opted-in RDP connections, independently of clipboard sharing', () => {
+    const source = { host: 'localhost', port: 0, username: '', protocol: 'RDP' };
+    expect(buildDesktopConnectRequest(source).audio_enabled).toBe(false);
+    expect(buildDesktopConnectRequest({ ...source, rdpAudio: false, rdpClipboard: true }).audio_enabled).toBe(false);
+    expect(buildDesktopConnectRequest({ ...source, rdpAudio: true })).toMatchObject({ audio_enabled: true, clipboard_enabled: false });
+    expect(buildDesktopConnectRequest({ ...source, protocol: 'VNC', rdpAudio: true })).not.toHaveProperty('audio_enabled');
+  });
 });

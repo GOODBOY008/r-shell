@@ -100,6 +100,7 @@ fn main() {
             "open_in_os",
             "rdp_close_native_window",
             "rdp_open_native_window",
+            "rdp_set_audio_muted",
             "rdp_set_clipboard_active",
             "rdp_set_keyboard_capture",
             "read_file_content",

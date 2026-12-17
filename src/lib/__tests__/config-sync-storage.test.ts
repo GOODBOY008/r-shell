@@ -80,6 +80,16 @@ describe('portable configuration projection', () => {
     expect(JSON.parse(after['r-shell-connections']!)[0]).toMatchObject({ rdpScalingMode: 'fit', rdpLastScalingMode: 'native' });
   });
 
+  it('syncs RDP audio playback as a boolean to other devices', () => {
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...conn(), protocol: 'RDP', port: 3389, rdpAudio: true }]));
+    const records = captureConfig();
+    localStorage.clear();
+    const apply = () => buildStorageImage(snapshot(records), readStorageImage(), false);
+    expect(JSON.parse(apply()['r-shell-connections']!)[0].rdpAudio).toBe(true);
+    (records['connections/a'] as Record<string, unknown>).rdpAudio = 'true';
+    expect(apply).toThrow('SYNC_INVALID_DATA');
+  });
+
   it('keeps clipboard consent on this device for the same RDP target only', () => {
     const remote = { ...conn(), protocol: 'RDP', port: 3389, rdpClipboard: true };
     localStorage.setItem('r-shell-connections', JSON.stringify([remote]));

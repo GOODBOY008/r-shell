@@ -68,9 +68,10 @@ Save an SSH connection, then open **Dashboards → Browse templates** to create 
 - **Quick Connect** — Toolbar dropdown with recent connections
 - **Auto Reconnect** — Exponential backoff reconnection (up to 5 attempts)
 
-### 🖥️ RDP Display and Clipboard
+### 🖥️ RDP Display, Audio and Clipboard
 
 - **Remote desktop workspace** — Keep an RDP session in a tab or pop it out into a native window.
+- **[Audio playback](docs/rdp-audio.md)** — Turn on **Play remote audio on this device** in the RDP connection settings and reconnect. Use the speaker button in the tab to mute or unmute just that session. Playback defaults to off. The microphone stays off.
 - **[Clipboard sharing](docs/rdp-clipboard.md)** — Turn on **Share Clipboard** for a trusted RDP connection, then reconnect. Copy text and images in either direction, plus files and folders on macOS and Windows. Sharing defaults to off.
 - **Balanced Auto (default)** — Adapts to the window using logical pixels, capped at 1920×1080 while preserving the aspect ratio. Fullscreen uses the same limit and resizing waits for the window transition to settle.
 - **Fixed resolution** — Choose 720p, 1080p, or 1440p for a stable remote desktop. Fit to Window scales the image locally; fullscreen does not change the selected resolution.

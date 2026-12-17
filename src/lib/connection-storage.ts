@@ -76,6 +76,8 @@ export interface ConnectionData extends SshExtendedOptions {
   domain?: string;
   rdpResolution?: string;
   rdpScalingMode?: RdpScalingPreference;
+  /** Play remote audio locally. Off unless explicitly enabled. */
+  rdpAudio?: boolean;
   /** Local opt-in to clipboard sharing with this RDP host. */
   rdpClipboard?: boolean;
   /** The most recent toolbar selection in Remember Last Used mode. */

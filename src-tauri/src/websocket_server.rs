@@ -127,6 +127,9 @@ pub enum WsMessage {
         width: u16,
         height: u16,
         stream_id: u32,
+        /// Restore session mute on reattach. Absent for VNC and audio-off profiles.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        audio_muted: Option<bool>,
     },
     /// Sent only after the canvas has painted this frame. At most one frame
     /// per stream is in flight; stale acknowledgements cannot unlock a new stream.
@@ -1159,9 +1162,12 @@ impl WebSocketServer {
                     .await;
                 tracing::info!("get_desktop_connection result: found={}", client.is_some());
                 if let Some(client) = client {
-                    let (w, h) = {
+                    let ((w, h), audio_muted) = {
                         let c = client.read().await;
-                        c.desktop_size()
+                        (
+                            c.desktop_size(),
+                            c.audio_playback().map(|audio| audio.muted()),
+                        )
                     };
                     tracing::info!("Desktop size: {}x{}", w, h);
                     let stream_id = NEXT_DESKTOP_STREAM.fetch_add(1, Ordering::Relaxed);
@@ -1192,6 +1198,7 @@ impl WebSocketServer {
                         width: w,
                         height: h,
                         stream_id,
+                        audio_muted,
                     };
                     let message = serde_json::to_string(&started).map_err(anyhow::Error::from)?;
                     tx.send(Message::Text(message.into()))

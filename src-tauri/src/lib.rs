@@ -621,6 +621,7 @@ pub fn run() {
             commands::desktop_disconnect,
             commands::desktop_send_key,
             commands::rdp_set_keyboard_capture,
+            commands::rdp_set_audio_muted,
             commands::rdp_set_clipboard_active,
             commands::desktop_send_pointer,
             commands::desktop_request_frame,

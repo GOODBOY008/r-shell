@@ -4631,6 +4631,34 @@ pub async fn desktop_disconnect(
         .map_err(|e| e.to_string())
 }
 
+/// Mute just this session without changing the remote or system mixer.
+#[tauri::command]
+pub async fn rdp_set_audio_muted(
+    connection_id: String,
+    muted: bool,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<(), String> {
+    let client = state
+        .get_desktop_connection(&connection_id)
+        .await
+        .ok_or_else(|| format!("Desktop connection not found: {}", connection_id))?;
+    // Muting joins the device thread. Serialize it with reattachment and
+    // disconnect without blocking an async runtime worker.
+    tokio::task::spawn_blocking(move || {
+        let client = client.blocking_write();
+        if !client.is_connected() {
+            return Err("RDP session is disconnected".into());
+        }
+        client
+            .audio_playback()
+            .ok_or("RDP audio playback is disabled")?
+            .set_muted(muted);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Only the active RDP view may own the shared system clipboard. The
 /// connection must also have opted in and completed CLIPRDR negotiation.
 #[tauri::command]

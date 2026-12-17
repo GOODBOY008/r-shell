@@ -9,6 +9,7 @@ pub(crate) mod keyboard_state;
 pub mod native_input;
 pub mod native_render;
 
+pub(crate) mod audio;
 pub mod cert_store;
 pub(crate) mod clipboard;
 mod connect;
@@ -425,6 +426,10 @@ impl DesktopProtocol for RdpClient {
         *self.size.lock().unwrap()
     }
 
+    fn audio_playback(&self) -> Option<&audio::Playback> {
+        self.config.audio.as_ref()
+    }
+
     /// Ask the remote server to resize via the Display Control channel.
     /// Fire-and-forget by design: whether the server honors the request is
     /// only known when it reactivates the session, at which point the session
@@ -557,6 +562,7 @@ mod e2e_tests {
             height: 1080,
             desktop_scale_factor: 100,
             clipboard_enabled: false,
+            audio: None,
         }
     }
 

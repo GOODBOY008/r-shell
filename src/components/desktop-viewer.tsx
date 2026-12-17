@@ -6,7 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import { getWebSocketUrl } from '@/lib/websocket-endpoint';
 import { readText as readClipboardText, writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-manager';
 import { notify } from '@/lib/notifications';
-import { DesktopToolbar } from './desktop-toolbar';
+import { DesktopToolbar, RemoteAudioButton } from './desktop-toolbar';
 import { observeDevicePixelRatio, rdpDisplaySize } from '@/lib/rdp-display';
 import { computeFitScale, translateCoordinates, type DesktopScalingMode } from '@/lib/desktop-utils';
 import { Monitor, RefreshCw, ExternalLink, Unplug, Undo2 } from 'lucide-react';
@@ -73,6 +73,15 @@ export function DesktopViewer({
   const [isLoading, setIsLoading] = useState(true);
   const wsRef = useRef<WebSocket | null>(null);
   const [sessionInfo, setSessionInfo] = useState<RdpSessionInfo | null>(null);
+  const [audio, setAudio] = useState<{ muted: boolean; pending: boolean } | null>(null);
+  const audioRequest = useRef<Promise<void> | null>(null);
+
+  // DesktopStarted reports the live session's local playback state on each
+  // attach. An older mute request must never overwrite that snapshot.
+  const syncAudio = useCallback((muted?: boolean) => {
+    audioRequest.current = null;
+    setAudio(muted === undefined ? null : { muted, pending: false });
+  }, []);
 
   // RDP only: the session is currently displayed in a standalone native
   // window (softbuffer) instead of this tab's canvas. Mirrored in a ref so
@@ -155,6 +164,7 @@ export function DesktopViewer({
 
     const pressedKeys = pressedKeysRef.current;
     setSessionInfo(null);
+    syncAudio();
     let ws: WebSocket | null = null;
     let cancelled = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -192,6 +202,7 @@ export function DesktopViewer({
       };
 
       ws.onmessage = (event) => {
+        if (cancelled || wsRef.current !== socket) return;
         try {
           if (typeof event.data === 'string') {
             const value: unknown = JSON.parse(event.data);
@@ -199,6 +210,7 @@ export function DesktopViewer({
             const msg = value as Record<string, unknown>;
             if (msg.type === 'DesktopStarted' && msg.connection_id === connectionId) {
               startedRef.current = true;
+              syncAudio(protocol.toUpperCase() === 'RDP' && typeof msg.audio_muted === 'boolean' ? msg.audio_muted : undefined);
               setSessionMissing(false);
               reconnectAttemptRef.current = 0;
               // Update canvas dimensions from negotiated desktop size
@@ -214,6 +226,7 @@ export function DesktopViewer({
               // Backend has no such session (app restarted, connection not
               // re-established yet): surface the reconnect panel instead of
               // freezing on a black canvas that silently eats every click.
+              syncAudio();
               setSessionMissing(true);
             } else if (msg.type === 'DesktopResized' && msg.connection_id === connectionId) {
               // Remote desktop size changed (reactivation or resize) — update canvas
@@ -249,6 +262,7 @@ export function DesktopViewer({
       ws.onclose = () => {
         painter.dispose();
         if (wsRef.current === socket) {
+          syncAudio();
           queuedVncInputRef.current = null;
           wsRef.current = null;
         }
@@ -307,6 +321,7 @@ export function DesktopViewer({
 
     return () => {
       cancelled = true;
+      audioRequest.current = null;
       queuedVncInputRef.current = null;
       activeCloseRef.current = true;
       if (reconnectTimer) {
@@ -332,7 +347,7 @@ export function DesktopViewer({
       }
       wsRef.current = null;
     };
-  }, [connectionId, isConnected, protocol, sendStartDesktop]);
+  }, [connectionId, isConnected, protocol, sendStartDesktop, syncAudio]);
 
   // The backend emits this when the RDP native window is destroyed — whether
   // the user closed it directly, we closed it programmatically, or a
@@ -658,6 +673,21 @@ export function DesktopViewer({
   }, [connectionId, isConnected, protocol, getRemoteCoordsFromEvent, sendWsEvent, forwardInput]);
 
   // Toolbar actions
+  const handleToggleAudio = useCallback(() => {
+    if (!audio || audioRequest.current) return;
+    const muted = !audio.muted;
+    const request = invoke<void>('rdp_set_audio_muted', { connectionId, muted });
+    audioRequest.current = request;
+    setAudio({ ...audio, pending: true });
+    request.then(() => {
+      if (audioRequest.current === request) syncAudio(muted);
+    }).catch((error: unknown) => {
+      if (audioRequest.current !== request) return;
+      syncAudio(audio.muted);
+      notify.error(t('desktopViewer.audioChangeFailed'), { description: String(error) });
+    });
+  }, [audio, connectionId, syncAudio, t]);
+
   const handleToggleScaling = useCallback(() => {
     const nextMode = scalingMode === 'fit' ? 'native' : 'fit';
     setScalingOverride(nextMode);
@@ -712,6 +742,7 @@ export function DesktopViewer({
         // path) and flip the tab out of its connected state — otherwise the
         // parent keeps showing a connected canvas with no way back.
         activeCloseRef.current = true;
+        syncAudio();
         wsRef.current?.close();
         wsRef.current = null;
         onDisconnected?.();
@@ -721,7 +752,7 @@ export function DesktopViewer({
           description: String(err),
         });
       });
-  }, [connectionId, onDisconnected, t]);
+  }, [connectionId, onDisconnected, syncAudio, t]);
 
   // Pop the RDP session out into a standalone native window (softbuffer
   // rendering + native input). The tab canvas goes idle; the session itself
@@ -813,6 +844,7 @@ export function DesktopViewer({
               <Undo2 className="h-4 w-4 mr-2" />
               {t('desktopViewer.backToTab')}
             </Button>
+            {audio && <RemoteAudioButton {...audio} onToggle={handleToggleAudio} />}
             <Button variant="destructive" onClick={handleDisconnect}>
               <Unplug className="h-4 w-4 mr-2" />
               {t('desktopViewer.disconnect')}
@@ -840,6 +872,7 @@ export function DesktopViewer({
     >
       <DesktopToolbar
         protocol={protocol}
+        audio={audio ? { ...audio, onToggle: handleToggleAudio } : undefined}
         scalingMode={scalingMode}
         isFullScreen={isFullScreen}
         onToggleScalingMode={handleToggleScaling}
