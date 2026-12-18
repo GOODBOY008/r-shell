@@ -617,8 +617,9 @@ export function terminalGroupReducer(
       };
     }
 
+    case 'UPDATE_TAB_CONNECTION':
     case 'UPDATE_TAB_NAME': {
-      const { tabId, name } = action;
+      const { tabId } = action;
       const groupId = state.tabToGroupMap[tabId];
       if (!groupId) return state;
 
@@ -629,7 +630,8 @@ export function terminalGroupReducer(
       if (tabIndex === -1) return state;
 
       const newTabs = [...group.tabs];
-      newTabs[tabIndex] = { ...newTabs[tabIndex], name };
+      const updates = action.type === 'UPDATE_TAB_NAME' ? { name: action.name } : action.connection;
+      newTabs[tabIndex] = { ...newTabs[tabIndex], ...updates };
 
       return {
         ...state,

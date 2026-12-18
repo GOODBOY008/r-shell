@@ -11,7 +11,7 @@
 
 **Split SSH terminals, edit remote files, and monitor multiple hosts in one desktop workspace.**
 
-R-Shell supports SSH, SFTP, FTP/FTPS, RDP, and VNC on macOS, Windows, and Linux. It uses a Rust backend and the system webview through Tauri 2.
+R-Shell supports SSH, SFTP, FTP/FTPS, RDP, VNC, Telnet, raw TCP, and serial terminals on macOS, Windows, and Linux. It uses a Rust backend and the system webview through Tauri 2.
 
 [Website](https://r-shell.pages.dev/) · [Docs](https://r-shell.pages.dev/docs/) · [Download](#-installation) · [Features](#-features) · [Screenshots](#-screenshots) · [Contributing](#-contributing)
 
@@ -55,6 +55,15 @@ Save an SSH connection, then open **Dashboards → Browse templates** to create 
 | **FTPS** | Password, Anonymous | FTP over TLS |
 | **RDP** | Password | Remote Desktop Protocol |
 | **VNC** | Standard VNC password or None | RFB 3.3, 3.7, and 3.8 over TCP |
+| **Telnet** | Sign in at the terminal prompt | Plaintext TCP, port 23 by default, with Telnet option and window-size negotiation |
+| **Raw** | Handled by the remote application | Plaintext TCP to the specified host and port, with no protocol negotiation |
+| **Serial** | Local device permissions | Device path or COM port with a configurable baud rate |
+
+**Telnet and Raw send everything you type in plaintext, including passwords.** Use these protocols only on trusted networks. R-Shell never sends saved SSH credentials to these terminals.
+
+For **Serial**, enter a device such as `/dev/ttyUSB0` on Linux, `/dev/cu.usbserial` on macOS, or `COM3` on Windows. Set the baud rate to match the device (default 9600). The port uses 8 data bits, no parity, 1 stop bit (8N1), and no flow control. Check that your account can access the device and that no other terminal has it open.
+
+Close a terminal tab to cancel a pending connection or release its socket or serial port. When a connection ends, the tab keeps its output and offers **Reconnect**.
 
 - **Connection Manager** — Tree-view sidebar with folders, favorites, tags, and drag-and-drop reordering
 - **[Web connections](docs/web-connections.md)** — Save management pages alongside your servers and open them in the system browser.

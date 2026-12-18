@@ -280,12 +280,31 @@
     "terminal": "Terminal",
     "fileBrowser": "Menedżer plików"
   },
+  "terminalStream": {
+    "closed": "Połączenie zamknięte",
+    "ioError": "Nie udało się nawiązać połączenia: {{message}}",
+    "invalidEndpoint": "Podaj host i numer portu od 1 do 65535.",
+    "invalidSerial": "Podaj urządzenie szeregowe i prawidłową szybkość transmisji.",
+    "plaintext": "Tekst jawny",
+    "opening": "Nawiązywanie połączenia…",
+    "inputOverflow": "Część danych nie została wysłana, ponieważ bufor wejściowy jest pełny.",
+    "description": "Skonfiguruj połączenie terminala.",
+    "serialDevice": "Urządzenie szeregowe",
+    "devicePlaceholder": "/dev/ttyUSB0, /dev/cu.usbserial lub COM3",
+    "baudRate": "Szybkość transmisji (Bd)",
+    "serialHint": "Port szeregowy używa 8 bitów danych, bez bitu parzystości, z 1 bitem stopu (8N1) i bez kontroli przepływu.",
+    "telnetWarning": "Telnet przesyła wszystkie dane, w tym hasła, jawnym tekstem. Zaloguj się po wyświetleniu monitu w terminalu.",
+    "clearsCredentials": "Zapisanie zmian usunie zapisane dane logowania i hosty pośredniczące z tego połączenia.",
+    "rawWarning": "Raw TCP przesyła wszystkie dane jawnym tekstem. Podaj port TCP używany przez urządzenie."
+  },
   "connectionDialog": {
     "title": {
       "new": "Nowe połączenie",
       "edit": "Edytuj połączenie"
     },
     "description": "Skonfiguruj ustawienia połączenia i sposób uwierzytelniania",
+    "unsupportedProtocol": "Nieobsługiwany protokół: {{protocol}}",
+    "sshProtocolMismatch": "Nie można otworzyć terminala SSH dla połączenia {{protocol}}.",
     "tab": {
       "connection": "Połączenie",
       "auth": "Uwierzytelnianie",

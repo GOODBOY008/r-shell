@@ -1,4 +1,4 @@
-//! Attach local shells to the authenticated terminal WebSocket.
+//! Attach local shells and byte streams to the authenticated terminal WebSocket.
 use super::{
     encode_output_frame, LocalAttachment, LocalShells, OutputControls, OutputCredits, WsError,
     WsMessage, WsTx,

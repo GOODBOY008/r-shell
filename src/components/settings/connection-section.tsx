@@ -6,6 +6,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../ui
 import { Separator } from '../ui/separator';
 import { Slider } from '../ui/slider';
 import { Network } from 'lucide-react';
+import { TERMINAL_PROTOCOLS } from '@/lib/protocol-config';
 import { englishText, settingMatchesQuery } from './shared';
 
 interface ConnectionSectionProps {
@@ -72,9 +73,9 @@ export function ConnectionSection({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="SSH">SSH</SelectItem>
-                    <SelectItem value="Telnet">Telnet</SelectItem>
-                    <SelectItem value="Raw">Raw</SelectItem>
+                    {TERMINAL_PROTOCOLS.map(protocol => (
+                      <SelectItem key={protocol} value={protocol}>{protocol}</SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </div>

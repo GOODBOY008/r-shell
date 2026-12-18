@@ -6,6 +6,7 @@ import { mergeSshImport, SshImportError, type SshImportPreview, type ImportSelec
 import type { SshExtendedOptions } from '@/lib/ssh-options';
 import type { ForwardRule } from './port-forwarding';
 import { normalizeRdpScalingPreference, type DesktopScalingMode, type RdpScalingPreference } from './desktop-utils';
+import { isStreamProtocol } from './protocol-config';
 /**
  * Connection Storage Management
  * Handles saving, loading, and managing SSH connections with hierarchical organization
@@ -36,6 +37,8 @@ export interface ConnectionData extends SshExtendedOptions {
   protocol: string;
   /** WEB destinations open outside the native session manager. */
   web?: WebConfig;
+  serialDevice?: string;
+  baudRate?: number;
   folder?: string; // Path to parent folder (e.g., 'All Connections/Work')
   profileId?: string; // Link to connection profile if created from one
   createdAt: string;
@@ -109,6 +112,7 @@ export interface ConnectionFolder {
 
 export function connectionHasCredentials(data: ConnectionData): boolean {
   if (data.protocol === 'WEB') return false;
+  if (isStreamProtocol(data.protocol)) return true;
   if (data.askForPassword && data.authMethod !== 'keyboard-interactive') return false;
   const authMethod = data.authMethod || 'password';
 
@@ -150,6 +154,7 @@ export function connectionHasCredentials(data: ConnectionData): boolean {
  * prompt nobody is looking at. Those tabs restore to a placeholder instead.
  */
 export function connectionRestoresUnattended(data: ConnectionData): boolean {
+  if (isStreamProtocol(data.protocol)) return true;
   const interactiveJump = data.jumpHosts
     ? data.jumpHosts.some(hop => hop.authMethod === 'keyboard-interactive')
     : data.tunnelEnabled && data.tunnelAuthMethod === 'keyboard-interactive';
@@ -1016,7 +1021,8 @@ export class ConnectionStorageManager {
                 type: 'connection' as const,
                 protocol: c.protocol,
                 webOrigin: webOrigin(c),
-                host: c.host,
+                host: c.protocol === 'Serial' ? c.serialDevice ?? c.host : c.host,
+                baudRate: c.baudRate,
                 username: c.username,
                 port: c.port,
                 profileId: c.profileId,
@@ -1185,6 +1191,7 @@ export interface ConnectionTreeNode {
   webOrigin?: string;
   host?: string;
   port?: number;
+  baudRate?: number;
   username?: string;
   profileId?: string;
   lastConnected?: string;

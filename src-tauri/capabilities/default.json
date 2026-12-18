@@ -119,6 +119,8 @@
     "allow-stop-forwards-for-session",
     "allow-stop-socks-proxy",
     "allow-tail-log",
+    "allow-terminal-stream-open",
+    "allow-terminal-stream-close",
     "allow-update-menu-language",
     "allow-updater-check",
     "allow-updater-download-and-install",

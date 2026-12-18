@@ -22,6 +22,7 @@ import { loadAppearanceSettings } from '../../lib/terminal-config';
 import { isInteractiveTerminalTab, type TerminalTab } from '../../lib/terminal-group-types';
 import { isTerminalTabVisible } from '../../lib/terminal-group-reducer';
 import { ConnectionStorageManager } from '../../lib/connection-storage';
+import { isStreamProtocol } from '../../lib/protocol-config';
 import { desktopTabDisplay } from '../../lib/desktop-connect';
 import type { DesktopScalingMode } from '../../lib/desktop-utils';
 import { PtyTerminal } from '../pty-terminal';
@@ -106,6 +107,7 @@ function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab
   const isActive = groupId === state.activeGroupId && group?.activeTabId === tab.id;
   const isVisible = isTerminalTabVisible(state, tab.id);
   const isLocal = tab.tabType === 'local-terminal';
+  const isStream = isStreamProtocol(tab.protocol);
   const isTerminal = isInteractiveTerminalTab(tab);
   // A restored local shell starts in its visible pane. Once mounted, switching
   // tabs only hides the portal and must preserve the shell and scrollback.
@@ -279,7 +281,7 @@ function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab
               </Button>
             </>
           ) : (
-            <div className="animate-pulse">{t('app.waitingForConnection')}</div>
+            <div className="animate-pulse">{t(isStream ? 'terminalStream.opening' : 'app.waitingForConnection')}</div>
           )}
         </div>
       </div>
@@ -289,7 +291,8 @@ function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab
       <PtyTerminal
         key={`${tab.id}-${tab.reconnectCount}`}
         connectionId={tab.id}
-        savedConnectionId={isLocal ? undefined : savedConnectionId}
+        savedConnectionId={isLocal || isStream ? undefined : savedConnectionId}
+        protocol={tab.protocol}
         localShell={isLocal}
         onShellName={isLocal ? handleShellName : undefined}
         connectionName={tab.name}
@@ -300,7 +303,7 @@ function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab
         isActive={isActive}
         onOutput={!isVisible && !tab.hasUnreadOutput ? handleOutput : undefined}
         onConnectionStatusChange={handleConnectionStatusChange}
-        onDetach={isLocal ? undefined : handleDetach}
+        onDetach={isLocal || isStream ? undefined : handleDetach}
       />
     );
   }

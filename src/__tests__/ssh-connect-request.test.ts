@@ -14,6 +14,10 @@ const baseSource: SshConnectRequestSource = {
 };
 
 describe('buildSshConnectRequest', () => {
+  it.each(['Telnet', 'Raw', 'Serial', 'SFTP', 'FTP', 'RDP', 'VNC'])('rejects %s before building an SSH request', protocol => {
+    expect(() => buildSshConnectRequest('conn-1', { ...baseSource, protocol })).toThrow(protocol);
+  });
+
   it('sends basic credentials with connection defaults', () => {
     const req = buildSshConnectRequest('conn-1', baseSource);
 

@@ -279,12 +279,31 @@
     "terminal": "Terminal",
     "fileBrowser": "Navegador de arquivos"
   },
+  "terminalStream": {
+    "closed": "Conexão encerrada",
+    "ioError": "Falha na conexão: {{message}}",
+    "invalidEndpoint": "Informe um host e uma porta entre 1 e 65535.",
+    "invalidSerial": "Informe um dispositivo serial e uma taxa de transmissão válida.",
+    "plaintext": "Texto simples",
+    "opening": "Abrindo conexão…",
+    "inputOverflow": "Parte dos dados não foi enviada porque o buffer de entrada está cheio.",
+    "description": "Configure a conexão do terminal.",
+    "serialDevice": "Dispositivo serial",
+    "devicePlaceholder": "/dev/ttyUSB0, /dev/cu.usbserial ou COM3",
+    "baudRate": "Taxa de transmissão (baud)",
+    "serialHint": "A conexão serial usa 8 bits de dados, sem paridade, 1 bit de parada (8N1) e sem controle de fluxo.",
+    "telnetWarning": "O Telnet envia todos os dados em texto simples, inclusive as senhas. Faça login quando o terminal solicitar.",
+    "clearsCredentials": "Ao salvar, as credenciais armazenadas e os hosts intermediários serão removidos desta conexão.",
+    "rawWarning": "O Raw TCP envia todos os dados em texto simples. Informe a porta TCP usada pelo dispositivo."
+  },
   "connectionDialog": {
     "title": {
       "new": "Nova conexão",
       "edit": "Editar conexão"
     },
     "description": "Defina as configurações de conexão e as opções de autenticação",
+    "unsupportedProtocol": "Protocolo sem suporte: {{protocol}}",
+    "sshProtocolMismatch": "Não é possível abrir um terminal SSH para uma conexão {{protocol}}.",
     "tab": {
       "connection": "Conexão",
       "auth": "Autenticação",

@@ -2,6 +2,7 @@ import { SECRET_FIELDS, isSealed } from '../credential-crypto';
 import { CREDENTIAL_LINKS, LINK_FIELDS, transferLinks } from '../credential-transfer';
 import { CREDENTIALS_KEY, parseCredentials, withCredentialNames, stripLinkedSecrets, type SharedCredential } from '../credential-links';
 import { defaultAppearanceSettings, normalizeAppearanceSettings } from '../terminal-config';
+import { MAX_BAUD_RATE } from '../protocol-config';
 import { DEFAULT_EDITOR_CONFIG, normalizeEditorConfig } from '../editor-config';
 import { DEFAULT_SETTINGS, normalizeSettings } from '@/components/settings/shared';
 import { SHORTCUT_DEFINITIONS, findConflicts, migrateLegacyShortcutBindings } from '../shortcut-registry';
@@ -22,7 +23,8 @@ const APP_FIELDS = ['defaultProtocol', 'connectionTimeout', 'keepAliveInterval',
   'theme', 'connectionListFontSize', 'showConnectionHost'] as const;
 const WEB_FIELDS = ['name', 'protocol', 'web', 'host', 'port', 'username', 'favorite', 'color', 'tags',
   'description', 'notes', 'sortOrder'] as const;
-const CONNECTION_FIELDS = ['askForPassword', 'proxyCredentialId', 'tunnelCredentialId', 'name', 'host', 'port', 'username', 'protocol', 'authMethod', 'favorite', 'color',
+const CONNECTION_FIELDS = ['askForPassword', 'proxyCredentialId', 'tunnelCredentialId', 'name', 'host', 'port', 'username', 'protocol',
+  'serialDevice', 'baudRate', 'authMethod', 'favorite', 'color',
   'managedKeyId', 'tunnelManagedKeyId', 'tags', 'description', 'notes', 'profileId', 'terminalOnly', 'compression', 'keepAlive', 'keepAliveInterval',
   'serverAliveCountMax', 'ftpsEnabled', 'ftpsVerifyCert', 'proxyType', 'proxyHost', 'proxyPort',
   'proxyUsername', 'tunnelEnabled', 'tunnelHost', 'tunnelPort', 'tunnelUsername', 'tunnelAuthMethod',
@@ -32,7 +34,7 @@ const HOP_FIELDS = ['credentialId', 'host', 'port', 'username', 'authMethod', 'm
 const DEVICE_FIELDS = ['privateKey', 'privateKeyPath', 'identityFiles', 'identityAgent', 'tunnelKeyPath', 'sshConfigSource', 'x11', 'rdpClipboard'] as const;
 const BOOL_FIELDS = new Set(['terminalOnly', 'askForPassword', 'favorite', 'compression', 'keepAlive', 'ftpsEnabled', 'ftpsVerifyCert',
   'tunnelEnabled', 'identitiesOnly', 'requireKnownHostKey', 'rdpAudio']);
-const NUM_FIELDS = new Set(['port', 'keepAliveInterval', 'serverAliveCountMax', 'proxyPort', 'tunnelPort', 'sortOrder', 'connectTimeout']);
+const NUM_FIELDS = new Set(['port', 'baudRate', 'keepAliveInterval', 'serverAliveCountMax', 'proxyPort', 'tunnelPort', 'sortOrder', 'connectTimeout']);
 
 export function object(value: unknown): Row {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('SYNC_INVALID_DATA');
@@ -108,6 +110,9 @@ function connection(row: Row, hop = false): Row {
     if (BOOL_FIELDS.has(key)) { if (typeof value !== 'boolean') throw new Error('SYNC_INVALID_DATA'); }
     else if (NUM_FIELDS.has(key)) {
       if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || !Number.isInteger(value)) throw new Error('SYNC_INVALID_DATA');
+      if (key === 'baudRate' && (value < 1 || value > MAX_BAUD_RATE)) throw new Error('SYNC_INVALID_DATA');
+      // Only the serial endpoint itself has no network port. Jump hosts, proxies and tunnels still do.
+      if (key === 'port' && result.protocol === 'Serial' && value === 0) continue;
       if (['port', 'proxyPort', 'tunnelPort'].includes(key) && (value < 1 || value > 65535)) throw new Error('SYNC_INVALID_DATA');
     } else if (key === 'managedKeyId' || key === 'tunnelManagedKeyId') {
       if (typeof value !== 'string' || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(value)) throw new Error('SYNC_INVALID_DATA');
@@ -116,6 +121,7 @@ function connection(row: Row, hop = false): Row {
     } else text(value);
   }
   text(result.host); text(result.username);
+  if (result.protocol === 'Serial' && !text(result.serialDevice ?? result.host).trim()) throw new Error('SYNC_INVALID_DATA');
   if (typeof result.port !== 'number') throw new Error('SYNC_INVALID_DATA');
   if (!hop) text(result.name);
   if (row.jumpHosts !== undefined) result.jumpHosts = array(row.jumpHosts).map(h => connection(h, true));

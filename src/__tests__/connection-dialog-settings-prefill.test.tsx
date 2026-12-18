@@ -9,6 +9,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { invoke } from '@tauri-apps/api/core';
 import { ConnectionDialog } from '../components/connection-dialog';
 import { ConnectionStorageManager } from '../lib/connection-storage';
 import { APP_SETTINGS_STORAGE_KEY } from '../lib/keyboard-shortcuts';
@@ -23,7 +24,6 @@ vi.mock('sonner', () => ({
 
 vi.mock('../lib/connection-storage', () => ({
   ConnectionStorageManager: {
-    getConnection: vi.fn(() => undefined),
     getValidFolders: vi.fn(() => [{ path: 'All Connections' }]),
     getConnection: vi.fn(() => undefined),
     saveConnectionWithId: vi.fn(() => null),
@@ -46,14 +46,8 @@ function openTab(name: string) {
   fireEvent.mouseDown(screen.getByRole('tab', { name }), { button: 0 });
 }
 
-/**
- * The protocol SelectTrigger carries no id, so the "Protocol" label is not
- * associated with it — query the combobox inside the label's field wrapper.
- */
 function getProtocolValue(): string | null {
-  const field = screen.getByText('Protocol').closest('div');
-  const trigger = field?.querySelector('[role="combobox"]');
-  return trigger?.textContent ?? null;
+  return screen.getByRole('combobox', { name: 'Protocol' }).textContent;
 }
 
 function getPasswordInput(): HTMLInputElement {
@@ -79,14 +73,75 @@ describe('ConnectionDialog settings prefill', () => {
     expect(intervalInput.value).toBe('60');
   });
 
-  it('pre-fills the default protocol from Settings', () => {
-    // Telnet hides the SSH keepalive fields (protocol-config), so protocol
-    // prefill and keepalive prefill are verified separately.
-    setSetting({ defaultProtocol: 'Telnet' });
+  it.each(['Telnet', 'Raw', 'Serial'])('validates and delegates a %s endpoint without credentials', protocol => {
+    setSetting({ defaultProtocol: protocol });
+    const onConnect = vi.fn();
+    render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={onConnect} />);
+    const connect = screen.getByRole('button', { name: 'Connect' });
+    const fill = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
 
-    render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={vi.fn()} />);
+    expect(getProtocolValue()).toBe(protocol);
+    expect(screen.queryByLabelText('Username')).toBeNull();
+    expect(screen.getAllByRole('tab')).toHaveLength(1);
+    fill('Connection Name', 'Console');
+    expect(connect).toHaveProperty('disabled', true);
 
-    expect(getProtocolValue()).toBe('Telnet');
+    if (protocol === 'Serial') {
+      expect(screen.queryByLabelText('Host')).toBeNull();
+      expect(screen.queryByLabelText('Port')).toBeNull();
+      expect(screen.getByLabelText('Baud rate')).toHaveProperty('value', '9600');
+      fill('Serial device', ' /dev/ttyUSB0 ');
+      for (const invalid of ['0', '1.5', '', '-1', '4294967296']) {
+        fill('Baud rate', invalid);
+        expect(connect).toHaveProperty('disabled', true);
+      }
+      fill('Baud rate', '115200');
+    } else {
+      expect(screen.getByText(/plaintext/i)).toBeTruthy();
+      expect(screen.getByLabelText('Port')).toHaveProperty('value', protocol === 'Telnet' ? '23' : '');
+      fill('Host', ' console.example ');
+      if (protocol === 'Raw') {
+        for (const invalid of ['', '0', '1.5', '-1', '65536']) {
+          fill('Port', invalid);
+          expect(connect).toHaveProperty('disabled', true);
+        }
+        fill('Port', '9000');
+      }
+    }
+
+    fireEvent.click(connect);
+    const endpoint = protocol === 'Serial'
+      ? { host: '/dev/ttyUSB0', port: 0, serialDevice: '/dev/ttyUSB0', baudRate: 115200 }
+      : { host: 'console.example', port: protocol === 'Telnet' ? 23 : 9000 };
+    expect(onConnect).toHaveBeenCalledWith(expect.objectContaining({ protocol, username: '', ...endpoint }));
+    expect(ConnectionStorageManager.saveConnectionWithId).toHaveBeenCalledWith(
+      onConnect.mock.calls[0][0].id, expect.objectContaining({ protocol, ...endpoint }),
+    );
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('drops typed SSH credentials when switching to an unsaved Telnet session', () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    const onConnect = vi.fn();
+    render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={onConnect} />);
+    fireEvent.change(screen.getByLabelText('Connection Name'), { target: { value: 'Console' } });
+    fireEvent.change(screen.getByLabelText('Host'), { target: { value: 'console.example' } });
+    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'ops' } });
+    openTab('Auth');
+    fireEvent.change(getPasswordInput(), { target: { value: 'secret' } });
+    openTab('Connection');
+    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Protocol' }), { key: 'ArrowDown' });
+    for (const protocol of ['Telnet', 'Raw', 'Serial']) {
+      expect(screen.getByRole('option', { name: protocol }).getAttribute('aria-disabled')).not.toBe('true');
+    }
+    fireEvent.click(screen.getByRole('option', { name: 'Telnet' }));
+    fireEvent.click(screen.getByRole('switch'));
+    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+
+    expect(onConnect).toHaveBeenCalledWith(expect.objectContaining({ protocol: 'Telnet', username: '', port: 23 }));
+    expect(onConnect.mock.calls[0][0]).not.toHaveProperty('password');
+    expect(ConnectionStorageManager.saveConnectionWithId).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
   });
 
   it('pre-fills the keepalive interval from Settings for SSH', () => {
@@ -100,7 +155,7 @@ describe('ConnectionDialog settings prefill', () => {
   });
 
   it('ignores out-of-range and unknown settings values', () => {
-    setSetting({ defaultProtocol: 'SFTP', keepAliveInterval: 9999 });
+    setSetting({ defaultProtocol: 'unknown', keepAliveInterval: 9999 });
 
     render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={vi.fn()} />);
 

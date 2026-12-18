@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ConnectionStorageManager, type ConnectionData } from './connection-storage';
+import { isStreamProtocol } from './protocol-config';
 import { webOrigin } from './web-connection';
 
 export type RecentConnection = Pick<ConnectionData,
@@ -10,7 +11,11 @@ export type RecentConnection = Pick<ConnectionData,
 function recentConnections(limit: number): RecentConnection[] {
   return ConnectionStorageManager.getRecentConnections(limit).map(connection => {
     const { id, name, host, port, username, protocol, lastConnected } = connection;
-    return { id, name, host, port, username, protocol, lastConnected, webOrigin: webOrigin(connection) };
+    return {
+      id, name, port, protocol, lastConnected, webOrigin: webOrigin(connection),
+      host: protocol === 'Serial' ? connection.serialDevice ?? host : host,
+      username: isStreamProtocol(protocol) ? '' : username,
+    };
   });
 }
 

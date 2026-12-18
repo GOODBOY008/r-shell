@@ -12,7 +12,7 @@ export type GridNode =
 export interface TerminalTab {
   id: string;
   name: string;
-  /** Tab type: 'terminal' for SSH PTY, 'file-browser' for SFTP/FTP, 'desktop' for RDP/VNC, 'editor' for remote file editing */
+  /** 'terminal' includes SSH, Telnet, raw TCP and serial devices. */
   tabType?: 'terminal' | 'local-terminal' | 'file-browser' | 'desktop' | 'editor' | 'dashboard';
   /** Saved dashboard identity; dashboard tabs do not own terminal sessions. */
   dashboardId?: string;
@@ -77,6 +77,7 @@ export type TerminalGroupAction =
   | { type: 'ACKNOWLEDGE_TAB_OUTPUT'; tabId: string }
   | { type: 'UPDATE_TAB_STATUS'; tabId: string; status: TerminalTab['connectionStatus']; terminalOnly?: boolean; rdpResolution?: string; rdpScalingMode?: DesktopScalingMode }
   | { type: 'UPDATE_TAB_NAME'; tabId: string; name: string }
+  | { type: 'UPDATE_TAB_CONNECTION'; tabId: string; connection: Pick<TerminalTab, 'name' | 'host' | 'username' | 'protocol' | 'tabType' | 'terminalOnly'> }
   | { type: 'RECONNECT_TAB'; tabId: string; terminalOnly?: boolean }
   | { type: 'UPDATE_GRID_SIZES'; path: number[]; sizes: number[] }
   | { type: 'RESET_LAYOUT' }

@@ -146,6 +146,8 @@ fn main() {
             "stop_forwards_for_session",
             "stop_socks_proxy",
             "tail_log",
+            "terminal_stream_open",
+            "terminal_stream_close",
             "transfer_directory",
             "update_menu_language",
             "updater_check",
