@@ -1,4 +1,4 @@
-use crate::connection_manager::{ConnectionManager, StartedPty};
+use crate::connection_manager::{ConnectionManager, DesktopClient, StartedPty};
 use crate::local_shell::{LocalAttachment, LocalShells};
 use crate::ssh::{PtyEnd, PtyRead};
 use crate::{WEBSOCKET_PORT, WEBSOCKET_TOKEN};
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Mutex, Semaphore};
@@ -18,6 +18,9 @@ use tokio_tungstenite::{accept_hdr_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
 mod local;
+
+#[cfg(test)]
+mod desktop_reconnect_tests;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -243,6 +246,8 @@ type ReaderTokens = Arc<Mutex<HashMap<String, (u64, CancellationToken)>>>;
 /// Cancelled when the transport dies, so a dropped socket cannot leave an
 /// unwatched session running forever (native pop-out sessions are spared).
 struct DesktopStream {
+    // Tab IDs survive reconnects. Do not keep a replaced client alive.
+    client: Weak<DesktopClient>,
     session_cancel: CancellationToken,
     forward_cancel: CancellationToken,
     stream_id: u32,
@@ -250,6 +255,12 @@ struct DesktopStream {
 }
 type DesktopStreams = Arc<Mutex<HashMap<String, DesktopStream>>>;
 static NEXT_DESKTOP_STREAM: AtomicU32 = AtomicU32::new(1);
+
+// The old viewer also releases held keys before CloseDesktop. Deliver these
+// events only to the session that received the original presses.
+async fn attached_desktop(streams: &DesktopStreams, id: &str) -> Option<Arc<DesktopClient>> {
+    streams.lock().await.get(id)?.client.upgrade()
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum SendOutcome {
@@ -902,11 +913,11 @@ impl WebSocketServer {
         };
         for (connection_id, stream) in orphaned {
             stream.forward_cancel.cancel();
-            if self
-                .connection_manager
-                .is_desktop_native_rendering(&connection_id)
-                .await
-            {
+            let native = match stream.client.upgrade() {
+                Some(client) => client.read().await.is_native_rendering(),
+                None => false,
+            };
+            if native {
                 tracing::info!(
                     "Transport closed but {} renders in a native window — stream kept alive",
                     connection_id
@@ -1175,16 +1186,22 @@ impl WebSocketServer {
                     let forward_cancel = CancellationToken::new();
                     let desktop_cancel = {
                         let mut streams = desktop_streams.lock().await;
+                        let owner = Arc::downgrade(&client);
                         // Reattaching replaces the consumer, not the RDP session.
-                        let session_cancel = if let Some(old) = streams.remove(&connection_id) {
+                        let session_cancel = if let Some(old) = streams.get(&connection_id) {
+                            // A late reattach on the old socket cannot claim the new session.
+                            if !old.client.ptr_eq(&owner) {
+                                return Ok(PtyLifecycleEvent::None);
+                            }
                             old.forward_cancel.cancel();
-                            old.session_cancel
+                            old.session_cancel.clone()
                         } else {
                             CancellationToken::new()
                         };
                         streams.insert(
                             connection_id.clone(),
                             DesktopStream {
+                                client: owner,
                                 session_cancel: session_cancel.clone(),
                                 forward_cancel: forward_cancel.clone(),
                                 stream_id,
@@ -1206,11 +1223,13 @@ impl WebSocketServer {
                         .map_err(anyhow::Error::from)?;
 
                     let (event_tx, event_rx) = crate::desktop_frames::desktop_event_channel();
-                    let cm = self.connection_manager.clone();
                     let cid = connection_id.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = cm
-                            .start_desktop_stream(&cid, event_tx, desktop_cancel)
+                        // Bind cancellation to the same client that supplied DesktopStarted.
+                        if let Err(e) = client
+                            .read()
+                            .await
+                            .start_frame_loop(event_tx, desktop_cancel)
                             .await
                         {
                             tracing::error!("Desktop frame loop error for {}: {}", cid, e);
@@ -1258,11 +1277,7 @@ impl WebSocketServer {
                 key_code,
                 down,
             } => {
-                if let Some(client) = self
-                    .connection_manager
-                    .get_desktop_connection(&connection_id)
-                    .await
-                {
+                if let Some(client) = attached_desktop(&desktop_streams, &connection_id).await {
                     let c = client.read().await;
                     if let Err(e) = c.send_key(key_code, down).await {
                         tracing::error!("Failed to send desktop key event: {}", e);
@@ -1285,11 +1300,7 @@ impl WebSocketServer {
                         button_mask
                     );
                 }
-                if let Some(client) = self
-                    .connection_manager
-                    .get_desktop_connection(&connection_id)
-                    .await
-                {
+                if let Some(client) = attached_desktop(&desktop_streams, &connection_id).await {
                     let c = client.read().await;
                     if let Err(e) = c.send_pointer(x, y, button_mask).await {
                         tracing::error!("Failed to send desktop pointer event: {}", e);
@@ -1323,11 +1334,7 @@ impl WebSocketServer {
                         mask_bit
                     );
                 }
-                if let Some(client) = self
-                    .connection_manager
-                    .get_desktop_connection(&connection_id)
-                    .await
-                {
+                if let Some(client) = attached_desktop(&desktop_streams, &connection_id).await {
                     let c = client.read().await;
                     if let Err(e) = c.send_pointer_button(x, y, mask_bit, pressed).await {
                         tracing::error!("Failed to send desktop pointer button: {}", e);
@@ -1340,11 +1347,7 @@ impl WebSocketServer {
                 connection_id,
                 text,
             } => {
-                if let Some(client) = self
-                    .connection_manager
-                    .get_desktop_connection(&connection_id)
-                    .await
-                {
+                if let Some(client) = attached_desktop(&desktop_streams, &connection_id).await {
                     let c = client.read().await;
                     if let Err(e) = c.set_clipboard(text).await {
                         tracing::error!("Failed to set desktop clipboard: {}", e);
@@ -1354,11 +1357,7 @@ impl WebSocketServer {
             }
 
             WsMessage::RequestFullFrame { connection_id } => {
-                if let Some(client) = self
-                    .connection_manager
-                    .get_desktop_connection(&connection_id)
-                    .await
-                {
+                if let Some(client) = attached_desktop(&desktop_streams, &connection_id).await {
                     let c = client.read().await;
                     if let Err(e) = c.request_full_frame().await {
                         tracing::error!("Failed to request full frame: {}", e);
@@ -1369,16 +1368,17 @@ impl WebSocketServer {
 
             WsMessage::CloseDesktop { connection_id } => {
                 tracing::info!("Closing desktop session: {}", connection_id);
-                if let Some(stream) = desktop_streams.lock().await.remove(&connection_id) {
+                let stream = desktop_streams.lock().await.remove(&connection_id);
+                if let Some(stream) = stream {
                     stream.forward_cancel.cancel();
                     stream.session_cancel.cancel();
-                }
-                if let Err(e) = self
-                    .connection_manager
-                    .close_desktop_connection(&connection_id)
-                    .await
-                {
-                    tracing::error!("Failed to close desktop connection: {}", e);
+                    if let Err(e) = self
+                        .connection_manager
+                        .remove_desktop_connection(&connection_id, Some(&stream.client))
+                        .await
+                    {
+                        tracing::error!("Failed to close desktop connection: {}", e);
+                    }
                 }
                 let response = WsMessage::Success {
                     message: format!("Desktop connection closed: {}", connection_id),

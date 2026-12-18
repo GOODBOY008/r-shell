@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::future::Future;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tauri::Emitter;
 #[cfg(test)]
@@ -164,7 +164,7 @@ pub struct SessionHealth {
 
 /// A desktop (RDP/VNC) connection: write-locked because the protocol state is
 /// mutated for every frame and input event.
-type DesktopConnection = Arc<RwLock<Box<dyn DesktopProtocol>>>;
+pub(crate) type DesktopClient = RwLock<Box<dyn DesktopProtocol>>;
 
 pub struct ConnectionManager {
     pub(crate) monitor_jobs: Arc<crate::ssh::monitor::MonitorJobs>,
@@ -184,7 +184,7 @@ pub struct ConnectionManager {
     /// long transfer from blocking every other connection's operations.
     ftp_connections: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<FtpClient>>>>>,
     /// Remote desktop (RDP/VNC) connections
-    desktop_connections: Arc<RwLock<HashMap<String, DesktopConnection>>>,
+    desktop_connections: Arc<RwLock<HashMap<String, Arc<DesktopClient>>>>,
     /// Keep cancelled attempts registered until they finish, so an old
     /// attempt cannot clear a newer attempt's token or resurrect a closed tab.
     pending_desktop_connections: RwLock<HashMap<String, CancellationToken>>,
@@ -1134,21 +1134,37 @@ impl ConnectionManager {
     }
 
     /// Get a desktop connection by ID.
-    pub async fn get_desktop_connection(
-        &self,
-        connection_id: &str,
-    ) -> Option<Arc<RwLock<Box<dyn DesktopProtocol>>>> {
+    pub async fn get_desktop_connection(&self, connection_id: &str) -> Option<Arc<DesktopClient>> {
         let desktop = self.desktop_connections.read().await;
         desktop.get(connection_id).cloned()
     }
 
-    /// Close and remove a desktop connection.
+    /// An explicit disconnect also cancels any in-flight dial for this tab.
     pub async fn close_desktop_connection(&self, connection_id: &str) -> Result<()> {
         let pending = self.pending_desktop_connections.write().await;
         if let Some(cancel) = pending.get(connection_id) {
             cancel.cancel();
         }
+        self.remove_desktop_connection(connection_id, None).await
+    }
+
+    /// A viewer closing its stream owns only the client it attached to.
+    /// A reconnect reuses the tab ID and may already be dialing or connected.
+    pub(crate) async fn remove_desktop_connection(
+        &self,
+        connection_id: &str,
+        owner: Option<&Weak<DesktopClient>>,
+    ) -> Result<()> {
         let mut desktop = self.desktop_connections.write().await;
+        // Compare and remove under the same lock as replacement in create_desktop_connection.
+        if let Some(owner) = owner {
+            if !desktop
+                .get(connection_id)
+                .is_some_and(|client| owner.ptr_eq(&Arc::downgrade(client)))
+            {
+                return Ok(());
+            }
+        }
         if let Some(client) = desktop.remove(connection_id) {
             let mut client = client.write().await;
             client.disconnect().await?;
@@ -1156,21 +1172,6 @@ impl ConnectionManager {
         let mut types = self.connection_types.write().await;
         types.remove(connection_id);
         Ok(())
-    }
-
-    /// Start the frame update loop for a desktop connection.
-    pub async fn start_desktop_stream(
-        &self,
-        connection_id: &str,
-        event_tx: crate::desktop_frames::DesktopEventSender,
-        cancel: CancellationToken,
-    ) -> Result<()> {
-        let desktop = self.desktop_connections.read().await;
-        let client = desktop
-            .get(connection_id)
-            .ok_or_else(|| anyhow::anyhow!("Desktop connection not found: {}", connection_id))?;
-        let client = client.read().await;
-        client.start_frame_loop(event_tx, cancel).await
     }
 
     /// Start native rendering for a desktop connection (RDP only).
@@ -1190,16 +1191,6 @@ impl ConnectionManager {
             .ok_or_else(|| anyhow::anyhow!("Desktop connection not found: {}", connection_id))?;
         let client = client.read().await;
         client.start_native_render(handles, cancel).await
-    }
-
-    /// True when the desktop connection is currently displayed in a native
-    /// window (RDP pop-out). Missing connections report `false`.
-    pub async fn is_desktop_native_rendering(&self, connection_id: &str) -> bool {
-        let desktop = self.desktop_connections.read().await;
-        match desktop.get(connection_id) {
-            Some(client) => client.read().await.is_native_rendering(),
-            None => false,
-        }
     }
 
     /// Drop the native renderer for a desktop connection (its window closed).

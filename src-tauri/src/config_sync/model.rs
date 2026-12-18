@@ -51,6 +51,7 @@ pub fn binding(records: &Records, owner: &str) -> Value {
         "username",
         "protocol",
         "authMethod",
+        "vncAuth",
         "domain",
         "proxyType",
         "proxyHost",
@@ -138,23 +139,30 @@ pub fn binding_matches(records: &Records, owner: &str, previous: &Value) -> bool
     previous == binding(records, owner)
 }
 
-// Mirror requiresConnectionV4 in connection-format.ts. Older clients reject
-// unknown fields (even rdpAudio: false) and Serial's zero port. Check both
-// kinds of owner, including fields left over after a protocol change.
+fn connection_rows(records: &Records) -> impl Iterator<Item = &Value> {
+    records
+        .iter()
+        .filter(|(key, _)| key.starts_with("connections/") || key.starts_with("profiles/"))
+        .map(|(_, row)| row)
+}
+
+// Mirror minimumConnectionVersion in connection-format.ts. Older clients
+// reject unknown fields (even rdpAudio: false) and Serial's zero port.
 fn needs_v4(records: &Records) -> bool {
-    records.iter().any(|(key, row)| {
-        (key.starts_with("connections/") || key.starts_with("profiles/"))
-            && (matches!(row["protocol"].as_str(), Some("WEB" | "Serial"))
-                || row.get("serialDevice").is_some()
-                || row.get("baudRate").is_some()
-                || row.get("rdpAudio").is_some())
+    connection_rows(records).any(|row| {
+        matches!(row["protocol"].as_str(), Some("WEB" | "Serial"))
+            || row.get("serialDevice").is_some()
+            || row.get("baudRate").is_some()
+            || row.get("rdpAudio").is_some()
     })
 }
 
 // The same record set must select the same format during capture, review
 // and publication. The cloud's existing version is a floor when merging.
 pub(super) fn record_version(records: &Records) -> u32 {
-    if needs_v4(records) {
+    if connection_rows(records).any(|row| row.get("vncAuth").is_some()) {
+        5
+    } else if needs_v4(records) {
         4
     } else if super::shared::needs_v3(records) {
         3
@@ -174,11 +182,27 @@ pub fn validate(snapshot: &Snapshot) -> Result<(), String> {
 
 // Early builds wrote Serial and RDP audio under v1–v3. Keep the authenticated
 // remote version intact for rollback detection and upgrade consent. The
-// merged candidate must pass validate() before publication. Web, managed
-// keys and shared credentials have always required their declared versions.
+// merged candidate must pass validate() before publication. All other
+// features, including Mac authentication, require their declared versions.
 pub(super) fn validate_remote(snapshot: &Snapshot) -> Result<(), String> {
-    if !matches!(snapshot.version, 1..=4) {
+    if !matches!(snapshot.version, 1..=5) {
         return Err("SYNC_VERSION".into());
+    }
+    for row in connection_rows(&snapshot.records) {
+        if let Some(auth) = row.get("vncAuth") {
+            if snapshot.version < 5 {
+                return Err("SYNC_VERSION".into());
+            }
+            if row["protocol"] != "VNC" || auth != "macos" {
+                return Err("SYNC_INVALID_DATA".into());
+            }
+        }
+        if row["jumpHosts"]
+            .as_array()
+            .is_some_and(|hops| hops.iter().any(|hop| hop.get("vncAuth").is_some()))
+        {
+            return Err("SYNC_INVALID_DATA".into());
+        }
     }
     super::managed::validate_records(snapshot)?;
     super::shared::validate(snapshot)?;
@@ -230,13 +254,25 @@ pub fn validate_references(records: &Records) -> Result<(), String> {
         return Err("SYNC_REFERENCES".into());
     }
     // A browser destination cannot own credentials or run monitor commands.
-    let session_target = |key: &str| records.get(key).is_some_and(|row| row["protocol"] != "WEB");
+    let session_target = |key: &str| records.get(key).filter(|row| row["protocol"] != "WEB");
     for (key, value) in records {
         if let Some(owner) = key.strip_prefix("credentials/") {
-            if !session_target(owner) {
-                return Err("SYNC_REFERENCES".into());
-            }
+            let owner = session_target(owner).ok_or("SYNC_REFERENCES")?;
             if let Some(values) = value.get("values") {
+                // Opting out of credential sync preserves old records. Check
+                // the link against its bound mode. for_device filters it out
+                // if the public owner has since changed authentication.
+                let target = value["binding"].get("target").unwrap_or(owner);
+                if target["protocol"] == "VNC" {
+                    let incompatible = if target["vncAuth"] == "macos" {
+                        "vncCredentialId"
+                    } else {
+                        "credentialId"
+                    };
+                    if values.get(incompatible).is_some() {
+                        return Err("SYNC_REFERENCES".into());
+                    }
+                }
                 super::shared::validate_links(records, values)?;
             }
         }
@@ -269,7 +305,7 @@ pub fn validate_references(records: &Records) -> Result<(), String> {
         }
         if key.starts_with("monitors/")
             && key != "monitors/$global"
-            && !session_target(&key.replacen("monitors/", "connections/", 1))
+            && session_target(&key.replacen("monitors/", "connections/", 1)).is_none()
         {
             return Err("SYNC_REFERENCES".into());
         }
@@ -284,10 +320,12 @@ pub fn validate_references(records: &Records) -> Result<(), String> {
                     .and_then(Value::as_array)
                     .ok_or("SYNC_INVALID_DATA")?
                 {
-                    if !session_target(&format!(
+                    if session_target(&format!(
                         "connections/{}",
                         id.as_str().ok_or("SYNC_INVALID_DATA")?
-                    )) {
+                    ))
+                    .is_none()
+                    {
                         return Err("SYNC_REFERENCES".into());
                     }
                 }
@@ -576,7 +614,7 @@ mod tests {
     fn ordinary_connections_do_not_force_a_format_upgrade() {
         let mut records = fixture().records;
         records.insert("snippets/test".into(), json!({"name":"rdpAudio"}));
-        for protocol in ["SSH", "RDP", "Telnet", "Raw"] {
+        for protocol in ["SSH", "RDP", "VNC", "Telnet", "Raw"] {
             records.insert(
                 "connections/b".into(),
                 json!({"protocol":protocol,"port":22}),
@@ -592,11 +630,68 @@ mod tests {
     }
 
     #[test]
+    fn mac_screen_sharing_requires_v5_and_a_distinct_credential_binding() {
+        for owner in ["connections/a", "profiles/a"] {
+            let mut snapshot = fixture();
+            snapshot
+                .records
+                .insert(owner.into(), json!({"protocol":"VNC","username":"alice"}));
+            let standard = binding(&snapshot.records, owner);
+            snapshot.records.get_mut(owner).unwrap()["vncAuth"] = json!("macos");
+            assert!(!binding_matches(&snapshot.records, owner, &standard));
+            assert_eq!(record_version(&snapshot.records), 5);
+            for version in 1..=4 {
+                snapshot.version = version;
+                assert_eq!(validate_remote(&snapshot).unwrap_err(), "SYNC_VERSION");
+                assert_eq!(validate(&snapshot).unwrap_err(), "SYNC_VERSION");
+            }
+            snapshot.version = 5;
+            validate(&snapshot).unwrap();
+            for row in [
+                json!({"protocol":"SSH","vncAuth":"macos"}),
+                json!({"protocol":"VNC","vncAuth":"unknown"}),
+                json!({"protocol":"SSH","jumpHosts":[{"vncAuth":"macos"}]}),
+            ] {
+                snapshot.records.insert(owner.into(), row);
+                assert_eq!(validate(&snapshot).unwrap_err(), "SYNC_INVALID_DATA");
+            }
+        }
+    }
+
+    #[test]
+    fn mac_login_accepts_only_account_links_and_preserves_stale_bindings_on_opt_out() {
+        let owner = "connections/a";
+        let secret = "credentials/connections/a";
+        let records = &mut fixture().records;
+        records.insert(owner.into(), json!({"protocol":"VNC","vncAuth":"macos"}));
+        records.insert(
+            "sharedCredentials/account".into(),
+            json!({"username":"alice"}),
+        );
+        records.insert("sharedCredentials/pass".into(), json!({}));
+        records.insert(secret.into(), json!({"values":{"vncCredentialId":"pass"}}));
+        assert_eq!(validate_references(records).unwrap_err(), "SYNC_REFERENCES");
+        let mac = binding(records, owner);
+        records.insert(
+            secret.into(),
+            json!({"binding":mac,"values":{"credentialId":"account"}}),
+        );
+        validate_references(records).unwrap();
+        records.insert(owner.into(), json!({"protocol":"VNC"}));
+        validate_references(records).unwrap();
+        assert!(!binding_matches(records, owner, &mac));
+        records.insert(secret.into(), json!({"values":{"credentialId":"account"}}));
+        assert_eq!(validate_references(records).unwrap_err(), "SYNC_REFERENCES");
+        records.insert(secret.into(), json!({"values":{"vncCredentialId":"pass"}}));
+        validate_references(records).unwrap();
+    }
+
+    #[test]
     fn web_requires_v4_and_only_accepts_public_direct_destinations() {
         let mut snapshot = fixture();
         let key = "connections/site";
         snapshot.records.insert(key.into(), web_record());
-        for version in [1, 2, 3, 5] {
+        for version in [1, 2, 3, 6] {
             snapshot.version = version;
             assert_eq!(validate(&snapshot).unwrap_err(), "SYNC_VERSION");
             assert_eq!(validate_remote(&snapshot).unwrap_err(), "SYNC_VERSION");
@@ -694,27 +789,32 @@ mod tests {
     }
 
     #[test]
-    fn selecting_a_conflicting_web_record_upgrades_once_even_when_the_site_is_later_deleted() {
+    fn selecting_a_conflicting_web_or_mac_record_upgrades_once_even_after_deletion() {
+        assert_conflict_upgrade(web_record(), 4);
+        assert_conflict_upgrade(json!({"protocol":"VNC","vncAuth":"macos"}), 5);
+    }
+
+    fn assert_conflict_upgrade(row: Value, version: u32) {
         use super::super::managed;
 
         let mut remote = fixture();
-        remote.version = 3;
+        remote.version = version - 1;
         remote.tombstones.insert("sharedCredentials/old".into());
         remote.records.insert(
             "profiles/work".into(),
             json!({"managedKeyId":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}),
         );
         let mut local = remote.records.clone();
-        local.insert("connections/a".into(), web_record());
-        assert_eq!(record_version(&local), 4);
+        local.insert("connections/a".into(), row);
+        assert_eq!(record_version(&local), version);
         let (preview, conflicts) =
             managed::merge(None, &local, &remote, &BTreeMap::new(), None, false);
         assert_eq!(conflicts.len(), 1);
-        assert_eq!(preview.version, 3);
+        assert_eq!(preview.version, version - 1);
         let choices = BTreeMap::from([("connections/a".into(), Choice::Local)]);
         let (upgraded, conflicts) = managed::merge(None, &local, &remote, &choices, None, false);
         assert!(conflicts.is_empty());
-        assert_eq!(upgraded.version, 4);
+        assert_eq!(upgraded.version, version);
         validate(&upgraded).unwrap();
 
         local.remove("connections/a");
@@ -728,7 +828,7 @@ mod tests {
             false,
         );
         assert!(conflicts.is_empty());
-        assert_eq!(deleted.version, 4);
+        assert_eq!(deleted.version, version);
         assert!(deleted.tombstones.contains("connections/a"));
         validate(&deleted).unwrap();
     }

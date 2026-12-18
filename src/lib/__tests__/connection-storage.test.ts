@@ -78,6 +78,17 @@ describe('connectionHasCredentials', () => {
   });
 
   describe('Desktop protocols', () => {
+    it('requires account credentials to restore Mac Screen Sharing without user interaction', () => {
+      const mac = makeConnection({ protocol: 'VNC', vncAuth: 'macos' });
+      expect(connectionHasCredentials(mac)).toBe(false);
+      expect(connectionHasCredentials({ ...mac, username: ' ', password: 'secret' })).toBe(false);
+      expect(connectionHasCredentials({ ...mac, vncCredentialId: 'vnc-password' })).toBe(false);
+      expect(connectionRestoresUnattended({ ...mac, credentialId: 'account' })).toBe(true);
+      const saved = { ...mac, password: 'v1:nonce:' + 'x'.repeat(128) };
+      expect(connectionRestoresUnattended(saved)).toBe(true);
+      expect(connectionRestoresUnattended({ ...saved, askForPassword: true })).toBe(false);
+    });
+
     it('RDP and VNC connect without stored credentials (remote host shows its own login)', () => {
       expect(connectionHasCredentials(makeConnection({ protocol: 'RDP' }))).toBe(true);
       expect(connectionHasCredentials(makeConnection({ protocol: 'VNC' }))).toBe(true);

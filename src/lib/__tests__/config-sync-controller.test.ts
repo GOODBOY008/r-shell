@@ -86,18 +86,19 @@ describe('sync commit coordination', () => {
 
   it.each([
     ['connections/web', { protocol: 'WEB', name: 'Console', host: 'example.org', port: 443, username: '', folderId: '$root',
-      web: { url: 'https://example.org/app', route: { kind: 'direct' } } }],
-    ['connections/serial', { protocol: 'Serial', name: 'Console', host: 'COM1', port: 0, username: '', folderId: '$root' }],
-    ['profiles/rdp', { protocol: 'RDP', name: 'Desktop', host: 'example.org', port: 3389, username: 'user', rdpAudio: false }],
-  ] as const)('validates a conflict choice introducing %s before approving v4', async (key, row) => {
+      web: { url: 'https://example.org/app', route: { kind: 'direct' } } }, 4],
+    ['connections/serial', { protocol: 'Serial', name: 'Console', host: 'COM1', port: 0, username: '', folderId: '$root' }, 4],
+    ['profiles/rdp', { protocol: 'RDP', name: 'Desktop', host: 'example.org', port: 3389, username: 'user', rdpAudio: false }, 4],
+    ['connections/mac', { protocol: 'VNC', name: 'Mac', host: 'mac.test', port: 5900, username: 'user', folderId: '$root', vncAuth: 'macos' }, 5],
+  ] as const)('validates a conflict choice introducing %s before approving an upgrade', async (key, row, version) => {
     preview.upgradeRequired = true;
-    preview.snapshot.version = 3;
+    preview.snapshot.version = version === 5 ? 4 : 3;
     preview.conflicts = [{ key, local: row, remote: null }];
     const sync = await controller();
     await sync.prepareSync(false);
     expect(called('config_sync_commit')).toBe(false);
     // The backend resolves the choice and returns the upgraded snapshot.
-    preview.snapshot.version = 4;
+    preview.snapshot.version = version;
     preview.snapshot.records[key] = row;
     const choices = { [key]: 'local' } as const;
     await sync.commitSync(choices);

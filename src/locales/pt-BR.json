@@ -425,6 +425,11 @@
       "retinaHint": "Usa a densidade de pixels da sua tela e solicita a escala de texto correspondente ao Windows. Exige mais largura de banda e processamento, e depende do suporte do servidor."
     },
     "vnc": {
+      "auth": "Autenticação",
+      "standard": "VNC padrão",
+      "macos": "Compartilhamento de Tela do macOS",
+      "macosInfo": "Use uma conta do Mac com permissão para compartilhar a tela. Este método protege a senha, mas não verifica a identidade do Mac nem criptografa a imagem e os dados de entrada. Use uma rede confiável ou um túnel seguro.",
+      "macosCredentials": "O nome de usuário e a senha do Mac devem ter de 1 a 63 bytes cada em UTF-8 e não podem conter caracteres NUL.",
       "trueColor": "Cores reais (24 bits)",
       "highColor": "Alta qualidade de cor (16 bits)",
       "colors256": "256 cores (8 bits)"
@@ -2161,6 +2166,9 @@
     "trust": "Confiar na nova chave e conectar"
   },
   "desktopConnect": {
+    "macosRequired": "Nas configurações da conexão VNC, selecione Compartilhamento de Tela do macOS e informe os dados da conta do Mac.",
+    "macosUnsupported": "O servidor não oferece o método de autenticação exigido pelo macOS (ARD tipo 30). Verifique o endereço e a política de acesso do Mac.",
+    "macosRejected": "O Mac recusou o acesso. Verifique o nome da conta, a senha e a permissão para compartilhar a tela.",
     "waiting": "Conectando a {{host}}…",
     "permissionHint": "Se o macOS solicitar acesso à rede local, escolha Permitir. O R-Shell tentará novamente por até 30 segundos. Se a solicitação não aparecer, verifique o servidor e a conexão de rede.",
     "networkUnavailable": "O servidor continua inacessível. Para um servidor local ou uma VM, verifique Ajustes do Sistema → Privacidade e Segurança → Rede Local → r-shell e tente conectar novamente. Confira se o servidor está em execução e se o endereço, a VPN e a rota de rede estão corretos.",

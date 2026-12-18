@@ -424,6 +424,11 @@
       "retinaHint": "Uses your display’s pixel density and requests matching Windows text scaling. Requires more bandwidth and processing; server support may vary."
     },
     "vnc": {
+      "auth": "Authentication",
+      "standard": "Standard VNC",
+      "macos": "macOS Screen Sharing",
+      "macosInfo": "Use a Mac account allowed to share the screen. This method protects your password but does not verify the Mac or encrypt screen and input data. Use a trusted network or a secure tunnel.",
+      "macosCredentials": "The Mac username and password must each contain 1–63 UTF-8 bytes and no NUL characters.",
       "trueColor": "True Color (24-bit)",
       "highColor": "High Color (16-bit)",
       "colors256": "256 Colors (8-bit)"
@@ -2123,6 +2128,9 @@
     "trust": "Trust new key and connect"
   },
   "desktopConnect": {
+    "macosRequired": "Choose macOS Screen Sharing in the VNC connection settings and enter your Mac account details.",
+    "macosUnsupported": "The server does not support the required macOS sign-in method (ARD type 30). Check the address and the Mac’s access policy.",
+    "macosRejected": "The Mac declined sign-in. Check your account name, password and permission to use Screen Sharing.",
     "waiting": "Connecting to {{host}}…",
     "permissionHint": "If macOS asks for Local Network access, choose Allow. R-Shell will retry for up to 30 seconds. If no prompt appears, check the server and your network connection.",
     "networkUnavailable": "The server is still unreachable. For a local server or VM, check System Settings → Privacy & Security → Local Network → r-shell, then try Connect again. Also check that the server is running and the address, VPN, and network route are correct.",

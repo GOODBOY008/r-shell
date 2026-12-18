@@ -1,4 +1,4 @@
-import { clearInteractiveCredentials, resolveSharedCredentials } from './credential-links';
+import { clearInteractiveCredentials, credentialError, resolveSharedCredentials } from './credential-links';
 import type { SshJumpHost } from './ssh-options';
 import { APP_SETTINGS_STORAGE_KEY } from './keyboard-shortcut-model';
 /**
@@ -107,8 +107,8 @@ export async function sealLegacySecrets(
 /**
  * Decrypt the connect-time secret fields on a connection object in place, so
  * the values can be used to build a connect request. Sealed fields that fail
- * to decrypt are left as-is (the backend auth will fail with a clear error
- * rather than silently sending a wrong password).
+ * to decrypt normally stay sealed. A Mac login fails closed before sending
+ * an unreadable password to the Mac or its proxy.
  */
 export async function openConnectionSecrets(connection: Record<string, unknown>): Promise<void> {
   clearInteractiveCredentials(connection);
@@ -126,6 +126,10 @@ export async function openConnectionSecrets(connection: Record<string, unknown>)
       try {
         connection[field] = await openSecret(value);
       } catch (error) {
+        if (connection.protocol === 'VNC' && connection.vncAuth === 'macos'
+            && (field === 'password' || field === 'proxyPassword')) {
+          throw credentialError('unavailable');
+        }
         console.error(`[Credential] Failed to decrypt ${field}:`, error);
       }
     }

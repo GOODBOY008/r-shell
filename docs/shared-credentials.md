@@ -10,8 +10,8 @@ account can be used across folders, protocols and hosts.
    in the connection manager. Select **New credential**.
 2. Choose a saved connection as the password source, or enter a new password.
    Give it a recognizable name such as *Production domain*. Account entries
-   have a username and an optional RDP domain. Password-only entries fit VNC
-   and sudo. Notes are for context, never for secrets.
+   have a username and an optional RDP domain. Password-only entries fit
+   standard VNC and sudo. Notes are for context, never for secrets.
 3. Save the entry. When copying from an existing connection, the next view
    preselects that connection. Creating the entry alone changes no connection.
 4. In **Link connections**, search for a host, folder, protocol or account.
@@ -30,11 +30,18 @@ to prompt are different choices.
 | Where the credential is used | What to select |
 | --- | --- |
 | SSH, SFTP, FTP/FTPS, RDP password login | Account. Only RDP uses its domain field. |
-| VNC login | Password only |
+| Standard VNC login | Password only |
+| VNC → [macOS Screen Sharing](macos-screen-sharing.md) | Username and password for an authorized Mac account |
 | SSH and VNC proxy | Separate account for the proxy |
 | SSH and SFTP tunnels and jump hosts | Account for each password-authenticated hop |
 | Terminal sudo action | Explicit account or password-only entry. Only the password is sent. |
 | SSH private key authentication | Existing SSH keys manager and its unlock settings |
+
+**macOS Screen Sharing** defaults to **Ask every time**. Enter the Mac account's
+short name and supply the password when you connect. If your organization allows
+password storage, choose **Enter manually** to save it with one connection or
+link a **Username and password** entry to reuse it. The username and password
+must each be 1–63 UTF-8 bytes and contain no NUL characters.
 
 ## Rotate or split an account
 

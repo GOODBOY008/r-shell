@@ -2,8 +2,9 @@ import { useMemo, useSyncExternalStore } from 'react';
 import { isPasswordSavingAllowed, isSealed, openSecret, sealSecret } from './credential-crypto';
 import { getFolderCredential } from './folder-credentials';
 import { ConnectionStorageManager, getStorageCorruption, type ConnectionData } from './connection-storage';
-import { CREDENTIALS_KEY, credentialError, getCredentials, parseCredentials, stripLinkedSecrets, withCredentialNames, type SharedCredential } from './credential-links';
+import { CREDENTIALS_KEY, credentialError, getCredentials, parseCredentials, stripLinkedSecrets, validTargetCredentialLinks, withCredentialNames, type SharedCredential } from './credential-links';
 import { CREDENTIAL_LINKS, LINK_FIELDS } from './credential-transfer';
+import { isMacScreenSharing } from './vnc-auth';
 
 export { CREDENTIALS_KEY, getCredentials, parseCredentials, stripLinkedSecrets, withCredentialNames, type SharedCredential };
 const CHANGED = 'rshell-shared-credentials-changed';
@@ -75,12 +76,13 @@ function usages(row: ConnectionData, profile: boolean): CredentialUsage[] {
       username, domain, host, port, hasSecret: !credentialId && typeof secret === 'string' });
   };
   const ssh = protocol === 'SSH' || protocol === 'SFTP';
-  if (row.credentialId || ((ssh || protocol === 'RDP' || protocol === 'FTP') && (row.authMethod ?? 'password') === 'password')) {
+  const mac = !profile && isMacScreenSharing(row);
+  if (row.credentialId || ((ssh || protocol === 'RDP' || protocol === 'FTP' || mac) && (row.authMethod ?? 'password') === 'password')) {
     add('password', row.credentialId, row.password, {
       host: row.host, port: row.port, username: row.username, domain: protocol === 'RDP' ? row.domain : undefined,
     });
   }
-  if (row.vncCredentialId || protocol === 'VNC') add('vncPassword', row.vncCredentialId, row.password || row.vncPassword);
+  if (row.vncCredentialId || (protocol === 'VNC' && !mac)) add('vncPassword', row.vncCredentialId, row.password || row.vncPassword);
   if (row.sudoCredentialId || (!profile && protocol === 'SSH')) add('sudoPassword', row.sudoCredentialId, row.sudoPassword || undefined);
   if (row.proxyCredentialId || ((protocol === 'SSH' || protocol === 'VNC') && row.proxyType && row.proxyType !== 'none')) {
     add('proxyPassword', row.proxyCredentialId, row.proxyPassword || undefined, {
@@ -215,6 +217,7 @@ export function bindCredential(id: string, selected: CredentialUsage[]): void {
       if (!field) throw credentialError('invalid');
       row[field] = id;
       if (role === 'password' || role === 'vncPassword') delete row.askForPassword;
+      if (!validTargetCredentialLinks(row)) throw credentialError('invalid');
     }
     changes.set(row.id, row);
   }

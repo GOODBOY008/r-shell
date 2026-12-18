@@ -21,7 +21,7 @@ import {
   type ConnectionData,
   type ConnectionFolder,
 } from './connection-storage';
-import { requiresConnectionV4 } from './connection-format';
+import { minimumConnectionVersion, validateArchivedVnc } from './connection-format';
 import { normalizeWebConnection, rejectWebData } from './web-connection';
 import {
   SECRET_FIELDS,
@@ -169,20 +169,24 @@ function referencesManagedKey(value: unknown): boolean {
   return !!value.managedKeyId || !!value.tunnelManagedKeyId || referencesManagedKey(value.jumpHosts);
 }
 
-// Only top-level connections in a v4 archive can launch a browser. Validate
+// Only top-level connections in a v4+ archive can launch a browser. Validate
 // before staging any changes, including when a caller skips the file picker.
 // Keep the original public metadata intact until the archive is authenticated.
 function validateBundle(bundle: ConfigBundle): ConfigBundle {
   const { version, data } = bundle;
-  if (![1, 2, 3, 4].includes(version)) throw new Error('Unsupported configuration backup.');
+  if (![1, 2, 3, 4, 5].includes(version)) throw new Error('Unsupported configuration backup.');
   if (data.connections) {
     if (!Array.isArray(data.connections.connections)) throw new Error('Invalid connections list.');
     for (const row of data.connections.connections) {
-      if (version === 4 && row?.protocol === 'WEB') normalizeWebConnection(row);
+      validateArchivedVnc(row, version);
+      if (version >= 4 && row?.protocol === 'WEB') normalizeWebConnection(row);
       else rejectWebData(row);
     }
   }
-  for (const profile of data.profiles ?? []) rejectWebData(profile);
+  for (const profile of data.profiles ?? []) {
+    validateArchivedVnc(profile, version);
+    rejectWebData(profile);
+  }
   return bundle;
 }
 
@@ -270,8 +274,8 @@ export async function exportAllConfig(options: ExportOptions = {}): Promise<bool
     if (archiveIds?.size || [...connections, ...profiles].some(c => c.askForPassword || LINK_FIELDS.some(field => c[field]) || c.jumpHosts?.some(h => h.credentialId))) {
       bundle.version = 3;
     }
-    if (bundle.data.connections?.connections.some(requiresConnectionV4) || bundle.data.profiles?.some(requiresConnectionV4)) {
-      bundle.version = 4;
+    for (const owner of [...connections, ...profiles]) {
+      bundle.version = Math.max(bundle.version, minimumConnectionVersion(owner));
     }
     validateBundle(bundle);
 

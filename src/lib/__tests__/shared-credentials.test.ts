@@ -103,6 +103,39 @@ describe('shared credential store', () => {
     expect(buildDesktopConnectRequest(await open('rdp'))).toMatchObject({ username: 'renamed', domain: null });
   });
 
+  it('uses an account role for Mac Screen Sharing, including bulk assignment and rotation', async () => {
+    const account = await saveCredential(login);
+    const secret = await saveCredential({ name: 'VNC', password: 'legacy' });
+    store.saveConnectionWithId('mac', {
+      ...ssh, protocol: 'VNC', port: 5900, vncAuth: 'macos', askForPassword: true,
+    });
+    const usages = getCredentialUsages();
+    expect(usages).toMatchObject([{ role: 'password', id: 'mac', username: 'ops' }]);
+    expect(() => bindCredential(secret.id, usages)).toThrow();
+    bindCredential(account.id, usages);
+    const saved = store.getConnection('mac')!;
+    expect(saved.credentialId).toBe(account.id);
+    expect(saved).not.toHaveProperty('askForPassword');
+    expect(saved).not.toHaveProperty('password');
+    await saveCredential({ id: account.id, name: 'Updated', username: 'admin', password: 'rotated' });
+    expect(await open('mac')).toMatchObject({ username: 'admin', password: 'rotated' });
+  });
+
+  it('rejects mismatched Mac and standard VNC references before opening a password', async () => {
+    const account = await saveCredential(login);
+    const secret = await saveCredential({ name: 'VNC', password: 'legacy' });
+    vi.mocked(invoke).mockClear();
+    for (const links of [
+      { credentialId: account.id },
+      { vncAuth: 'macos', vncCredentialId: secret.id },
+      { vncAuth: 'macos', credentialId: secret.id },
+      { vncAuth: 'macos', credentialId: account.id, vncCredentialId: secret.id },
+    ]) {
+      await expect(openConnectionSecrets({ protocol: 'VNC', ...links })).rejects.toThrow();
+    }
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it('supports multiple roles per connection and recomputes profile and ordered hop references', async () => {
     const entry = await saveCredential(login);
     const hop = { ...ssh, host: 'bastion', password: sealed('old') };

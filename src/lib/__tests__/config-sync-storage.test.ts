@@ -132,6 +132,33 @@ describe('portable configuration projection', () => {
     expect(apply).toThrow('SYNC_INVALID_DATA');
   });
 
+  it('requires v5 for Mac logins and never reuses a local password across VNC modes', () => {
+    const mac = { ...conn(), protocol: 'VNC', port: 5900, vncAuth: 'macos', password: 'v1:device:sealed' };
+    localStorage.setItem('r-shell-connections', JSON.stringify([mac]));
+    const before = readStorageImage();
+    const records = captureConfig(before);
+    expect(records['connections/a']).toMatchObject({ vncAuth: 'macos' });
+    for (const version of [1, 2, 3, 4] as const) {
+      expect(() => buildStorageImage(snapshot(records, version), before, false)).toThrow('SYNC_VERSION');
+    }
+    const apply = () => JSON.parse(buildStorageImage(snapshot(records, 5), before, false)['r-shell-connections']!)[0];
+    expect(apply()).toMatchObject(mac);
+    delete (records['connections/a'] as Record<string, unknown>).vncAuth;
+    expect(apply()).not.toHaveProperty('password');
+    expect(readStorageImage()).toEqual(before);
+  });
+
+  it.each([
+    { protocol: 'VNC', vncAuth: 'unknown' }, { protocol: 'VNC', vncAuth: null },
+    { protocol: 'SSH', vncAuth: 'macos' }, { jumpHosts: [{ ...conn(), vncAuth: 'macos' }] },
+  ])('rejects invalid Mac authentication settings on capture and apply (%#)', fields => {
+    const records = captureConfig();
+    records['connections/a'] = { name: 'Host', host: 'server', username: 'user', port: 5900, folderId: '$root', ...fields };
+    expect(() => buildStorageImage(snapshot(records, 5), readStorageImage(), false)).toThrow('SYNC_INVALID_DATA');
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...conn(), ...fields }]));
+    expect(() => captureConfig()).toThrow('SYNC_INVALID_DATA');
+  });
+
   it('keeps clipboard consent on this device for the same RDP target only', () => {
     const remote = { ...conn(), protocol: 'RDP', port: 3389, rdpClipboard: true };
     localStorage.setItem('r-shell-connections', JSON.stringify([remote]));
@@ -476,6 +503,28 @@ describe('shared credential sync projection', () => {
     localStorage.setItem('r-shell-connections', JSON.stringify([connection,
       { ...conn('vnc'), protocol: 'VNC', vncCredentialId: vnc.id }]));
     localStorage.setItem('r-shell-connection-profiles', JSON.stringify([{ ...conn('profile'), credentialId: account.id }]));
+  });
+
+  it('binds Mac logins to accounts and standard VNC to password-only entries in the same vault', () => {
+    const mac = { ...conn('mac'), protocol: 'VNC', port: 5900, vncAuth: 'macos', credentialId: account.id };
+    localStorage.setItem('r-shell-connections', JSON.stringify([mac, { ...conn('vnc'), protocol: 'VNC', vncCredentialId: vnc.id }]));
+    const publicRecords = captureConfig();
+    expect(publicRecords['connections/mac']).toMatchObject({ vncAuth: 'macos', askForPassword: true });
+    expect(stable(publicRecords)).not.toContain(account.id);
+    const records = captureConfig(undefined, true);
+    localStorage.clear();
+    const apply = () => buildStorageImage(snapshot(records, 5), readStorageImage(), true);
+    const after = apply();
+    expect(JSON.parse(after['r-shell-connections']!)).toMatchObject([
+      { vncAuth: 'macos', credentialId: account.id }, { vncCredentialId: vnc.id },
+    ]);
+    expect(captureConfig(after, true)).toEqual(records);
+    const original = records['credentials/connections/mac'];
+    records['credentials/connections/mac'] = records['credentials/connections/vnc'];
+    expect(apply).toThrow('SYNC_REFERENCES');
+    records['credentials/connections/mac'] = original;
+    records['credentials/connections/vnc'] = original;
+    expect(apply).toThrow('SYNC_REFERENCES');
   });
 
   it.each([3, 4] as const)('transfers each account once and binds references to its authenticated owner in v%i', version => {

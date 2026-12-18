@@ -90,6 +90,7 @@ tokio-native-tls = "0.3"
 native-tls = "0.2"
 x509-cert = "0.3"
 openssl = { version = "0.10", features = ["vendored"] }
+zeroize = "1"
 tokio-openssl = "0.6"
 smallvec = "1"
 softbuffer = "0.4"
