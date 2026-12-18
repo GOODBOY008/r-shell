@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.6.0] - 2026-12-18
+
+### 🔖 R-Shell 3.6 — macOS Screen Sharing, RDP Audio and Clipboard, and New Terminal Protocols
+
+Choose **VNC → macOS Screen Sharing** to sign in with an authorized Mac account. You can leave the Mac's legacy VNC password disabled. Apple Remote Desktop authentication protects your login credentials only. Use a trusted network or an [SSH tunnel](https://github.com/GOODBOY008/r-shell/blob/v3.6.0/docs/macos-screen-sharing.md) to protect the session.
+
+For a trusted RDP connection, enable **Share Clipboard** or **Play remote audio on this device**, then reconnect. Both options are off by default. You can mute each session separately.
+
+Use **Serial** to open a device such as `COM3` or `/dev/ttyUSB0`. Match the baud rate to your device. Use **Telnet** and **Raw** only on trusted networks because they send everything you type in plaintext, including passwords.
+
+**Cloud sync users** should update every device before choosing **Apply and sync**. Web and Serial connections and saved RDP audio preferences require format v4. Saved macOS Screen Sharing connections require v5. Keep secrets out of Web addresses because backups and sync include the full URL even when password transfer is off.
+
+### New Features 🎉
+
+- feat(vnc): sign in to macOS Screen Sharing with a Mac account and prompt for the password on each connection by @GOODBOY008 in #430
+- feat(rdp): play remote audio and share text and images in both directions, plus files and folders on macOS and Windows by @GOODBOY008 in #426
+- feat(terminal): open Telnet, raw TCP and serial sessions and keep the terminal output visible after disconnecting by @GOODBOY008 in #427
+- feat(connections): validate saved Web addresses and include them in backups and cloud sync by @GOODBOY008 in #424
+- feat(connections): open saved sites in the default browser and review imported or synced addresses before opening them by @GOODBOY008 in #425
+
+### Bug Fixes 🐛
+
+- fix(sync): ask for approval before upgrading the sync format for Serial settings or RDP audio preferences, even when no items changed by @GOODBOY008 in #429
+
+### Contributors
+
+Thanks to [@GOODBOY008](https://github.com/GOODBOY008) for all six contributions in this release.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.5.0...v3.6.0
+
 ## [3.5.0] - 2026-12-15
 
 ### 🔖 R-Shell 3.5 — SSH Port Forwarding, Shared Credentials, and MFA
