@@ -7,7 +7,7 @@ vi.mock('@/lib/config-sync/controller', () => {
   const state = {
     reviewOpen: true,
     preview: {
-      planId: 'plan', changes: [],
+      planId: 'plan', changes: [], upgradeRequired: true,
       conflicts: [
         { key: 'connections/a', local: connection('https://example.org/hosts?team=private#sensitive'),
           remote: connection('https://example.org/alerts?team=other') },
@@ -20,6 +20,11 @@ vi.mock('@/lib/config-sync/controller', () => {
 });
 
 afterEach(cleanup);
+
+it('warns that format upgrades affect SSH even when no changes are listed', () => {
+  render(<ConfigSyncRuntime />);
+  expect(screen.getByText(/Update R-Shell on all devices/).textContent).toContain('SSH edits');
+});
 
 it('shows paths but hides private URL details in individual and grouped sync conflicts', () => {
   render(<ConfigSyncRuntime />);

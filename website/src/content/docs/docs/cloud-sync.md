@@ -20,6 +20,12 @@ For your own Cloudflare R2 bucket, use its S3 API endpoint, region `auto` and **
 4. Choose **Save settings and sync now**. Review differences, choose **This device** or **Cloud** for each conflict, then **Apply and sync**.
 5. On the second computer, select the same provider, endpoint and directory or bucket/prefix. Enter the same encryption passphrase and review the merge there.
 
+## Update devices before a format upgrade
+
+Web and Serial connections and saved RDP audio preferences require format v4. This includes an explicitly saved **off** setting in a connection or profile. If a device still runs v3.5.0, choose **Review later**. The entire batch, including SSH edits, stays pending and the cloud snapshot stays unchanged.
+
+Update R-Shell on every device, then choose **Apply and sync**. The upgrade applies to the whole sync space and persists even if you remove those settings. Older clients can catch up after updating. If a development build already synced these settings, you may see an upgrade prompt with zero changes.
+
 ## Move managed SSH keys
 
 Open **Settings → Security → SSH keys**, import a file or paste the private key, and select **Allow backup and sync** for each key you want to move. Enable private-key sync on each participating device. To carry a remembered key passphrase, enable saved connection credentials too. Review the format upgrade when first syncing a managed key or a host that references one. Older clients need an update before their next sync.

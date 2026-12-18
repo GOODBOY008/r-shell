@@ -2837,7 +2837,7 @@
     "localOnly": "Zewnętrzne pliki kluczy, ścieżki lokalne, zaufane hosty, aktywne sesje i zebrana historia pozostają na tym urządzeniu. Odebrane polecenia monitorowania wymagają lokalnego włączenia.",
     "managedKeys": "Synchronizuj zarządzane prywatne klucze SSH na tym urządzeniu",
     "managedKeysHint": "Publikuje i przywraca klucze oznaczone jako przenośne. Aby uwzględnić zapisane hasła kluczy, włącz również dane uwierzytelniające połączeń.",
-    "upgradeManagedKeys": "Zastosowanie tej zmiany zaktualizuje format tej przestrzeni synchronizacji. Starsze wersje R-Shell będą wymagały aktualizacji przed kolejną synchronizacją.",
+    "formatUpgrade": "Przed zastosowaniem zmian zaktualizuj R-Shell na wszystkich urządzeniach. Zmiana formatu dotyczy całej przestrzeni synchronizacji. Starsze wersje przestaną odbierać zmiany, także w połączeniach SSH.",
     "webdavUrl": "Adres katalogu WebDAV",
     "urlHint": "Użyj istniejącego katalogu HTTPS z prawem odczytu, zapisu i usuwania. Test tworzy i usuwa plik tymczasowy.",
     "username": "Użytkownik WebDAV",

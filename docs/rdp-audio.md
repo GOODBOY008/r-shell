@@ -2,6 +2,8 @@
 
 Enable **Play remote audio on this device** in the connection's RDP settings and reconnect. The setting defaults to off and syncs with the saved profile. R-Shell plays remote sound through your system's default output. It never requests microphone redirection.
 
+A saved audio preference, including an explicit off value, requires [cloud sync format v4](cloud-sync.md). Update all devices before approving the upgrade.
+
 Use the speaker button in the desktop toolbar to mute or unmute one session. If the desktop is in a separate window, the button stays in the original tab. Switching tabs or returning from the separate window preserves playback and mute. A new connection starts with the saved preference.
 
 ## If the session is silent

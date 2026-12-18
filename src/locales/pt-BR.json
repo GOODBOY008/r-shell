@@ -2802,7 +2802,7 @@
     "localOnly": "Arquivos de chave externos, caminhos locais, hosts confiáveis, sessões ativas e histórico coletado ficam neste dispositivo. Os comandos de monitoramento recebidos precisam ser ativados aqui.",
     "managedKeys": "Sincronizar chaves SSH privadas gerenciadas neste dispositivo",
     "managedKeysHint": "Publica e restaura as chaves marcadas como portáteis. Para incluir as frases secretas salvas, habilite também as credenciais de conexão.",
-    "upgradeManagedKeys": "Aplicar esta alteração atualizará este espaço de sincronização. Dispositivos com versões anteriores do R-Shell precisarão atualizar antes de sincronizar novamente.",
+    "formatUpgrade": "Atualize o R-Shell em todos os dispositivos antes de aplicar as alterações. A atualização do formato afeta todo o espaço de sincronização. Versões antigas deixarão de receber alterações, inclusive em conexões SSH.",
     "webdavUrl": "URL do diretório WebDAV",
     "urlHint": "Use um diretório HTTPS existente com permissões de leitura, gravação e exclusão. O teste de conexão cria e remove um arquivo temporário.",
     "username": "Usuário do WebDAV",

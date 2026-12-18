@@ -44,23 +44,66 @@ describe('sync commit coordination', () => {
     expect(invoke).toHaveBeenCalledWith('config_sync_commit', expect.objectContaining({ allowUpgrade: true }));
   });
 
-  it('validates a conflict choice introducing the first Web connection before approving v4', async () => {
-    const web = { protocol: 'WEB', name: 'Console', host: 'example.org', port: 443, username: '', folderId: '$root',
-      web: { url: 'https://example.org/app', route: { kind: 'direct' } } };
+  it('holds the whole batch for review when Serial requires a format upgrade', async () => {
+    preview.upgradeRequired = true;
+    preview.snapshot.version = 4;
+    const ssh = { protocol: 'SSH', name: 'Before', host: 'example.org', port: 22, username: 'user' };
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ id: 'ssh', ...ssh }]));
+    preview.snapshot.records['connections/ssh'] = { ...ssh, name: 'After', folderId: '$root' };
+    preview.snapshot.records['connections/console'] = {
+      protocol: 'Serial', name: 'Console', host: 'COM3', port: 0, username: '', folderId: '$root',
+    };
+    const before = readStorageImage();
+    const sync = await controller();
+    await sync.prepareSync(false);
+    expect(sync.getSyncView().phase).toBe('review');
+    sync.discardSyncPreview();
+    expect(called('config_sync_commit')).toBe(false);
+    expect(readStorageImage()).toEqual(before);
+    await sync.prepareSync(true);
+    await sync.commitSync({});
+    expect(invoke).toHaveBeenCalledWith('config_sync_commit', expect.objectContaining({ allowUpgrade: true }));
+    expect(captureConfig()).toMatchObject({ 'connections/ssh': { name: 'After' }, 'connections/console': { port: 0 } });
+  });
+
+  it('upgrades a legacy snapshot when selecting the cloud group restores RDP audio', async () => {
+    const remote = {
+      'folders/$root': { name: 'All Connections' },
+      'connections/rdp': { protocol: 'RDP', name: 'Desktop', host: 'example.org', port: 3389, username: 'user', folderId: '$root', rdpAudio: false },
+    };
+    preview.upgradeRequired = true;
+    preview.conflicts = [{ key: '@relationships', local: {}, remote }];
+    const sync = await controller();
+    await sync.prepareSync(false);
+    expect(called('config_sync_commit')).toBe(false);
+    preview.snapshot.version = 4;
+    Object.assign(preview.snapshot.records, remote);
+    const choices = { '@relationships': 'remote' } as const;
+    await sync.commitSync(choices);
+    expect(invoke).toHaveBeenCalledWith('config_sync_commit', expect.objectContaining({ choices, allowUpgrade: true }));
+    expect(captureConfig()['connections/rdp']).toMatchObject({ rdpAudio: false });
+  });
+
+  it.each([
+    ['connections/web', { protocol: 'WEB', name: 'Console', host: 'example.org', port: 443, username: '', folderId: '$root',
+      web: { url: 'https://example.org/app', route: { kind: 'direct' } } }],
+    ['connections/serial', { protocol: 'Serial', name: 'Console', host: 'COM1', port: 0, username: '', folderId: '$root' }],
+    ['profiles/rdp', { protocol: 'RDP', name: 'Desktop', host: 'example.org', port: 3389, username: 'user', rdpAudio: false }],
+  ] as const)('validates a conflict choice introducing %s before approving v4', async (key, row) => {
     preview.upgradeRequired = true;
     preview.snapshot.version = 3;
-    preview.conflicts = [{ key: 'connections/web', local: web, remote: null }];
+    preview.conflicts = [{ key, local: row, remote: null }];
     const sync = await controller();
     await sync.prepareSync(false);
     expect(called('config_sync_commit')).toBe(false);
     // The backend resolves the choice and returns the upgraded snapshot.
     preview.snapshot.version = 4;
-    preview.snapshot.records['connections/web'] = web;
-    const choices = { 'connections/web': 'local' } as const;
+    preview.snapshot.records[key] = row;
+    const choices = { [key]: 'local' } as const;
     await sync.commitSync(choices);
     expect(invoke).toHaveBeenCalledWith('config_sync_commit', expect.objectContaining({ choices, allowUpgrade: true }));
     expect(sync.getSyncView().phase).toBe('synced');
-    expect(captureConfig()['connections/web']).toMatchObject(web);
+    expect(captureConfig()[key]).toMatchObject(row);
   });
 
   it('recovers the old apply journal before switching storage and clears its displayed sync time', async () => {

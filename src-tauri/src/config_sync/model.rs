@@ -138,10 +138,23 @@ pub fn binding_matches(records: &Records, owner: &str, previous: &Value) -> bool
     previous == binding(records, owner)
 }
 
+// Mirror requiresConnectionV4 in connection-format.ts. Older clients reject
+// unknown fields (even rdpAudio: false) and Serial's zero port. Check both
+// kinds of owner, including fields left over after a protocol change.
+fn needs_v4(records: &Records) -> bool {
+    records.iter().any(|(key, row)| {
+        (key.starts_with("connections/") || key.starts_with("profiles/"))
+            && (matches!(row["protocol"].as_str(), Some("WEB" | "Serial"))
+                || row.get("serialDevice").is_some()
+                || row.get("baudRate").is_some()
+                || row.get("rdpAudio").is_some())
+    })
+}
+
 // The same record set must select the same format during capture, review
 // and publication. The cloud's existing version is a floor when merging.
 pub(super) fn record_version(records: &Records) -> u32 {
-    if super::web::needs_v4(records) {
+    if needs_v4(records) {
         4
     } else if super::shared::needs_v3(records) {
         3
@@ -153,6 +166,17 @@ pub(super) fn record_version(records: &Records) -> u32 {
 }
 
 pub fn validate(snapshot: &Snapshot) -> Result<(), String> {
+    if snapshot.version < 4 && needs_v4(&snapshot.records) {
+        return Err("SYNC_VERSION".into());
+    }
+    validate_remote(snapshot)
+}
+
+// Early builds wrote Serial and RDP audio under v1–v3. Keep the authenticated
+// remote version intact for rollback detection and upgrade consent. The
+// merged candidate must pass validate() before publication. Web, managed
+// keys and shared credentials have always required their declared versions.
+pub(super) fn validate_remote(snapshot: &Snapshot) -> Result<(), String> {
     if !matches!(snapshot.version, 1..=4) {
         return Err("SYNC_VERSION".into());
     }
@@ -450,6 +474,10 @@ pub fn merge(
         result.tombstones.insert(key);
     }
     if validate_references(&result.records).is_err() {
+        // The group choice replaces every public row it displays. Asking for
+        // a second choice on one of those rows could repair the references
+        // early and skip the group (including its format upgrade) at commit.
+        conflicts.retain(|c| !related(&c.key) || secret_key(&c.key));
         if let Some(side) = choices.get("@relationships") {
             let selected = if *side == Choice::Local {
                 local
@@ -521,6 +549,49 @@ mod tests {
     }
 
     #[test]
+    fn serial_and_audio_require_v4_for_connections_and_profiles() {
+        for key in ["connections/b", "profiles/b"] {
+            let mut snapshot = fixture();
+            for row in [
+                json!({"protocol":"Serial","host":"COM3","port":0}),
+                json!({"serialDevice":"/dev/ttyUSB0"}),
+                json!({"baudRate":9600}),
+                json!({"protocol":"RDP","rdpAudio":true}),
+                json!({"rdpAudio":false}),
+            ] {
+                snapshot.records.insert(key.into(), row);
+                assert_eq!(record_version(&snapshot.records), 4);
+                for version in 1..=3 {
+                    snapshot.version = version;
+                    assert_eq!(validate(&snapshot).unwrap_err(), "SYNC_VERSION");
+                    validate_remote(&snapshot).unwrap();
+                }
+                snapshot.version = 4;
+                validate(&snapshot).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_connections_do_not_force_a_format_upgrade() {
+        let mut records = fixture().records;
+        records.insert("snippets/test".into(), json!({"name":"rdpAudio"}));
+        for protocol in ["SSH", "RDP", "Telnet", "Raw"] {
+            records.insert(
+                "connections/b".into(),
+                json!({"protocol":protocol,"port":22}),
+            );
+            assert_eq!(record_version(&records), 1);
+        }
+        records.insert("profiles/a".into(), json!({"managedKeyId":"id"}));
+        assert_eq!(record_version(&records), 2);
+        records.insert("connections/b".into(), json!({"askForPassword":true}));
+        assert_eq!(record_version(&records), 3);
+        records.insert("profiles/b".into(), json!({"rdpAudio":false}));
+        assert_eq!(record_version(&records), 4);
+    }
+
+    #[test]
     fn web_requires_v4_and_only_accepts_public_direct_destinations() {
         let mut snapshot = fixture();
         let key = "connections/site";
@@ -528,6 +599,7 @@ mod tests {
         for version in [1, 2, 3, 5] {
             snapshot.version = version;
             assert_eq!(validate(&snapshot).unwrap_err(), "SYNC_VERSION");
+            assert_eq!(validate_remote(&snapshot).unwrap_err(), "SYNC_VERSION");
         }
         snapshot.version = 4;
         validate(&snapshot).unwrap();

@@ -119,6 +119,96 @@ impl Device {
 
 const PHRASE: &str = "fixture vault passphrase";
 
+// A development build already published these fields under v1. Even the
+// original writer, whose baseline matches byte-for-byte, must review v4.
+pub(super) async fn exercise_legacy_connection_upgrade(
+    store: &dyn ObjectStore,
+) -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut legacy = Snapshot {
+        version: 1,
+        vault_id: model::random_id(),
+        revision: 7,
+        records: root(),
+        ..Default::default()
+    };
+    legacy.records.insert(
+        "connections/desktop".into(),
+        json!({"protocol":"RDP","name":"Desktop","host":"desktop.test","port":3389,
+               "username":"user","rdpAudio":false,"folderId":"$root"}),
+    );
+    legacy.records.insert(
+        "folders/f".into(),
+        json!({"name":"Work","parentId":"$root"}),
+    );
+    legacy.records.insert(
+        "connections/ssh".into(),
+        json!({"protocol":"SSH","name":"Server","host":"host.test","port":22,
+               "username":"user","folderId":"f"}),
+    );
+    let original = crypto::encrypt(PHRASE, &legacy)?;
+    store.write(FILE, original.clone(), None).await?;
+    let mut device = Device {
+        runtime: runtime(Stored {
+            base: Some(legacy.clone()),
+            passphrase: Some(PHRASE.into()),
+            ..Stored::default()
+        }),
+        key: [7; 32],
+        path: dir.path().join("state.enc"),
+        records: legacy.records.clone(),
+    };
+    // The cloud moved the SSH host into a folder that was deleted locally
+    // alongside the RDP connection. Only the cloud group restores audio.
+    let mut earlier = legacy.clone();
+    earlier.revision -= 1;
+    earlier.records.get_mut("connections/ssh").unwrap()["folderId"] = json!("$root");
+    device.records = earlier.records.clone();
+    device.records.remove("folders/f");
+    device.records.remove("connections/desktop");
+    device.records.get_mut("connections/ssh").unwrap()["name"] = json!("Renamed");
+    device.runtime.stored.base = Some(earlier);
+    let mut grouped = device.preview(store).await?;
+    assert_eq!(grouped.snapshot.version, 1);
+    assert!(grouped.upgrade_required);
+    assert_eq!(grouped.conflicts.len(), 1);
+    assert_eq!(grouped.conflicts[0].key, "@relationships");
+    let remote = BTreeMap::from([("@relationships".into(), model::Choice::Remote)]);
+    grouped.upgrade_required = false;
+    assert_eq!(
+        device.apply(store, &grouped, &remote).await.unwrap_err(),
+        "SYNC_VERSION"
+    );
+    assert_eq!(store.read(FILE).await?.unwrap().body, original);
+
+    device.runtime.stored.base = Some(legacy.clone());
+    device.records = legacy.records.clone();
+    let mut review = device.preview(store).await?;
+    assert!(review.upgrade_required && review.changes.is_empty());
+    assert_eq!(review.snapshot.version, 4);
+    review.upgrade_required = false;
+    let choices = BTreeMap::new();
+    assert_eq!(
+        device.apply(store, &review, &choices).await.unwrap_err(),
+        "SYNC_VERSION"
+    );
+    assert_eq!(store.read(FILE).await?.unwrap().body, original);
+    assert_eq!(device.runtime.stored.base.as_ref(), Some(&legacy));
+    review.upgrade_required = true;
+    device.apply(store, &review, &choices).await?;
+    let upgraded = crypto::decrypt(PHRASE, &store.read(FILE).await?.unwrap().body)?;
+    assert_eq!(
+        upgraded,
+        Snapshot {
+            version: 4,
+            revision: 8,
+            ..legacy
+        }
+    );
+    assert!(!device.preview(store).await?.upgrade_required);
+    Ok(())
+}
+
 async fn exercise(
     options: Options,
     auth: ProviderAuth,

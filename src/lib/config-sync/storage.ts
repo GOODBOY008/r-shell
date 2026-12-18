@@ -3,6 +3,7 @@ import { CREDENTIAL_LINKS, LINK_FIELDS, transferLinks } from '../credential-tran
 import { CREDENTIALS_KEY, parseCredentials, withCredentialNames, stripLinkedSecrets, type SharedCredential } from '../credential-links';
 import { defaultAppearanceSettings, normalizeAppearanceSettings } from '../terminal-config';
 import { MAX_BAUD_RATE } from '../protocol-config';
+import { requiresConnectionV4 } from '../connection-format';
 import { DEFAULT_EDITOR_CONFIG, normalizeEditorConfig } from '../editor-config';
 import { DEFAULT_SETTINGS, normalizeSettings } from '@/components/settings/shared';
 import { SHORTCUT_DEFINITIONS, findConflicts, migrateLegacyShortcutBindings } from '../shortcut-registry';
@@ -395,12 +396,13 @@ export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, 
   const newProfiles = entries('profiles').map(([key, value]) => ({ ...object(value), id: key.slice(9) }));
   const applyConnection = (prefix: string, key: string, value: unknown, old: Row[]): Row => {
     const row = object(value);
+    if (snapshot.version < 4 && requiresConnectionV4(row)) throw new Error('SYNC_VERSION');
     const identity = key.slice(prefix.length + 1);
     const previous = old.find(c => c.id === identity && (c.protocol === 'WEB') === (row.protocol === 'WEB'));
     const metadata = { id: identity, createdAt: previous?.createdAt ?? new Date().toISOString(),
       ...(prefix === 'connections' ? { folder: folderPath(records, text(row.folderId)) } : { updatedAt: previous?.updatedAt ?? new Date().toISOString() }) };
     if (row.protocol === 'WEB') {
-      if (snapshot.version < 4 || prefix !== 'connections') throw new Error('SYNC_VERSION');
+      if (prefix !== 'connections') throw new Error('SYNC_VERSION');
       const shared = webConnection(row, true);
       const sameUrl = previous && stable(previous.web) === stable(shared.web);
       return { ...shared, ...metadata, ...(sameUrl ? pick(previous, ['lastConnected']) : {}) };

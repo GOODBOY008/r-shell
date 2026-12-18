@@ -906,10 +906,13 @@ async fn prepare(
     let preview = Preview {
         plan_id: id.clone(),
         first_sync: runtime.stored.base.is_none(),
-        // The preview uses the remote side of unresolved conflicts. Consent
-        // must also cover upgrades introduced by selecting a local record.
+        // Individual conflicts preview the remote choice. A relationship
+        // choice can also restore a whole group from a legacy remote that
+        // already contains Serial or RDP audio under an earlier version.
         upgrade_required: candidate.version > remote.version
-            || model::record_version(&local) > remote.version,
+            || (!conflicts.is_empty() && model::record_version(&local) > remote.version)
+            || (conflicts.iter().any(|c| c.key == "@relationships")
+                && model::record_version(&remote.records) > remote.version),
         snapshot: for_device(
             &candidate,
             &records,

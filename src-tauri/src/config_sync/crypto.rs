@@ -41,7 +41,7 @@ pub fn decrypt(passphrase: &str, sealed: &str) -> Result<Snapshot, String> {
         return Err("SYNC_TOO_LARGE".into());
     }
     let snapshot: Snapshot = serde_json::from_str(&text).map_err(|_| "SYNC_INVALID_DATA")?;
-    super::model::validate(&snapshot)?;
+    super::model::validate_remote(&snapshot)?;
     Ok(snapshot)
 }
 

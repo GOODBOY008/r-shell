@@ -21,6 +21,7 @@ import {
   type ConnectionData,
   type ConnectionFolder,
 } from './connection-storage';
+import { requiresConnectionV4 } from './connection-format';
 import { normalizeWebConnection, rejectWebData } from './web-connection';
 import {
   SECRET_FIELDS,
@@ -269,7 +270,9 @@ export async function exportAllConfig(options: ExportOptions = {}): Promise<bool
     if (archiveIds?.size || [...connections, ...profiles].some(c => c.askForPassword || LINK_FIELDS.some(field => c[field]) || c.jumpHosts?.some(h => h.credentialId))) {
       bundle.version = 3;
     }
-    if (connections.some(c => c.protocol === 'WEB')) bundle.version = 4;
+    if (bundle.data.connections?.connections.some(requiresConnectionV4) || bundle.data.profiles?.some(requiresConnectionV4)) {
+      bundle.version = 4;
+    }
     validateBundle(bundle);
 
     // 2. Ask where to save -----------------------------------------------------

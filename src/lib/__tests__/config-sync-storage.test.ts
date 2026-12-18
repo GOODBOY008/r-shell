@@ -9,7 +9,8 @@ import { ConnectionStorageManager } from '../connection-storage';
 
 const conn = (id = 'a') => ({ id, name: 'Server', host: 'server', port: 22, username: 'user', protocol: 'SSH', authMethod: 'password', folder: 'All Connections', createdAt: '2020-01-01' });
 const serial = { protocol: 'Serial', host: '/dev/ttyUSB0', port: 0, username: '', serialDevice: '/dev/ttyUSB0', baudRate: 115200 };
-const snapshot = (records: SyncRecords): SyncSnapshot => ({ version: 1, vaultId: 'test', revision: 1, records, tombstones: [] });
+const snapshot = (records: SyncRecords, version: SyncSnapshot['version'] = 1): SyncSnapshot =>
+  ({ version, vaultId: 'test', revision: 1, records, tombstones: [] });
 beforeEach(() => localStorage.clear());
 
 describe('portable configuration projection', () => {
@@ -71,12 +72,29 @@ describe('portable configuration projection', () => {
     expect(localStorage.getItem('r-shell-language')).toBe('pt-BR');
   });
 
+  it.each([1, 2, 3] as const)('rejects unupgraded connection and profile fields in a v%i apply batch', version => {
+    localStorage.setItem('r-shell-connections', JSON.stringify([conn()]));
+    const before = readStorageImage();
+    const records = captureConfig();
+    (records['connections/a'] as { name: string }).name = 'Renamed';
+    for (const fields of [
+      { protocol: 'Serial', port: 0 }, { serialDevice: 'COM3' }, { baudRate: 9600 },
+      { protocol: 'RDP', rdpAudio: true }, { rdpAudio: false },
+    ]) {
+      const row = { name: 'Other', host: 'host', port: 22, username: 'user', ...fields };
+      for (const extra of [{ 'connections/b': { ...row, folderId: '$root' } }, { 'profiles/b': row }]) {
+        expect(() => buildStorageImage(snapshot({ ...records, ...extra }, version), before, false)).toThrow('SYNC_VERSION');
+      }
+    }
+    expect(readStorageImage()).toEqual(before);
+  });
+
   it('round trips Serial endpoints with no network port or credentials', () => {
     localStorage.setItem('r-shell-connections', JSON.stringify([{ ...conn(), ...serial }]));
     const records = captureConfig();
     expect(records['connections/a']).toMatchObject(serial);
     localStorage.clear();
-    writeStorageImage(buildStorageImage(snapshot(records), readStorageImage(), false));
+    writeStorageImage(buildStorageImage(snapshot(records, 4), readStorageImage(), false));
     expect(ConnectionStorageManager.getConnection('a')).toMatchObject(serial);
     expect(captureConfig()).toEqual(records);
   });
@@ -89,7 +107,7 @@ describe('portable configuration projection', () => {
     const endpoint = { ...serial, ...changes };
     const records = captureConfig();
     records['connections/a'] = { ...endpoint, name: 'Console', folderId: '$root' };
-    expect(() => buildStorageImage(snapshot(records), readStorageImage(), false)).toThrow('SYNC_INVALID_DATA');
+    expect(() => buildStorageImage(snapshot(records, 4), readStorageImage(), false)).toThrow('SYNC_INVALID_DATA');
     localStorage.setItem('r-shell-connections', JSON.stringify([{ ...conn(), ...endpoint }]));
     expect(() => captureConfig()).toThrow('SYNC_INVALID_DATA');
   });
@@ -104,12 +122,12 @@ describe('portable configuration projection', () => {
     expect(JSON.parse(after['r-shell-connections']!)[0]).toMatchObject({ rdpScalingMode: 'fit', rdpLastScalingMode: 'native' });
   });
 
-  it('syncs RDP audio playback as a boolean to other devices', () => {
-    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...conn(), protocol: 'RDP', port: 3389, rdpAudio: true }]));
+  it.each([true, false])('syncs an explicit RDP audio preference (%s) in v4', rdpAudio => {
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...conn(), protocol: 'RDP', port: 3389, rdpAudio }]));
     const records = captureConfig();
     localStorage.clear();
-    const apply = () => buildStorageImage(snapshot(records), readStorageImage(), false);
-    expect(JSON.parse(apply()['r-shell-connections']!)[0].rdpAudio).toBe(true);
+    const apply = () => buildStorageImage(snapshot(records, 4), readStorageImage(), false);
+    expect(JSON.parse(apply()['r-shell-connections']!)[0].rdpAudio).toBe(rdpAudio);
     (records['connections/a'] as Record<string, unknown>).rdpAudio = 'true';
     expect(apply).toThrow('SYNC_INVALID_DATA');
   });
