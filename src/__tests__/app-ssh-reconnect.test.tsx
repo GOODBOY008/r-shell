@@ -156,6 +156,7 @@ vi.mock('@/components/connection-dialog', async () => {
     ConnectionDialog: (props: {
       onConnect?: (config: ConnectionConfig) => void;
       onSave?: (config: ConnectionConfig) => void;
+      pendingLogin?: boolean;
     }) =>
       ReactModule.createElement(
         ReactModule.Fragment,
@@ -165,7 +166,7 @@ vi.mock('@/components/connection-dialog', async () => {
           onClick: () => props.onConnect?.(mockDialogConfig),
         }, 'connect'),
         ReactModule.createElement('button', {
-          'data-testid': 'trigger-onsave',
+          'data-testid': 'trigger-onsave', 'data-pending': props.pendingLogin,
           onClick: () => props.onSave?.(mockDialogConfig),
         }, 'save'),
       ),
@@ -363,6 +364,38 @@ describe('App connection dialog and reconnect', () => {
     expect(lifecycle.invoke).not.toHaveBeenCalledWith('terminal_stream_close', { runId: original });
     expect(screen.getByTestId('pty-raw-1')).toBeTruthy();
     expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd.startsWith('ssh_'))).toHaveLength(0);
+  });
+
+  it.each(['saved', 'prompt'])('duplicates a Mac desktop with a %s password without opening SSH', async mode => {
+    const tab = mockState.groups['group-1'].tabs[0];
+    Object.assign(tab, { tabType: 'desktop', protocol: 'VNC', connectionStatus: 'connected' });
+    mockDialogConfig = { ...mockDialogConfig, protocol: 'VNC', vncAuth: 'macos', port: 5900,
+      username: 'alex', askForPassword: mode === 'prompt', password: 'mac-password' };
+    localStorage.setItem('r-shell-connections', JSON.stringify([{
+      ...mockDialogConfig, password: mode === 'prompt' ? undefined : 'v1:nonce:sealed',
+    }]));
+    lifecycle.invoke.mockImplementation(async (cmd: string) => cmd === 'credential_open' ? 'mac-password' : {});
+    render(<App />);
+    const group = within(screen.getByTestId('terminal-group-view-group-1'));
+    fireEvent.contextMenu(group.getByText('Test Server'));
+    fireEvent.click(await screen.findByText('Duplicate Tab'));
+    if (mode === 'prompt') {
+      await vi.waitFor(() => expect(screen.getByTestId('trigger-onsave').getAttribute('data-pending')).toBe('true'));
+      expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'desktop_connect')).toBe(false);
+      fireEvent.click(screen.getByTestId('trigger-onsave'));
+    }
+    await vi.waitFor(() => {
+      const tabs = lifecycle.stateHistory.at(-1)!.groups['group-1'].tabs;
+      expect(tabs).toHaveLength(2);
+      expect(tabs[1]).toMatchObject({ tabType: 'desktop', originalConnectionId: tab.id, connectionStatus: 'connected' });
+      expect(tabs[1].id).not.toEqual(tab.id);
+      expect(lifecycle.invoke).toHaveBeenCalledWith('desktop_connect', expect.objectContaining({
+        connectionId: tabs[1].id,
+        request: expect.objectContaining({ vnc_auth: 'macos', username: 'alex', password: 'mac-password' }),
+      }));
+    });
+    expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'ssh_connect')).toBe(false);
+    expect(localStorage.getItem('r-shell-connections')).not.toContain('mac-password');
   });
 
   it('leaves a cancelled RDP attempt disconnected without an error toast', async () => {

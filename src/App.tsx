@@ -40,6 +40,7 @@ import { ConnectionProfileManager } from './lib/connection-profiles';
 import { openConnectionSecrets, sealLegacySecrets, sealSecret, isLegacyPlaintext, CONNECT_SECRET_FIELDS, SECRET_FIELDS } from './lib/credential-crypto';
 import type { DetachedSession } from './components/connection-manager';
 import { isDesktopProtocol, isStreamProtocol, isSupportedProtocol } from './lib/protocol-config';
+import { isMacScreenSharing, validMacLogin } from './lib/vnc-auth';
 import { closeTerminalStream, getStreamSource, openTerminalStream, type StreamSource } from './lib/terminal-stream';
 import { buildSftpConnectRequest, buildSshConnectRequest, getConnectionTimeoutSetting } from './lib/ssh-connect-request';
 import { sshConnect } from '@/lib/ssh-connect';
@@ -157,6 +158,7 @@ async function prepareSavedConnection(connection: ConnectionData, interactive = 
     return false;
   }
   if (!connectionHasCredentials(opened)) return false;
+  if (isMacScreenSharing(opened) && !validMacLogin(opened)) return false;
   Object.assign(connection, opened);
   return true;
 }
@@ -165,6 +167,11 @@ function tabConnection({ name, host, username, protocol, terminalOnly }: Connect
   const tabType: TerminalTab['tabType'] = isDesktopProtocol(protocol) ? 'desktop'
     : protocol === 'SFTP' || protocol === 'FTP' ? 'file-browser' : 'terminal';
   return { name, host, username, protocol, tabType, terminalOnly: !!terminalOnly };
+}
+
+// The viewer uses the tab's protocol to select its rendering and input paths.
+function desktopTransportChanged(tab: TerminalTab, protocol: string): boolean {
+  return tab.tabType === 'desktop' ? tab.protocol !== protocol : isDesktopProtocol(protocol);
 }
 
 function AppContent() {
@@ -752,7 +759,7 @@ function AppContent() {
       if (tab.tabType === 'editor') return false;
       return connectStream(connectionData, tab.id, { existing: true, originalConnectionId: tab.originalConnectionId });
     }
-    if (isStreamProtocol(tab.protocol)) {
+    if (isStreamProtocol(tab.protocol) || desktopTransportChanged(tab, connectionData.protocol)) {
       // A saved profile changed transport since this tab was last used.
       // Show the new identity and wait for an explicit Connect before login.
       dispatch({ type: 'UPDATE_TAB_CONNECTION', tabId: tab.id, connection: tabConnection(toConnectionConfig(connectionData)) });
@@ -827,8 +834,12 @@ function AppContent() {
       });
       return true;
     } catch (error) {
-      cancelSshConnect(tab.id);
-      void invoke('ssh_cancel_connect', { connection_id: tab.id }).catch(() => {});
+      if (isDesktop) {
+        void invoke('desktop_disconnect', { connectionId: tab.id }).catch(() => {});
+      } else {
+        cancelSshConnect(tab.id);
+        void invoke('ssh_cancel_connect', { connection_id: tab.id }).catch(() => {});
+      }
       console.error(`[Restore] Error restoring connection ${connectionData.name}:`, error);
       markFailed();
       return false;
@@ -1045,6 +1056,40 @@ function AppContent() {
     setSelectedConnection(connection);
   };
 
+  // All interactive desktop opens share the same request and error handling.
+  // Only the saved connection ID is reused. Each duplicate owns its socket.
+  const connectDesktopTab = useCallback(async (
+    source: ConnectionData | ConnectionConfig, tabId: string, addToGroup?: string,
+  ): Promise<boolean> => {
+    const { name, host, username, protocol } = source;
+    const display = desktopTabDisplay(source);
+    if (addToGroup) {
+      if (!stateRef.current.groups[addToGroup]) return false;
+      dispatch({ type: 'ADD_TAB', groupId: addToGroup, tab: {
+        name, host, username, protocol, ...display, id: tabId, tabType: 'desktop',
+        originalConnectionId: source.id === tabId ? undefined : source.id,
+        connectionStatus: 'connecting', reconnectCount: 0,
+      } });
+    } else {
+      dispatch({ type: 'UPDATE_TAB_CONNECTION', tabId, connection: { name, host, username, protocol, tabType: 'desktop' } });
+      dispatch({ type: 'RECONNECT_TAB', tabId });
+    }
+    try {
+      await desktopConnect({ connectionId: tabId, request: buildDesktopConnectRequest(source) });
+      ConnectionStorageManager.updateLastConnected(source.id || tabId);
+      dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'connected', ...display });
+      return true;
+    } catch (error) {
+      dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'disconnected' });
+      if (!(error instanceof DesktopConnectCancelledError)) {
+        notify.error(t('app.connectionFailed'), {
+          description: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return false;
+    }
+  }, [dispatch, t]);
+
   const handleConnectionConnect = async (connection: ConnectionNode) => {
     if (connection.type === 'connection') {
       setSelectedConnection(connection);
@@ -1066,7 +1111,7 @@ function AppContent() {
       const isSftp = connectionData.protocol === 'SFTP';
       const isFtp = connectionData.protocol === 'FTP';
       const isFileBrowser = isSftp || isFtp;
-      const isDesktop = connectionData.protocol === 'RDP' || connectionData.protocol === 'VNC';
+      const isDesktop = isDesktopProtocol(connectionData.protocol);
 
       if (!hasCredentials) {
         setEditingConnection(toConnectionConfig(connectionData));
@@ -1118,32 +1163,7 @@ function AppContent() {
           });
         }
       } else if (isDesktop) {
-        // RDP/VNC connect flow
-        const newTab: TerminalTab = {
-          id: sessionId,
-          name: connectionData.name,
-          tabType: 'desktop',
-          ...desktopTabDisplay(connectionData),
-          protocol: connectionData.protocol,
-          host: connectionData.host,
-          username: connectionData.username,
-          originalConnectionId: connection.id,
-          connectionStatus: 'connecting',
-          reconnectCount: 0,
-        };
-        dispatch({ type: 'ADD_TAB', groupId: state.activeGroupId, tab: newTab });
-
-        try {
-          await desktopConnect({ connectionId: sessionId, request: buildDesktopConnectRequest(connectionData) });
-          ConnectionStorageManager.updateLastConnected(connection.id);
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId: sessionId, status: 'connected' });
-        } catch (error) {
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId: sessionId, status: 'disconnected' });
-          if (error instanceof DesktopConnectCancelledError) return;
-          notify.error(t('app.connectionFailed'), {
-            description: error instanceof Error ? error.message : String(error),
-          });
-        }
+        await connectDesktopTab(connectionData, sessionId, state.activeGroupId);
       } else {
         // SSH connect flow — create a placeholder tab first (shows "Waiting for
         // connection..." so the user knows something is happening), then ssh_connect.
@@ -1278,6 +1298,19 @@ function AppContent() {
     if (!checkProtocol(connectionData.protocol, tabToDuplicate.protocol)) return;
 
     const hasCredentials = await prepareSavedConnection(connectionData);
+    if (isDesktopProtocol(connectionData.protocol)) {
+      const groupId = stateRef.current.tabToGroupMap[tabId];
+      if (!groupId) return;
+      if (!hasCredentials) {
+        setEditingConnection(toConnectionConfig(connectionData));
+        setPendingConnectionId(originalConnectionId);
+        setPendingReconnectTabId(null);
+        setConnectionDialogOpen(true);
+        return;
+      }
+      await connectDesktopTab(connectionData, nextDuplicateId(originalConnectionId), groupId);
+      return;
+    }
 
     const isSftp = tabToDuplicate.protocol === 'SFTP' || connectionData.protocol === 'SFTP';
     const isFtp = tabToDuplicate.protocol === 'FTP' || connectionData.protocol === 'FTP';
@@ -1367,7 +1400,7 @@ function AppContent() {
         description: error instanceof Error ? error.message : t('app.duplicationErrorDesc'),
       });
     }
-  }, [allTabs, state.activeGroupId, dispatch, t, openLocalTerminal, checkProtocol, connectStream]);
+  }, [allTabs, state.activeGroupId, dispatch, t, openLocalTerminal, checkProtocol, connectStream, connectDesktopTab]);
 
   // Automatic full-reconnect retry
   //
@@ -1457,9 +1490,9 @@ function AppContent() {
         setFailedPendingTabIds(prev => new Set(prev).add(tabId));
         return;
       }
-      notify.error(t('app.cannotReconnect'), {
-        description: t('app.noCredentialsDesc'),
-      });
+      if (!connectionData.askForPassword) {
+        notify.error(t('app.cannotReconnect'), { description: t('app.noCredentialsDesc') });
+      }
       setEditingConnection(toConnectionConfig(connectionData));
       setPendingConnectionId(originalConnectionId);
       setPendingReconnectTabId(tabId);
@@ -1467,8 +1500,11 @@ function AppContent() {
       return;
     }
 
-    const isDesktop = tabToReconnect.tabType === 'desktop' ||
-      connectionData.protocol === 'RDP' || connectionData.protocol === 'VNC';
+    const isDesktop = isDesktopProtocol(connectionData.protocol);
+    if (desktopTransportChanged(tabToReconnect, connectionData.protocol)) {
+      disconnectTabBackend(tabToReconnect, allTabs.filter(tab => tab.id !== tabId), new Set());
+      dispatch({ type: 'UPDATE_TAB_CONNECTION', tabId, connection: tabConnection(toConnectionConfig(connectionData)) });
+    }
 
     // A `pending` tab has no terminal mounted (a connect still in flight).
     // Keep it pending while the backend session is established: dispatching
@@ -1867,17 +1903,7 @@ function AppContent() {
           });
         }
       } else if (isDesktop) {
-        // RDP/VNC reconnect flow
-        try {
-          await desktopConnect({ connectionId: tabId, request: buildDesktopConnectRequest(config) });
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'connected', ...desktopTabDisplay(config) });
-        } catch (error) {
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'disconnected' });
-          if (error instanceof DesktopConnectCancelledError) return;
-          notify.error(t('app.connectionFailed'), {
-            description: error instanceof Error ? error.message : String(error),
-          });
-        }
+        return connectDesktopTab(config, tabId);
       } else {
         // SSH reconnect. The backend SSH session was
         // already (re-)established by the dialog's own ssh_connect invoke, so
@@ -1889,31 +1915,7 @@ function AppContent() {
       }
     } else {
       if (isDesktop) {
-        // For RDP/VNC: create desktop tab and connect
-        const newTab: TerminalTab = {
-          id: tabId,
-          name: config.name,
-          tabType: 'desktop',
-          ...desktopTabDisplay(config),
-          protocol: config.protocol,
-          host: config.host,
-          username: config.username,
-          connectionStatus: 'connecting',
-          reconnectCount: 0,
-        };
-        dispatch({ type: 'ADD_TAB', groupId: current.activeGroupId, tab: newTab });
-
-        try {
-          await desktopConnect({ connectionId: tabId, request: buildDesktopConnectRequest(config) });
-          ConnectionStorageManager.updateLastConnected(config.id || tabId);
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'connected' });
-        } catch (error) {
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'disconnected' });
-          if (error instanceof DesktopConnectCancelledError) return;
-          notify.error(t('app.connectionFailed'), {
-            description: error instanceof Error ? error.message : String(error),
-          });
-        }
+        return connectDesktopTab(config, tabId, current.activeGroupId);
       } else if (isFileBrowser) {
         // For SFTP/FTP: connect first, then add file-browser tab
         const newTab: TerminalTab = {
@@ -1959,7 +1961,7 @@ function AppContent() {
         dispatch({ type: 'ADD_TAB', groupId: current.activeGroupId, tab: newTab });
       }
     }
-  }, [dispatch, t, checkProtocol, connectStream]);
+  }, [dispatch, t, checkProtocol, connectStream, connectDesktopTab]);
 
   const handleOpenSettings = useCallback(() => {
     setShowLocalShellSettings(false);
@@ -2097,7 +2099,7 @@ function AppContent() {
       const pendingTab =
         (targetTabId ? allTabs.find(tab => tab.tabType !== 'editor' && tab.tabType !== 'dashboard' && tab.id === targetTabId) : undefined) ??
         allTabs.find(tab =>
-          tab.tabType !== 'editor' && tab.tabType !== 'dashboard' &&
+          !isDesktopProtocol(config.protocol) && tab.tabType !== 'editor' && tab.tabType !== 'dashboard' &&
           tab.originalConnectionId === config.id &&
           (tab.connectionStatus === 'disconnected' || tab.connectionStatus === 'pending')
         );
@@ -2138,36 +2140,7 @@ function AppContent() {
       const isDesktop = isDesktopProtocol(config.protocol);
 
       if (isDesktop) {
-        if (!pendingTab) {
-          const newTab: TerminalTab = {
-            id: sessionId,
-            name: config.name,
-            tabType: 'desktop',
-            ...desktopTabDisplay(config),
-            protocol: config.protocol,
-            host: config.host,
-            username: config.username,
-            originalConnectionId: config.id,
-            connectionStatus: 'connecting',
-            reconnectCount: 0,
-          };
-          dispatch({ type: 'ADD_TAB', groupId: state.activeGroupId, tab: newTab });
-        } else {
-          dispatch({ type: 'UPDATE_TAB_NAME', tabId: sessionId, name: config.name });
-          dispatch({ type: 'RECONNECT_TAB', tabId: sessionId });
-        }
-
-        try {
-          await desktopConnect({ connectionId: sessionId, request: buildDesktopConnectRequest(config) });
-          ConnectionStorageManager.updateLastConnected(config.id);
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId: sessionId, status: 'connected', ...desktopTabDisplay(config) });
-        } catch (error) {
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId: sessionId, status: 'disconnected' });
-          if (error instanceof DesktopConnectCancelledError) return;
-          notify.error(t('app.connectionFailed'), {
-            description: error instanceof Error ? error.message : String(error),
-          });
-        }
+        await connectDesktopTab(config, sessionId, pendingTab ? undefined : state.activeGroupId);
       } else if (isFileBrowser) {
         if (!pendingTab) {
           const newTab: TerminalTab = {
@@ -2261,7 +2234,7 @@ function AppContent() {
         }
       }
     }
-  }, [state.groups, state.activeGroupId, allTabs, dispatch, t, pendingConnectionId, pendingReconnectTabId, failedPendingTabIds, checkProtocol, connectStream]);
+  }, [state.groups, state.activeGroupId, allTabs, dispatch, t, pendingConnectionId, pendingReconnectTabId, failedPendingTabIds, checkProtocol, connectStream, connectDesktopTab]);
 
   // Get recent connections for quick connect
   const recentConnections = useRecentConnections(8);
@@ -2311,7 +2284,7 @@ function AppContent() {
     const isSftp = connectionData.protocol === 'SFTP';
     const isFtp = connectionData.protocol === 'FTP';
     const isFileBrowser = isSftp || isFtp;
-    const isDesktop = connectionData.protocol === 'RDP' || connectionData.protocol === 'VNC';
+    const isDesktop = isDesktopProtocol(connectionData.protocol);
 
     if (!hasCredentials) {
       setEditingConnection(toConnectionConfig(connectionData));
@@ -2324,7 +2297,7 @@ function AppContent() {
       // Route through handleConnectionDialogConnect which handles SFTP/FTP
       // and RDP/VNC (desktop tab + desktop_connect)
       const config: ConnectionConfig = toConnectionConfig(connectionData);
-      await handleConnectionDialogConnect(config);
+      if (await handleConnectionDialogConnect(config) === false) return;
       notify.success(t('app.quickConnected'), {
         description: t('app.quickConnectedDesc', { name: connectionData.name }),
       });
@@ -2670,6 +2643,8 @@ function AppContent() {
         onOpenChange={(open) => {
           setConnectionDialogOpen(open);
           if (!open) {
+            setPendingConnectionId(null);
+            setPendingReconnectTabId(null);
             setConnectionInitialFolder(undefined);
             setEditingConnection(null);
             setEditingWebConnection(null);

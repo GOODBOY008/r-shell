@@ -38,6 +38,7 @@ export function toConnectionConfig(data: ConnectionData): ConnectionConfig {
     rdpAudio: data.rdpAudio,
     rdpClipboard: data.rdpClipboard,
     rdpLastScalingMode: data.rdpLastScalingMode,
+    vncAuth: data.vncAuth,
     vncColorDepth: data.vncColorDepth as ConnectionConfig['vncColorDepth'],
     proxyType: data.proxyType ?? 'none',
     proxyHost: data.proxyHost,

@@ -94,6 +94,44 @@ describe('desktop connection permission UX', () => {
     }));
   });
 
+  it('only sends a Mac account in explicit macOS mode and keeps the original password bytes', () => {
+    const source = {
+      protocol: 'VNC', host: 'mac.local', port: 0, username: 'alex', password: ' 密码 length > 8 ',
+      domain: 'old-domain', vncColorDepth: '16', proxyType: 'http' as const, proxyHost: 'proxy', proxyPort: 8000,
+    };
+    const legacy = buildDesktopConnectRequest(source);
+    expect(legacy).toMatchObject({ username: '', domain: null });
+    expect(legacy).not.toHaveProperty('vnc_auth');
+    expect(buildDesktopConnectRequest({ ...source, vncAuth: 'macos' })).toMatchObject({
+      protocol: 'vnc', vnc_auth: 'macos', username: 'alex', password: source.password, domain: null,
+      port: 5900, color_depth: 16, proxy_type: 'http', proxy_host: 'proxy',
+    });
+    expect(() => buildDesktopConnectRequest({ ...source, vncAuth: 'unknown' as 'macos' }))
+      .toThrow('desktopConnect.macosUnsupported');
+  });
+
+  it('checks account fields by UTF-8 byte length without truncating credentials', () => {
+    const source = { protocol: 'VNC', vncAuth: 'macos' as const, host: 'mac', port: 5900,
+      username: 'a'.repeat(63), password: '密'.repeat(21) };
+    expect(buildDesktopConnectRequest(source)).toMatchObject({ username: source.username, password: source.password });
+    for (const invalid of [{ username: ' ' }, { username: 'a'.repeat(64) }, { password: '' },
+      { password: source.password + 'a' }, { password: 'nul\0byte' }]) {
+      expect(() => buildDesktopConnectRequest({ ...source, ...invalid })).toThrow('connectionDialog.vnc.macosCredentials');
+    }
+  });
+
+  it.each([
+    ['required', 'desktopConnect.macosRequired'],
+    ['unsupported', 'desktopConnect.macosUnsupported'],
+    ['rejected', 'desktopConnect.macosRejected'],
+    ['credentials', 'connectionDialog.vnc.macosCredentials'],
+  ])('localizes the %s error without retrying or echoing remote details', async (code, key) => {
+    mocks.invoke.mockRejectedValueOnce('[vnc-macos-' + code + '] sensitive details');
+    const request = { ...args.request, protocol: 'vnc' };
+    await expect(desktopConnect({ ...args, request })).rejects.toMatchObject({ message: key });
+    expect(mocks.invoke).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps legacy VNC connections direct and excludes proxy credentials from RDP', () => {
     const source = { host: 'localhost', port: 0, username: '' };
     expect(buildDesktopConnectRequest({ ...source, protocol: 'VNC' })).toMatchObject({

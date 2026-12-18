@@ -107,6 +107,18 @@ describe('local defaults for new connections in a folder', () => {
     expect(getFolderCredential(folder().id)).toBe('vnc-id');
   });
 
+  it.each(['vnc-id', 'account-id'])('never preselects a folder credential for Mac Screen Sharing (%s)', async id => {
+    setFolderCredential(folder().id, id);
+    openDialog(work);
+    await protocol('VNC');
+    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Authentication' }), { key: 'ArrowDown' });
+    fireEvent.click(screen.getByRole('option', { name: 'macOS Screen Sharing' }));
+    expect(screen.queryByText(/Folder default/)).toBeNull();
+    expect(screen.getByLabelText('Username')).toHaveProperty('value', '');
+    fireEvent.mouseDown(screen.getByRole('tab', { name: 'Auth' }), { button: 0 });
+    expect(screen.getByRole('combobox', { name: 'Credential source · Password' }).textContent).toBe('Ask every time');
+  });
+
   it('preserves IDs across rename, prevents collisions, and never restores an assignment by matching a name', () => {
     const id = folder().id;
     const child = store.createFolder('Child', work);

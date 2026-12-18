@@ -1,5 +1,5 @@
 import { normalizeWebConnection, rejectWebData, webOrigin, type WebConfig } from './web-connection';
-import { requiresConnectionV4 } from './connection-format';
+import { minimumConnectionVersion, validateArchivedVnc } from './connection-format';
 import { credentialError, displayCredentials, stripLinkedSecrets, withCredentialNames } from './credential-links';
 import { removeFolderCredentials } from './folder-credentials';
 import { transferLinks } from './credential-transfer';
@@ -8,6 +8,7 @@ import type { SshExtendedOptions } from '@/lib/ssh-options';
 import type { ForwardRule } from './port-forwarding';
 import { normalizeRdpScalingPreference, type DesktopScalingMode, type RdpScalingPreference } from './desktop-utils';
 import { isStreamProtocol } from './protocol-config';
+import { isMacScreenSharing, validMacCredential } from './vnc-auth';
 /**
  * Connection Storage Management
  * Handles saving, loading, and managing SSH connections with hierarchical organization
@@ -87,6 +88,7 @@ export interface ConnectionData extends SshExtendedOptions {
   /** The most recent toolbar selection in Remember Last Used mode. */
   rdpLastScalingMode?: DesktopScalingMode;
   // VNC-specific
+  vncAuth?: 'macos';
   vncColorDepth?: string;
   vncPassword?: string;
   // SSH-specific advanced options
@@ -117,7 +119,13 @@ export function connectionHasCredentials(data: ConnectionData): boolean {
   if (data.askForPassword && data.authMethod !== 'keyboard-interactive') return false;
   const authMethod = data.authMethod || 'password';
 
-  // Desktop protocols connect without stored credentials.
+  // Before unlocking the vault, an account reference or sealed password
+  // suffices. The desktop request also validates the resolved credentials.
+  if (isMacScreenSharing(data)) {
+    return !!data.credentialId || (validMacCredential(data.username) && !!data.username.trim()
+      && (isSealed(data.password) || validMacCredential(data.password)));
+  }
+  // RDP and standard VNC may connect without stored credentials.
   if (data.protocol === 'RDP' || data.protocol === 'VNC') {
     return true;
   }
@@ -436,7 +444,8 @@ function readForwardRules(value: unknown): ForwardRule[] {
 
 type ConnectionArchive = { connections: ConnectionData[]; folders?: ConnectionFolder[] };
 
-function checkedConnection(row: ConnectionData): ConnectionData {
+function checkedConnection(row: ConnectionData, version = 5): ConnectionData {
+  validateArchivedVnc(row, version);
   if (row.protocol === 'WEB') return normalizeWebConnection(row);
   rejectWebData(row);
   return row;
@@ -451,21 +460,22 @@ export function serializeConnections(payload: ConnectionArchive): string {
     return checked;
   });
   const data = { ...payload, connections };
-  return JSON.stringify(connections.some(requiresConnectionV4)
-    ? { kind: 'r-shell-connections', version: 4, configuration: data } : data, null, 2);
+  const version = connections.reduce((max, row) => Math.max(max, minimumConnectionVersion(row)), 1);
+  return JSON.stringify(version > 1
+    ? { kind: 'r-shell-connections', version, configuration: data } : data, null, 2);
 }
 
 function parseConnections(json: string): ConnectionArchive {
   const bundle = JSON.parse(json) as Partial<ConnectionArchive> & {
     kind?: string; version?: number; configuration?: ConnectionArchive;
   };
-  const current = bundle?.kind === 'r-shell-connections' && bundle.version === 4
+  const current = bundle?.kind === 'r-shell-connections' && (bundle.version === 4 || bundle.version === 5)
     && !('connections' in bundle);
   const payload = current ? bundle.configuration : bundle;
   if (!Array.isArray(payload?.connections) || (!current && (
     bundle.kind !== undefined || bundle.version !== undefined || payload.connections.some(c => c.protocol === 'WEB')
   ))) throw new Error('Invalid connection archive');
-  return { ...payload, connections: payload.connections.map(checkedConnection) };
+  return { ...payload, connections: payload.connections.map(row => checkedConnection(row, bundle.version ?? 1)) };
 }
 
 export class ConnectionStorageManager {

@@ -162,6 +162,16 @@ describe('TerminalTabPortalProvider', () => {
     expect(lifecycle.fileBrowserProps).toHaveBeenCalledWith(expect.objectContaining({ connectionId: tabB.id, isActive: true }));
   });
 
+  it('marks unattended desktop retries so they cannot open a Mac password prompt', () => {
+    mockState.groups['1'].tabs[0] = { ...tabA, tabType: 'desktop', protocol: 'VNC' };
+    render(<PortalHosts split={false} />);
+    const { onReconnect } = lifecycle.desktopProps.mock.calls[0][0];
+    onReconnect(true);
+    expect(lifecycle.reconnect).toHaveBeenLastCalledWith(tabA.id, true);
+    onReconnect();
+    expect(lifecycle.reconnect).toHaveBeenLastCalledWith(tabA.id, undefined);
+  });
+
   it.each([undefined, 'saved-rdp'])('passes the saved RDP resolution using the original connection id: %s', (originalConnectionId) => {
     localStorage.setItem('r-shell-connections', JSON.stringify([
       { id: originalConnectionId || tabA.id, rdpResolution: '1920x1080' },

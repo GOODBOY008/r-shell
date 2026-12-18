@@ -426,6 +426,11 @@
       "retinaHint": "Używa gęstości pikseli ekranu i żąda odpowiedniego skalowania tekstu w Windows. Wymaga większej przepustowości i mocy obliczeniowej; zależy od obsługi przez serwer."
     },
     "vnc": {
+      "auth": "Uwierzytelnianie",
+      "standard": "Standardowe VNC",
+      "macos": "Udostępnianie ekranu macOS",
+      "macosInfo": "Użyj konta Maca z uprawnieniem do udostępniania ekranu. Ta metoda chroni hasło, ale nie weryfikuje tożsamości Maca ani nie szyfruje obrazu i danych wejściowych. Użyj zaufanej sieci lub bezpiecznego tunelu.",
+      "macosCredentials": "Nazwa użytkownika i hasło do Maca muszą mieć po 1–63 bajty w UTF-8 i nie mogą zawierać znaku NUL.",
       "trueColor": "Pełny kolor (24-bit)",
       "highColor": "Wysoki kolor (16-bit)",
       "colors256": "256 kolorów (8-bit)"
@@ -2191,6 +2196,9 @@
     "trust": "Zaufaj nowemu kluczowi i połącz"
   },
   "desktopConnect": {
+    "macosRequired": "W ustawieniach połączenia VNC wybierz „Udostępnianie ekranu macOS” i podaj dane konta Maca.",
+    "macosUnsupported": "Serwer nie obsługuje wymaganej metody logowania do macOS (ARD typu 30). Sprawdź adres i zasady dostępu do Maca.",
+    "macosRejected": "Mac odrzucił próbę logowania. Sprawdź nazwę konta, hasło i uprawnienia do udostępniania ekranu.",
     "waiting": "Łączenie z {{host}}…",
     "permissionHint": "Jeśli macOS poprosi o dostęp do sieci lokalnej, wybierz Zezwól. R-Shell będzie ponawiać próbę przez maksymalnie 30 sekund. Jeśli monit się nie pojawi, sprawdź serwer i połączenie sieciowe.",
     "networkUnavailable": "Serwer jest nadal nieosiągalny. W przypadku serwera lokalnego lub maszyny wirtualnej sprawdź Ustawienia systemowe → Prywatność i ochrona → Sieć lokalna → r-shell, a następnie ponownie wybierz Połącz. Sprawdź też, czy serwer działa oraz czy adres, VPN i trasa sieciowa są poprawne.",

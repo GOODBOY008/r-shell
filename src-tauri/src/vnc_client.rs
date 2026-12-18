@@ -1,3 +1,4 @@
+mod ard;
 mod rfb;
 #[cfg(test)]
 mod tests;
@@ -5,6 +6,7 @@ mod tests;
 use crate::desktop_frames::DesktopEventSender;
 use crate::desktop_protocol::{
     ConnectProgress, DesktopConnectProgress, DesktopEvent, DesktopProtocol, VncConfig,
+    VncCredentials,
 };
 use crate::proxy::{connect_via_proxy, Tunnel};
 use anyhow::{bail, ensure, Context, Result};
@@ -41,22 +43,25 @@ struct Writer {
 }
 
 impl VncClient {
-    pub async fn connect(config: &VncConfig, progress: ConnectProgress) -> Result<Self> {
+    pub async fn connect(config: &VncConfig<'_>, progress: ConnectProgress) -> Result<Self> {
         ensure!(!config.host.is_empty(), "VNC host cannot be empty");
+        if let VncCredentials::MacOs { username, password } = config.credentials {
+            ard::validate_credentials(username, password)?;
+        }
         let format = PixelFormat::from_depth(config.color_depth)?;
         progress(DesktopConnectProgress::WaitingForNetwork);
         let mut stream = if let Some(proxy) = &config.proxy {
-            connect_via_proxy(proxy, &config.host, config.port, PROXY_TIMEOUT).await?
+            connect_via_proxy(proxy, config.host, config.port, PROXY_TIMEOUT).await?
         } else {
             // VNC reports progress around both direct and proxied dials.
-            crate::desktop_tcp::connect(&config.host, config.port, |_| {})
+            crate::desktop_tcp::connect(config.host, config.port, |_| {})
                 .await
                 .map_err(|error| anyhow::anyhow!("Could not connect to VNC server: {error}"))?
                 .into()
         };
         stream.set_nodelay(true)?;
         progress(DesktopConnectProgress::TcpConnected);
-        let size = rfb::handshake(&mut stream, config.password.as_deref(), format)
+        let size = rfb::handshake(&mut stream, config.credentials, format)
             .await
             .map_err(|error| anyhow::anyhow!("VNC handshake failed: {error}"))?;
         let (reader, writer) = io::split(stream);

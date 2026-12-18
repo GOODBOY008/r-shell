@@ -54,10 +54,12 @@ Save an SSH connection, then open **Dashboards → Browse templates** to create 
 | **FTP** | Password, Anonymous | Plain FTP file transfers |
 | **FTPS** | Password, Anonymous | FTP over TLS |
 | **RDP** | Password | Remote Desktop Protocol |
-| **VNC** | Standard VNC password or None | RFB 3.3, 3.7, and 3.8 over TCP |
+| **VNC** | Standard VNC password, None, or a Mac account (ARD type 30) | RFB 3.3, 3.7, and 3.8 over TCP |
 | **Telnet** | Sign in at the terminal prompt | Plaintext TCP, port 23 by default, with Telnet option and window-size negotiation |
 | **Raw** | Handled by the remote application | Plaintext TCP to the specified host and port, with no protocol negotiation |
 | **Serial** | Local device permissions | Device path or COM port with a configurable baud rate |
+
+For a managed Mac, choose **VNC → macOS Screen Sharing** and enter the short name of an authorized Mac account. **Ask every time** prompts for the password when you connect. You can leave the Mac's legacy VNC password option off. [Connection and SSH tunnel setup](docs/macos-screen-sharing.md)
 
 **Telnet and Raw send everything you type in plaintext, including passwords.** Use these protocols only on trusted networks. R-Shell never sends saved SSH credentials to these terminals.
 

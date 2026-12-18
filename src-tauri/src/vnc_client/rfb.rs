@@ -3,25 +3,57 @@ use des::cipher::{Block, BlockCipherEncrypt, KeyInit};
 use des::Des;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::desktop_protocol::FrameUpdate;
+use super::ard;
+use crate::desktop_protocol::{FrameUpdate, VncCredentials};
 
-const SECURITY_NONE: u32 = 1;
-const SECURITY_VNC_AUTH: u32 = 2;
+const SECURITY_NONE: u8 = 1;
+const SECURITY_VNC_AUTH: u8 = 2;
+const SECURITY_ARD: u8 = 30;
+const APPLE_BANNER: &[u8; 12] = b"RFB 003.889\n";
 const MAX_HANDSHAKE_TEXT: usize = 4096;
 pub(super) const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 pub(super) const RAW: i32 = 0;
 pub(super) const DESKTOP_SIZE: i32 = -223;
 
+fn select_security(
+    types: &[u8],
+    credentials: VncCredentials<'_>,
+    apple_banner: bool,
+) -> Result<u8> {
+    match credentials {
+        VncCredentials::MacOs { .. } => {
+            ensure!(types.contains(&SECURITY_ARD), "[vnc-macos-unsupported]");
+            Ok(SECURITY_ARD)
+        }
+        VncCredentials::Standard(password) => {
+            let password_auth = types.contains(&SECURITY_VNC_AUTH);
+            let no_auth = types.contains(&SECURITY_NONE);
+            match (password, password_auth, no_auth) {
+                (Some(_), true, _) => Ok(SECURITY_VNC_AUTH),
+                (None, _, true) => Ok(SECURITY_NONE),
+                (None, true, false) => bail!("The VNC server requires a password"),
+                _ if types.contains(&SECURITY_ARD) => bail!("[vnc-macos-required]"),
+                (Some(_), false, true) => {
+                    bail!("The VNC server offered no password authentication")
+                }
+                _ if apple_banner => bail!("[vnc-macos-unsupported]"),
+                _ => bail!("The VNC server offered no supported security type"),
+            }
+        }
+    }
+}
+
 pub(super) async fn handshake(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    password: Option<&str>,
+    credentials: VncCredentials<'_>,
     format: PixelFormat,
 ) -> Result<(u16, u16)> {
     let mut banner = [0; 12];
     stream.read_exact(&mut banner).await?;
     let (version, response) = match &banner {
         b"RFB 003.007\n" => (7, b"RFB 003.007\n"),
-        b"RFB 003.008\n" => (8, b"RFB 003.008\n"),
+        // Apple's 3.889 dialect accepts a standard 3.8 security negotiation.
+        b"RFB 003.008\n" | APPLE_BANNER => (8, b"RFB 003.008\n"),
         // RFC 6143 §6: legacy 3.x banners use the 3.3 handshake.
         _ if banner.starts_with(b"RFB 003.")
             && banner[8..11].iter().all(u8::is_ascii_digit)
@@ -33,37 +65,35 @@ pub(super) async fn handshake(
     };
     stream.write_all(response).await?;
 
-    let password = password.filter(|value| !value.is_empty());
+    let macos = matches!(credentials, VncCredentials::MacOs { .. });
     let security = if version == 3 {
+        // In 3.3 the server unilaterally selects the security type.
+        ensure!(!macos, "[vnc-macos-unsupported]");
         let security = stream.read_u32().await?;
         if security == 0 {
             bail!("VNC connection rejected: {}", read_reason(stream).await?);
         }
-        security
+        u8::try_from(security).map_err(|_| {
+            anyhow::anyhow!("The VNC server offered no supported security type ({security})")
+        })?
     } else {
         let count = stream.read_u8().await?;
         if count == 0 {
+            ensure!(!macos, "[vnc-macos-rejected]");
             bail!("VNC connection rejected: {}", read_reason(stream).await?);
         }
         let mut types = vec![0; usize::from(count)];
         stream.read_exact(&mut types).await?;
-        let security = match (
-            password,
-            types.contains(&(SECURITY_VNC_AUTH as u8)),
-            types.contains(&(SECURITY_NONE as u8)),
-        ) {
-            (Some(_), true, _) => SECURITY_VNC_AUTH,
-            (None, _, true) => SECURITY_NONE,
-            (None, true, false) => bail!("The VNC server requires a password"),
-            (Some(_), false, true) => bail!("The VNC server offered no password authentication"),
-            _ => bail!("The VNC server offered no supported security type"),
-        };
-        stream.write_u8(security as u8).await?;
+        let security = select_security(&types, credentials, &banner == APPLE_BANNER)?;
+        stream.write_u8(security).await?;
         security
     };
 
-    match security {
-        SECURITY_VNC_AUTH => {
+    match (credentials, security) {
+        (VncCredentials::MacOs { username, password }, SECURITY_ARD) => {
+            ard::authenticate(stream, username, password).await?;
+        }
+        (VncCredentials::Standard(password), SECURITY_VNC_AUTH) => {
             let password =
                 password.ok_or_else(|| anyhow::anyhow!("The VNC server requires a password"))?;
             let mut challenge = [0; 16];
@@ -72,14 +102,16 @@ pub(super) async fn handshake(
                 .write_all(&challenge_response(password, challenge))
                 .await?;
         }
-        SECURITY_NONE => ensure!(
+        (VncCredentials::Standard(password), SECURITY_NONE) => ensure!(
             password.is_none(),
             "The VNC server offered no password authentication"
         ),
         _ => bail!("The VNC server offered no supported security type ({security})"),
     }
     // Older servers omit SecurityResult for the None security type.
-    if (version == 8 || security == SECURITY_VNC_AUTH) && stream.read_u32().await? != 0 {
+    if (version == 8 || security != SECURITY_NONE) && stream.read_u32().await? != 0 {
+        // Never relay a server-supplied failure string containing account details.
+        ensure!(!macos, "[vnc-macos-rejected]");
         if version == 8 {
             bail!("VNC authentication failed: {}", read_reason(stream).await?);
         }

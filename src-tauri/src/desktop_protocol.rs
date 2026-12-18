@@ -178,13 +178,21 @@ pub enum DesktopConnectProgress {
 
 pub type ConnectProgress = std::sync::Arc<dyn Fn(DesktopConnectProgress) + Send + Sync>;
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VncAuth {
+    #[default]
+    Standard,
+    MacOs,
+}
+
 /// Request to establish an RDP or VNC connection.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct DesktopConnectRequest {
     pub protocol: String, // "RDP" or "VNC"
     pub host: String,
     pub port: u16,
-    pub username: Option<String>, // RDP only
+    pub username: Option<String>, // RDP or macOS Screen Sharing
     pub password: Option<String>,
     pub domain: Option<String>, // RDP only
     /// RDP: a fixed resolution, "fit" (Balanced Auto), or "retina".
@@ -196,6 +204,9 @@ pub struct DesktopConnectRequest {
     /// Keep existing connections silent until the user opts in.
     #[serde(default)]
     pub audio_enabled: bool,
+    /// A username left in a legacy VNC profile must never opt in to account login.
+    #[serde(default)]
+    pub vnc_auth: VncAuth,
     /// VNC color depth: 24, 16, or 8
     pub color_depth: Option<u8>,
     /// Proxy options for VNC.
@@ -228,11 +239,21 @@ pub struct RdpConfig {
     pub audio: Option<crate::rdp::audio::Playback>,
 }
 
-#[derive(Debug, Clone)]
-pub struct VncConfig {
-    pub host: String,
+/// Borrow credentials only while connecting. Keep Mac account passwords out of
+/// the standard VNC challenge path, which truncates its key to eight bytes.
+#[derive(Clone, Copy)]
+pub enum VncCredentials<'a> {
+    Standard(Option<&'a str>),
+    MacOs {
+        username: &'a str,
+        password: &'a str,
+    },
+}
+
+pub struct VncConfig<'a> {
+    pub host: &'a str,
     pub port: u16,
-    pub password: Option<String>,
+    pub credentials: VncCredentials<'a>,
     pub color_depth: u8, // 24, 16, or 8
     pub proxy: Option<ProxyConfig>,
 }
@@ -267,11 +288,18 @@ impl DesktopConnectRequest {
     }
 
     /// Convert to a `VncConfig`.
-    pub fn to_vnc_config(&self) -> Result<VncConfig> {
+    pub fn to_vnc_config(&self) -> Result<VncConfig<'_>> {
+        let password = self.password.as_deref().filter(|p| !p.is_empty());
         Ok(VncConfig {
-            host: self.host.clone(),
+            host: &self.host,
             port: self.port,
-            password: self.password.clone(),
+            credentials: match self.vnc_auth {
+                VncAuth::Standard => VncCredentials::Standard(password),
+                VncAuth::MacOs => VncCredentials::MacOs {
+                    username: self.username.as_deref().unwrap_or_default(),
+                    password: password.unwrap_or_default(),
+                },
+            },
             color_depth: self.color_depth.unwrap_or(24),
             proxy: self.proxy.to_config().map_err(anyhow::Error::msg)?,
         })
@@ -293,6 +321,7 @@ mod display_tests {
             desktop_scale_factor: scale,
             clipboard_enabled: false,
             audio_enabled: false,
+            vnc_auth: VncAuth::Standard,
             color_depth: None,
             proxy: ProxyRequest::default(),
         }

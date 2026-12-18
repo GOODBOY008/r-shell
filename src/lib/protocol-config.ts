@@ -80,6 +80,6 @@ export function getHiddenFields(protocol: Protocol): SshSpecificField[] {
 /**
  * Returns true if the protocol is a remote desktop protocol (RDP or VNC).
  */
-export function isDesktopProtocol(protocol: Protocol): boolean {
+export function isDesktopProtocol(protocol: string): protocol is 'RDP' | 'VNC' {
   return protocol === 'RDP' || protocol === 'VNC';
 }

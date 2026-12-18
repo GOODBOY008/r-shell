@@ -424,6 +424,11 @@
       "retinaHint": "使用显示器的像素密度，并请求匹配的 Windows 文字缩放。需要更多带宽和处理资源，效果取决于服务器支持。"
     },
     "vnc": {
+      "auth": "认证方式",
+      "standard": "标准 VNC",
+      "macos": "macOS 屏幕共享",
+      "macosInfo": "请使用获准共享屏幕的 Mac 账号。此方式保护密码，但不验证 Mac 身份，也不加密画面和输入数据。请使用可信网络或安全隧道。",
+      "macosCredentials": "Mac 用户名和密码各需占用 1–63 个 UTF-8 字节，且不能包含空字符（NUL）。",
       "trueColor": "真彩色（24 位）",
       "highColor": "高彩色（16 位）",
       "colors256": "256 色（8 位）"
@@ -2112,6 +2117,9 @@
     "trust": "信任新密钥并连接"
   },
   "desktopConnect": {
+    "macosRequired": "请在 VNC 连接设置中选择「macOS 屏幕共享」，然后输入 Mac 账号和密码。",
+    "macosUnsupported": "服务器不支持所需的 macOS 认证方式（ARD 类型 30）。请检查地址和 Mac 的访问策略。",
+    "macosRejected": "Mac 拒绝了登录。请检查账号、密码和屏幕共享权限。",
     "waiting": "正在连接 {{host}}…",
     "permissionHint": "如果 macOS 询问是否允许访问本地网络，请选择“允许”。R-Shell 将在 30 秒内自动重试。如果没有出现提示，请检查服务器和网络连接。",
     "networkUnavailable": "仍无法访问服务器。如果连接的是本地服务器或虚拟机，请检查“系统设置 → 隐私与安全性 → 本地网络 → r-shell”，然后再次点击连接。同时请确认服务器已启动，地址、VPN 和网络路由正确。",

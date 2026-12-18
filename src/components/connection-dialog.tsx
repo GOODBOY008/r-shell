@@ -8,7 +8,8 @@ import { Input } from './ui/input';
 import { Textarea } from './ui/textarea';
 import { ManagedKeyPicker } from './managed-key-picker';
 import { SharedCredentialPicker } from './shared-credential-picker';
-import { getCredentials, stripLinkedSecrets, withCredentialNames } from '@/lib/credential-links';
+import { getCredentials, stripLinkedSecrets, validTargetCredentialLinks, withCredentialNames } from '@/lib/credential-links';
+import { isMacScreenSharing, validMacCredential, validMacLogin } from '@/lib/vnc-auth';
 import { LINK_FIELDS } from '@/lib/credential-transfer';
 import { getFolderCredential } from '@/lib/folder-credentials';
 import { useSharedCredentials } from '@/lib/shared-credentials';
@@ -126,6 +127,7 @@ export interface ConnectionConfig extends SshExtendedOptions {
   rdpLastScalingMode?: DesktopScalingMode;
 
   // VNC specific
+  vncAuth?: 'macos';
   vncColorDepth?: '24' | '16' | '8';
   vncPassword?: string;
 }
@@ -156,9 +158,9 @@ function mergeWithDefaults(defaults: ConnectionConfig, overrides: ConnectionConf
 type StoredSecrets = Record<SecretField, string>;
 type SavedSecrets = Pick<ConnectionConfig, SecretField> & Pick<SshExtendedOptions, 'jumpHosts'>;
 
-function credentialBindings(row: SshExtendedOptions) {
+function credentialBindings(row: SshExtendedOptions & Pick<ConnectionConfig, 'vncAuth'>) {
   return JSON.stringify([
-    row.credentialId, row.vncCredentialId, row.askForPassword, row.sudoCredentialId,
+    row.credentialId, row.vncAuth, row.vncCredentialId, row.askForPassword, row.sudoCredentialId,
     row.proxyCredentialId, row.tunnelCredentialId, row.jumpHosts?.map(h => h.credentialId),
   ]);
 }
@@ -367,8 +369,10 @@ function SessionConnectionDialog({
   const stream = isStreamProtocol(formConfig.protocol);
   const credentials = useSharedCredentials();
   const [suggestion, setSuggestion] = useState<ReturnType<typeof folderSuggestion>>();
+  const mac = isMacScreenSharing(formConfig);
+  const standardVnc = formConfig.protocol === 'VNC' && !mac;
   const applySuggestion = !editingConnection && suggestion && formConfig.authMethod === 'password' &&
-    (suggestion.account ? ['SSH', 'SFTP', 'FTP', 'RDP'].includes(formConfig.protocol) : formConfig.protocol === 'VNC');
+    (suggestion.account ? ['SSH', 'SFTP', 'FTP', 'RDP'].includes(formConfig.protocol) : standardVnc);
   // Every save and connect below reads this, so removing a key here also ends
   // the synchronized requirement for that key (#344).
   const config: ConnectionConfig = stream ? formConfig : withCredentialNames({
@@ -377,7 +381,7 @@ function SessionConnectionDialog({
     syncKeyRequirements: editedKeyRequirements(formConfig, editingConnection),
   }, credentials);
   const isVnc = config.protocol === 'VNC';
-  const targetCredential = isVnc ? config.vncCredentialId : config.credentialId;
+  const targetCredential = standardVnc ? config.vncCredentialId : config.credentialId;
   const serial = config.protocol === 'Serial';
   // Sealed secrets of the connection being edited (empty for a new one). A
   // blank form field on save resolves back to these — plaintext is never
@@ -476,6 +480,7 @@ function SessionConnectionDialog({
   const [connectionFolder, setConnectionFolder] = useState('All Connections');
   const [availableFolders, setAvailableFolders] = useState<string[]>([]);
   const connectionIdRef = useRef<string | null>(null);
+  const authTab = useRef<HTMLButtonElement>(null);
   const cancelRequestedRef = useRef(false);
   const originalRules = useRef<ForwardRule[]>([]);
   const originalForwardRoute = useRef<string | undefined>(undefined);
@@ -762,6 +767,28 @@ function SessionConnectionDialog({
     return { forwardRules: draft };
   }
 
+  function validateVncLogin(connecting: boolean): boolean {
+    if (!isVnc) return true;
+    if (!validTargetCredentialLinks(config) || (targetCredential !== undefined &&
+        !credentials.some(c => c.id === targetCredential && !!c.username === mac))) {
+      authTab.current?.focus();
+      notify.error(t('sharedCredentials.missingSelection'));
+      return false;
+    }
+    if (!mac) return true;
+    // Editing must not unlock a stored account. Check its password at login.
+    const canSaveWithoutPassword = !connecting && (config.askForPassword || removedSecrets.includes('password'));
+    const passwordReady = targetCredential || (config.password
+      ? validMacCredential(config.password)
+      : keptSecret('password') || canSaveWithoutPassword);
+    if (!config.username.trim() || !validMacCredential(config.username) || !passwordReady) {
+      if (!passwordReady) authTab.current?.focus();
+      notify.error(t('connectionDialog.vnc.macosCredentials'));
+      return false;
+    }
+    return true;
+  }
+
   const handleConnect = async () => {
     if (isConnecting || !canSubmit) {
       return;
@@ -788,15 +815,18 @@ function SessionConnectionDialog({
       return;
     }
 
-    // Basic validation — anonymous FTP doesn't require a username
-    // VNC also doesn't require a username
-    const requiresUsername = config.authMethod !== 'anonymous' && config.protocol !== 'VNC';
+    // Anonymous FTP and standard VNC do not require a username.
+    const requiresUsername = config.authMethod !== 'anonymous' && !standardVnc;
     if (!config.name || !config.host || (requiresUsername && !config.username)) {
       notify.error(t('connectionDialog.toast.missingFields'), {
         description: requiresUsername
           ? t('connectionDialog.toast.missingFieldsDesc')
           : t('connectionDialog.toast.missingFieldsNoUsernameDesc'),
       });
+      resetConnectionState();
+      return;
+    }
+    if (!validateVncLogin(true)) {
       resetConnectionState();
       return;
     }
@@ -856,6 +886,12 @@ function SessionConnectionDialog({
       }
     }
 
+    if (mac && !validMacLogin(connectConfig)) {
+      notify.error(t('connectionDialog.vnc.macosCredentials'));
+      resetConnectionState();
+      return;
+    }
+
     // For SFTP/FTP/RDP/VNC protocols, delegate connection to App.tsx (via onConnect)
     // which calls the appropriate Tauri commands.
     if (config.protocol !== 'SSH') {
@@ -865,7 +901,7 @@ function SessionConnectionDialog({
           ConnectionStorageManager.updateConnection(editingConnection.id, {
             name: config.name,
             host: config.host,
-            port: config.port || (config.protocol === 'FTP' ? 21 : config.protocol === 'RDP' ? 3389 : config.protocol === 'VNC' ? 5900 : 22),
+            port: config.port || getDefaultPort(config.protocol),
             username: config.username,
             protocol: config.protocol,
             authMethod: config.authMethod,
@@ -901,6 +937,7 @@ function SessionConnectionDialog({
             rdpScalingMode: config.rdpScalingMode,
             rdpAudio: config.rdpAudio,
             rdpClipboard: config.rdpClipboard,
+            vncAuth: config.vncAuth,
             vncColorDepth: config.vncColorDepth,
             lastConnected: new Date().toISOString(),
           });
@@ -908,7 +945,7 @@ function SessionConnectionDialog({
           ConnectionStorageManager.saveConnectionWithId(connectionId, {
             name: config.name,
             host: config.host,
-            port: config.port || (config.protocol === 'FTP' ? 21 : config.protocol === 'RDP' ? 3389 : config.protocol === 'VNC' ? 5900 : 22),
+            port: config.port || getDefaultPort(config.protocol),
             username: config.username,
             protocol: config.protocol,
             folder: connectionFolder,
@@ -945,6 +982,7 @@ function SessionConnectionDialog({
             rdpScalingMode: config.rdpScalingMode,
             rdpAudio: config.rdpAudio,
             rdpClipboard: config.rdpClipboard,
+            vncAuth: config.vncAuth,
             vncColorDepth: config.vncColorDepth,
           });
         }
@@ -1003,6 +1041,7 @@ function SessionConnectionDialog({
         keepAliveInterval: config.keepAliveInterval,
         serverAliveCountMax: config.serverAliveCountMax,
         x11: config.x11,
+        vncAuth: undefined,
         ...changes,
         lastConnected: new Date().toISOString(),
       });
@@ -1132,6 +1171,7 @@ const handleCancelConnectionAttempt = async () => {
 
   const handleSave = async () => {
     if (!editingConnection?.id || !canSubmit) return;
+    if (!validateVncLogin(pendingLogin)) return;
     if (!stream && pendingLogin && config.askForPassword && !config.password) {
       notify.error(t('connectionDialog.toast.passwordRequired'), {
         description: t('connectionDialog.toast.passwordRequiredDesc'),
@@ -1173,6 +1213,7 @@ const handleCancelConnectionAttempt = async () => {
         tunnelUsername: undefined,
         tunnelKeyPath: undefined,
         domain: undefined,
+        vncAuth: undefined,
         x11: undefined,
         ...changes,
       };
@@ -1192,7 +1233,7 @@ const handleCancelConnectionAttempt = async () => {
       host: config.host,
       serialDevice: undefined,
       baudRate: undefined,
-      port: config.port || 22,
+      port: config.port || getDefaultPort(config.protocol),
       username: config.username,
       protocol: config.protocol,
       authMethod: config.authMethod,
@@ -1229,11 +1270,20 @@ const handleCancelConnectionAttempt = async () => {
       rdpScalingMode: config.rdpScalingMode,
       rdpAudio: config.rdpAudio,
       rdpClipboard: config.rdpClipboard,
+      vncAuth: config.vncAuth,
       vncColorDepth: config.vncColorDepth,
     });
 
+    // A pending desktop login is now owned by the tab. Release the modal
+    // before the network handshake so closing the tab can cancel it.
+    if (pendingLogin && isDesktopProtocol(config.protocol)) {
+      onOpenChange(false);
+      resetConnectionState();
+      await onSave?.({ ...config, id: editingConnection.id });
+      return;
+    }
+
     // Notify parent to update tab display info (e.g. tab title)
-    // May also trigger a connection attempt if there's no open tab
     await onSave?.({
       ...config,
       id: editingConnection.id,
@@ -1244,6 +1294,17 @@ const handleCancelConnectionAttempt = async () => {
   };
 
   const updateConfig = (updates: Partial<ConnectionConfig>) => {
+    // The same password field serves different protocols. Discard both the
+    // draft and the retained value when crossing either VNC login boundary.
+    if ((updates.protocol && (isVnc || updates.protocol === 'VNC')) ||
+        ('vncAuth' in updates && updates.vncAuth !== config.vncAuth)) {
+      setPreviousSecrets(prev => ({ ...prev, password: '', vncPassword: '' }));
+      updates = {
+        ...updates, askForPassword: updates.vncAuth === 'macos' || undefined,
+        username: '', domain: undefined, password: '', vncPassword: '',
+        credentialId: undefined, vncCredentialId: undefined,
+      };
+    }
     // A compatible protocol change may still use the suggestion. Any explicit
     // login choice (including manual entry) wins for the rest of this draft.
     if (suggestion && !updates.protocol && (
@@ -1279,6 +1340,19 @@ const handleCancelConnectionAttempt = async () => {
     onOpenChange(newOpen);
   };
 
+  const usernameInput = (
+    <div className="space-y-2">
+      <Label htmlFor="username">{t('connectionDialog.label.username')}</Label>
+      <Input
+        id="username"
+        readOnly={!!config.credentialId}
+        placeholder={t('connectionDialog.placeholder.username')}
+        value={config.username}
+        onChange={(e) => updateConfig({ username: e.target.value })}
+      />
+    </div>
+  );
+
   const protocolPicker = (
     <div className="space-y-2">
       <Label htmlFor="protocol">{t('connectionDialog.label.protocol')}</Label>
@@ -1297,6 +1371,7 @@ const handleCancelConnectionAttempt = async () => {
           const defaultPort = getDefaultPort(value);
           updateConfig({
             protocol: value,
+            vncAuth: undefined,
             rdpAudio: undefined,
             rdpClipboard: undefined,
             credentialId: undefined,
@@ -1372,6 +1447,7 @@ const handleCancelConnectionAttempt = async () => {
               return (
                 <TabsTrigger
                   key={value}
+                  ref={value === 'authentication' ? authTab : undefined}
                   value={value}
                   className="flex-none items-center gap-2 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:shadow-none px-2.5 py-2.5 text-sm whitespace-nowrap"
                 >
@@ -1479,18 +1555,46 @@ const handleCancelConnectionAttempt = async () => {
                   </p>
                 )}
 
-                {!stream && config.protocol !== 'VNC' && (
-                  <div className="space-y-2">
-                    <Label htmlFor="username">{t('connectionDialog.label.username')}</Label>
-                    <Input
-                      id="username"
-                      readOnly={!!config.credentialId}
-                      placeholder={t('connectionDialog.placeholder.username')}
-                      value={config.username}
-                      onChange={(e) => updateConfig({ username: e.target.value })}
-                    />
+                {isVnc && (
+                  <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] gap-4">
+                    <div className="min-w-0 space-y-2">
+                      <Label htmlFor="vnc-auth">{t('connectionDialog.vnc.auth')}</Label>
+                      <Select
+                        value={config.vncAuth ?? 'standard'}
+                        disabled={isConnecting}
+                        onValueChange={value => updateConfig({ vncAuth: value === 'macos' ? 'macos' : undefined })}
+                      >
+                        <SelectTrigger
+                          id="vnc-auth"
+                          aria-describedby="desktop-info"
+                          className="min-h-9 data-[size=default]:h-auto whitespace-normal text-start py-1"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="standard">{t('connectionDialog.vnc.standard')}</SelectItem>
+                          <SelectItem value="macos">{t('connectionDialog.vnc.macos')}</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="min-w-0 space-y-2">
+                      <Label htmlFor="vnc-depth">{t('connectionDialog.label.colorDepth')}</Label>
+                      <Select
+                        value={config.vncColorDepth || '24'}
+                        onValueChange={(value) => updateConfig({ vncColorDepth: value as ConnectionConfig['vncColorDepth'] })}
+                      >
+                        <SelectTrigger id="vnc-depth"><SelectValue /></SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="24">{t('connectionDialog.vnc.trueColor')}</SelectItem>
+                          <SelectItem value="16">{t('connectionDialog.vnc.highColor')}</SelectItem>
+                          <SelectItem value="8">{t('connectionDialog.vnc.colors256')}</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
                   </div>
                 )}
+
+                {!stream && !standardVnc && usernameInput}
 
                 {/* RDP-specific: domain, display, audio and clipboard */}
                 {config.protocol === 'RDP' && (
@@ -1568,26 +1672,6 @@ const handleCancelConnectionAttempt = async () => {
                   </div>
                 )}
 
-                {/* VNC-specific: color depth */}
-                {config.protocol === 'VNC' && (
-                  <div className="space-y-2">
-                    <Label>{t('connectionDialog.label.colorDepth')}</Label>
-                    <Select
-                      value={config.vncColorDepth || '24'}
-                      onValueChange={(value) => updateConfig({ vncColorDepth: value as ConnectionConfig['vncColorDepth'] })}
-                    >
-                      <SelectTrigger aria-label={t('connectionDialog.label.colorDepth')}>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="24">{t('connectionDialog.vnc.trueColor')}</SelectItem>
-                        <SelectItem value="16">{t('connectionDialog.vnc.highColor')}</SelectItem>
-                        <SelectItem value="8">{t('connectionDialog.vnc.colors256')}</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                )}
-
                 {/* Desktop protocol info */}
                 {isDesktopProtocol(config.protocol) && (
                   <div className="p-4 bg-muted rounded-lg">
@@ -1595,10 +1679,10 @@ const handleCancelConnectionAttempt = async () => {
                       <Monitor className="h-4 w-4" />
                       <span className="font-medium">{t('connectionDialog.desktopInfo.title')}</span>
                     </div>
-                    <p className="text-sm text-muted-foreground">
+                    <p id="desktop-info" className="text-sm text-muted-foreground">
                       {config.protocol === 'RDP'
                         ? t('connectionDialog.desktopInfo.rdp')
-                        : t('connectionDialog.desktopInfo.vnc')}
+                        : t(mac ? 'connectionDialog.vnc.macosInfo' : 'connectionDialog.desktopInfo.vnc')}
                     </p>
                   </div>
                 )}
@@ -1621,39 +1705,42 @@ const handleCancelConnectionAttempt = async () => {
               <CardHeader className="px-5 pt-5">
                 <CardTitle className="flex items-center gap-2">
                   <Shield className="h-4 w-4" />
-                  {t('connectionDialog.section.authentication')}
+                  {mac ? t('connectionDialog.vnc.macos') : t('connectionDialog.section.authentication')}
+                  {mac && <bdi className="truncate font-mono text-sm">{config.host}</bdi>}
                 </CardTitle>
                 <CardDescription>
-                  {t('connectionDialog.section.authenticationDesc')}
+                  {t(mac ? 'connectionDialog.vnc.macosInfo' : 'connectionDialog.section.authenticationDesc')}
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-4 px-5 last:pb-5">
-                <div className="space-y-2">
-                  <Label>{t('connectionDialog.section.authentication')}</Label>
-                  <Select
-                    value={config.authMethod}
-                    onValueChange={(value: ConnectionConfig['authMethod']) => updateConfig({
-                      authMethod: value, managedKeyId: undefined,
-                      credentialId: undefined, vncCredentialId: undefined, askForPassword: undefined,
-                      ...(config.askForPassword && { password: '' }),
-                    })}
-                  >
-                    <SelectTrigger aria-label={t('connectionDialog.section.authentication')}>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {protocolSupported && getAuthMethods(config.protocol).map((method) => (
-                        <SelectItem key={method} value={method}>
-                          {method === 'auto' ? t('openSsh.editor.auto') :
-                           method === 'password' ? t('connectionDialog.authMethod.password') :
-                           method === 'publickey' ? t('connectionDialog.authMethod.publicKey') :
-                           method === 'keyboard-interactive' ? t('connectionDialog.authMethod.keyboardInteractive') :
-                           method === 'anonymous' ? t('connectionDialog.authMethod.anonymous') : method}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
+                {mac ? usernameInput : (
+                  <div className="space-y-2">
+                    <Label>{t('connectionDialog.section.authentication')}</Label>
+                    <Select
+                      value={config.authMethod}
+                      onValueChange={(value: ConnectionConfig['authMethod']) => updateConfig({
+                        authMethod: value, managedKeyId: undefined,
+                        credentialId: undefined, vncCredentialId: undefined, askForPassword: undefined,
+                        ...(config.askForPassword && { password: '' }),
+                      })}
+                    >
+                      <SelectTrigger aria-label={t('connectionDialog.section.authentication')}>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {protocolSupported && getAuthMethods(config.protocol).map((method) => (
+                          <SelectItem key={method} value={method}>
+                            {method === 'auto' ? t('openSsh.editor.auto') :
+                             method === 'password' ? t('connectionDialog.authMethod.password') :
+                             method === 'publickey' ? t('connectionDialog.authMethod.publicKey') :
+                             method === 'keyboard-interactive' ? t('connectionDialog.authMethod.keyboardInteractive') :
+                             method === 'anonymous' ? t('connectionDialog.authMethod.anonymous') : method}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
 
                 {config.authMethod === 'auto' && <SshIdentityEditor value={config} onChange={updateConfig} />}
 
@@ -1665,14 +1752,14 @@ const handleCancelConnectionAttempt = async () => {
                         role={t('connectionDialog.label.password')}
                         credentials={credentials}
                         selected={targetCredential}
-                        kind={isVnc ? 'password' : 'account'}
+                        kind={standardVnc ? 'password' : 'account'}
                         ask={!!config.askForPassword}
-                        username={isVnc ? undefined : config.username}
+                        username={standardVnc ? undefined : config.username}
                         domain={config.protocol === 'RDP' ? config.domain : undefined}
                         typed={config.password}
                         onChange={(c, ask) => changeSource('password', {
-                          credentialId: isVnc ? undefined : c?.id,
-                          vncCredentialId: isVnc ? c?.id : undefined,
+                          credentialId: standardVnc ? undefined : c?.id,
+                          vncCredentialId: standardVnc ? c?.id : undefined,
                           username: c?.username ?? config.username,
                           ...(config.protocol === 'RDP' && { domain: c ? c.domain : config.domain }),
                           askForPassword: ask || undefined,
@@ -2369,7 +2456,7 @@ const handleCancelConnectionAttempt = async () => {
               </Button>
               {editingConnection ? (
                 <Button onClick={handleSave} disabled={!canSubmit} className="min-w-[140px]">
-                  {t(!stream && pendingLogin && config.askForPassword ? 'connectionDialog.button.connect' : 'connectionDialog.button.save')}
+                  {t(!stream && pendingLogin && (config.askForPassword || isDesktopProtocol(config.protocol)) ? 'connectionDialog.button.connect' : 'connectionDialog.button.save')}
                 </Button>
               ) : (
                 <Button onClick={handleConnect} disabled={!canSubmit || isConnecting || isCancelling} className="min-w-[140px]">

@@ -348,6 +348,38 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     );
   });
 
+  it.each(['prompt', 'unreadable', 'saved'])('restores Mac Screen Sharing with a %s password', async mode => {
+    const layout = makeSavedLayout();
+    Object.assign(layout.groups['group-1'].tabs[0], { tabType: 'desktop', protocol: 'VNC' });
+    saveState(layout);
+    Object.assign(lifecycle.activeConnections[0], { tabType: 'desktop', protocol: 'VNC' });
+    ConnectionStorageManager.updateConnection(TAB_IDS[0], {
+      protocol: 'VNC', port: 5900, username: 'alex', vncAuth: 'macos',
+      askForPassword: mode === 'prompt', password: mode === 'prompt' ? undefined : 'v1:test:sealed',
+    });
+    if (mode === 'unreadable') {
+      lifecycle.invoke.mockImplementation(async (cmd: string) => {
+        if (cmd === 'credential_open') throw new Error('locked');
+        return {};
+      });
+    }
+
+    render(<App />);
+    if (mode === 'saved') {
+      await vi.waitFor(() => expect(lifecycle.invoke).toHaveBeenCalledWith('desktop_connect', expect.objectContaining({
+        connectionId: TAB_IDS[0],
+        request: expect.objectContaining({ protocol: 'vnc', vnc_auth: 'macos', username: 'alex', password: 'secret' }),
+      })));
+    } else {
+      const connect = await screen.findByRole('button', { name: 'Connect' });
+      expect(screen.queryByRole('dialog')).toBeNull();
+      fireEvent.click(connect);
+      expect(await screen.findByRole('dialog')).toBeTruthy();
+      expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'desktop_connect')).toBe(false);
+    }
+    expect(sshConnectCalls()).toHaveLength(0);
+  });
+
   it('restores an active RDP desktop tab with the connectionId as a top-level invoke arg', async () => {
     // Regression: the desktop restore path used to nest connection_id inside
     // `request`, but the Rust command takes it as a separate top-level arg —

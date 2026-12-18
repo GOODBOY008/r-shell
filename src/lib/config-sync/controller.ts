@@ -1,6 +1,6 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { requiresConnectionV4 } from '../connection-format';
+import { minimumConnectionVersion } from '../connection-format';
 import { isPasswordSavingAllowed } from '../credential-crypto';
 import { applyLanguageFromPreference } from '../i18n';
 import { applyTheme, getSavedTheme } from '../utils';
@@ -167,9 +167,12 @@ function resolvedPublicSnapshot(preview: SyncPreview, choices: SyncChoices) {
   }
   // The preview defaults to the remote side of conflicts. Mirror Rust's
   // format selection after resolving individual or relationship choices.
-  if (preview.upgradeRequired && snapshot.version < 4 && Object.entries(snapshot.records).some(([key, row]) =>
-    (key.startsWith('connections/') || key.startsWith('profiles/')) && requiresConnectionV4(row))) {
-    snapshot.version = 4;
+  if (preview.upgradeRequired) {
+    for (const [key, row] of Object.entries(snapshot.records)) {
+      if (!key.startsWith('connections/') && !key.startsWith('profiles/')) continue;
+      const required = minimumConnectionVersion(row);
+      if (required > snapshot.version) snapshot.version = required;
+    }
   }
   return snapshot;
 }

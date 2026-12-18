@@ -31,7 +31,7 @@ interface DesktopViewerProps {
   onScalingChange?: (mode: DesktopScalingMode) => void;
   isConnected: boolean;
   isActive?: boolean;
-  onReconnect?: () => void;
+  onReconnect?: (automatic?: boolean) => void;
   /** Fired after a successful explicit disconnect so the parent can flip
    * the tab out of its connected state (close the frame stream's tab). */
   onDisconnected?: () => void;
@@ -310,7 +310,7 @@ export function DesktopViewer({
           lastAutoReconnectRef.current = now;
           reconnectAttemptRef.current += 1;
           console.info('[DesktopViewer] backend session missing — auto-reconnecting');
-          onReconnectRef.current();
+          onReconnectRef.current(true);
         }
         return;
       }
@@ -809,7 +809,7 @@ export function DesktopViewer({
             </p>
           </div>
           {onReconnect && (
-            <Button variant="outline" onClick={onReconnect}>
+            <Button variant="outline" onClick={() => onReconnect()}>
               <RefreshCw className="h-4 w-4 mr-2" />
               {t('desktopViewer.reconnect')}
             </Button>

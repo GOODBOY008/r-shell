@@ -49,6 +49,11 @@ function choose(role: string, name: string | RegExp) {
   fireEvent.click(openSource(role).getByRole('option', { name }));
 }
 
+function select(label: string, option: string) {
+  fireEvent.keyDown(screen.getByRole('combobox', { name: label }), { key: 'ArrowDown' });
+  fireEvent.click(screen.getByRole('option', { name: option }));
+}
+
 function type(label: string, value: string) {
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 }
@@ -163,7 +168,7 @@ describe('connection dialog shared credentials', () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it('limits VNC to password-only entries and resolves the desktop password without persisting it', async () => {
+  it('limits standard VNC to password-only entries and resolves the desktop password without persisting it', async () => {
     const onConnect = create();
     fireEvent.keyDown(screen.getByRole('combobox', { name: 'Protocol' }), { key: 'ArrowDown' });
     fireEvent.click(await screen.findByRole('option', { name: 'VNC' }));
@@ -177,6 +182,124 @@ describe('connection dialog shared credentials', () => {
     expect(saved.vncCredentialId).toBe('secret');
     expect(saved).not.toHaveProperty('password');
     expect(saved).not.toHaveProperty('vncPassword');
+  });
+
+  it('asks for a Mac password by default and never stores it or carries over the VNC password', async () => {
+    const onConnect = create();
+    select('Protocol', 'VNC');
+    expect(screen.queryByLabelText('Username')).toBeNull();
+    tab('Auth');
+    type('Password', 'legacy-vnc');
+    tab('Connection');
+    select('Authentication', 'macOS Screen Sharing');
+    type('Username', 'mac-user');
+    click('Connect');
+    expect(toast.error).toHaveBeenCalled();
+    expect(onConnect).not.toHaveBeenCalled();
+    expect(source('Password').textContent).toBe('Ask every time');
+    expect(screen.getByLabelText('Password')).toHaveProperty('value', '');
+    type('Password', ' use once ');
+    click('Connect');
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith(expect.objectContaining({
+      protocol: 'VNC', vncAuth: 'macos', username: 'mac-user', password: ' use once ', port: 5900,
+    })));
+    const [saved] = store.getConnections();
+    expect(saved).toMatchObject({ vncAuth: 'macos', username: 'mac-user', askForPassword: true });
+    expect(saved).not.toHaveProperty('password');
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('hands a pending Mac login to its tab even if a shared account is selected at the prompt', async () => {
+    const saved = store.saveConnectionWithId('mac', {
+      name: 'Work Mac', host: 'mac.local', username: 'alex', port: 5900, protocol: 'VNC',
+      vncAuth: 'macos', authMethod: 'password', askForPassword: true,
+    });
+    const close = vi.fn();
+    const onSave = vi.fn();
+    render(<ConnectionDialog open pendingLogin onOpenChange={close} onConnect={vi.fn()}
+      onSave={onSave} editingConnection={toConnectionConfig(saved)} />);
+    expect(screen.getByLabelText('Username')).toHaveProperty('value', 'alex');
+    expect(screen.getByText('mac.local')).toBeTruthy();
+    choose('Password', /Production/);
+    click('Connect');
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      vncAuth: 'macos', username: 'ops', credentialId: 'account',
+    })));
+    expect(close).toHaveBeenCalledWith(false);
+    expect(close.mock.invocationCallOrder[0]).toBeLessThan(onSave.mock.invocationCallOrder[0]);
+  });
+
+  it('links only account credentials for Mac screen sharing and drops any earlier VNC reference', async () => {
+    const onConnect = create();
+    select('Protocol', 'VNC');
+    tab('Auth');
+    choose('Password', 'Secret only');
+    tab('Connection');
+    select('Authentication', 'macOS Screen Sharing');
+    tab('Auth');
+    const menu = openSource('Password');
+    expect(menu.queryByRole('option', { name: 'Secret only' })).toBeNull();
+    fireEvent.click(menu.getByRole('option', { name: /Production/ }));
+    tab('Connection');
+    expect(screen.getByDisplayValue('ops')).toHaveProperty('readOnly', true);
+    click('Connect');
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith(expect.objectContaining({
+      vncAuth: 'macos', username: 'ops', password: 'opened-target',
+    })));
+    const [saved] = store.getConnections();
+    expect(saved.credentialId).toBe('account');
+    for (const key of ['vncCredentialId', 'askForPassword', 'password', 'vncPassword']) expect(saved).not.toHaveProperty(key);
+    expect(invoke).not.toHaveBeenCalledWith('credential_open', { sealed: 'v1:test:sudo' });
+  });
+
+  it('checks Mac credentials as UTF-8 bytes before saving an explicit manual password', async () => {
+    const onSave = edit({ protocol: 'VNC', port: 5900 });
+    select('Authentication', 'macOS Screen Sharing');
+    expect(screen.getByLabelText('Username')).toHaveProperty('value', '');
+    type('Username', '操作员');
+    tab('Auth');
+    choose('Password', 'Enter manually');
+    expect(screen.queryByRole('button', { name: 'Change Password' })).toBeNull();
+    type('Password', '密'.repeat(22));
+    click('Save');
+    expect(toast.error).toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(onSave).not.toHaveBeenCalled();
+    type('Password', '密'.repeat(21));
+    click('Save');
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    expect(store.getConnection('existing')).toMatchObject({
+      username: '操作员', vncAuth: 'macos', password: 'v1:test:sealed',
+    });
+    expect(localStorage.getItem('r-shell-connections')).not.toContain('密');
+  });
+
+  it.each(['Standard VNC', 'SSH'])('discards a saved Mac password when changing to %s', async option => {
+    const onSave = edit({ protocol: 'VNC', vncAuth: 'macos', port: 5900 });
+    expect(screen.getByRole('combobox', { name: 'Authentication' }).textContent).toBe('macOS Screen Sharing');
+    select(option === 'SSH' ? 'Protocol' : 'Authentication', option);
+    if (option === 'SSH') type('Username', 'ssh-user');
+    tab('Auth');
+    expect(screen.getByLabelText('Password')).toHaveProperty('value', '');
+    expect(screen.queryByRole('button', { name: 'Change Password' })).toBeNull();
+    click('Save');
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    const saved = store.getConnection('existing')!;
+    expect(saved.vncAuth).toBeUndefined();
+    expect(saved.password).toBeFalsy();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('leaves a saved Mac password sealed during edits and removes it without an empty login', async () => {
+    const onSave = edit({ protocol: 'VNC', vncAuth: 'macos', port: 5900 });
+    tab('Auth');
+    click('Remove Password');
+    click('Save');
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    const saved = store.getConnection('existing')!;
+    expect(saved.vncAuth).toBe('macos');
+    expect(saved.password).toBeFalsy();
+    expect(invoke).not.toHaveBeenCalled();
   });
 
   it('passes a one-time password to a pending connection without persisting it or the old one', async () => {

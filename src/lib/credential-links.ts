@@ -1,5 +1,7 @@
 import i18n from 'i18next';
+import { validVncFields } from './connection-format';
 import { CREDENTIAL_LINKS, LINK_FIELDS } from './credential-transfer';
+import { isMacScreenSharing } from './vnc-auth';
 
 export const CREDENTIALS_KEY = 'r-shell-shared-credentials';
 export type CredentialLinks = Partial<Record<keyof typeof CREDENTIAL_LINKS, string>> & { askForPassword?: boolean };
@@ -61,6 +63,7 @@ interface Target extends CredentialLinks {
   tunnelKeyPath?: string;
   tunnelManagedKeyId?: string;
   protocol?: string;
+  vncAuth?: string;
   username?: string;
   domain?: string;
   proxyUsername?: string;
@@ -108,6 +111,7 @@ export function stripLinkedSecrets<T extends object>(row: T): T {
     delete copy.password;
     delete copy.vncPassword;
   }
+  if (isMacScreenSharing(copy)) delete copy.vncPassword;
   if (Array.isArray(copy.jumpHosts)) copy.jumpHosts = copy.jumpHosts.map(stripLinkedSecrets);
   return copy;
 }
@@ -138,6 +142,14 @@ export function linkedCredential(row: Target, field: keyof typeof CREDENTIAL_LIN
   return entry;
 }
 
+/** Standard VNC takes a password-only reference. A Mac consumes a login
+ * account instead, even when the server advertises both authentication types. */
+export function validTargetCredentialLinks(row: Target): boolean {
+  if (row.askForPassword && (row.credentialId !== undefined || row.vncCredentialId !== undefined)) return false;
+  if (row.vncCredentialId !== undefined && row.protocol !== 'VNC') return false;
+  return validVncFields(row);
+}
+
 /** The VNC client consumes password, not vncPassword. sudo stays sealed
  * until the explicit terminal command. Hops are opened by openConnectionSecrets. */
 export async function resolveSharedCredentials(
@@ -145,8 +157,7 @@ export async function resolveSharedCredentials(
 ): Promise<void> {
   const fields = LINK_FIELDS.filter(field => field !== 'sudoCredentialId' && row[field] !== undefined);
   if (!fields.length) return;
-  if ((row.credentialId !== undefined && (row.protocol === 'VNC' || row.askForPassword))
-    || (row.vncCredentialId !== undefined && (row.protocol !== 'VNC' || row.askForPassword))) {
+  if (!validTargetCredentialLinks(row)) {
     throw credentialError('missingSelection');
   }
   const credentials = getCredentials();

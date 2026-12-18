@@ -197,7 +197,7 @@ function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab
 
   if (tab.tabType === 'dashboard') {
     content = <DashboardView dashboardId={tab.dashboardId ?? ''} visible={isVisible} />;
-  } else if (tab.tabType === 'desktop') {
+  } else if (tab.tabType === 'desktop' && tab.connectionStatus !== 'pending') {
     const profile = tab.rdpResolution === undefined || tab.rdpScalingMode === undefined
       ? ConnectionStorageManager.getConnection(savedConnectionId)
       : undefined;
@@ -212,7 +212,7 @@ function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab
         onScalingChange={handleScalingChange}
         isConnected={tab.connectionStatus === 'connected'}
         isActive={isActive}
-        onReconnect={handleReconnect}
+        onReconnect={onReconnectTab ? automatic => void onReconnectTab(tab.id, automatic) : handleReconnect}
         onDisconnected={() => handleConnectionStatusChange(tab.id, 'disconnected')}
       />
     );
@@ -274,7 +274,7 @@ function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab
         <div className="text-center text-muted-foreground space-y-3">
           {hasFailedConnect ? (
             <>
-              <div>{t('app.connectFailedHint')}</div>
+              {tab.tabType !== 'desktop' && <div>{t('app.connectFailedHint')}</div>}
               <Button size="sm" variant="outline" onClick={handleReconnect}>
                 <RefreshCw className="mr-2 h-4 w-4" />
                 {t('app.connectNow')}

@@ -85,17 +85,23 @@ require format v4. This includes Serial settings and explicitly saved audio
 preferences in profiles, even when audio is off. An RDP connection without
 an audio preference and device-only clipboard permission do not require v4.
 
-Update every device before choosing **Apply and sync**. Until you approve
-the upgrade, the entire batch stays pending, including ordinary SSH edits.
-Choose **Review later** to leave the cloud snapshot unchanged. After approval,
-v3.5.0 cannot receive any changes until you update it. Removing the last
-v4 setting does not downgrade the space.
-
 Some development builds saved Serial or RDP audio in v1–v3 snapshots.
 The next review can show zero changes if only the format needs upgrading.
 Confirm to migrate the existing snapshot in place. Full backups and
-connection-only exports also use v4 when they contain these settings.
-Older exports remain readable by current clients.
+connection-only exports also require at least v4 for these settings.
+
+[macOS Screen Sharing](macos-screen-sharing.md) in a VNC connection or profile
+requires format v5 for cloud sync, backups and connection-only exports. This
+applies even with **Ask every time** or credential sync off. The Mac username
+travels with the connection. Only **Include saved connection credentials**
+syncs a saved password. Standard VNC connections do not require v5.
+
+Update every device before choosing **Apply and sync**. Until you approve
+the upgrade, the entire batch stays pending, including ordinary SSH edits.
+Choose **Review later** to leave the cloud snapshot unchanged. After approval,
+clients that cannot read the new format stop syncing until updated. Removing
+the last setting that required the upgrade does not downgrade the space.
+Current clients can still read older exports.
 
 The entire URL, including the path, query and fragment, is connection metadata.
 It travels even when credential sync is off and can appear in a plain export.

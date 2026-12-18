@@ -340,6 +340,46 @@ describe('versioned connection backups', () => {
     expect(ConnectionStorageManager.getConnections().at(-1)).toMatchObject(fields);
   });
 
+  it('keeps classic VNC on v1 and protects a mixed Mac and Web archive with v5', async () => {
+    const { exportAllConfig, importAllConfig } = await import('../lib/config-export-import');
+    const vnc = { name: 'Desktop', protocol: 'VNC', host: 'mac.test', username: 'user', port: 5900 };
+    ConnectionStorageManager.saveConnection(vnc);
+    await exportAllConfig();
+    expect(JSON.parse(mockWriteTextFile.mock.calls[0][1]).version).toBe(1);
+    expect(JSON.parse(ConnectionStorageManager.exportConnections())).not.toHaveProperty('version');
+    ConnectionStorageManager.saveConnection(web);
+    const mac = { ...vnc, name: 'Mac', vncAuth: 'macos', askForPassword: true } as const;
+    ConnectionStorageManager.saveConnection(mac);
+    await exportAllConfig();
+    const raw = mockWriteTextFile.mock.calls[1][1];
+    const full = JSON.parse(raw);
+    expect(full).toMatchObject({ version: 5, kind: 'r-shell-config' });
+    const standalone = ConnectionStorageManager.exportConnections();
+    expect(JSON.parse(standalone)).toEqual({ version: 5, kind: 'r-shell-connections', configuration: full.configuration.connections });
+    localStorage.clear();
+    expect(ConnectionStorageManager.importConnections(standalone)).toBe(5);
+    expect(ConnectionStorageManager.getConnections().at(-1)).toMatchObject(mac);
+    localStorage.clear();
+    mockReadTextFile.mockResolvedValue(raw);
+    expect(await importAllConfig()).toMatchObject({ connections: 5 });
+    expect(ConnectionStorageManager.getConnections().slice(-2)).toMatchObject([web, mac]);
+  });
+
+  it.each([1, 2, 3, 4])('rejects Mac authentication under a v%i envelope before staging changes', async version => {
+    const { importAllConfig } = await import('../lib/config-export-import');
+    const connection = { name: 'Mac', protocol: 'VNC', host: 'mac.test', username: 'user', port: 5900, vncAuth: 'macos' };
+    const connections = { connections: [connection], folders: [] };
+    const data = { connections };
+    const before = { ...localStorage };
+    mockReadTextFile.mockResolvedValue(JSON.stringify(version === 1 ? { version, data }
+      : { version, kind: 'r-shell-config', configuration: data }));
+    await expect(importAllConfig()).rejects.toThrow();
+    const standalone = version === 1 ? connections : { version, kind: 'r-shell-connections', configuration: connections };
+    expect(() => ConnectionStorageManager.importConnections(JSON.stringify(standalone))).toThrow();
+    expect({ ...localStorage }).toEqual(before);
+    expect(mockInvoke).not.toHaveBeenCalledWith('managed_backup_stage', expect.anything());
+  });
+
   it('selects v4 for a profile carrying an explicit audio preference', async () => {
     const { exportAllConfig } = await import('../lib/config-export-import');
     const profile = { ...ConnectionProfileManager.getProfiles()[0], rdpAudio: false };
@@ -385,7 +425,7 @@ describe('versioned connection backups', () => {
     expect(mockInvoke).toHaveBeenCalledWith('managed_backup_commit', expect.anything());
   });
 
-  it.each([1, 2, 3, 5])('rejects Web connections in a v%i file before writing anything', async (version) => {
+  it.each([1, 2, 3, 6])('rejects Web connections in a v%i file before writing anything', async (version) => {
     const { pickConfigBundle, applyConfigBundle } = await import('../lib/config-export-import');
     const data = { connections: { connections: [{ ...web, id: 'w', createdAt: '2026-01-02' }], folders: [] } };
     const header = { version, appVersion: 'fixture', exportedAt: '2026-01-02' };
@@ -889,6 +929,27 @@ describe('credentials block', () => {
       expect(JSON.parse(plain).version).toBe(1);
       expect(plain).not.toContain(entry.id);
       expect(plain).not.toContain(entry.name);
+    });
+
+    it('authenticates the VNC mode and remaps a protected Mac account in v5', async () => {
+      const { importAllConfig, WrongPassphraseError } = await import('../lib/config-export-import');
+      const mac = { name: 'Mac', protocol: 'VNC', host: 'mac.test', username: 'ops', port: 5900, vncAuth: 'macos' } as const;
+      ConnectionStorageManager.saveConnection({ ...mac, password: sealedPassword });
+      ConnectionStorageManager.saveConnection({ ...mac, credentialId: entry.id });
+      const raw = await exportWithPassphrase('test');
+      const disk = JSON.parse(raw);
+      expect(disk.version).toBe(5);
+      expect(raw).not.toContain(sealedPassword);
+      delete disk.configuration.connections.connections.at(-2).vncAuth;
+      mockReadTextFile.mockResolvedValue(JSON.stringify(disk));
+      await expect(importAllConfig(false, 'test')).rejects.toThrow(WrongPassphraseError);
+      localStorage.clear();
+      mockReadTextFile.mockResolvedValue(raw);
+      await importAllConfig(false, 'test');
+      const [direct, linked] = ConnectionStorageManager.getConnections().slice(-2);
+      expect(direct).toMatchObject({ ...mac, password: sealedPassword });
+      expect(linked).toMatchObject({ ...mac, credentialId: JSON.parse(localStorage.getItem(store)!)[0].id });
+      expect(linked.credentialId).not.toBe(entry.id);
     });
 
     it('authenticates Web URLs with the rest of a v4 shared-credential and managed-key backup', async () => {
