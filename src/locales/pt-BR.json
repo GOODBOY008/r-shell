@@ -1679,6 +1679,7 @@
     "outputSaved": "Saída do terminal salva",
     "failedToSaveOutput": "Não foi possível salvar a saída do terminal",
     "renderer": "Renderizador: {{renderer}}",
+    "openLink": "Segure {{modifier}} e clique para abrir no navegador",
     "startingShell": "🚀 Iniciando shell interativo (modo WebSocket + PTY)...",
     "webSocketConnected": "✓ WebSocket conectado",
     "previousSessionLost": "⚠ A sessão anterior foi perdida. Uma nova sessão do shell foi iniciada.",

@@ -11,7 +11,7 @@ import { useCommandShortcuts } from '@/lib/keyboard-shortcuts';
 import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { WebLinksAddon } from '@xterm/addon-web-links';
+import { registerTerminalLinks } from '@/lib/terminal-links';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { SearchAddon } from '@xterm/addon-search';
 import { ClipboardAddon } from '@xterm/addon-clipboard';
@@ -396,11 +396,10 @@ export function PtyTerminal({
     );
 
     const fitAddon = new FitAddon();
-    const webLinks = new WebLinksAddon();
     const searchAddon = new SearchAddon();
     
     term.loadAddon(fitAddon);
-    term.loadAddon(webLinks);
+    registerTerminalLinks(term);
     term.loadAddon(searchAddon);
     const clipboardAddon = new ClipboardAddon();
     term.loadAddon(clipboardAddon);
