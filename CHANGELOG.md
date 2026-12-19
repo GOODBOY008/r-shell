@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.6.1] - 2026-12-19
+
+### 🔖 R-Shell 3.6.1 — Directory Sync and Terminal Input
+
+Choose **Remote → Local** in **Compare / sync** to download missing files and folders, including empty directories. If you change the direction, comparison criteria or exclusions, run **Compare** again to review the new plan. Remote deletion is available only for **Local → Remote** and starts unchecked.
+
+In **Settings → Terminal → Mouse and Clipboard**, you can enable **Copy on selection** and **Paste on right-click** independently. Both are off by default. Use **Shift+right-click** to open the menu when right-click paste is enabled.
+
+### New Features 🎉
+
+- feat(terminal): open HTTP and HTTPS links, including OSC 8 links, in the system browser with Cmd+click on macOS or Ctrl+click on Windows and Linux by @GOODBOY008 (issue #416)
+- feat(terminal): copy a completed mouse selection and paste with a right-click when enabled by @GOODBOY008 (issue #11)
+- feat(monitor): show compact bars for the 1-, 5- and 15-minute load averages relative to the host’s logical CPU count by @GOODBOY008 in #431
+
+### Bug Fixes 🐛
+
+- fix(sync): include files found only on the source side, create missing directories on the destination and keep nested transfers within the selected local folder by @GOODBOY008
+- fix(terminal): reduce dropped and repeated characters when typing quickly with Apple Pinyin and Caps Lock on macOS by @GOODBOY008 (issue #1)
+
+### Contributors
+
+Thanks to [@GOODBOY008](https://github.com/GOODBOY008) for these changes and to the users who reported the terminal issues.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.6.0...v3.6.1
+
 ## [3.6.0] - 2026-12-18
 
 ### 🔖 R-Shell 3.6 — macOS Screen Sharing, RDP Audio and Clipboard, and New Terminal Protocols
