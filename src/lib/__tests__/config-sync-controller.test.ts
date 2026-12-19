@@ -166,6 +166,24 @@ describe('sync commit coordination', () => {
     expect(invoke).toHaveBeenCalledWith('config_sync_commit', expect.objectContaining({ planId: 'after-read' }));
     expect(sync.getSyncView().phase).toBe('synced');
   });
+  it.each([false, true])('removes deleted tmux preferences only after a committed sync (rollback=%s)', async rollback => {
+    const { ConnectionStorageManager: store } = await import('../connection-storage');
+    store.saveConnectionWithId('saved', { protocol: 'SSH', name: 'Test', host: 'test.example', port: 22, username: 'dev' });
+    store.setTmuxRestore('saved', true);
+    const key = 'r-shell-tmux-restore:saved';
+    const before = localStorage.getItem(key);
+    expect(before).toBeTruthy();
+    const defaultInvoke = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (command, args) => {
+      if (rollback && command === 'config_sync_ack') throw new Error('SYNC_NETWORK');
+      return defaultInvoke(command, args);
+    });
+    const sync = await controller();
+    await sync.prepareSync(true);
+    await sync.commitSync({});
+    expect(called('config_sync_ack')).toBe(true);
+    expect(localStorage.getItem(key)).toBe(rollback ? before : null);
+  });
   it('journals before applying and acknowledges only after all stores are written', async () => {
     const sync = await controller(); await sync.prepareSync(true); await sync.commitSync({});
     expect(JSON.parse(localStorage.getItem('sshClientSettings')!).theme).toBe('dark');

@@ -8,15 +8,15 @@ import { notify } from '@/lib/notifications';
 vi.mock('@/lib/notifications', () => ({ notify: { error: vi.fn(), success: vi.fn() } }));
 
 const unmountTargets: (() => void)[] = [];
-function connect(id: string, endpoint?: string) {
-  const target = { id, endpoint, ready: vi.fn(() => true), send: vi.fn(() => true) };
+function connect(id: string, endpoint?: string, tmuxSession?: string) {
+  const target = { id, endpoint, tmuxSession, ready: vi.fn(() => true), send: vi.fn(() => true) };
   unmountTargets.push(registerBroadcastTarget(target));
   return target;
 }
 
-function setup(order = ['a', 'b']) {
-  const first = connect('duplicate-1');
-  const second = connect('duplicate-2', 'SSH admin@[2001:db8::3]:2222');
+function setup(order = ['a', 'b'], tmuxSession?: string) {
+  const first = connect('duplicate-1', undefined, tmuxSession);
+  const second = connect('duplicate-2', 'SSH admin@[2001:db8::3]:2222', tmuxSession);
   const local = connect('local');
   const editor = connect('editor');
   const pending = connect('pending');
@@ -61,6 +61,24 @@ describe('broadcast input', () => {
     click('Confirm and send');
     expect(second.send).toHaveBeenCalledExactlyOnceWith('pwd', false);
     expect(first.send).not.toHaveBeenCalled();
+  });
+
+  it('prevents a single tmux command from being executed twice, including on Select All', () => {
+    const { first: one, second: two, local } = setup(['a', 'b'], 'shared');
+    click('Select All');
+    type('pwd');
+    expect(screen.getByRole('alert').textContent).toContain('tmux');
+    expect(screen.getAllByText('Shared tmux session')).toHaveLength(2);
+    expect(screen.getByRole('button', { name: 'Review targets' }).hasAttribute('disabled')).toBe(true);
+    expect(sendBroadcast([one, two, local], 'pwd', true)).toBeNull();
+    for (const target of [one, two, local]) expect(target.send).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('checkbox', { name: /Group 2 · Tab 1/ }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    click('Review targets');
+    click('Confirm and send');
+    expect(one.send).toHaveBeenCalledOnce();
+    expect(two.send).not.toHaveBeenCalled();
+    expect(local.send).toHaveBeenCalledOnce();
   });
 
   it('reviews exact runtime tabs across groups and never mirrors typing or Enter', () => {

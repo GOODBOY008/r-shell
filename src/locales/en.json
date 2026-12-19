@@ -419,6 +419,8 @@
     "advanced": {
       "terminalOnly": "Terminal only",
       "terminalOnlyDesc": "For menu gateways. Each tab starts a new login and opens only the terminal.",
+      "tmuxRestore": "Automatically restore tmux",
+      "tmuxRestoreDesc": "On this device, tabs for this saved SSH connection share one session. If tmux is unavailable, a regular shell opens.",
       "enableCompression": "Enable Compression",
       "enableCompressionDesc": "Compress data to improve performance over slow connections",
       "keepAlive": "Keep Alive",
@@ -1652,6 +1654,8 @@
     "close": "Close (Esc)"
   },
   "terminalBroadcast": {
+    "sharedTmux": "Multiple tabs target the same tmux session. Keep only one selected per session.",
+    "duplicateTmux": "Shared tmux session",
     "title": "Broadcast input",
     "confirm": "Confirm broadcast targets",
     "hint": "Choose connected terminals and prepare a single paste. Nothing is sent until you confirm.",

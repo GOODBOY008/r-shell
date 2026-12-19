@@ -13,6 +13,12 @@ export function sshSessionRoute(sessionId: string) {
   return sessionRoutes.get(sessionId);
 }
 
+/** A pending handshake or open PTY may predate a saved host edit. */
+export function tmuxSessionForTab(sessionId: string, savedId: string): string | undefined {
+  const route = sessionRoutes.get(sessionId)?.key;
+  return route ? ConnectionStorageManager.getTmuxSession(savedId, route) : undefined;
+}
+
 export function forgetForwardSession(sessionId: string) {
   sessionRoutes.delete(sessionId);
 }

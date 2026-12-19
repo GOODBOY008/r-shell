@@ -80,6 +80,24 @@ function create() {
   return onConnect;
 }
 
+it('shows the actual tmux opt-in for the resolved SSH account and lets a pending login turn it off', async () => {
+  const saved = store.saveConnectionWithId('saved', {
+    name: 'Server', host: 'server.test', port: 22, protocol: 'SSH', authMethod: 'password',
+    username: 'stale-display-name', credentialId: 'account',
+  });
+  store.setTmuxRestore(saved.id, true);
+  const onSave = vi.fn();
+  render(<ConnectionDialog open pendingLogin onOpenChange={vi.fn()} onConnect={vi.fn()}
+    onSave={onSave} editingConnection={toConnectionConfig(saved)} />);
+  tab('Advanced');
+  const toggle = screen.getByRole('switch', { name: 'Automatically restore tmux' });
+  expect(toggle.getAttribute('aria-checked')).toBe('true');
+  fireEvent.click(toggle);
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+  expect(store.getTmuxSession(saved.id)).toBeUndefined();
+});
+
 describe('connection dialog shared credentials', () => {
   it('links independent login, sudo, proxy and jump credentials and opens only the ones needed at connect', async () => {
     const onConnect = create();

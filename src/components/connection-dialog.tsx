@@ -24,7 +24,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/
 
 import { Separator } from './ui/separator';
 import { ConnectionProfileManager, type ConnectionProfile } from '../lib/connection-profiles';
-import { ConnectionStorageManager, forwardingRouteKey, type ConnectionData, type X11Config } from '../lib/connection-storage';
+import { ConnectionStorageManager, type ConnectionData, type X11Config } from '../lib/connection-storage';
+import { forwardingRouteKey, savedForwardingRoute } from '../lib/ssh-route';
 import { getForwards, type ForwardRule } from '../lib/port-forwarding';
 import { WebConnectionForm } from './web-connection-form';
 import { ForwardRuleList } from './forward-rule-list';
@@ -447,7 +448,22 @@ function SessionConnectionDialog({
   const [_savedProfiles, setSavedProfiles] = useState<ConnectionProfile[]>([]);
   const [_showSaveProfile, setShowSaveProfile] = useState(false);
   const [saveAsConnection, setSaveAsConnection] = useState(true);
+  const [savedTmuxRoute, setSavedTmuxRoute] = useState<string>();
+  const [tmuxEdit, setTmuxEdit] = useState<{ route: string; enabled: boolean }>();
+  const canRestoreTmux = config.protocol === 'SSH' && !config.terminalOnly && (!!editingConnection?.id || saveAsConnection);
+  const tmuxRoute = canRestoreTmux ? forwardingRouteKey(config) : undefined;
+  const tmuxChange = tmuxEdit?.route === tmuxRoute ? tmuxEdit : undefined;
+
   const { t } = useTranslation();
+
+  function saveTmuxEdit(id: string): boolean {
+    if (!tmuxChange) return true;
+    try {
+      if (ConnectionStorageManager.setTmuxRestore(id, tmuxChange.enabled, tmuxChange.route)) return true;
+    } catch { /* Storage may be full. Do not start a pending login with stale settings. */ }
+    notify.error(t('settings.saveError'));
+    return false;
+  }
   const protocolSupported = isSupportedProtocol(config.protocol);
   // Validate the displayed numbers. Empty fields retain their previous value
   // in config, and must not silently reconnect to that old port or baud rate.
@@ -494,6 +510,8 @@ function SessionConnectionDialog({
       loadedProfile.current = undefined;
 
       setSavedProfiles(ConnectionProfileManager.getProfiles());
+      setTmuxEdit(undefined);
+      setSavedTmuxRoute(undefined);
 
       // Load only valid folders from connection manager (excludes orphaned/deleted folders)
       const folders = ConnectionStorageManager.getValidFolders();
@@ -539,6 +557,10 @@ function SessionConnectionDialog({
         merged.forwardRules = (latest ?? editingConnection).forwardRules;
         originalRules.current = merged.forwardRules ?? [];
         originalForwardRoute.current = latest && forwardingRouteKey(latest);
+        if (latest?.protocol === 'SSH' && ConnectionStorageManager.getTmuxSession(latest.id)) {
+          const resolved = savedForwardingRoute(latest);
+          if (resolved) setSavedTmuxRoute(forwardingRouteKey(resolved));
+        }
         if (merged.protocol === 'Serial') {
           // Older serial profiles stored the device in the only address field.
           merged.serialDevice ??= editingConnection.host;
@@ -1083,6 +1105,13 @@ function SessionConnectionDialog({
       });
     }
 
+    if (!saveTmuxEdit(connectionId)) {
+      // The new profile was already saved. Retrying here would duplicate it.
+      if (!editingConnection) onOpenChange(false);
+      resetConnectionState();
+      return;
+    }
+
     try {
       const result = await sshConnect(buildSshConnectRequest(connectionId, connectConfig));
 
@@ -1273,6 +1302,11 @@ const handleCancelConnectionAttempt = async () => {
       vncAuth: config.vncAuth,
       vncColorDepth: config.vncColorDepth,
     });
+
+    if (!saveTmuxEdit(editingConnection.id)) {
+      resetConnectionState();
+      return;
+    }
 
     // A pending desktop login is now owned by the tab. Release the modal
     // before the network handshake so closing the tab can cancel it.
@@ -2270,6 +2304,23 @@ const handleCancelConnectionAttempt = async () => {
                             aria-describedby="terminal-only-desc"
                             checked={config.terminalOnly ?? false}
                             onCheckedChange={(enabled) => updateConfig({ terminalOnly: enabled || undefined })}
+                          />
+                        </div>
+                      )}
+                      {config.protocol === 'SSH' && (
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="min-w-0 space-y-0.5">
+                            <Label htmlFor="tmux-restore">{t('connectionDialog.advanced.tmuxRestore')}</Label>
+                            <p id="tmux-restore-desc" className="text-sm text-muted-foreground">
+                              {t('connectionDialog.advanced.tmuxRestoreDesc')}
+                            </p>
+                          </div>
+                          <Switch
+                            id="tmux-restore"
+                            aria-describedby="tmux-restore-desc"
+                            disabled={!canRestoreTmux}
+                            checked={canRestoreTmux && (tmuxChange?.enabled ?? (savedTmuxRoute === tmuxRoute))}
+                            onCheckedChange={enabled => { if (tmuxRoute) setTmuxEdit({ route: tmuxRoute, enabled }); }}
                           />
                         </div>
                       )}

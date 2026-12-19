@@ -54,6 +54,7 @@ pub(super) async fn attach(
         connection_id: connection_id.clone(),
         generation,
         reattached: generation > 1,
+        tmux_session: None,
     };
     tx.send(Message::Text(
         serde_json::to_string(&started)
