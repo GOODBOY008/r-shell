@@ -3,11 +3,10 @@
  *
  * Right-sidebar panel for reusable command snippets (Termius/Xshell-style
  * quick commands): search, sort, and one-click send to the active terminal.
- * Sending rides the existing TERMINAL_COMMAND_EVENT bus, so the panel never
- * touches WebSockets directly — the focused PtyTerminal applies real paste
- * semantics (bracketed paste) and can press Enter.
+ * The PTY handle pins the reviewed terminal generation and reports whether
+ * xterm accepted the paste and optional Enter.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { notify } from '@/lib/notifications';
 import { writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-manager';
@@ -34,17 +33,31 @@ import {
   AlertDialogTitle,
 } from './ui/alert-dialog';
 import { cn } from '@/lib/utils';
-import { dispatchTerminalText } from '@/lib/terminal-commands';
+import {
+  getBroadcastTargets, sendBroadcast, subscribeBroadcastTargets, type BroadcastTarget,
+} from '@/lib/terminal-broadcast';
 import {
   SNIPPETS_CHANGED_EVENT,
   SnippetStorageManager,
   type CommandSnippet,
 } from '@/lib/snippet-storage';
 import { SnippetEditDialog } from './snippet-edit-dialog';
+import { SnippetParametersDialog, type SnippetAction } from './snippet-parameters-dialog';
+import { parseSnippetTemplate, type SnippetTemplate } from '@/lib/snippet-parameters';
 
 export interface QuickCommandsPanelProps {
   /** Tab id of the active terminal tab, or null when none is connected. */
   activeTerminalId: string | null;
+  activeTerminalName?: string;
+  reconnectCount?: number;
+}
+
+interface PendingSnippet {
+  snippet: CommandSnippet;
+  action: SnippetAction;
+  template: SnippetTemplate;
+  target?: BroadcastTarget;
+  reconnectCount?: number;
 }
 
 type SnippetSort = 'mostUsed' | 'recentlyUsed' | 'name';
@@ -76,14 +89,18 @@ function sortSnippets(snippets: CommandSnippet[], sortBy: SnippetSort): CommandS
   return sorted;
 }
 
-export function QuickCommandsPanel({ activeTerminalId }: QuickCommandsPanelProps) {
+export function QuickCommandsPanel({ activeTerminalId, activeTerminalName, reconnectCount }: QuickCommandsPanelProps) {
   const { t } = useTranslation();
   const [snippets, setSnippets] = useState<CommandSnippet[]>(() => SnippetStorageManager.getSnippets());
   const [search, setSearch] = useState('');
   const [sortBy, setSortBy] = useState<SnippetSort>('mostUsed');
   const [editOpen, setEditOpen] = useState(false);
   const [editing, setEditing] = useState<CommandSnippet | null>(null);
+  const [request, setRequest] = useState<PendingSnippet | 'stale' | null>(null);
+  const pending = request === 'stale' ? null : request;
   const [pendingDelete, setPendingDelete] = useState<CommandSnippet | null>(null);
+  const targets = useSyncExternalStore(subscribeBroadcastTargets, getBroadcastTargets);
+  const target = activeTerminalId ? targets.get(activeTerminalId) : undefined;
 
   // Keep the list in sync with storage mutations (this window via the custom
   // event, other webview windows via the DOM storage event).
@@ -103,31 +120,52 @@ export function QuickCommandsPanel({ activeTerminalId }: QuickCommandsPanelProps
     return sortSnippets(filtered, sortBy);
   }, [snippets, search, sortBy]);
 
-  const requireTerminal = useCallback((): boolean => {
-    if (activeTerminalId) return true;
-    notify.error(t('quickCommands.toast.noActiveTerminal'));
-    return false;
-  }, [activeTerminalId, t]);
+  // A new PTY handshake can replace a running session even if the runtime
+  // tab ID and React reconnect count both stay the same.
+  const stale = pending && (
+    (pending.action !== 'copy' && (pending.target !== target || !target?.ready() || pending.reconnectCount !== reconnectCount))
+    || !snippets.some(item => item.id === pending.snippet.id && item.command === pending.snippet.command)
+  );
+  if (stale) setRequest('stale');
+  useEffect(() => {
+    if (request === 'stale') notify.info(t('quickCommands.parameters.changed'));
+  }, [request, t]);
 
-  const sendSnippet = useCallback((snippet: CommandSnippet, execute: boolean) => {
-    if (!requireTerminal() || !activeTerminalId) return;
-    dispatchTerminalText(activeTerminalId, snippet.command, { execute });
-    SnippetStorageManager.recordSnippetUsage(snippet.id);
-  }, [activeTerminalId, requireTerminal]);
+  function performAction({ snippet, action, target }: PendingSnippet, command: string) {
+    // The storage event from another window may still be queued when the
+    // user confirms. Never run a deleted or superseded command.
+    if (SnippetStorageManager.getSnippet(snippet.id)?.command !== snippet.command) {
+      setSnippets(SnippetStorageManager.getSnippets());
+      notify.info(t('quickCommands.parameters.changed'));
+      return;
+    }
+    if (action === 'copy') {
+      writeClipboardText(command)
+        .then(() => notify.success(t('quickCommands.toast.copied')))
+        .catch(() => notify.error(t('quickCommands.toast.copyFailed')));
+    } else if (target) {
+      const failed = sendBroadcast([target], command, action === 'run');
+      if (!failed) notify.info(t('quickCommands.parameters.changed'));
+      else if (failed.length) notify.error(t('terminalBroadcast.failed', { names: activeTerminalName || target.id }));
+      else SnippetStorageManager.recordSnippetUsage(snippet.id);
+    }
+  }
 
-  const handleRun = useCallback((snippet: CommandSnippet) => {
-    sendSnippet(snippet, true);
-  }, [sendSnippet]);
-
-  const handleInsert = useCallback((snippet: CommandSnippet) => {
-    sendSnippet(snippet, false);
-  }, [sendSnippet]);
-
-  const handleCopy = useCallback((snippet: CommandSnippet) => {
-    writeClipboardText(snippet.command)
-      .then(() => notify.success(t('quickCommands.toast.copied')))
-      .catch(() => notify.error(t('quickCommands.toast.copyFailed')));
-  }, [t]);
+  function startAction(snippet: CommandSnippet, action: SnippetAction) {
+    if (pending) return;
+    if (action !== 'copy' && !target?.ready()) {
+      notify.error(t('quickCommands.toast.noActiveTerminal'));
+      return;
+    }
+    const template = parseSnippetTemplate(snippet.command);
+    if (template.invalid) {
+      notify.error(t('quickCommands.parameters.invalidTemplate'));
+      return;
+    }
+    const next = { snippet, action, template, target, reconnectCount };
+    if (template.defaults.size) setRequest(next);
+    else performAction(next, template.render(template.defaults));
+  }
 
   const handleEdit = useCallback((snippet: CommandSnippet) => {
     setEditing(snippet);
@@ -185,7 +223,7 @@ export function QuickCommandsPanel({ activeTerminalId }: QuickCommandsPanelProps
         </Button>
       </div>
 
-      {!activeTerminalId && (
+      {!target?.ready() && (
         <div className="flex items-center gap-1.5 rounded-md border border-dashed px-2 py-1.5 text-muted-foreground">
           <Terminal className="h-3.5 w-3.5 shrink-0" />
           <span className="text-[11px] leading-tight">{t('quickCommands.noActiveTerminal')}</span>
@@ -208,12 +246,12 @@ export function QuickCommandsPanel({ activeTerminalId }: QuickCommandsPanelProps
                   'hover:border-primary/40 hover:bg-accent/40',
                   'focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring',
                 )}
-                onClick={() => handleRun(snippet)}
+                onClick={() => startAction(snippet, 'run')}
                 onKeyDown={(e) => {
                   if (e.target !== e.currentTarget) return;
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
-                    handleRun(snippet);
+                    startAction(snippet, 'run');
                   }
                 }}
               >
@@ -230,7 +268,7 @@ export function QuickCommandsPanel({ activeTerminalId }: QuickCommandsPanelProps
                       aria-label={t('quickCommands.actions.insert')}
                       onClick={(e) => {
                         e.stopPropagation();
-                        handleInsert(snippet);
+                        startAction(snippet, 'insert');
                       }}
                     >
                       <Type className="h-3.5 w-3.5" />
@@ -243,7 +281,7 @@ export function QuickCommandsPanel({ activeTerminalId }: QuickCommandsPanelProps
                       aria-label={t('quickCommands.actions.copy')}
                       onClick={(e) => {
                         e.stopPropagation();
-                        handleCopy(snippet);
+                        startAction(snippet, 'copy');
                       }}
                     >
                       <Copy className="h-3.5 w-3.5" />
@@ -330,6 +368,20 @@ export function QuickCommandsPanel({ activeTerminalId }: QuickCommandsPanelProps
       )}
 
       <SnippetEditDialog open={editOpen} onOpenChange={setEditOpen} snippet={editing} />
+
+      {pending && !stale && (
+        <SnippetParametersDialog
+          name={pending.snippet.name}
+          action={pending.action}
+          targetName={pending.action === 'copy' ? undefined : activeTerminalName}
+          template={pending.template}
+          onCancel={() => setRequest(null)}
+          onConfirm={command => {
+            setRequest(null);
+            performAction(pending, command);
+          }}
+        />
+      )}
 
       <AlertDialog
         open={pendingDelete !== null}

@@ -69,7 +69,7 @@ import { TerminalCallbacksProvider } from './lib/terminal-callbacks-context';
 import { GridRenderer } from './components/terminal/grid-renderer';
 import { ErrorBoundary } from './components/error-boundary';
 import { isInteractiveTerminalTab, type TerminalTab } from './lib/terminal-group-types';
-import { getTabDisplayName } from './lib/terminal-group-utils';
+import { getTabDisplayName, getTerminalTabLabel } from './lib/terminal-group-utils';
 import { closeLocalShell } from './lib/local-shell-runtime';
 import { Toaster } from './components/ui/sonner';
 import {
@@ -2595,7 +2595,12 @@ function AppContent() {
                           <div className="h-full overflow-hidden">
                             {rightSidebar.mounted.has('commands') ? (
                               <ErrorBoundary label={t('app.quickCommands')}>
-                                <QuickCommandsPanel activeTerminalId={activeTerminalId} />
+                                <QuickCommandsPanel
+                                  activeTerminalId={activeTab?.connectionStatus === 'connected' ? activeTerminalId : null}
+                                  activeTerminalName={activeTab && activeTerminalId && activeGroup
+                                    ? getTerminalTabLabel(activeTab, activeGroup.tabs, t) : undefined}
+                                  reconnectCount={activeTab?.reconnectCount}
+                                />
                               </ErrorBoundary>
                             ) : null}
                           </div>

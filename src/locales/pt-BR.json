@@ -2085,6 +2085,15 @@
       "edit": "Editar",
       "delete": "Excluir"
     },
+    "parameters": {
+      "hint": "Use {{parameter}} para pedir um valor, {{example}} para salvar um padrão ou {{literal}} para manter as chaves. Não salve segredos nos valores padrão.",
+      "target": "Terminal · {{name}}",
+      "help": "Preencha todos os campos e confira a prévia. Valores com espaços recebem aspas. Os Comandos rápidos descartam os dados digitados ao fechar esta janela.",
+      "invalid": "Digite um argumento, um caminho ou uma URL. Remova quebras de linha, aspas e operadores do shell.",
+      "invalidTemplate": "Verifique as chaves dos parâmetros. Remova as chaves dos valores padrão, as tabulações, os caracteres de controle e as marcas de direção do texto.",
+      "preview": "Prévia do comando",
+      "changed": "O terminal ou o comando mudou. Abra o comando novamente para continuar."
+    },
     "deleteConfirm": {
       "title": "Excluir comando",
       "description": "Quer excluir “{{name}}”? Esta ação é irreversível."
