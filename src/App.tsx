@@ -1,6 +1,6 @@
 import { buildDesktopConnectRequest, desktopConnect, desktopTabDisplay, DesktopConnectCancelledError } from '@/lib/desktop-connect';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { LayoutDashboard, Server } from 'lucide-react';
+import { Layers, LayoutDashboard, Server } from 'lucide-react';
 import type { PanelImperativeHandle } from 'react-resizable-panels';
 import { useTranslation } from 'react-i18next';
 import { folderPathFromArg } from './lib/connection-folder';
@@ -15,6 +15,8 @@ import { TerminalBroadcastDialog } from '@/components/terminal/terminal-broadcas
 import { MenuBar } from './components/menu-bar';
 import { ConnectionManager } from './components/connection-manager';
 import { DashboardSidebar } from './components/dashboard-sidebar';
+import { NamedWorkspacesSidebar } from './components/named-workspaces-sidebar';
+import { workspaceEndpoint, workspaceProfile } from './lib/named-workspaces';
 import { DashboardProvider } from './lib/dashboard-context';
 import { DASHBOARD_EDIT_CONNECTION_EVENT, DASHBOARD_NEW_CONNECTION_EVENT } from './lib/dashboard-config';
 import { SessionMonitors } from './components/session-monitors';
@@ -281,7 +283,10 @@ function AppContent() {
   // the tab that was active in each group reconnects at startup; the rest
   // stay `pending` in the restored layout and reconnect when first activated
   // (Chrome-style lazy session restore).
-  const lazyRestoreTabIdsRef = useRef<Set<string>>(new Set());
+  const lazyRestoreTabIdsRef = useRef(new Set<string>());
+  // Claiming a tab consumes its lazy trigger, not its target. Failed attempts
+  // must still notice if the profile changes before the next manual Connect.
+  const workspaceTargetsRef = useRef(new Map<string, string>());
   // Pending tabs whose latest connect attempt failed. They stay `pending` and
   // show a Connect action instead of the "waiting" placeholder, because
   // nothing is actually in flight for them anymore.
@@ -299,9 +304,11 @@ function AppContent() {
   // host).
   const liveTabIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    liveTabIdsRef.current = new Set(
-      Object.values(state.groups).flatMap(group => group.tabs.map(tab => tab.id)),
-    );
+    const tabs = Object.values(state.groups).flatMap(group => group.tabs);
+    liveTabIdsRef.current = new Set(tabs.map(tab => tab.id));
+    for (const tab of tabs) {
+      if (!tab.workspacePending) workspaceTargetsRef.current.delete(tab.id);
+    }
   }, [state.groups]);
 
   // Layout management
@@ -490,6 +497,8 @@ function AppContent() {
     const released = new Set<string>();
     for (const tab of currentTabs) {
       if (!closing.has(tab.id)) continue;
+      lazyRestoreTabIdsRef.current.delete(tab.id);
+      workspaceTargetsRef.current.delete(tab.id);
       const groupId = stateRef.current.tabToGroupMap[tab.id];
       dispatch({ type: 'REMOVE_TAB', groupId, tabId: tab.id });
       disconnectTabBackend(tab, remaining, released);
@@ -736,14 +745,42 @@ function AppContent() {
     return true;
   }, [dispatch, t]);
 
+  // Both the automatic and the tab-menu path must check the same identity.
+  // On restart only the tab's display fields and the review flag survive.
+  const needsWorkspaceReview = useCallback((tab: TerminalTab, profile: ConnectionData) => {
+    if (!tab.workspacePending) return false;
+    const expected = workspaceTargetsRef.current.get(tab.id);
+    const endpoint = workspaceEndpoint(profile);
+    workspaceTargetsRef.current.set(tab.id, endpoint);
+    const changed = expected !== undefined ? expected !== endpoint :
+      tab.workspacePending === 'review' || tab.protocol !== profile.protocol ||
+      tab.host !== profile.host || tab.username !== profile.username;
+    if (!changed) return false;
+
+    // A failed stream open retains its endpoint for unsaved tabs. After a
+    // profile edit it must not take precedence over the newly approved route.
+    if (isStreamProtocol(tab.protocol)) {
+      void closeTerminalStream(tab.id).catch(error => notify.error(t('terminalStream.ioError', { message: String(error) })));
+    }
+    const { name, protocol, host, port, serialDevice, username, baudRate } = profile;
+    const login = username && username !== tab.username && !isStreamProtocol(protocol) ? `${username}@` : '';
+    const target = protocol === 'Serial' ? `${serialDevice ?? host}${baudRate ? ` · ${baudRate}` : ''}` : `${login}${host}:${port}`;
+    notify.info(t('namedWorkspaces.targetChanged', { name }), { description: `${protocol} · ${target}` });
+    dispatch({ type: 'UPDATE_TAB_CONNECTION', tabId: tab.id, connection: {
+      ...tabConnection(toConnectionConfig(profile)), workspacePending: 'review',
+    } });
+    setFailedPendingTabIds(prev => new Set(prev).add(tab.id));
+    return true;
+  }, [dispatch, t]);
+
   // Reconnect one tab restored from the previous session. The tab already
   // exists in the restored layout, so this never ADD_TABs. On failure the tab
   // stays `pending` and is marked failed so its placeholder offers a Connect
   // action — mounting a PTY for a tab whose backend connect never succeeded
   // only surfaces a misleading "Connection not found" error.
-  const connectRestoredTab = useCallback(async (tab: TerminalTab): Promise<boolean> => {
+  const restoreTab = useCallback(async (tab: TerminalTab): Promise<boolean> => {
     const markFailed = () => {
-      setFailedPendingTabIds(prev => new Set(prev).add(tab.id));
+      if (liveTabIdsRef.current.has(tab.id)) setFailedPendingTabIds(prev => new Set(prev).add(tab.id));
     };
 
     const connectionIdToLoad = tab.originalConnectionId || tab.id;
@@ -756,6 +793,12 @@ function AppContent() {
     if (!checkProtocol(connectionData.protocol, tab.protocol)) {
       markFailed();
       return false;
+    }
+    if (tab.workspacePending) {
+      if (needsWorkspaceReview(tab, workspaceProfile(connectionData))) return false;
+      if (tab.name !== connectionData.name) {
+        dispatch({ type: 'UPDATE_TAB_NAME', tabId: tab.id, name: connectionData.name });
+      }
     }
     if (isStreamProtocol(connectionData.protocol)) {
       if (tab.tabType === 'editor') return false;
@@ -775,6 +818,8 @@ function AppContent() {
       markFailed();
       return false;
     }
+
+    if (!liveTabIdsRef.current.has(tab.id) || needsWorkspaceReview(tab, connectionData)) return false;
 
     // A configured Connection Timeout above the restore default must not be
     // raced to death by this wrapper — take the larger of the two.
@@ -824,6 +869,13 @@ function AppContent() {
         if (liveTabIdsRef.current.has(tab.id)) startSavedForwards(tab.id, connectionData);
       }
 
+      // A pane can close during a slow handshake, before the backend has
+      // registered a session for the normal close handler to release.
+      if (!liveTabIdsRef.current.has(tab.id)) {
+        disconnectTabBackend(tab, allTabsRef.current, new Set());
+        return false;
+      }
+
       if (!tab.originalConnectionId) {
         ConnectionStorageManager.updateLastConnected(connectionData.id);
       }
@@ -846,16 +898,30 @@ function AppContent() {
       markFailed();
       return false;
     }
-  }, [dispatch, checkProtocol, connectStream]);
+  }, [dispatch, checkProtocol, connectStream, disconnectTabBackend, needsWorkspaceReview]);
 
-  // Chrome-style lazy restore: a background tab from the previous session
-  // reconnects the first time it becomes the active tab, not at startup.
+  const connectRestoredTab = useCallback(async (tab: TerminalTab): Promise<boolean> => {
+    const current = stateRef.current;
+    const live = current.groups[current.tabToGroupMap[tab.id]]?.tabs.find(item => item.id === tab.id);
+    if (live?.connectionStatus !== 'pending' || !beginConnect(tab.id)) return false;
+    try {
+      return await restoreTab(live);
+    } finally {
+      endConnect(tab.id);
+    }
+  }, [restoreTab]);
+
+  // Named workspaces and startup restores share the same secure connection
+  // path. Each visible pane owns one active tab, even when another has focus.
   useEffect(() => {
-    if (!activeTab || activeTab.connectionStatus !== 'pending') return;
-    // Claim the tab synchronously so rapid re-activation cannot double-connect.
-    if (!lazyRestoreTabIdsRef.current.delete(activeTab.id)) return;
-    void connectRestoredTab(activeTab);
-  }, [activeTab, connectRestoredTab]);
+    if (!lazyRestoreTabIdsRef.current.size) return;
+    for (const group of Object.values(state.groups)) {
+      const tab = group.tabs.find(item => item.id === group.activeTabId);
+      // Claim the tab synchronously so rapid re-activation cannot double-connect.
+      if (tab?.connectionStatus !== 'pending') continue;
+      if (lazyRestoreTabIdsRef.current.delete(tab.id)) void connectRestoredTab(tab);
+    }
+  }, [state.groups, connectRestoredTab]);
 
   // Restore outcomes are informational and every toast is dismissible now
   // (#246) — a beat shorter than sonner's 4 s default keeps the corner clear.
@@ -888,6 +954,9 @@ function AppContent() {
     // initiating NEW connections. The connection currently in flight is allowed
     // to finish naturally so a just-succeeding host is not killed mid-handshake.
     let restoreCancelled = false;
+    // A named workspace can be opened while the legacy migration is pending.
+    // Its tabs already have an owner and must not be connected a second time.
+    const startupIds = liveTabIdsRef.current;
 
     const prepareSessionRestore = async () => {
       // Wait for the one-time legacy-secret encryption so restored
@@ -937,10 +1006,20 @@ function AppContent() {
       const eager: TerminalTab[] = [];
       const lazy = new Set<string>();
       for (const activeConn of [...activeConnections].sort((a, b) => a.order - b.order)) {
+        if (!startupIds.has(activeConn.connectionId)) continue;
         const tab = tabsById.get(activeConn.connectionId);
         if (!tab || tab.tabType === 'dashboard' || tab.tabType === 'local-terminal') {
           console.warn(`[Restore] No restored tab for ${activeConn.connectionId}; skipping`);
           continue;
+        }
+        if (tab.workspacePending === 'restore') {
+          const saved = ConnectionStorageManager.getConnection(tab.originalConnectionId ?? tab.id);
+          if (saved) {
+            const profile = workspaceProfile(saved);
+            if (profile.protocol === tab.protocol && profile.host === tab.host && profile.username === tab.username) {
+              workspaceTargetsRef.current.set(tab.id, workspaceEndpoint(profile));
+            }
+          }
         }
         if (activeTabIds.has(tab.id)) {
           eager.push(tab);
@@ -948,7 +1027,7 @@ function AppContent() {
           lazy.add(tab.id);
         }
       }
-      lazyRestoreTabIdsRef.current = lazy;
+      for (const id of lazy) lazyRestoreTabIdsRef.current.add(id);
 
 
       const configuredTimeout = getConnectionTimeoutSetting();
@@ -988,7 +1067,7 @@ function AppContent() {
 
         clearAllRestorations();
 
-        const lazyCount = lazyRestoreTabIdsRef.current.size;
+        const lazyCount = [...lazyRestoreTabIdsRef.current].filter(id => startupIds.has(id)).length;
         if (restoreCancelled) {
           // The overall timeout fired (possibly while the LAST connection was
           // still in flight, so the loop never saw the flag at a loop head).
@@ -1457,6 +1536,20 @@ function AppContent() {
 
     const originalConnectionId = tabToReconnect.originalConnectionId || tabId;
     const connectionData = ConnectionStorageManager.getConnection(originalConnectionId);
+    // Reconnect can be selected on an inactive tab before its first activation.
+    lazyRestoreTabIdsRef.current.delete(tabId);
+    if (tabToReconnect.workspacePending) {
+      if (!connectionData || !isSupportedProtocol(connectionData.protocol)) {
+        clearReconnectRetry(tabId);
+        setFailedPendingTabIds(prev => new Set(prev).add(tabId));
+        notify.error(t('app.cannotReconnect'), { description: t('app.cannotReconnectDesc') });
+        return;
+      }
+      if (needsWorkspaceReview(tabToReconnect, workspaceProfile(connectionData))) {
+        clearReconnectRetry(tabId);
+        return;
+      }
+    }
     const stream = getStreamSource(tabId, connectionData);
     if (stream) {
       clearReconnectRetry(tabId);
@@ -1480,6 +1573,8 @@ function AppContent() {
     }
 
     const hasCredentials = await prepareSavedConnection(connectionData, !automatic);
+    if (tabToReconnect.workspacePending && (!liveTabIdsRef.current.has(tabId) ||
+        (hasCredentials && needsWorkspaceReview(tabToReconnect, connectionData)))) return;
 
     const isSftp = tabToReconnect.protocol === 'SFTP' || connectionData.protocol === 'SFTP';
     const isFtp = tabToReconnect.protocol === 'FTP' || connectionData.protocol === 'FTP';
@@ -1495,6 +1590,9 @@ function AppContent() {
       if (!connectionData.askForPassword) {
         notify.error(t('app.cannotReconnect'), { description: t('app.noCredentialsDesc') });
       }
+      // A context-menu reconnect can claim a never-activated workspace tab.
+      // Cancelling the credential dialog must leave a usable Connect button.
+      if (tabToReconnect.workspacePending) setFailedPendingTabIds(prev => new Set(prev).add(tabId));
       setEditingConnection(toConnectionConfig(connectionData));
       setPendingConnectionId(originalConnectionId);
       setPendingReconnectTabId(tabId);
@@ -1514,6 +1612,13 @@ function AppContent() {
     // a session that does not exist yet and can race a dead-session reconnect
     // with this one. RECONNECT_TAB on success is what mounts the terminal.
     const wasPending = tabToReconnect.connectionStatus === 'pending';
+    // A menu reconnect can complete after the workspace tab closed, even
+    // when the original close already tried to cancel the backend operation.
+    const discardClosedSession = (hasSession = true) => {
+      if (!tabToReconnect.workspacePending || liveTabIdsRef.current.has(tabId)) return false;
+      if (hasSession) disconnectTabBackend(tabToReconnect, allTabsRef.current, new Set());
+      return true;
+    };
     // Swap the Connect action for the in-flight placeholder while connecting.
     setFailedPendingTabIds(prev => {
       if (!prev.has(tabId)) return prev;
@@ -1542,8 +1647,10 @@ function AppContent() {
         } catch {
           // Ignore errors when disconnecting
         }
+        if (discardClosedSession(false)) return;
 
         await desktopConnect({ connectionId: tabId, request: buildDesktopConnectRequest(connectionData) });
+        if (discardClosedSession()) return;
 
         clearReconnectRetry(tabId);
         if (!tabToReconnect.originalConnectionId) {
@@ -1564,6 +1671,7 @@ function AppContent() {
         } catch {
           // Ignore errors when disconnecting
         }
+        if (discardClosedSession(false)) return;
 
         if (isSftp) {
           await sftpConnect(buildSftpConnectRequest(tabId, connectionData), { interactive: !automatic });
@@ -1572,6 +1680,7 @@ function AppContent() {
             request: buildFtpConnectRequest(tabId, connectionData),
           });
         }
+        if (discardClosedSession()) return;
 
         if (!tabToReconnect.originalConnectionId) {
           ConnectionStorageManager.updateLastConnected(originalConnectionId);
@@ -1587,9 +1696,11 @@ function AppContent() {
         } catch {
           // Ignore errors when disconnecting
         }
+        if (discardClosedSession(false)) return;
 
         const result = await sshConnect(buildSshConnectRequest(tabId, connectionData), { interactive: !automatic });
 
+        if (discardClosedSession(result.success)) return;
         if (result.success) {
           if (liveTabIdsRef.current.has(tabId)) startSavedForwards(tabId, connectionData);
           clearReconnectRetry(tabId);
@@ -1641,6 +1752,7 @@ function AppContent() {
         }
       }
     } catch (error) {
+      if (discardClosedSession(false)) return;
       if (error instanceof SshConnectionError &&
           (error.result.cancelled || error.result.auth_required || error.result.host_key_changed || error.result.missing_managed_key_id)) {
         if (error.result.missing_managed_key_id && !automatic) notify.error(error.message);
@@ -1661,7 +1773,7 @@ function AppContent() {
         description: error instanceof Error ? error.message : t('app.reconnectionErrorDesc'),
       });
     }
-  }, [allTabs, dispatch, t, clearReconnectRetry, checkProtocol, connectStream, disconnectTabBackend]);
+  }, [allTabs, dispatch, t, clearReconnectRetry, checkProtocol, connectStream, disconnectTabBackend, needsWorkspaceReview]);
 
   // A double-click on a placeholder's Connect button (or a retry timer
   // firing while a manual reconnect is still running) would start two
@@ -2098,13 +2210,17 @@ function AppContent() {
       // dead tab behind after the user saves a fix and auto-connects. Prefer the
       // exact tab that opened the dialog: a primary tab has no
       // originalConnectionId, and several duplicates would be ambiguous.
-      const pendingTab =
-        (targetTabId ? allTabs.find(tab => tab.tabType !== 'editor' && tab.tabType !== 'dashboard' && tab.id === targetTabId) : undefined) ??
-        allTabs.find(tab =>
+      const pendingTab = targetTabId
+        ? allTabs.find(tab => tab.tabType !== 'editor' && tab.tabType !== 'dashboard' && tab.id === targetTabId)
+        : allTabs.find(tab =>
           !isDesktopProtocol(config.protocol) && tab.tabType !== 'editor' && tab.tabType !== 'dashboard' &&
-          tab.originalConnectionId === config.id &&
+          !tab.workspacePending && tab.originalConnectionId === config.id &&
           (tab.connectionStatus === 'disconnected' || tab.connectionStatus === 'pending')
         );
+      if (targetTabId && (!pendingTab || !liveTabIdsRef.current.has(targetTabId))) return;
+      if (pendingTab?.workspacePending) {
+        dispatch({ type: 'UPDATE_TAB_CONNECTION', tabId: pendingTab.id, connection: tabConnection(config) });
+      }
       const sessionId = pendingTab ? pendingTab.id : nextDuplicateId(config.id);
 
       if (isStreamProtocol(config.protocol)) {
@@ -2452,10 +2568,19 @@ function AppContent() {
                 maxSize={35}
               >
                 <Tabs value={leftSidebarTab} onValueChange={setLeftSidebarTab} className="h-full min-h-0 min-w-0 flex flex-col gap-0 bg-sidebar @container/sidebar">
-                  <div className="p-2 border-b shrink-0"><TabsList aria-label={t('dashboard.workspaceSections')} className="grid w-full min-w-0 grid-cols-2 h-10">
-                    <TabsTrigger value="connections" className="min-w-0 px-1.5 text-xs gap-1.5" title={t('dashboard.connections')}><Server className="size-3.5 hidden @[260px]/sidebar:block" /><span className="truncate">{t('dashboard.connections')}</span></TabsTrigger>
-                    <TabsTrigger value="dashboards" className="min-w-0 px-1.5 text-xs gap-1.5" title={t('dashboard.title')}><LayoutDashboard className="size-3.5 hidden @[260px]/sidebar:block" /><span className="truncate">{t('dashboard.title')}</span></TabsTrigger>
-                  </TabsList></div>
+                  <div className="p-2 border-b shrink-0">
+                    <TabsList aria-label={t('dashboard.workspaceSections')} className="grid w-full min-w-0 grid-cols-1 @[190px]/sidebar:grid-cols-2 @[380px]/sidebar:grid-cols-3 h-auto">
+                      <TabsTrigger value="connections" className="h-8 min-w-0 px-1 text-xs" title={t('dashboard.connections')}>
+                        <Server className="size-3.5 hidden @[460px]/sidebar:block" /><span className="truncate">{t('dashboard.connections')}</span>
+                      </TabsTrigger>
+                      <TabsTrigger value="dashboards" className="h-8 min-w-0 px-1 text-xs" title={t('dashboard.title')}>
+                        <LayoutDashboard className="size-3.5 hidden @[460px]/sidebar:block" /><span className="truncate">{t('dashboard.title')}</span>
+                      </TabsTrigger>
+                      <TabsTrigger value="workspaces" className="@[190px]/sidebar:col-span-2 @[380px]/sidebar:col-span-1 h-8 min-w-0 px-1 text-xs" title={t('namedWorkspaces.title')}>
+                        <Layers className="size-3.5 hidden @[190px]/sidebar:block @[380px]/sidebar:hidden @[460px]/sidebar:block" /><span className="truncate">{t('namedWorkspaces.title')}</span>
+                      </TabsTrigger>
+                    </TabsList>
+                  </div>
                   <TabsContent value="connections" forceMount className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden">
                 <ConnectionManager
                   onConnectionSelect={handleConnectionSelect}
@@ -2471,6 +2596,14 @@ function AppContent() {
                   onReattachSession={handleReattachSession}
                   onCloseDetachedSession={handleCloseDetachedSession}
                 />
+                  </TabsContent>
+                  <TabsContent value="workspaces" className="flex-1 min-h-0 mt-0">
+                    <NamedWorkspacesSidebar onPending={pending => {
+                      for (const [id, endpoint] of pending) {
+                        workspaceTargetsRef.current.set(id, endpoint);
+                        lazyRestoreTabIdsRef.current.add(id);
+                      }
+                    }} />
                   </TabsContent>
                   <TabsContent value="dashboards" forceMount className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden"><DashboardSidebar /></TabsContent>
                 </Tabs>

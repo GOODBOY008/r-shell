@@ -17,14 +17,16 @@
  */
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import App from '../App';
 import { ConnectionStorageManager } from '../lib/connection-storage';
 import { closeTerminalStream } from '../lib/terminal-stream';
 import { setRestoreTimingForTests } from '../lib/restore-timing';
 import { APP_SETTINGS_STORAGE_KEY } from '../lib/keyboard-shortcuts';
 import { RESTORE_SESSIONS_ON_STARTUP_KEY } from '../lib/startup-restore';
-import { saveState, STORAGE_KEY } from '../lib/terminal-group-serializer';
+import { loadState, saveState, STORAGE_KEY } from '../lib/terminal-group-serializer';
+import { captureWorkspace, readWorkspaces, saveWorkspaces, WORKSPACES_KEY } from '../lib/named-workspaces';
+import { terminalGroupReducer } from '../lib/terminal-group-reducer';
 import type { TerminalGroupState } from '../lib/terminal-group-types';
 
 const lifecycle = vi.hoisted(() => ({
@@ -228,6 +230,237 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     cleanup();
     await closeTerminalStream(TAB_IDS[0]);
     setRestoreTimingForTests({ connectTimeoutMs: 15_000, overallTimeoutMs: 60_000 });
+  });
+
+  function openSidebar() {
+    fireEvent.mouseDown(screen.getByRole('tab', { name: 'Workspaces' }), { button: 0 });
+  }
+
+  it('saves a named workspace, reopens with fresh runtime IDs, and keeps running tabs when deleting the snapshot', async () => {
+    seedLayout();
+    render(<App />);
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
+    openSidebar();
+    fireEvent.click(screen.getByRole('button', { name: 'Save current workspace' }));
+    fireEvent.change(screen.getByLabelText('Workspace name'), { target: { value: '  Build  ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(readWorkspaces().map(item => item.name)).toEqual(['Build']);
+
+    const actions = async (name: string, label: string) => {
+      fireEvent.keyDown(screen.getByRole('button', { name: 'Actions for ' + name }), { key: 'ArrowDown' });
+      fireEvent.click(await screen.findByRole('menuitem', { name: label }));
+    };
+    await actions('Build', 'Rename');
+    fireEvent.change(screen.getByLabelText('Workspace name'), { target: { value: 'Release' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Open Release' }));
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(2));
+    const id = sshConnectCalls()[1][1].request.connection_id;
+    expect(id).toMatch(/^conn-1-dup-/);
+    expect(loadState()?.tabToGroupMap['conn-1']).toBe('group-1');
+    expect(loadState()?.tabToGroupMap[id]).toBe('2');
+    await actions('Release', 'Update from current tabs');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(readWorkspaces()[0].layout.type).toBe('branch');
+    await actions('Release', 'Delete');
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    expect(readWorkspaces()).toEqual([]);
+    expect(screen.getAllByTestId('pty')).toHaveLength(2);
+    expect(lifecycle.invoke.mock.calls.some(([command]) => command === 'ssh_disconnect')).toBe(false);
+  });
+
+  it('opens each workspace split with startup restore off and connects hidden tabs only on activation', async () => {
+    const split = terminalGroupReducer(makeSavedLayout(), {
+      type: 'MOVE_TAB_TO_NEW_GROUP', tabId: 'conn-3', groupId: 'group-1', direction: 'right',
+    });
+    const layout = captureWorkspace(split, { connections: ConnectionStorageManager.getConnections(), boards: [] })!;
+    saveWorkspaces([{ id: 'ws', name: 'Release', layout }]);
+    localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ [RESTORE_SESSIONS_ON_STARTUP_KEY]: false }));
+    render(<App />);
+    openSidebar();
+    fireEvent.click(screen.getByRole('button', { name: 'Open Release' }));
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(2));
+    const ids = () => sshConnectCalls().map(([, args]) => args.request.connection_id);
+    expect(ids()).toEqual([expect.stringMatching(/^conn-1-dup-/), expect.stringMatching(/^conn-3-dup-/)]);
+    fireEvent.click(screen.getByText('Server 2'));
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(3));
+    expect(ids()[2]).toMatch(/^conn-2-dup-/);
+    expect(screen.getAllByTestId('pty')).toHaveLength(3);
+  });
+
+  it.each([{ protocol: 'Telnet' }, { host: 'different.example' }, { port: 2222 }])(
+    'requires manual login when the saved endpoint changes before activation (%j)', async endpoint => {
+      const layout = captureWorkspace(makeSavedLayout(), { connections: ConnectionStorageManager.getConnections(), boards: [] })!;
+      saveWorkspaces([{ id: 'ws', name: 'Release', layout }]);
+      render(<App />);
+      openSidebar();
+      fireEvent.click(screen.getByRole('button', { name: 'Open Release' }));
+      await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
+      ConnectionStorageManager.updateConnection('conn-2', { name: 'Replacement', ...endpoint });
+      fireEvent.click(screen.getByText('Server 2'));
+      expect(await screen.findByRole('button', { name: 'Connect' })).toBeTruthy();
+      expect(screen.getByText('Replacement')).toBeTruthy();
+      expect(lifecycle.toast.info).toHaveBeenCalledWith(expect.stringContaining('Replacement'), {
+        description: `${endpoint.protocol ?? 'SSH'} · ${endpoint.host ?? 'example.com'}:${endpoint.port ?? 22}`,
+      });
+      expect(sshConnectCalls()).toHaveLength(1);
+      expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'terminal_stream_open')).toBe(false);
+    },
+  );
+
+  async function openPendingWorkspace() {
+    const layout = captureWorkspace(makeSavedLayout(), { connections: ConnectionStorageManager.getConnections(), boards: [] })!;
+    saveWorkspaces([{ id: 'ws', name: 'Review', layout }]);
+    const view = render(<App />);
+    openSidebar();
+    fireEvent.click(screen.getByRole('button', { name: 'Open Review' }));
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
+    return view;
+  }
+
+  function reconnectFromMenu(label: string) {
+    fireEvent.contextMenu(screen.getByText(label));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Reconnect' }));
+  }
+
+  it('checks the actual shared account and rechecks the port before a manual workspace retry', async () => {
+    const setAccount = (username: string) => localStorage.setItem('r-shell-shared-credentials', JSON.stringify([{
+      id: 'team', name: 'Team', username, password: 'v1:test:sealed', updatedAt: '2026-01-01',
+    }]));
+    setAccount('reader');
+    ConnectionStorageManager.updateConnection('conn-1', { password: 'v1:test:sealed' });
+    ConnectionStorageManager.updateConnection('conn-2', { credentialId: 'team', password: undefined });
+    await openPendingWorkspace();
+    setAccount('admin');
+    reconnectFromMenu('Server 2');
+    expect(lifecycle.toast.info).toHaveBeenCalledWith(expect.stringContaining('Server 2'), { description: 'SSH · admin@example.com:22' });
+    fireEvent.click(screen.getByText('Server 2'));
+    const connect = await screen.findByRole('button', { name: 'Connect' });
+    expect(sshConnectCalls()).toHaveLength(1);
+    await act(async () => {
+      ConnectionStorageManager.updateConnection('conn-2', { port: 2200 });
+      fireEvent.click(connect);
+    });
+    expect(sshConnectCalls()).toHaveLength(1);
+    expect(lifecycle.toast.info).toHaveBeenCalledWith(expect.stringContaining('Server 2'), { description: 'SSH · example.com:2200' });
+    fireEvent.click(connect);
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(2));
+    expect(sshConnectCalls()[1][1].request).toMatchObject({
+      connection_id: expect.stringMatching(/^conn-2-dup-/), username: 'admin', port: 2200,
+    });
+  });
+
+  it('owns exactly one handshake when activation races a workspace tab-menu reconnect', async () => {
+    await openPendingWorkspace();
+    let finish!: () => void;
+    const invoke = lifecycle.invoke.getMockImplementation()!;
+    lifecycle.invoke.mockImplementation((cmd, args) => cmd !== 'ssh_connect' ? invoke(cmd, args) :
+      new Promise(resolve => { finish = () => resolve({ success: true }); }));
+    fireEvent.click(screen.getByText('Server 2'));
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(2));
+    reconnectFromMenu('Server 2');
+    await act(async () => { finish(); });
+    expect(screen.getAllByTestId('pty')).toHaveLength(2);
+    expect(sshConnectCalls()).toHaveLength(2);
+    expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'ssh_disconnect')).toBe(false);
+  });
+
+  it('releases a menu reconnect that finishes after activation and close of the same tab', async () => {
+    await openPendingWorkspace();
+    let finish!: () => void;
+    const invoke = lifecycle.invoke.getMockImplementation()!;
+    lifecycle.invoke.mockImplementation((cmd, args) =>
+      cmd === 'ssh_connect' && args.request.connection_id.startsWith('conn-2-dup-')
+        ? new Promise(resolve => { finish = () => resolve({ success: true }); })
+        : invoke(cmd, args));
+    reconnectFromMenu('Server 2');
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(2));
+    const id = sshConnectCalls()[1][1].request.connection_id;
+    const label = screen.getByText('Server 2');
+    fireEvent.click(label);
+    await act(async () => {
+      fireEvent.click(within(label.closest<HTMLElement>('[data-tab-id]')!).getByRole('button', { name: 'Close' }));
+    });
+    await vi.waitFor(() => expect(screen.queryByText('Server 2')).toBeNull());
+    const disconnects = () => lifecycle.invoke.mock.calls.filter(([cmd, args]) => cmd === 'ssh_disconnect' && args.connection_id === id);
+    const before = disconnects().length;
+    await act(async () => { finish(); });
+    expect(sshConnectCalls().filter(([, args]) => args.request.connection_id === id)).toHaveLength(1);
+    expect(disconnects()).toHaveLength(before + 1);
+  });
+
+  it('keeps an unapproved transport change pending after a restart', async () => {
+    const view = await openPendingWorkspace();
+    ConnectionStorageManager.updateConnection('conn-2', { protocol: 'Serial', serialDevice: '/dev/ttyUSB1', baudRate: 19200 });
+    fireEvent.click(screen.getByText('Server 2'));
+    expect(await screen.findByRole('button', { name: 'Connect' })).toBeTruthy();
+    const id = Object.keys(loadState()!.tabToGroupMap).find(id => id.startsWith('conn-2-dup-'))!;
+    view.unmount();
+    lifecycle.activeConnections = [{ tabId: id, connectionId: id, order: 0, tabType: 'terminal', protocol: 'Serial' }];
+    render(<App />);
+    const connect = await screen.findByRole('button', { name: 'Connect' });
+    expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'terminal_stream_open')).toBe(false);
+    fireEvent.click(connect);
+    await vi.waitFor(() => expect(lifecycle.invoke).toHaveBeenCalledWith('terminal_stream_open', expect.objectContaining({
+      request: { protocol: 'Serial', serialDevice: '/dev/ttyUSB1', baudRate: 19200 },
+    })));
+    await closeTerminalStream(id);
+  });
+
+  it('does not open a serial device whose tab closed while an earlier startup handshake was running', async () => {
+    const layout = terminalGroupReducer(makeSavedLayout(), {
+      type: 'MOVE_TAB_TO_NEW_GROUP', tabId: 'conn-3', groupId: 'group-1', direction: 'right',
+    });
+    layout.groups[layout.tabToGroupMap['conn-3']].tabs[0].protocol = 'Serial';
+    saveState(layout);
+    ConnectionStorageManager.updateConnection('conn-1', { password: 'v1:test:sealed' });
+    ConnectionStorageManager.updateConnection('conn-3', { protocol: 'Serial', serialDevice: '/dev/ttyUSB2', baudRate: 115200 });
+    let finish!: () => void;
+    const invoke = lifecycle.invoke.getMockImplementation()!;
+    lifecycle.invoke.mockImplementation((cmd, args) => cmd !== 'ssh_connect' ? invoke(cmd, args) :
+      new Promise(resolve => { finish = () => resolve({ success: true }); }));
+    render(<App />);
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
+    const header = screen.getByText('Server 3').closest<HTMLElement>('[data-tab-id]')!;
+    fireEvent.click(within(header).getByRole('button', { name: 'Close' }));
+    await vi.waitFor(() => expect(screen.queryByText('Server 3')).toBeNull());
+    await act(async () => { finish(); });
+    expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'terminal_stream_open')).toBe(false);
+  });
+
+  it('cancels a stale workspace edit after an update from another window', async () => {
+    const layout = captureWorkspace(makeSavedLayout(), { connections: ConnectionStorageManager.getConnections(), boards: [] })!;
+    saveWorkspaces([{ id: 'ws', name: 'Draft', layout }]);
+    render(<App />);
+    openSidebar();
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Actions for Draft' }), { key: 'ArrowDown' });
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Rename' }));
+    fireEvent.change(screen.getByLabelText('Workspace name'), { target: { value: 'Local name' } });
+    saveWorkspaces([{ id: 'ws', name: 'Other window', layout }]);
+    fireEvent(window, new StorageEvent('storage', { key: WORKSPACES_KEY }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Open Other window' })).toBeTruthy();
+    expect(readWorkspaces()[0].name).toBe('Other window');
+    expect(lifecycle.toast.error).toHaveBeenCalled();
+  });
+
+  it('waits for explicit Connect with missing credentials and leaves a damaged store intact', async () => {
+    const layout = captureWorkspace(makeSavedLayout(), { connections: ConnectionStorageManager.getConnections(), boards: [] })!;
+    saveWorkspaces([{ id: 'ws', name: 'Review', layout }]);
+    ConnectionStorageManager.updateConnection('conn-1', { askForPassword: true });
+    const view = render(<App />);
+    openSidebar();
+    fireEvent.click(screen.getByRole('button', { name: 'Open Review' }));
+    expect(await screen.findByRole('button', { name: 'Connect' })).toBeTruthy();
+    expect(sshConnectCalls()).toHaveLength(0);
+    expect(screen.queryByTestId('pty')).toBeNull();
+    view.unmount();
+
+    localStorage.setItem(WORKSPACES_KEY, 'broken');
+    render(<App />);
+    openSidebar();
+    expect(screen.getByRole('button', { name: 'Save current workspace' })).toHaveProperty('disabled', true);
+    expect(localStorage.getItem(WORKSPACES_KEY)).toBe('broken');
   });
 
   it('reconnects only the active tab at startup and lazy-connects the rest when activated (default)', async () => {
