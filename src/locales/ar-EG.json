@@ -1767,6 +1767,7 @@
     "outputSaved": "تم حفظ مخرجات الطرفية",
     "failedToSaveOutput": "فشل حفظ المخرجات",
     "renderer": "المُصيِّر: {{renderer}}",
+    "openLink": "اضغط باستمرار على {{modifier}} وانقر للفتح في المتصفح",
     "startingShell": "🚀 جارٍ بدء صدفة تفاعلية (وضع WebSocket + PTY)...",
     "webSocketConnected": "✓ تم الاتصال بـ WebSocket",
     "previousSessionLost": "⚠ فُقدت الجلسة السابقة. بدأت جلسة صدفة جديدة.",

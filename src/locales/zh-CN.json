@@ -1642,6 +1642,7 @@
     "outputSaved": "终端输出已保存",
     "failedToSaveOutput": "保存输出失败",
     "renderer": "渲染器：{{renderer}}",
+    "openLink": "按住 {{modifier}} 并单击，在浏览器中打开",
     "startingShell": "🚀 正在启动交互式 Shell（WebSocket + PTY 模式）...",
     "webSocketConnected": "✓ WebSocket 已连接",
     "previousSessionLost": "⚠ 上一个会话已丢失，已启动新的 Shell 会话。",

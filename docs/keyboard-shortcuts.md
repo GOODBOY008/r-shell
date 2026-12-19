@@ -79,6 +79,12 @@ otherwise the key reaches the terminal application. Copying a terminal selection
 also remains terminal behavior. The settings editor covers the application
 commands in the registry, not every key understood by a widget or remote program.
 
+Hover over a terminal link to check its destination, especially when a command
+uses an OSC 8 label to hide the address. Hold Command on macOS or Ctrl on
+Windows/Linux and click to open an HTTP or HTTPS link in your default browser.
+Ordinary clicks and drags still select text. A localhost link opens on the
+computer running R-Shell, even when a remote command printed it.
+
 For implementation, `src/lib/shortcut-registry.ts` is the source of command IDs,
 defaults, scopes, terminal alternatives, conflict rules, and saved overrides.
 `src/lib/keyboard-shortcut-model.ts` supplies shared parsing, matching, labels, and

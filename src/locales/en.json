@@ -1648,6 +1648,7 @@
     "outputSaved": "Terminal output saved",
     "failedToSaveOutput": "Failed to save output",
     "renderer": "Renderer: {{renderer}}",
+    "openLink": "Hold {{modifier}} and click to open in your browser",
     "startingShell": "🚀 Starting interactive shell (WebSocket + PTY mode)...",
     "webSocketConnected": "✓ WebSocket connected",
     "previousSessionLost": "⚠ Previous session lost. New shell session started.",

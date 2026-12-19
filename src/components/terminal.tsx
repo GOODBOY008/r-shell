@@ -2,7 +2,7 @@ import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { WebLinksAddon } from '@xterm/addon-web-links';
+import { registerTerminalLinks } from '@/lib/terminal-links';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { invoke } from '@tauri-apps/api/core';
@@ -48,12 +48,11 @@ export function Terminal({ connectionId, connectionName, host = 'localhost', use
     });
 
     const fitAddon = new FitAddon();
-    const webLinks = new WebLinksAddon();
     const search = new SearchAddon();
     const webgl = new WebglAddon();
 
     term.loadAddon(fitAddon);
-    term.loadAddon(webLinks);
+    registerTerminalLinks(term);
     term.loadAddon(search);
 
     term.open(terminalRef.current);

@@ -1704,6 +1704,7 @@
     "outputSaved": "Zapisano wyjście terminala",
     "failedToSaveOutput": "Nie udało się zapisać wyjścia",
     "renderer": "Renderer: {{renderer}}",
+    "openLink": "Przytrzymaj {{modifier}} i kliknij, aby otworzyć w przeglądarce",
     "startingShell": "🚀 Uruchamianie powłoki interaktywnej (tryb WebSocket + PTY)...",
     "webSocketConnected": "✓ Połączono przez WebSocket",
     "previousSessionLost": "⚠ Utracono poprzednią sesję. Uruchomiono nową powłokę.",
