@@ -2095,6 +2095,7 @@ impl SshClient {
             // but we also need `window_change()` which only requires `&self`.
             // We use `tokio::select!` to multiplex between output reading, resize,
             // and session cancellation.
+            let session_log = crate::session_logs::Output::for_ssh_pty();
             let output_cancel = cancel.clone();
             let end = Arc::new(std::sync::OnceLock::new());
             let output_end = end.clone();
@@ -2108,13 +2109,12 @@ impl SshClient {
                         }
                         msg = channel.wait() => {
                             match msg {
-                                Some(ChannelMsg::Data { data }) => {
-                                    if output_tx.send(data.to_vec()).await.is_err() {
-                                        break;
+                                // Only remote terminal output reaches the log. Input, authentication
+                                // and background commands use separate channels.
+                                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                                    if let Some(log) = &session_log {
+                                        log.record(&data);
                                     }
-                                }
-                                Some(ChannelMsg::ExtendedData { data, .. }) => {
-                                    // stderr data (also send to output)
                                     if output_tx.send(data.to_vec()).await.is_err() {
                                         break;
                                     }
@@ -2152,6 +2152,9 @@ impl SshClient {
                 // handle does not close a russh channel, so without this the
                 // remote shell kept running after the tab was closed.
                 bounded_channel_close(&channel).await;
+                if let Some(log) = session_log {
+                    log.finish().await;
+                }
             });
 
             Ok(PtySession {

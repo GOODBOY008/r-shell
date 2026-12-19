@@ -151,6 +151,22 @@
     "tunnel": "{{name}} (túnel)",
     "hop": "{{name}} (salto {{hop}})"
   },
+  "sessionLogs": {
+    "title": "Logs de sessão SSH",
+    "enable": "Registrar a saída dos terminais SSH",
+    "privacy": "Aplica-se a todos os terminais SSH neste dispositivo, inclusive às sessões abertas. Os logs ficam em texto simples. O servidor pode repetir comandos ou dados sigilosos. O R-Shell não registra teclas digitadas nem a autenticação SSH.",
+    "size": "Tamanho máximo por arquivo ({{size}} MiB)",
+    "files": "Total de arquivos a manter ({{files}})",
+    "retention": "Um novo arquivo é criado ao atingir o tamanho máximo. Os arquivos mais antigos entre todas as sessões são excluídos primeiro. Desativar o registro mantém os arquivos existentes.",
+    "open": "Abrir pasta de logs",
+    "openFailed": "Não foi possível abrir a pasta de logs SSH.",
+    "unavailable": "As configurações de logs SSH não estão disponíveis.",
+    "saveFailed": "Não foi possível salvar as configurações de logs SSH.",
+    "load": "Não foi possível ler as configurações de logs SSH. O registro está desativado.",
+    "storage": "O registro SSH parou. Verifique o acesso à pasta e o espaço livre, desative e reative o registro e salve.",
+    "optOut": "O registro SSH foi interrompido por enquanto. Salve novamente antes de reiniciar o R-Shell ou o registro poderá ser retomado.",
+    "overflow": "Parte da saída SSH não foi registrada porque a gravação de logs estava sobrecarregada."
+  },
   "localShell": {
     "open": "Abrir terminal local",
     "title": "Terminal local",

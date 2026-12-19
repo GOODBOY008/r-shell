@@ -151,6 +151,22 @@
     "tunnel": "{{name}}（隧道）",
     "hop": "{{name}}（第 {{hop}} 跳）"
   },
+  "sessionLogs": {
+    "title": "SSH 会话日志",
+    "enable": "记录 SSH 终端输出",
+    "privacy": "对本机所有 SSH 终端生效，包括已打开的会话。日志以明文保存，可能包含服务器回显的命令或敏感信息。R-Shell 不记录按键或 SSH 身份验证过程。",
+    "size": "单个文件大小上限（{{size}} MiB）",
+    "files": "保留文件总数（{{files}}）",
+    "retention": "文件达到大小上限后自动新建。所有会话共用保留数量，超出时优先删除最早的日志。关闭记录会保留已有文件。",
+    "open": "打开日志目录",
+    "openFailed": "无法打开 SSH 日志目录。",
+    "unavailable": "SSH 会话日志设置不可用。",
+    "saveFailed": "无法保存 SSH 会话日志设置。",
+    "load": "无法读取 SSH 日志设置，记录功能已关闭。",
+    "storage": "SSH 日志记录已停止。请检查目录权限和剩余空间，将记录开关关闭后重新打开并保存。",
+    "optOut": "本次运行已停止记录 SSH 日志。请在重启 R-Shell 前重新保存设置，否则可能会恢复记录。",
+    "overflow": "日志写入繁忙，部分 SSH 输出未能记录。"
+  },
   "localShell": {
     "open": "打开本地终端",
     "title": "本地终端",

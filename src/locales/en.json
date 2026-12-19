@@ -151,6 +151,22 @@
     "tunnel": "{{name}} (tunnel)",
     "hop": "{{name}} (jump host {{hop}})"
   },
+  "sessionLogs": {
+    "title": "SSH session logs",
+    "enable": "Record SSH terminal output",
+    "privacy": "Applies to all SSH terminals on this device, including open sessions. Logs are plain text. The server may echo commands or secrets. R-Shell does not record keystrokes or SSH authentication.",
+    "size": "Maximum file size ({{size}} MiB)",
+    "files": "Total files to keep ({{files}})",
+    "retention": "A new file starts at the size limit. The oldest files across all sessions are deleted first. Turning recording off keeps existing files.",
+    "open": "Open log folder",
+    "openFailed": "Could not open the SSH log folder.",
+    "unavailable": "SSH session log settings are unavailable.",
+    "saveFailed": "Could not save SSH session log settings.",
+    "load": "Could not read SSH log settings. Recording is off.",
+    "storage": "SSH recording stopped. Check folder access and free space, then switch recording off and back on and save.",
+    "optOut": "SSH recording has stopped for now. Save again before restarting R-Shell or recording may resume.",
+    "overflow": "Some SSH output could not be recorded because the log writer was busy."
+  },
   "localShell": {
     "open": "Open local terminal",
     "title": "Local terminal",

@@ -151,6 +151,22 @@
     "tunnel": "{{name}} (tunel)",
     "hop": "{{name}} (host pośredniczący {{hop}})"
   },
+  "sessionLogs": {
+    "title": "Dzienniki sesji SSH",
+    "enable": "Zapisuj dane wyjściowe terminali SSH",
+    "privacy": "Dotyczy wszystkich terminali SSH na tym urządzeniu, także otwartych sesji. Dzienniki są zapisywane jawnym tekstem. Serwer może powtarzać polecenia lub dane poufne. R-Shell nie zapisuje naciśnięć klawiszy ani przebiegu uwierzytelniania SSH.",
+    "size": "Maksymalny rozmiar pliku ({{size}} MiB)",
+    "files": "Łączna liczba zachowywanych plików ({{files}})",
+    "retention": "Po osiągnięciu limitu rozmiaru tworzony jest nowy plik. Najpierw usuwane są najstarsze pliki spośród wszystkich sesji. Wyłączenie zapisu zachowuje istniejące pliki.",
+    "open": "Otwórz folder dzienników",
+    "openFailed": "Nie można otworzyć folderu dzienników SSH.",
+    "unavailable": "Ustawienia dzienników sesji SSH są niedostępne.",
+    "saveFailed": "Nie można zapisać ustawień dzienników sesji SSH.",
+    "load": "Nie można odczytać ustawień dzienników SSH. Zapis jest wyłączony.",
+    "storage": "Zapis SSH zatrzymany. Sprawdź uprawnienia do folderu i wolne miejsce, wyłącz i ponownie włącz zapis, a następnie zapisz ustawienia.",
+    "optOut": "Zapis SSH został tymczasowo zatrzymany. Zapisz ustawienia ponownie przed ponownym uruchomieniem R-Shell, aby zapis SSH nie został wznowiony.",
+    "overflow": "Z powodu przeciążenia nie zapisano części danych wyjściowych SSH."
+  },
   "localShell": {
     "open": "Otwórz terminal lokalny",
     "title": "Terminal lokalny",
