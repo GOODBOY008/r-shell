@@ -133,7 +133,7 @@ Close a terminal tab to cancel a pending connection or release its socket or ser
 - **CPU** — Real-time usage with color-coded thresholds
 - **Memory & Swap** — Total, used, free with percentage bars
 - **Disk** — Per-mount filesystem usage with progress bars
-- **Uptime & Load Average** — At a glance
+- **Uptime & Load Average** — Compare 1-, 5- and 15-minute averages. Each bar fills at the host’s logical CPU count, and the number above it shows the full reading.
 - **Process Manager** — List processes sorted by CPU/MEM, kill with confirmation
 - **Real-time charts** — CPU history and memory area charts (Recharts)
 

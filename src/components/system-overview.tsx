@@ -193,6 +193,7 @@ export function SystemOverview({ state, emptyMessage }: { state: OverviewState; 
   const domain: [number, number] = [end - OVERVIEW_WINDOW_MS, end];
   const numberFormat = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
   const loadFormat = new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const loadScale = reading?.loadAverage ? reading.cpuCount : null;
   const timeFormat = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const formatPercent = (value: number | null) => value === null ? '—' : `${numberFormat.format(value)}%`;
   const unavailable = t('systemMonitor.overview.unavailable');
@@ -229,16 +230,27 @@ export function SystemOverview({ state, emptyMessage }: { state: OverviewState; 
                 ? <CpuCoreGrid key={state.connectionId} reading={reading} formatPercent={formatPercent} />
                 : reading?.cpuCount ? <p className="overview-cpu-unavailable">{t('systemMonitor.overview.perCpuUnavailable')}</p> : null}
             </div>
-            <div className="overview-load" role="group" aria-labelledby={loadAverageId}>
-              <span id={loadAverageId} className="overview-metric-label">{t('systemMonitor.overview.loadAverage')}</span>
+            <div className="overview-load" role="group" aria-labelledby={loadAverageId}
+              title={loadScale === null ? undefined : t('systemMonitor.overview.loadAverageScale', { value: numberFormat.format(loadScale) })}>
+              <span id={loadAverageId} className="sr-only">{t('systemMonitor.overview.loadAverage')}</span>
+              <span className="overview-metric-label" aria-hidden="true">{t('systemMonitor.overview.loadAverageShort')}</span>
               <dl className="overview-load-values">
                 {LOAD_AVERAGE_WINDOWS.map((minutes, index) => {
                   const value = reading?.loadAverage?.[index];
+                  const text = value === undefined ? '—' : loadFormat.format(value);
+                  const windowId = `${loadAverageId}-${minutes}`;
                   return (
                     <div key={minutes}>
-                      <dt>{t('systemMonitor.overview.loadAverageWindow', { minutes })}</dt>
+                      <dt id={windowId}>{t('systemMonitor.overview.loadAverageWindow', { minutes: numberFormat.format(minutes) })}</dt>
                       <dd className={value === undefined ? 'overview-placeholder' : undefined}>
-                        {value === undefined ? '—' : loadFormat.format(value)}
+                        {text}
+                        {value !== undefined && loadScale !== null && (
+                          <span className="overview-load-meter" role="meter" aria-labelledby={`${loadAverageId} ${windowId}`}
+                            aria-valuemin={0} aria-valuemax={loadScale} aria-valuenow={Math.min(value, loadScale)} aria-valuetext={text}
+                            data-severity={value >= loadScale ? 'critical' : value >= 0.75 * loadScale ? 'warning' : undefined}>
+                            <span style={{ width: `${Math.min(value / loadScale, 1) * 100}%` }} />
+                          </span>
+                        )}
                       </dd>
                     </div>
                   );
