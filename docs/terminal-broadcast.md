@@ -14,7 +14,9 @@ Each terminal receives a normal xterm paste. Newlines appear as ↵ during
 review and can run commands immediately, depending on the receiving program.
 The dialog rejects tabs, other control characters and bidirectional control
 marks. Check the current program and prompt in each terminal before sending.
-Two tabs connected to one tmux pane send input twice if you select both.
+If tabs share an R-Shell managed tmux session, select just one. The dialog
+marks duplicate targets and blocks review until you deselect the extras.
+Sessions attached manually inside a shell cannot be detected.
 
 Only connected, writable terminal tabs in this window are eligible. If a
 selected tab closes, disconnects or replaces its PTY before the final check,

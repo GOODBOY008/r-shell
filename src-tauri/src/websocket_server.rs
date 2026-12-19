@@ -28,6 +28,8 @@ pub enum WsMessage {
     /// Start a new PTY connection
     StartPty {
         connection_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tmux_session: Option<String>,
         cols: u32,
         rows: u32,
     },
@@ -108,6 +110,8 @@ pub enum WsMessage {
     /// can send it back in Close to avoid stale-close races.
     PtyStarted {
         connection_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tmux_session: Option<String>,
         generation: u64,
         /// True when an existing parked/detached session was re-attached
         /// (same remote shell continues) rather than a fresh shell started.
@@ -984,6 +988,7 @@ impl WebSocketServer {
             }
             WsMessage::StartPty {
                 connection_id,
+                tmux_session,
                 cols,
                 rows,
             } => {
@@ -996,7 +1001,7 @@ impl WebSocketServer {
 
                 let started = self
                     .connection_manager
-                    .start_pty_connection(&connection_id, cols, rows)
+                    .start_pty_connection(&connection_id, cols, rows, tmux_session.as_deref())
                     .await?;
                 let generation = started.generation;
                 // Detach stops only this reader; closing the PTY stops its children.
@@ -1024,6 +1029,7 @@ impl WebSocketServer {
                     connection_id: connection_id.clone(),
                     generation,
                     reattached: started.reattached,
+                    tmux_session: started.session.tmux_session.clone(),
                 };
                 let frame = serde_json::to_string(&handshake).map_err(anyhow::Error::from)?;
                 if tx.send(Message::Text(frame.into())).await.is_ok() {
@@ -1411,6 +1417,25 @@ mod tests {
     use super::{decode_input_frame, WsError, WsMessage, BINARY_INPUT_CMD};
     use crate::connection_manager::PtyStartError;
 
+    #[test]
+    fn tmux_handshake_omits_absent_session_and_preserves_parked_identity() {
+        let token = "0123456789abcdef0123456789abcdef";
+        for session in [None, Some(token)] {
+            let started = WsMessage::PtyStarted {
+                connection_id: "tab".into(),
+                generation: 2,
+                reattached: true,
+                tmux_session: session.map(str::to_owned),
+            };
+            let json = serde_json::to_value(started).unwrap();
+            assert_eq!(
+                json.get("tmux_session"),
+                session.map(serde_json::Value::from).as_ref()
+            );
+            assert!(serde_json::from_value::<WsMessage>(json).is_ok());
+        }
+    }
+
     #[tokio::test]
     async fn final_ssh_output_precedes_exit_and_transport_loss_keeps_its_error() {
         use super::*;
@@ -1419,6 +1444,7 @@ mod tests {
         for end in [Some(PtyEnd::Exited { exit_code: Some(0) }), None] {
             let (output, rx) = mpsc::channel(1);
             let session = Arc::new(PtySession {
+                tmux_session: None,
                 input_tx: mpsc::channel(1).0,
                 output_rx: Arc::new(Mutex::new(rx)),
                 resize_tx: mpsc::channel(1).0,

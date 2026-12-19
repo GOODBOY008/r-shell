@@ -420,6 +420,8 @@
     "advanced": {
       "terminalOnly": "Somente terminal",
       "terminalOnlyDesc": "Para gateways com menu. Cada aba inicia um novo login e abre apenas o terminal.",
+      "tmuxRestore": "Restaurar sessão do tmux automaticamente",
+      "tmuxRestoreDesc": "Neste dispositivo, as abas desta conexão SSH salva compartilham uma sessão. Se o tmux estiver indisponível, o shell normal será aberto.",
       "enableCompression": "Ativar compactação",
       "enableCompressionDesc": "Compacte os dados para melhorar o desempenho em conexões lentas",
       "keepAlive": "Manter conexão ativa",
@@ -1688,6 +1690,8 @@
     "close": "Fechar (Esc)"
   },
   "terminalBroadcast": {
+    "sharedTmux": "Várias abas apontam para a mesma sessão tmux. Selecione apenas uma aba por sessão.",
+    "duplicateTmux": "Sessão tmux compartilhada",
     "title": "Enviar para vários terminais",
     "confirm": "Confirme os terminais de destino",
     "hint": "Escolha os terminais conectados e prepare o texto para colar uma vez. O envio só ocorre após a confirmação.",

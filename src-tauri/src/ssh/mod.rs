@@ -68,6 +68,23 @@ pub static PREFERRED_HOST_KEY_ALGOS: &[Algorithm] = &[
 pub(crate) const CHANNEL_WINDOW_SIZE: u32 = 32 * 1024 * 1024;
 
 const SHELL_VERSION_PROBE: &str = r#"printf '__RSHELL_BASH_VERSION__%s' "${BASH_VERSION-}"; printf '__RSHELL_ZSH_VERSION__%s' "${ZSH_VERSION-}""#;
+const TMUX_PROBE: &str =
+    r#"sh -c 'test -z "$TMUX" && command -v tmux >/dev/null && echo __RSHELL_TMUX__'"#;
+const TMUX_MARKER: &str = "__RSHELL_TMUX__";
+
+/// Accept only an opaque, device-generated token. Connection names, hosts,
+/// usernames and arbitrary shell commands must never reach the exec request.
+fn tmux_command(token: &str) -> Option<String> {
+    if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    // -A atomically attaches or creates without detaching other clients.
+    // Recover a login shell even if tmux failed after the availability probe.
+    Some(format!(
+        r#"sh -c 'tmux new-session -A -s rshell-{token} || exec "${{SHELL:-/bin/sh}}" -l'"#
+    ))
+}
+
 const BASH_VERSION_MARKER: &str = "__RSHELL_BASH_VERSION__";
 const ZSH_VERSION_MARKER: &str = "__RSHELL_ZSH_VERSION__";
 // In zsh substitution patterns, an unescaped leading % or # anchors the match.
@@ -1815,6 +1832,50 @@ impl SshClient {
                 .is_some_and(|config| config.reuse_key().is_ok_and(|existing| existing == *key))
     }
 
+    /// A refused exec need not be followed by EOF. Keep the channel outside
+    /// the timeout so even a silent probe releases its server session slot
+    /// before the next probe or the interactive PTY opens.
+    async fn pty_probe(&self, command: &str, deadline: tokio::time::Instant) -> Option<String> {
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        let session = self.command_session().ok()?;
+        let mut channel = tokio::time::timeout_at(deadline, session.channel_open_session())
+            .await
+            .ok()?
+            .ok()?;
+        let result = tokio::time::timeout_at(deadline, async {
+            channel.exec(true, command).await.ok()?;
+            let mut output = Vec::new();
+            let (mut success, mut eof) = (false, false);
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Data { data } => {
+                        // Only a short marker or shell version is expected.
+                        if output.len().saturating_add(data.len()) > 8192 {
+                            return None;
+                        }
+                        output.extend_from_slice(&data);
+                    }
+                    ChannelMsg::ExitStatus { exit_status: 0 } => success = true,
+                    ChannelMsg::Failure
+                    | ChannelMsg::ExitStatus { .. }
+                    | ChannelMsg::ExitSignal { .. } => return None,
+                    ChannelMsg::Eof => eof = true,
+                    ChannelMsg::Close => break,
+                    _ => {}
+                }
+                if success && eof {
+                    break;
+                }
+            }
+            Some(String::from_utf8_lossy(&output).into_owned())
+        })
+        .await;
+        bounded_channel_close(&channel).await;
+        result.ok().flatten()
+    }
+
     /// Create a persistent PTY shell session (like ttyd)
     /// This enables interactive commands like vim, less, more, top, etc.
     pub async fn create_pty_session(
@@ -1822,27 +1883,35 @@ impl SshClient {
         cols: u32,
         rows: u32,
         connection_id: &str,
+        tmux_session: Option<&str>,
     ) -> Result<PtySession> {
         if let Some(session) = &self.session {
             // A bastion menu answers `exec` by dropping the connection, so the
             // shell-version probe only runs for ordinary shell logins.
-            let shell = if self.terminal_only() {
-                None
+            let (shell, tmux) = if self.terminal_only() {
+                (None, None)
             } else {
-                let probe = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    self.execute_command(SHELL_VERSION_PROBE),
-                )
-                .await;
-                match &probe {
-                    Ok(Err(e)) => tracing::warn!("Shell-version probe failed: {e}"),
-                    Err(_) => tracing::warn!("Shell-version probe timed out"),
-                    Ok(Ok(_)) => {}
+                // Keep the sh probe independent of the login shell's syntax
+                // (fish and tcsh reject Bash expansions). Both probes share
+                // the original deadline. Never send OSC 7 to a running pane.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                let mut tmux = tmux_session.and_then(tmux_command);
+                if tmux.is_some()
+                    && !self
+                        .pty_probe(TMUX_PROBE, deadline)
+                        .await
+                        .is_some_and(|output| output.lines().any(|line| line == TMUX_MARKER))
+                {
+                    tmux = None;
                 }
-                probe
-                    .ok()
-                    .and_then(Result::ok)
-                    .and_then(|output| remote_shell_from_probe(&output))
+                let shell = if tmux.is_none() {
+                    self.pty_probe(SHELL_VERSION_PROBE, deadline)
+                        .await
+                        .and_then(|output| remote_shell_from_probe(&output))
+                } else {
+                    None
+                };
+                (shell, tmux)
             };
 
             // Open a new SSH channel
@@ -1868,6 +1937,9 @@ impl SshClient {
                 )
                 .await?;
 
+            // SSH replies to want_reply requests arrive in order. Before
+            // exec we expect the PTY reply and possibly the X11 reply.
+            let mut setup_replies = 1;
             // --- X11 forwarding ---
             if let Some(cfg) = self.x11_config.as_ref().filter(|c| c.enabled) {
                 let display_str = cfg
@@ -1946,6 +2018,7 @@ impl SshClient {
                             .await
                         {
                             Ok(()) => {
+                                setup_replies += 1;
                                 tracing::info!("[X11] forwarding requested (trusted)");
 
                                 // I2 / Lifetime note: this dispatcher lives until
@@ -2036,8 +2109,24 @@ impl SshClient {
                 }
             }
 
-            // Start interactive shell
-            channel.request_shell(true).await?;
+            // Launch tmux as the PTY program, never by typing into a shell.
+            enum Startup {
+                Tmux,
+                FallbackShell,
+                Done,
+            }
+            let mut startup = Startup::Done;
+            let tmux_session = tmux_session.filter(|_| tmux.is_some()).map(str::to_owned);
+            let launch = if let Some(command) = tmux {
+                startup = Startup::Tmux;
+                channel.exec(true, command).await
+            } else {
+                channel.request_shell(true).await
+            };
+            if let Err(error) = launch {
+                bounded_channel_close(&channel).await;
+                return Err(error.into());
+            }
 
             // Create channels for bidirectional communication (like ttyd's pty_buf)
             // Increased capacity for better buffering during fast input
@@ -2115,7 +2204,27 @@ impl SshClient {
                                     if let Some(log) = &session_log {
                                         log.record(&data);
                                     }
-                                    if output_tx.send(data.to_vec()).await.is_err() {
+                                    tokio::select! {
+                                        _ = output_cancel.cancelled() => break,
+                                        sent = output_tx.send(data.to_vec()) => if sent.is_err() { break; },
+                                    }
+                                }
+                                Some(reply @ (ChannelMsg::Success | ChannelMsg::Failure)) if !matches!(startup, Startup::Done) => {
+                                    if setup_replies > 0 {
+                                        setup_replies -= 1;
+                                        continue;
+                                    }
+                                    // Fall back exactly once if a server refuses exec on a
+                                    // PTY. A refused shell may leave the channel open too.
+                                    if matches!(reply, ChannelMsg::Success) {
+                                        startup = Startup::Done;
+                                    } else if matches!(startup, Startup::Tmux) {
+                                        startup = Startup::FallbackShell;
+                                        if channel.request_shell(true).await.is_err() {
+                                            break;
+                                        }
+                                    } else {
+                                        let _ = output_end.set(pty::PtyEnd::Exited { exit_code: None });
                                         break;
                                     }
                                 }
@@ -2158,6 +2267,7 @@ impl SshClient {
             });
 
             Ok(PtySession {
+                tmux_session,
                 input_tx,
                 output_rx: Arc::new(tokio::sync::Mutex::new(output_rx)),
                 resize_tx,

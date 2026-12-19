@@ -308,6 +308,16 @@ describe('PtyTerminal send-text (Quick Commands)', () => {
     expect(binaryFrames(ws)).toHaveLength(0);
   });
 
+  it('uses the attached tmux session even after a parked terminal resumes', async () => {
+    const ws = await mountTerminalWithPty();
+    const id = 'connection-1';
+    expect(getBroadcastTargets().get(id)?.tmuxSession).toBeUndefined();
+    ws.onmessage({ data: JSON.stringify({
+      type: 'PtyStarted', connection_id: id, generation: 2, reattached: true, tmux_session: 'a'.repeat(32),
+    }) });
+    expect(getBroadcastTargets().get(id)?.tmuxSession).toBe('a'.repeat(32));
+  });
+
   it('never sends a bare Enter if xterm emits no paste data', async () => {
     const ws = await mountTerminalWithPty();
     ws.onmessage({ data: JSON.stringify({ type: 'Success', message: 'PTY connection started' }) });

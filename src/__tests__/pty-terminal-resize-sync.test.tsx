@@ -9,6 +9,8 @@ import { getStreamRunId } from '../lib/terminal-stream';
 import { requestDetach } from '../lib/terminal-detach-registry';
 import { dispatchTerminalCommand, dispatchTerminalText } from '../lib/terminal-commands';
 import { OPEN_SETTINGS_EVENT } from '../lib/app-events';
+import { ConnectionStorageManager } from '../lib/connection-storage';
+import { forgetForwardSession, startSavedForwards } from '@/lib/forwarding-storage';
 
 // Issue #88 regression tests: a terminal resize must never be lost between
 // xterm and the PTY. When a resize is observed while the WebSocket is not
@@ -277,6 +279,33 @@ describe('PtyTerminal transport lifecycle and resize synchronization', () => {
     cleanup();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it('uses the saved tmux session across duplicate and restored SSH tabs, never native runs', async () => {
+    const saved = ConnectionStorageManager.saveConnectionWithId('tmux-id', {
+      name: 'Host', protocol: 'SSH', username: 'ops', host: 'build.test', port: 22,
+    });
+    ConnectionStorageManager.setTmuxRestore(saved.id, true);
+    const session = ConnectionStorageManager.getTmuxSession(saved.id);
+    expect(session).toMatch(/^[a-f0-9]{32}$/);
+    for (const [id, protocol] of [['tmux-id-dup-123', 'SSH'], ['tmux-id', 'SSH'], ['local', 'Local'], ['serial', 'Serial']]) {
+      startSavedForwards(id, saved);
+      const mounted = render(<PtyTerminal connectionId={id} savedConnectionId={saved.id} connectionName="Host"
+        protocol={protocol} localShell={protocol === 'Local'} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(60); });
+      const socket = mocks.webSockets.at(-1)!;
+      act(() => socket.onopen!());
+      const [start] = sentJsonMessages(socket);
+      if (protocol === 'SSH') {
+        expect(start).toMatchObject({ type: 'StartPty', connection_id: id, tmux_session: session });
+      } else {
+        expect(start.type).toBe('AttachLocalPty');
+        expect(start).not.toHaveProperty('tmux_session');
+      }
+      mounted.unmount();
+      forgetForwardSession(id);
+    }
+    ConnectionStorageManager.deleteConnection(saved.id);
   });
 
   it.each([

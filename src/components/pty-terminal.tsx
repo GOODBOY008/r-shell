@@ -5,7 +5,7 @@ import { Button } from './ui/button';
 import { openLocalShellSettings } from '../lib/app-events';
 import { LocalShellInput } from '../lib/local-shell-input';
 import { startLocalShell } from '../lib/local-shell-runtime';
-import { sshSessionRoute } from '@/lib/forwarding-storage';
+import { sshSessionRoute, tmuxSessionForTab } from '@/lib/forwarding-storage';
 import { getStreamRunId, getStreamSource } from '../lib/terminal-stream';
 import { isStreamProtocol } from '../lib/protocol-config';
 import { useCommandShortcuts } from '@/lib/keyboard-shortcuts';
@@ -915,6 +915,8 @@ export function PtyTerminal({
         const startMsg = {
           type: usesNativeRun ? 'AttachLocalPty' : 'StartPty',
           connection_id: transportId,
+          tmux_session: !usesNativeRun && (protocol ?? 'SSH') === 'SSH' && savedConnectionId
+            ? tmuxSessionForTab(connectionId, savedConnectionId) : undefined,
           cols: startCols,
           rows: startRows,
         };
@@ -1154,6 +1156,7 @@ export function PtyTerminal({
                 unregisterBroadcast = registerBroadcastTarget({
                   id: connectionId,
                   endpoint,
+                  tmuxSession: !usesNativeRun && typeof msg.tmux_session === 'string' ? msg.tmux_session : undefined,
                   ready: () => isRunning && !finished && !detachedRef.current && !term.options.disableStdin &&
                     connectionStatusRef.current === 'connected' && wsRef.current === ws && ws.readyState === WebSocket.OPEN &&
                     (usesNativeRun || sshSessionRoute(connectionId) === login) &&

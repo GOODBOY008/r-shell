@@ -9,7 +9,7 @@ import { notify } from '@/lib/notifications';
 import { isInteractiveTerminalTab, type GridNode, type TerminalGroup } from '@/lib/terminal-group-types';
 import { collectLeafIds } from '@/lib/terminal-group-reducer';
 import { getTerminalTabLabel } from '@/lib/terminal-group-utils';
-import { getBroadcastTargets, sendBroadcast, subscribeBroadcastTargets, type BroadcastTarget } from '@/lib/terminal-broadcast';
+import { getBroadcastTargets, sendBroadcast, sharedTmuxSessions, subscribeBroadcastTargets, type BroadcastTarget } from '@/lib/terminal-broadcast';
 
 interface Props {
   groups: Record<string, TerminalGroup>;
@@ -46,7 +46,8 @@ export function TerminalBroadcastDialog({ groups, gridLayout, onClose }: Props) 
   const chosen = available.filter(({ target }) => selected.includes(target));
   const stale = chosen.length !== selected.length;
   const invalid = unsafeInput.test(text.replace(/\n/g, ''));
-  const canReview = !invalid && !!text.trim() && selected.length > 0 && !stale;
+  const shared = sharedTmuxSessions(selected);
+  const canReview = !shared.size && !invalid && !!text.trim() && selected.length > 0 && !stale;
 
   function resetTargets() {
     setReview(false);
@@ -94,6 +95,9 @@ export function TerminalBroadcastDialog({ groups, gridLayout, onClose }: Props) 
             )}
           </div>
           {(stale || changed) && <p role="alert" className="text-destructive">{t('terminalBroadcast.changed')}</p>}
+          {!stale && shared.size > 0 && (
+            <p role="alert" className="text-destructive">{t('terminalBroadcast.sharedTmux')}</p>
+          )}
           {!stale && (
             <div className="max-h-48 divide-y overflow-y-auto rounded-md border">
               {!available.length && <p className="p-3 text-muted-foreground">{t('terminalBroadcast.empty')}</p>}
@@ -107,6 +111,9 @@ export function TerminalBroadcastDialog({ groups, gridLayout, onClose }: Props) 
                   )}
                   <span className="min-w-0 wrap-anywhere">
                     <bdi className="font-medium">{name}</bdi>{' '}
+                    {target.tmuxSession && shared.has(target.tmuxSession) && (
+                      <span className="text-xs font-medium text-destructive">{t('terminalBroadcast.duplicateTmux')}</span>
+                    )}
                     <span className="block text-xs text-muted-foreground">{location} · <bdi dir="ltr">{endpoint}</bdi></span>
                   </span>
                 </label>

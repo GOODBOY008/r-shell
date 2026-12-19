@@ -421,6 +421,8 @@
     "advanced": {
       "terminalOnly": "Tylko terminal",
       "terminalOnlyDesc": "Dla bram z menu. Każda karta rozpoczyna nowe logowanie i otwiera tylko terminal.",
+      "tmuxRestore": "Automatycznie przywracaj sesję tmux",
+      "tmuxRestoreDesc": "Na tym urządzeniu karty zapisanego połączenia SSH współdzielą jedną sesję. Jeśli tmux jest niedostępny, otworzy się zwykła powłoka.",
       "enableCompression": "Włącz kompresję",
       "enableCompressionDesc": "Kompresuj dane, aby poprawić wydajność na wolnych łączach",
       "keepAlive": "Podtrzymywanie połączenia",
@@ -1713,6 +1715,8 @@
     "close": "Zamknij (Esc)"
   },
   "terminalBroadcast": {
+    "sharedTmux": "Kilka kart prowadzi do tej samej sesji tmux. Zaznacz tylko jedną kartę na sesję.",
+    "duplicateTmux": "Wspólna sesja tmux",
     "title": "Wyślij do wielu terminali",
     "confirm": "Potwierdź terminale docelowe",
     "hint": "Wybierz połączone terminale i przygotuj tekst do jednorazowego wklejenia. Wysyłka nastąpi po potwierdzeniu.",

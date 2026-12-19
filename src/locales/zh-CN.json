@@ -419,6 +419,8 @@
     "advanced": {
       "terminalOnly": "仅终端",
       "terminalOnlyDesc": "适用于菜单式堡垒机。每个标签页都会重新登录，并且只打开终端。",
+      "tmuxRestore": "自动恢复 tmux 会话",
+      "tmuxRestoreDesc": "在此设备上，此已保存 SSH 连接的所有标签页共用一个会话。远端没有 tmux 时将打开普通终端。",
       "enableCompression": "启用压缩",
       "enableCompressionDesc": "压缩数据以改善慢速连接的性能",
       "keepAlive": "保持连接",
@@ -1651,6 +1653,8 @@
     "close": "关闭 (Esc)"
   },
   "terminalBroadcast": {
+    "sharedTmux": "多个标签指向同一 tmux 会话。每个会话请只保留一个标签。",
+    "duplicateTmux": "重复的 tmux 会话",
     "title": "广播输入",
     "confirm": "确认广播目标",
     "hint": "选择已连接的终端并准备一次粘贴。确认前不会发送任何内容。",

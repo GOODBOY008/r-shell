@@ -566,6 +566,7 @@ impl ConnectionManager {
         connection_id: &str,
         cols: u32,
         rows: u32,
+        tmux_session: Option<&str>,
     ) -> Result<StartedPty, PtyStartError> {
         // First try to re-attach a detached session.
         if let Some(detached) = self.take_detached_session(connection_id).await {
@@ -597,7 +598,7 @@ impl ConnectionManager {
         let pty = match client
             .read()
             .await
-            .create_pty_session(cols, rows, connection_id)
+            .create_pty_session(cols, rows, connection_id, tmux_session)
             .await
         {
             Ok(pty) => pty,
@@ -1579,6 +1580,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel::<Vec<u8>>(1);
         let (rtx, _rrx) = mpsc::channel::<(u32, u32)>(1);
         let session = PtySession {
+            tmux_session: None,
             input_tx: tx,
             output_rx: Arc::new(tokio::sync::Mutex::new(mpsc::channel::<Vec<u8>>(1).1)),
             resize_tx: rtx,
@@ -1628,6 +1630,7 @@ mod tests {
         let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>(8);
         let (resize_tx, _resize_rx) = mpsc::channel::<(u32, u32)>(1);
         let session = PtySession {
+            tmux_session: None,
             input_tx,
             output_rx: Arc::new(tokio::sync::Mutex::new(output_rx)),
             resize_tx,
@@ -1723,6 +1726,7 @@ mod tests {
         let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>(8);
         let (resize_tx, _resize_rx) = mpsc::channel::<(u32, u32)>(1);
         let session = PtySession {
+            tmux_session: None,
             input_tx,
             output_rx: Arc::new(tokio::sync::Mutex::new(output_rx)),
             resize_tx,
@@ -1759,7 +1763,10 @@ mod tests {
     #[tokio::test]
     async fn test_start_pty_missing_connection_reports_session_dead() {
         let mgr = ConnectionManager::new();
-        let err = mgr.start_pty_connection("ghost", 80, 24).await.unwrap_err();
+        let err = mgr
+            .start_pty_connection("ghost", 80, 24, None)
+            .await
+            .unwrap_err();
         assert!(matches!(err, PtyStartError::SshSessionDead(_)));
     }
 
@@ -1769,6 +1776,7 @@ mod tests {
         let (input_tx, _input_rx) = mpsc::channel::<Vec<u8>>(1);
         let (_output_tx, output_rx) = mpsc::channel::<Vec<u8>>(8);
         PtySession {
+            tmux_session: None,
             input_tx,
             output_rx: Arc::new(tokio::sync::Mutex::new(output_rx)),
             resize_tx,
@@ -2224,6 +2232,7 @@ mod tests {
             let (tx, _rx) = mpsc::channel::<Vec<u8>>(1);
             let (rtx, _rrx) = mpsc::channel::<(u32, u32)>(1);
             let session = crate::ssh::PtySession {
+                tmux_session: None,
                 input_tx: tx,
                 output_rx: Arc::new(tokio::sync::Mutex::new(mpsc::channel::<Vec<u8>>(1).1)),
                 resize_tx: rtx,
@@ -2256,6 +2265,7 @@ mod tests {
             let (tx, _rx) = mpsc::channel::<Vec<u8>>(1);
             let (rtx, _rrx) = mpsc::channel::<(u32, u32)>(1);
             let session = crate::ssh::PtySession {
+                tmux_session: None,
                 input_tx: tx,
                 output_rx: Arc::new(tokio::sync::Mutex::new(mpsc::channel::<Vec<u8>>(1).1)),
                 resize_tx: rtx,
@@ -2290,6 +2300,7 @@ mod tests {
         let (input_tx, _input_rx) = mpsc::channel::<Vec<u8>>(1);
         let (resize_tx, _resize_rx) = mpsc::channel::<(u32, u32)>(1);
         PtySession {
+            tmux_session: None,
             input_tx,
             output_rx: Arc::new(tokio::sync::Mutex::new(mpsc::channel::<Vec<u8>>(1).1)),
             resize_tx,
@@ -2317,7 +2328,7 @@ mod tests {
         // escalate to SshSessionDead (frontend then does a full reconnect)
         // instead of reattaching the dead shell.
         let err = mgr
-            .start_pty_connection("zombie-1", 80, 24)
+            .start_pty_connection("zombie-1", 80, 24, None)
             .await
             .unwrap_err();
         assert!(matches!(err, PtyStartError::SshSessionDead(_)));
@@ -2330,17 +2341,22 @@ mod tests {
     async fn reattach_delivers_shell_exit_and_ignores_close_from_previous_reader() {
         let mgr = ConnectionManager::new();
         let (resize, _sizes) = mpsc::channel(1);
-        let old = mgr
-            .attach_pty("shell", Arc::new(fake_pty_session(resize)), false)
-            .await;
+        let mut session = fake_pty_session(resize);
+        let token = "ffffffffffffffffffffffffffffffff";
+        session.tmux_session = Some(token.into());
+        let old = mgr.attach_pty("shell", Arc::new(session), false).await;
         let reason = PtyEnd::Exited { exit_code: Some(0) };
         old.session.end.set(reason.clone()).unwrap();
         mgr.detach_pty_connection("shell", Some(old.generation))
             .await
             .unwrap();
 
-        let next = mgr.start_pty_connection("shell", 80, 24).await.unwrap();
+        let next = mgr
+            .start_pty_connection("shell", 80, 24, Some("0123456789abcdef0123456789abcdef"))
+            .await
+            .unwrap();
         assert!(next.reattached);
+        assert_eq!(next.session.tmux_session.as_deref(), Some(token));
         assert_ne!(old.generation, next.generation);
         mgr.close_pty_connection("shell", Some(old.generation))
             .await
