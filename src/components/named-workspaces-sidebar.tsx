@@ -1,0 +1,173 @@
+import { useEffect, useState } from 'react';
+import { Layers, MoreHorizontal, Pencil, Save, Trash2 } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { ConnectionStorageManager } from '@/lib/connection-storage';
+import { useDashboards } from '@/lib/use-dashboards';
+import { useTerminalGroups } from '@/lib/terminal-group-context';
+import { notify } from '@/lib/notifications';
+import {
+  captureWorkspace, MAX_WORKSPACE_NAME, readWorkspaces, resolveWorkspace, saveWorkspaces,
+  WORKSPACES_KEY, workspaceTabs, type NamedWorkspace,
+} from '@/lib/named-workspaces';
+import { Button } from './ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from './ui/dropdown-menu';
+import { Input } from './ui/input';
+import { Label } from './ui/label';
+
+function load() {
+  try { return readWorkspaces(); } catch { return null; }
+}
+
+type Action = { mode: 'create' } | { mode: 'rename' | 'update' | 'delete'; item: NamedWorkspace };
+
+export function NamedWorkspacesSidebar({ onPending }: { onPending: (pending: ReadonlyMap<string, string>) => void }) {
+  const { t } = useTranslation();
+  const { state, dispatch } = useTerminalGroups();
+  const catalog = useDashboards();
+  const [items, setItems] = useState(load);
+  const [action, setAction] = useState<Action>();
+  const [name, setName] = useState('');
+  const [error, setError] = useState(false);
+
+  useEffect(() => {
+    const refresh = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== WORKSPACES_KEY) return;
+      setItems(load());
+      if (action) {
+        setAction(undefined);
+        notify.error(t('namedWorkspaces.changed'));
+      }
+    };
+    window.addEventListener('storage', refresh);
+    return () => window.removeEventListener('storage', refresh);
+  }, [action, t]);
+
+  const capture = captureWorkspace(state, catalog);
+  const tabs = capture ? workspaceTabs(capture).length : 0;
+  const omitted = Object.keys(state.tabToGroupMap).length - tabs;
+  const editing = action?.mode === 'create' || action?.mode === 'rename';
+  const saving = action?.mode === 'create' || action?.mode === 'update';
+  const trimmed = name.trim();
+  const duplicate = editing && items?.some(item =>
+    (action.mode === 'create' || item.id !== action.item.id) && item.name.toLowerCase() === trimmed.toLowerCase());
+
+  function edit(next: Action) {
+    setName(next.mode === 'create' ? '' : next.item.name);
+    setError(false);
+    setAction(next);
+  }
+
+  function commit() {
+    if (!action || !items || duplicate || !trimmed || (saving && !capture)) return;
+    try {
+      const current = readWorkspaces();
+      // Another window may have renamed or removed a workspace during editing.
+      if (JSON.stringify(current) !== JSON.stringify(items)) {
+        setItems(current);
+        setAction(undefined);
+        notify.error(t('namedWorkspaces.changed'));
+        return;
+      }
+      let next: NamedWorkspace[];
+      if (action.mode === 'create') {
+        if (!capture) return;
+        next = [...items, { id: crypto.randomUUID(), name: trimmed, layout: capture }];
+      } else if (action.mode === 'delete') {
+        next = items.filter(item => item.id !== action.item.id);
+      } else {
+        next = items.map(item => item.id !== action.item.id ? item :
+          { ...item, name: trimmed, layout: action.mode === 'update' && capture ? capture : item.layout });
+      }
+      saveWorkspaces(next);
+      setItems(next);
+      setAction(undefined);
+    } catch { setError(true); }
+  }
+
+  function open(item: NamedWorkspace) {
+    const { layout, existingBoard, skipped, pending } = resolveWorkspace(item, {
+      connections: ConnectionStorageManager.getConnections(), boards: catalog.boards,
+    }, state);
+    if (layout) {
+      onPending(pending);
+      dispatch({ type: 'OPEN_WORKSPACE', layout });
+    } else if (existingBoard) {
+      const groupId = state.tabToGroupMap[existingBoard];
+      dispatch({ type: 'ACTIVATE_GROUP', groupId });
+      dispatch({ type: 'ACTIVATE_TAB', groupId, tabId: existingBoard });
+    }
+    if (skipped) notify.error(t('namedWorkspaces.skipped', { skipped }));
+  }
+
+  return (
+    <div className="flex h-full min-h-0 flex-col bg-sidebar">
+      <div className="shrink-0 space-y-2 p-3">
+        <Button variant="outline" size="sm" className="h-auto w-full whitespace-normal text-xs"
+          onClick={() => edit({ mode: 'create' })} disabled={!items || !capture}>
+          <Save className="size-4" />{t('namedWorkspaces.create')}
+        </Button>
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          {t(capture || items?.length ? 'namedWorkspaces.openHint' : 'namedWorkspaces.emptyHint')}
+        </p>
+        {!items && <p role="alert" className="text-xs text-destructive">{t('namedWorkspaces.readError')}</p>}
+      </div>
+      <div className="min-h-0 flex-1 space-y-1 overflow-auto px-2">
+        {items?.map(item => (
+          <div key={item.id} className="flex items-center rounded-lg hover:bg-accent">
+            <button className="flex min-w-0 flex-1 items-center gap-2 rounded-md p-2 text-start focus-visible:ring-2 focus-visible:ring-ring"
+              title={item.name} aria-label={t('namedWorkspaces.open', { name: item.name })}
+              onClick={event => { if (event.detail < 2) open(item); }}>
+              <Layers className="size-4 shrink-0 text-muted-foreground" />
+              <span className="min-w-0">
+                <span className="block truncate text-sm font-medium">{item.name}</span>
+                <span className="block text-xs text-muted-foreground">{t('namedWorkspaces.tabs', { count: workspaceTabs(item.layout).length })}</span>
+              </span>
+            </button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button size="icon" variant="ghost" className="me-1 size-7 shrink-0" aria-label={t('namedWorkspaces.actions', { name: item.name })}>
+                  <MoreHorizontal className="size-4" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onSelect={() => edit({ mode: 'update', item })} disabled={!capture}><Save />{t('namedWorkspaces.update')}</DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => edit({ mode: 'rename', item })}><Pencil />{t('common.rename')}</DropdownMenuItem>
+                <DropdownMenuItem className="text-destructive" onSelect={() => edit({ mode: 'delete', item })}><Trash2 />{t('common.delete')}</DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        ))}
+      </div>
+      {action && <Dialog open onOpenChange={show => { if (!show) setAction(undefined); }}>
+        <DialogContent className="inset-0! m-auto! h-fit max-h-[calc(100dvh-2rem)] translate-x-0! translate-y-0! overflow-auto sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t(`namedWorkspaces.${action.mode}`)}</DialogTitle>
+            <DialogDescription className="break-words">
+              {saving ? t('namedWorkspaces.saveHint', { tabs: t('namedWorkspaces.tabs', { count: tabs }), omitted }) :
+                action.mode === 'delete' ? t('namedWorkspaces.deleteHint', { name }) : t('namedWorkspaces.renameHint')}
+            </DialogDescription>
+          </DialogHeader>
+          <form className="space-y-4" onSubmit={event => { event.preventDefault(); commit(); }}>
+            {editing && <div className="space-y-2">
+              <Label htmlFor="workspace-name">{t('namedWorkspaces.name')}</Label>
+              <Input id="workspace-name" value={name} onChange={event => setName(event.target.value)}
+                autoFocus required maxLength={MAX_WORKSPACE_NAME} />
+            </div>}
+            {action.mode === 'update' && <p className="break-words text-sm">{t('namedWorkspaces.replaceHint', { name })}</p>}
+            {(duplicate || error) && <p role="alert" className="text-sm text-destructive">
+              {t(duplicate ? 'namedWorkspaces.duplicate' : 'namedWorkspaces.saveError')}
+            </p>}
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setAction(undefined)}>{t('common.cancel')}</Button>
+              <Button type="submit" variant={action.mode === 'delete' ? 'destructive' : 'default'}
+                disabled={!trimmed || duplicate || (saving && !capture)}>
+                {t(action.mode === 'delete' ? 'common.delete' : 'common.save')}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>}
+    </div>
+  );
+}
