@@ -143,6 +143,21 @@ describe('SystemMonitor overview', () => {
     expect(within(topology).getByText('Efficiency core · 1 thread')).toBeTruthy();
     expect(screen.getByRole('meter', { name: 'Logical CPU 0 (Efficiency core): 100%' })).toBeTruthy();
     expect(screen.getByRole('meter', { name: 'Logical CPU 3 (Performance core): 0%' })).toBeTruthy();
+    const rings = within(screen.getByRole('group', { name: 'Per-CPU usage' })).getAllByRole('meter');
+    expect(rings.map(ring => ring.textContent)).toEqual(['3', '8', '0']);
+    expect(rings[0].querySelector('.overview-gauge-value')).toBeNull();
+    expect(rings[1].querySelector('.overview-gauge-value')?.getAttribute('stroke-dasharray')).toBe('12 100');
+    expect(rings[2].querySelector('.overview-gauge-value')?.getAttribute('stroke')).toBe('var(--destructive)');
+    fireEvent.focus(rings[1]);
+    const detail = screen.getByText('CPU 8').parentElement!;
+    expect(within(detail).getByText('Performance core')).toBeTruthy();
+    expect(within(detail).getByText('12%')).toBeTruthy();
+    fireEvent.mouseEnter(rings[2]);
+    expect(within(detail).getByText('CPU 0')).toBeTruthy();
+    fireEvent.mouseLeave(rings[2]);
+    expect(within(detail).getByText('CPU 8')).toBeTruthy();
+    fireEvent.blur(rings[1]);
+    expect(within(detail).getByText('Overall · 3 logical CPUs')).toBeTruthy();
   });
 
   it('surfaces busy high-numbered CPUs and lets users expand and collapse all readings', async () => {
@@ -537,6 +552,21 @@ describe('SystemMonitor overview lifecycle', () => {
   const tick = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
   const statsCalls = () => mocks.invoke.mock.calls.filter(([command]) => command === 'get_system_stats');
   const chart = () => JSON.parse(screen.getByLabelText('CPU and memory usage history').getAttribute('data-history') || '[]');
+
+  it('keeps idle CPU samples visible and leaves gaps in the histogram for missing readings', async () => {
+    setupInvoke({ cpu_percent: 0 });
+    const { container } = render(<SystemMonitor connectionId="conn-1" />);
+    await tick();
+    setupInvoke({ cpu_percent: undefined });
+    await tick(5000);
+    setupInvoke({ cpu_percent: 65 });
+    await tick(5000);
+    const bars = container.querySelectorAll('.overview-cpu-history rect');
+    expect(bars).toHaveLength(2);
+    expect(bars[0].hasAttribute('data-idle')).toBe(true);
+    expect(bars[1].getAttribute('height')).toBe('65');
+    expect(Number(bars[1].getAttribute('x')) - Number(bars[0].getAttribute('x'))).toBe(8);
+  });
 
   it('samples at five seconds, retains history during a pause, and marks the gap', async () => {
     const { rerender } = render(<SystemMonitor connectionId="conn-1" />);

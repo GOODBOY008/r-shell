@@ -1812,7 +1812,7 @@
         "efficiency": "Rdzeń energooszczędny",
         "low_power_efficiency": "Rdzeń o niskim poborze energii"
       },
-      "cpuHelp": "Łączne użycie jest średnią dla procesorów logicznych, w tym wątków sprzętowych. Każdy słupek oznacza jeden procesor logiczny: wysokość wskazuje użycie; pomarańczowy oznacza co najmniej 75%, czerwony co najmniej 90%. Najedź na słupek lub ustaw na nim fokus, aby zobaczyć numer i dokładne użycie. Paski oznaczają niedostępne dane.",
+      "cpuHelp": "Każdy pierścień pokazuje użycie jednego procesora logicznego. Kolor bursztynowy oznacza co najmniej 75% użycia, a czerwony co najmniej 90%. Przerywany pierścień oznacza brak danych. Najedź na pierścień lub ustaw na nim fokus, aby zobaczyć numer procesora i dokładne użycie.",
       "perCpuUnavailable": "Użycie poszczególnych CPU jest niedostępne na tym hoście"
     }
   },

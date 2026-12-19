@@ -1785,7 +1785,7 @@
         "efficiency": "Núcleo de eficiência",
         "low_power_efficiency": "Núcleo de eficiência de baixo consumo"
       },
-      "cpuHelp": "O uso geral é a média de todas as CPUs lógicas, incluindo threads de hardware. Cada barra representa uma CPU lógica e a altura indica o uso. Âmbar indica pelo menos 75% e vermelho, pelo menos 90%. Passe o cursor sobre uma barra ou dê foco a ela para ver o número e o uso exato. Barras listradas indicam dados indisponíveis.",
+      "cpuHelp": "Cada anel mostra o uso de uma CPU lógica. Âmbar indica uso de pelo menos 75% e vermelho, de pelo menos 90%. Um anel tracejado indica uma leitura indisponível. Passe o cursor sobre um anel ou dê foco a ele para ver o número da CPU e o uso exato.",
       "perCpuUnavailable": "O uso por CPU não está disponível neste host"
     }
   },
