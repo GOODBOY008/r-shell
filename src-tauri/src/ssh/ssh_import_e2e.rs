@@ -168,7 +168,7 @@ async fn direct_single_and_double_jump_terminal_command_sftp_editor_and_parallel
             "target"
         );
         let pty = client
-            .create_pty_session(80, 24, "import-fixture")
+            .create_pty_session(80, 24, "import-fixture", None)
             .await
             .unwrap();
         pty.input_tx

@@ -6,6 +6,7 @@ import type {
   TerminalGroupAction,
   TerminalGroupState,
   TerminalTab,
+  WorkspaceLayout,
 } from './terminal-group-types';
 
 // ── Grid tree helpers ──
@@ -102,7 +103,7 @@ function normalizeSizes(sizes: number[]): number[] {
 }
 
 /** Collect all leaf groupIds from the tree */
-function collectLeafIds(node: GridNode): string[] {
+export function collectLeafIds(node: GridNode): string[] {
   if (node.type === 'leaf') return [node.groupId];
   return node.children.flatMap(collectLeafIds);
 }
@@ -603,6 +604,7 @@ export function terminalGroupReducer(
       newTabs[tabIndex] = {
         ...newTabs[tabIndex],
         connectionStatus: status,
+        ...(status === 'connected' && newTabs[tabIndex].workspacePending ? { workspacePending: undefined } : {}),
         ...(action.terminalOnly !== undefined ? { terminalOnly: action.terminalOnly } : {}),
         ...(action.rdpResolution !== undefined ? { rdpResolution: action.rdpResolution } : {}),
         ...(action.rdpScalingMode !== undefined ? { rdpScalingMode: action.rdpScalingMode } : {}),
@@ -675,6 +677,35 @@ export function terminalGroupReducer(
         ...state,
         gridLayout: updateSizes(state.gridLayout, action.path, action.sizes),
       };
+    }
+
+    case 'OPEN_WORKSPACE': {
+      // Allocate group IDs against the latest state. Keeping the old tree
+      // intact preserves live PTYs, unsaved editor buffers and unread flags.
+      const occupied = Object.values(state.groups).some(group => group.tabs.length);
+      const groups = occupied ? { ...state.groups } : {};
+      const tabToGroupMap = occupied ? { ...state.tabToGroupMap } : {};
+      let nextGroupId = state.nextGroupId;
+      let focused: string | undefined;
+      let duplicate = false;
+      function insert(node: WorkspaceLayout<TerminalTab>): GridNode {
+        if (node.type === 'branch') return { ...node, children: node.children.map(insert) };
+        const groupId = String(nextGroupId++);
+        if (!focused || node.focused) focused = groupId;
+        const tabs = node.tabs;
+        groups[groupId] = { id: groupId, tabs, activeTabId: tabs[node.active].id };
+        for (const tab of tabs) {
+          if (tabToGroupMap[tab.id]) duplicate = true;
+          tabToGroupMap[tab.id] = groupId;
+        }
+        return { type: 'leaf', groupId };
+      }
+      const added = insert(action.layout);
+      if (!focused || duplicate) return state;
+      const gridLayout: GridNode = occupied
+        ? { type: 'branch', direction: 'horizontal', children: [state.gridLayout, added], sizes: [50, 50] }
+        : added;
+      return { groups, gridLayout, activeGroupId: focused, nextGroupId, tabToGroupMap };
     }
 
     case 'RESET_LAYOUT': {

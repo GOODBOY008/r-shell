@@ -30,6 +30,7 @@ fn registered_commands() -> BTreeSet<String> {
         "commands::",
         "config_sync::",
         "local_shell::",
+        "session_logs::",
     ] {
         let mut rest = lib.as_str();
         while let Some(idx) = rest.find(prefix) {
@@ -189,6 +190,8 @@ fn file_viewer_does_not_grant_sensitive_or_font_mutation_commands() {
         "allow-local-shell-start",
         "allow-local-shell-close",
         "allow-ssh-connect",
+        "allow-ssh-session-log-settings",
+        "allow-open-ssh-session-logs",
         "allow-credential-open",
         "allow-custom-font-delete",
         "allow-custom-font-migrate",

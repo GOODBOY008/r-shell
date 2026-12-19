@@ -390,6 +390,88 @@ describe('edit advanced options round-trip (real storage)', () => {
     await waitFor(() => expect(onSave).toHaveBeenCalled());
     expect(ConnectionStorageManager.getConnection('imported')).toMatchObject({ ...endpoint, name: 'Custom label', notes: 'Keep notes', sshConfigSource: saved.sshConfigSource });
   });
+  it('saves tmux restore locally, only on request, and disables it for menu gateways', async () => {
+    const saved = ConnectionStorageManager.saveConnectionWithId('ssh-1', {
+      name: 'Build server', host: 'build.test', port: 22, protocol: 'SSH', username: 'ops', authMethod: 'password',
+    });
+    const open = () => render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={vi.fn()}
+      editingConnection={toConnectionConfig(ConnectionStorageManager.getConnection(saved.id)!)} />);
+    const toggle = () => screen.getByRole('switch', { name: 'Automatically restore tmux' });
+    const dialog = open();
+    await switchToAdvancedTab();
+    expect(toggle().getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(toggle());
+    expect(ConnectionStorageManager.getTmuxSession(saved.id)).toBeUndefined();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(ConnectionStorageManager.getTmuxSession(saved.id)).toMatch(/^[a-f0-9]{32}$/));
+    dialog.unmount();
+
+    open();
+    await switchToAdvancedTab();
+    expect(toggle().getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(screen.getByRole('switch', { name: 'Terminal only' }));
+    expect(toggle().hasAttribute('disabled')).toBe(true);
+    expect(toggle().getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(ConnectionStorageManager.getTmuxSession(saved.id)).toBeUndefined());
+  });
+
+  it('does not launch a pending SSH login if the tmux opt-out could not be saved', async ({ onTestFinished }) => {
+    const saved = ConnectionStorageManager.saveConnectionWithId('pending', {
+      name: 'Server', host: 'build.test', port: 22, protocol: 'SSH', username: 'ops', authMethod: 'password',
+    });
+    ConnectionStorageManager.setTmuxRestore(saved.id, true);
+    const error = vi.spyOn(notify, 'error').mockImplementation(() => {});
+    const save = vi.spyOn(ConnectionStorageManager, 'setTmuxRestore').mockImplementation(() => { throw new Error('quota'); });
+    onTestFinished(() => { save.mockRestore(); error.mockRestore(); });
+    const onSave = vi.fn();
+    render(<ConnectionDialog open pendingLogin onOpenChange={vi.fn()} onConnect={vi.fn()} onSave={onSave}
+      editingConnection={toConnectionConfig(saved)} />);
+    await switchToAdvancedTab();
+    fireEvent.click(screen.getByRole('switch', { name: 'Automatically restore tmux' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(error).toHaveBeenCalledWith('Could not save settings'));
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('binds an unsaved tmux opt-in to the selected route, even during a pending login', async () => {
+    const saved = ConnectionStorageManager.saveConnectionWithId('ssh-pending', {
+      name: 'Server', host: 'first.test', port: 22, protocol: 'SSH', username: 'ops', authMethod: 'password',
+    });
+    const onSave = vi.fn();
+    render(<ConnectionDialog open pendingLogin onOpenChange={vi.fn()} onConnect={vi.fn()} onSave={onSave}
+      editingConnection={toConnectionConfig(saved)} />);
+    await switchToAdvancedTab();
+    fireEvent.click(screen.getByRole('switch', { name: 'Automatically restore tmux' }));
+    fireEvent.mouseDown(screen.getByRole('tab', { name: 'Connection' }), { button: 0 });
+    fireEvent.change(screen.getByLabelText('Host'), { target: { value: 'second.test' } });
+    await switchToAdvancedTab();
+    expect(screen.getByRole('switch', { name: 'Automatically restore tmux' }).getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    expect(ConnectionStorageManager.getConnection(saved.id)?.host).toBe('second.test');
+    expect(ConnectionStorageManager.getTmuxSession(saved.id)).toBeUndefined();
+  });
+
+  it('enables tmux for a new saved SSH connection but never a one-off login', async () => {
+    vi.mocked(invoke).mockImplementation(async command => command === 'ssh_connect' ? { success: true } : []);
+    const connected = vi.fn();
+    render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={connected} />);
+    fireEvent.change(screen.getByLabelText('Connection Name'), { target: { value: 'Build' } });
+    fireEvent.change(screen.getByLabelText('Host'), { target: { value: 'build.test' } });
+    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'ops' } });
+    await switchToAdvancedTab();
+    const persist = screen.getByRole('switch', { name: 'Save as persistent connection' });
+    const toggle = screen.getByRole('switch', { name: 'Automatically restore tmux' });
+    fireEvent.click(persist);
+    expect(toggle.hasAttribute('disabled')).toBe(true);
+    fireEvent.click(persist);
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+    await waitFor(() => expect(connected).toHaveBeenCalledOnce());
+    expect(ConnectionStorageManager.getTmuxSession(connected.mock.calls[0][0].id)).toBeDefined();
+  });
+
   it('persists and reopens terminal-only mode through the saved connection editor', async () => {
     const saved = ConnectionStorageManager.saveConnectionWithId('menu', {
       name: 'Gateway', host: 'menu.example', port: 22, protocol: 'SSH', username: 'ops', authMethod: 'password',

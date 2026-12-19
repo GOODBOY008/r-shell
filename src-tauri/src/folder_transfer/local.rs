@@ -54,7 +54,7 @@ pub(super) fn component(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-fn no_link(path: &Path) -> io::Result<fs::Metadata> {
+pub(crate) fn no_link(path: &Path) -> io::Result<fs::Metadata> {
     let metadata = fs::symlink_metadata(path)?;
     #[cfg(windows)]
     {

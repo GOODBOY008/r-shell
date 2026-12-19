@@ -8,6 +8,12 @@ export type GridNode =
   | { type: 'leaf'; groupId: string }
   | { type: 'branch'; direction: 'horizontal' | 'vertical'; children: GridNode[]; sizes: number[] };
 
+// Workspace panes use positions for selection so a snapshot never depends on
+// live terminal or group IDs.
+export type WorkspaceLayout<T> =
+  | { type: 'leaf'; tabs: T[]; active: number; focused: boolean }
+  | { type: 'branch'; direction: 'horizontal' | 'vertical'; children: WorkspaceLayout<T>[]; sizes: number[] };
+
 /** 终端标签页 */
 export interface TerminalTab {
   id: string;
@@ -25,6 +31,9 @@ export interface TerminalTab {
   host?: string;
   username?: string;
   originalConnectionId?: string;
+  /** Never persist a pending workspace's endpoint. A declined automatic
+   * login must still require review after an application restart. */
+  workspacePending?: 'restore' | 'review';
   connectionStatus: 'connected' | 'connecting' | 'disconnected' | 'pending';
   reconnectCount: number;
   /** Transient UI state; absent means read. Never persisted with the layout. */
@@ -77,8 +86,9 @@ export type TerminalGroupAction =
   | { type: 'ACKNOWLEDGE_TAB_OUTPUT'; tabId: string }
   | { type: 'UPDATE_TAB_STATUS'; tabId: string; status: TerminalTab['connectionStatus']; terminalOnly?: boolean; rdpResolution?: string; rdpScalingMode?: DesktopScalingMode }
   | { type: 'UPDATE_TAB_NAME'; tabId: string; name: string }
-  | { type: 'UPDATE_TAB_CONNECTION'; tabId: string; connection: Pick<TerminalTab, 'name' | 'host' | 'username' | 'protocol' | 'tabType' | 'terminalOnly'> }
+  | { type: 'UPDATE_TAB_CONNECTION'; tabId: string; connection: Pick<TerminalTab, 'name' | 'host' | 'username' | 'protocol' | 'tabType' | 'terminalOnly' | 'workspacePending'> }
   | { type: 'RECONNECT_TAB'; tabId: string; terminalOnly?: boolean }
   | { type: 'UPDATE_GRID_SIZES'; path: number[]; sizes: number[] }
+  | { type: 'OPEN_WORKSPACE'; layout: WorkspaceLayout<TerminalTab> }
   | { type: 'RESET_LAYOUT' }
   | { type: 'RESTORE_LAYOUT'; state: TerminalGroupState };

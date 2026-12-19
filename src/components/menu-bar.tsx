@@ -43,6 +43,7 @@ import {
   Search, 
   Settings, 
   RefreshCw,
+  RadioTower,
   Download,
   Scissors,
   ArrowRight,
@@ -60,6 +61,7 @@ import {
 } from 'lucide-react';
 
 interface MenuBarProps {
+  onBroadcast?: () => void;
   onNewConnection?: () => void;
   onOpenConnection?: () => void;
   onSaveConnection?: () => void;
@@ -105,6 +107,7 @@ interface MenuBarProps {
 }
 
 export function MenuBar({
+  onBroadcast,
   onNewConnection,
   onOpenConnection,
   onSaveConnection,
@@ -493,6 +496,16 @@ export function MenuBar({
             </Tooltip>
           )}
 
+          {onBroadcast && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={onBroadcast} aria-label={t('terminalBroadcast.title')}>
+                  <RadioTower className="size-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{t('terminalBroadcast.title')}</TooltipContent>
+            </Tooltip>
+          )}
           <Separator orientation="vertical" className="h-4 mx-1" />
 
           <Tooltip>

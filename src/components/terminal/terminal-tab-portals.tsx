@@ -216,7 +216,7 @@ function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab
         onDisconnected={() => handleConnectionStatusChange(tab.id, 'disconnected')}
       />
     );
-  } else if (tab.tabType === 'file-browser') {
+  } else if (tab.tabType === 'file-browser' && tab.connectionStatus !== 'pending') {
     content = (
       <FileBrowserView
         onOpenInEditor={(path, name) => {

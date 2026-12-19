@@ -22,6 +22,7 @@ mod quit_guard;
 mod rdp;
 mod rdp_keymap;
 mod remote_editor;
+mod session_logs;
 mod sftp_client;
 mod sftp_transfer;
 mod socks_proxy;
@@ -352,6 +353,9 @@ pub fn run() {
             move |app| {
                 // Let the connection manager emit SOCKS proxy list changes
                 connection_manager_clone.set_app_handle(app.handle().clone());
+                if session_logs::install(app.handle()).is_err() {
+                    tracing::warn!("SSH session logging is unavailable");
+                }
 
                 // RDP server certificates are pinned TOFU-style (like the SSH
                 // client's known_hosts); the fingerprint store lives in the
@@ -659,6 +663,8 @@ pub fn run() {
             managed_keys::managed_key_import,
             managed_keys::managed_key_update,
             managed_keys::managed_key_delete,
+            session_logs::ssh_session_log_settings,
+            session_logs::open_ssh_session_logs,
             commands::list_ssh_key_passphrases,
             commands::forget_ssh_key_passphrase,
             // In-app updater (channel endpoints + Homebrew detection)
@@ -699,6 +705,9 @@ pub fn run() {
             }
             tauri::RunEvent::Exit => {
                 crate::rdp::clipboard::shutdown();
+                if let Some(logs) = app.try_state::<session_logs::SessionLogs>() {
+                    tauri::async_runtime::block_on(logs.shutdown());
+                }
                 let shells = app.state::<Arc<local_shell::LocalShells>>();
                 tauri::async_runtime::block_on(shells.shutdown());
             }
