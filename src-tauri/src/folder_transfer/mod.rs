@@ -21,6 +21,7 @@ use crate::{
     sftp_transfer::{CANCEL_ERROR, PROGRESS_INTERVAL},
 };
 use files::Remote;
+pub(crate) use local::{component, is_link, no_link};
 use local::{Destination, Tree};
 
 #[derive(Clone, Copy, Serialize)]

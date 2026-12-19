@@ -123,9 +123,9 @@ Close a terminal tab to cancel a pending connection or release its socket or ser
 ### 🔄 Directory Synchronization
 
 - **4-step sync wizard** — Configure → Compare → Review → Sync
-- **Sync directions** — Local-to-Remote or Remote-to-Local
+- **Sync directions** — Choose Local → Remote to upload or Remote → Local to download. The destination receives missing files and directories, including empty folders. Change any option to discard the preview and compare again.
 - **Comparison criteria** — Size, modified time, or both
-- **Diff preview** — Per-item checkboxes with upload/download/delete/skip actions
+- **Diff preview** — Check the files to transfer. Selecting a nested file includes its missing parent directories. Symlinks and file/folder conflicts require manual review. Only uploads offer remote deletion, and each deletion starts unchecked.
 - **Exclude patterns** — Skip `.git`, `node_modules`, `.DS_Store`, etc.
 
 ### 📊 System Monitoring

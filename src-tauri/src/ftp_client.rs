@@ -282,6 +282,10 @@ impl FtpClient {
             }
             Err(error) => return Err(error.into()),
         };
+        Self::parse_folder_entries(lines)
+    }
+
+    fn parse_folder_entries(lines: Vec<String>) -> Result<Vec<FileEntry>> {
         let mut entries = Vec::new();
         for line in lines {
             let facts = line.split_once(' ').map_or("", |(facts, _)| facts);
@@ -296,6 +300,17 @@ impl FtpClient {
             if matches!(file.name(), "." | "..") {
                 continue;
             }
+            // MLSD timestamps are UTC, like local sync's Unix timestamps.
+            // The parser substitutes the epoch when Modify is absent.
+            let modified = facts
+                .split(';')
+                .any(|fact| {
+                    fact.split_once('=')
+                        .is_some_and(|(key, _)| key.eq_ignore_ascii_case("modify"))
+                })
+                .then(|| file.modified().duration_since(std::time::UNIX_EPOCH).ok())
+                .flatten()
+                .map(|time| crate::commands::format_unix_timestamp(time.as_secs() as i64));
             entries.push(FileEntry {
                 name: file.name().to_owned(),
                 size: file.size() as u64,
@@ -307,7 +322,7 @@ impl FtpClient {
                     FileEntryType::File
                 },
                 permissions: None,
-                modified: None,
+                modified,
                 owner: None,
                 group: None,
             });
@@ -1015,6 +1030,11 @@ mod tests {
             entries.iter().map(|e| &e.name).collect::<Vec<_>>()
         );
 
+        let sync_entries = client.folder_entries(test_dir).await.expect("sync listing");
+        assert!(sync_entries
+            .iter()
+            .any(|e| e.name == "hello.txt" && e.size == uploaded_bytes));
+
         // 4d. Download the file and verify contents
         let tmp_download = std::env::temp_dir().join("rshell_e2e_download.txt");
         let downloaded_bytes = client
@@ -1078,6 +1098,21 @@ mod tests {
 
         client.disconnect().await.ok();
         eprintln!("FTP CRUD E2E test PASSED ✓");
+    }
+
+    #[test]
+    fn sync_mlsd_preserves_hidden_names_spaces_and_modification_time() {
+        let entries = FtpClient::parse_folder_entries(vec![
+            "type=cdir; .".into(),
+            "type=file;size=7;Modify=20240405112233; .hidden  file".into(),
+            "type=dir;  leading space".into(),
+        ])
+        .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, ".hidden  file");
+        assert_eq!(entries[0].modified.as_deref(), Some("2024-04-05 11:22:33"));
+        assert_eq!(entries[1].name, " leading space");
+        assert_eq!(entries[1].modified, None);
     }
 
     // ---- 5. Parse FTP LIST line -------------------------------------------
