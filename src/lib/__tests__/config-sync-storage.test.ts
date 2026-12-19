@@ -175,12 +175,16 @@ describe('portable configuration projection', () => {
   });
 
   it('round trips all defaults without change and preserves device-only preferences', () => {
-    localStorage.setItem('sshClientSettings', JSON.stringify({ autostart: true, hostKeyVerification: false, updateProxy: 'http://127.0.0.1:8080' }));
+    const deviceSettings = {
+      autostart: true, hostKeyVerification: false, updateProxy: 'http://127.0.0.1:8080',
+      copyOnSelect: true, rightClickPaste: true,
+    };
+    localStorage.setItem('sshClientSettings', JSON.stringify(deviceSettings));
     const before = readStorageImage(); const records = captureConfig(before);
-    expect(records['settings/autostart']).toBeUndefined();
+    for (const key of Object.keys(deviceSettings)) expect(records[`settings/${key}`]).toBeUndefined();
     writeStorageImage(buildStorageImage(snapshot(records), before, false));
     expect(stable(captureConfig())).toBe(stable(records));
-    expect(JSON.parse(localStorage.getItem('sshClientSettings')!)).toMatchObject({ autostart: true, hostKeyVerification: false, updateProxy: 'http://127.0.0.1:8080' });
+    expect(JSON.parse(localStorage.getItem('sshClientSettings')!)).toMatchObject(deviceSettings);
   });
 
   it('strips every local path and nested credential, not just top-level passwords', () => {

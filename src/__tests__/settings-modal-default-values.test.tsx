@@ -45,6 +45,27 @@ function selectValue(name: string, expected: string) {
 }
 
 describe('SettingsModal default values', () => {
+  it('lets users opt into the two terminal mouse gestures independently', () => {
+    const view = render(<SettingsModal open onOpenChange={vi.fn()} />);
+    const copy = () => screen.getByRole('switch', { name: 'Copy on selection' });
+    const paste = () => screen.getByRole('switch', { name: 'Paste on right-click' });
+    expect(copy().getAttribute('aria-checked')).toBe('false');
+    expect(paste().getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(copy());
+    expect(localStorage.getItem(APP_SETTINGS_STORAGE_KEY)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
+    view.rerender(<SettingsModal open={false} onOpenChange={vi.fn()} />);
+    view.rerender(<SettingsModal open onOpenChange={vi.fn()} />);
+    expect(copy().getAttribute('aria-checked')).toBe('true');
+    expect(paste().getAttribute('aria-checked')).toBe('false');
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search settings' }), { target: { value: 'paste' } });
+    fireEvent.click(paste());
+    fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
+    expect(JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY)!)).toMatchObject({
+      copyOnSelect: true, rightClickPaste: true,
+    });
+  });
+
   it('saves the local shell path only on this device and restores automatic selection when cleared', () => {
     const onOpenChange = vi.fn();
     const view = render(<SettingsModal open onOpenChange={onOpenChange} />);
@@ -215,6 +236,7 @@ describe('SettingsModal default values', () => {
   });
 
   it('restores visible defaults and persists them after reset', () => {
+    localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ copyOnSelect: true, rightClickPaste: true }));
     localStorage.setItem('terminalAppearance', JSON.stringify({ fontFamily: 'Consolas, monospace' }));
     localStorage.setItem('rshell-editor-config', JSON.stringify({ fontFamily: 'Consolas, monospace' }));
     localStorage.setItem('r-shell-language', 'pl');

@@ -85,6 +85,12 @@ Windows/Linux and click to open an HTTP or HTTPS link in your default browser.
 Ordinary clicks and drags still select text. A localhost link opens on the
 computer running R-Shell, even when a remote command printed it.
 
+In **Settings → Terminal → Mouse and Clipboard**, you can enable **Copy on
+selection** and **Paste on right-click** separately. Both are off by default.
+Drag to select text or double-click a word to copy it. With right-click paste
+enabled, use Shift+right-click for the menu. Programs that capture mouse input,
+such as tmux with mouse mode enabled, keep their right-click behavior.
+
 For implementation, `src/lib/shortcut-registry.ts` is the source of command IDs,
 defaults, scopes, terminal alternatives, conflict rules, and saved overrides.
 `src/lib/keyboard-shortcut-model.ts` supplies shared parsing, matching, labels, and

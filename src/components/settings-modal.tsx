@@ -64,7 +64,7 @@ import {
   type SettingsState,
 } from './settings/shared';
 import { readLocalShellPath, saveLocalShellPath } from '../lib/local-shell-settings';
-import { LocalShellSetting, TerminalSection } from './settings/terminal-section';
+import { LocalShellSetting, TerminalMouseSettings, TerminalSection } from './settings/terminal-section';
 import { EditorSection } from './settings/editor-section';
 import { ConnectionSection } from './settings/connection-section';
 import { SecuritySection } from './settings/security-section';
@@ -407,6 +407,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
         return (
           <>
             <LocalShellSetting path={localShellPath} onChange={setLocalShellPath} query={searchQuery} />
+            <TerminalMouseSettings settings={settings} onChange={updateSetting} query={searchQuery} />
             <TerminalSection
               customFonts={customFonts}
               onRemoveFont={stageFontRemoval}
