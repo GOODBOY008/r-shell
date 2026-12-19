@@ -1752,7 +1752,7 @@
         "efficiency": "Efficiency core",
         "low_power_efficiency": "Low-power efficiency core"
       },
-      "cpuHelp": "Each ring shows usage for one logical CPU. Amber indicates at least 75% usage and red at least 90%. A dashed ring means the reading is unavailable. Hover or focus a ring for the CPU number and exact usage.",
+      "cpuHelp": "Overall usage is averaged across logical CPUs, including hardware threads. Each bar shows one logical CPU: height indicates usage; amber means at least 75%, red at least 90%. Hover or focus a bar for its number and exact usage. Striped bars are unavailable.",
       "perCpuUnavailable": "Per-CPU usage unavailable on this host"
     }
   },
