@@ -102,7 +102,7 @@ function normalizeSizes(sizes: number[]): number[] {
 }
 
 /** Collect all leaf groupIds from the tree */
-function collectLeafIds(node: GridNode): string[] {
+export function collectLeafIds(node: GridNode): string[] {
   if (node.type === 'leaf') return [node.groupId];
   return node.children.flatMap(collectLeafIds);
 }
