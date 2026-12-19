@@ -23,7 +23,6 @@ vi.mock('../lib/use-webview-file-drop', () => ({ useWebviewFileDrop: () => ({ is
 vi.mock('../lib/notifications', () => ({ notify: { info: vi.fn(), success: vi.fn(), warning: vi.fn(), error: vi.fn() } }));
 vi.mock('../lib/transfer-queue-service', () => ({ enqueue: mocks.enqueue, onItemSettled: () => () => {} }));
 vi.mock('../components/transfer-queue', () => ({ FileWorkspaceQueue: () => null }));
-vi.mock('../components/sync-dialog', () => ({ SyncDialog: () => null }));
 vi.mock('../components/directory-transfer-dialog', () => ({
   DirectoryTransferDialog: (props: Record<string, unknown>) => <output data-testid="directory-transfer">{JSON.stringify(props)}</output>,
 }));
@@ -87,6 +86,19 @@ describe('SFTP and FTP workspace interactions', () => {
     expect(mocks.enqueue).toHaveBeenCalledWith([expect.objectContaining({
       destinationPath: '/srv/accounts/alice/app.conf',
     })]);
+  });
+
+  it('requests complete single-level listings for sync without changing normal browsing', async () => {
+    render(<FileBrowserView {...props} protocol="FTP" />);
+    await within(screen.getByLabelText('one.example')).findByText('app.conf');
+    await within(screen.getByLabelText('Local')).findByText('app.conf');
+    fireEvent.click(screen.getByRole('button', { name: 'Compare / sync' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    fireEvent.click(dialog.getByLabelText(/Recursive/));
+    fireEvent.click(dialog.getByRole('button', { name: 'Compare' }));
+    await dialog.findByText(/All files are identical/);
+    expect(mocks.invoke).toHaveBeenCalledWith('list_local_files', { path: '/home/local', forSync: true });
+    expect(mocks.invoke).toHaveBeenCalledWith('list_remote_files', { connectionId: 'one', path: '/', forSync: true });
   });
 
   it('ignores a home lookup that finishes after switching connections', async () => {

@@ -26,7 +26,7 @@ impl Tree {
 
 // Validate components separately before joining archive, FTP or SFTP names
 // to any OS path. Backslashes and drive prefixes have meaning on Windows.
-pub(super) fn component(name: &str) -> Result<&str> {
+pub(crate) fn component(name: &str) -> Result<&str> {
     ensure!(!name.contains('/'), "Expected a single filename: {name}");
     crate::commands::validate_remote_relative_path(name).map_err(anyhow::Error::msg)?;
     #[cfg(windows)]
@@ -54,25 +54,23 @@ pub(super) fn component(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-fn no_link(path: &Path) -> io::Result<fs::Metadata> {
-    let metadata = fs::symlink_metadata(path)?;
+pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         if metadata.file_attributes() & 0x400 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Unsupported reparse point: {}", path.display()),
-            ));
+            return true;
         }
     }
-    if metadata.is_symlink() {
+    metadata.is_symlink()
+}
+
+pub(crate) fn no_link(path: &Path) -> io::Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    if is_link(&metadata) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!(
-                "Symbolic links cannot be transferred as folder contents: {}",
-                path.display()
-            ),
+            format!("Unsupported link or reparse point: {}", path.display()),
         ));
     }
     Ok(metadata)

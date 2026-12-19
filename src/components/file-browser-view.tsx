@@ -447,8 +447,8 @@ function FileBrowserSession({
         connectionId={connectionId}
         localPath={localPath}
         remotePath={remotePath}
-        onLoadLocalDir={loadLocalDirectory}
-        onLoadRemoteDir={loadRemoteDirectory}
+        onLoadLocalDir={(path) => invoke<FileEntry[]>("list_local_files", { path, forSync: true })}
+        onLoadRemoteDir={(path) => invoke<FileEntry[]>("list_remote_files", { connectionId, path, forSync: true })}
         onCreateRemoteDir={createRemoteDirectory}
         onDeleteRemoteItem={deleteRemoteItem}
         onSyncComplete={refreshBothPanels}

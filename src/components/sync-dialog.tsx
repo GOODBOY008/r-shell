@@ -6,11 +6,12 @@
  *
  * Flow: Configure → Compare → Review → Sync
  */
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { invoke } from "@tauri-apps/api/core";
 import { notify } from '@/lib/notifications';
+import { confinedFileDownload } from "@/lib/confined-download";
 import { submit, getTransferById, type SubmittedTransfer } from "@/lib/transfer-queue-service";
 import {
   Dialog,
@@ -51,6 +52,9 @@ import type { FileEntry } from "@/lib/file-entry-types";
 import { pathJoin, formatSize } from "@/lib/file-entry-types";
 import {
   type SyncEntry,
+  type SyncListingEntry,
+  toggleSyncEntry,
+  transferBytes,
   type SyncConfig,
   type SyncProgress,
   type SyncCriteria,
@@ -117,7 +121,14 @@ function actionLabel(action: SyncEntry["action"], t: TFunction<"translation", un
 
 // ── Component ──
 
-export function SyncDialog({
+export function SyncDialog(props: SyncDialogProps) {
+  if (!props.open) return null;
+  // A preview belongs to exactly one pair of roots in one session.
+  const key = JSON.stringify([props.connectionId, props.localPath, props.remotePath]);
+  return <SyncDialogContent key={key} {...props} />;
+}
+
+function SyncDialogContent({
   open,
   onOpenChange,
   connectionId,
@@ -144,10 +155,20 @@ export function SyncDialog({
   const [progress, setProgress] = useState<SyncProgress>({
     ...INITIAL_SYNC_PROGRESS,
   });
-  const cancelRef = useRef(false);
+  const operation = useRef<AbortController | null>(null);
   // The in-flight transfer submitted to the global queue service, so the
   // Cancel button can stop it for real (backend cancel_transfer).
   const activeTransferRef = useRef<SubmittedTransfer | null>(null);
+
+  useEffect(() => () => {
+    operation.current?.abort();
+    activeTransferRef.current?.cancel();
+  }, []);
+
+  function updateConfig(changes: Partial<SyncConfig>) {
+    setConfig(current => ({ ...current, ...changes }));
+    setCompared(false);
+  }
 
   // Filter for result table
   const [showSkipped, setShowSkipped] = useState(false);
@@ -162,77 +183,29 @@ export function SyncDialog({
 
   // ── Compare directories ──
   const handleCompare = useCallback(async () => {
-    cancelRef.current = false;
+    const controller = new AbortController();
+    operation.current = controller;
     setCompared(false);
     setEntries([]);
     setProgress({ ...INITIAL_SYNC_PROGRESS, phase: "comparing" });
 
-    const syncConfig: SyncConfig = {
-      ...config,
-      excludePatterns: parseExcludes(),
-    };
-
+    const excludePatterns = parseExcludes();
     try {
-      if (syncConfig.recursive) {
-        // Use Rust recursive listing for performance
-        const [localEntries, remoteEntries] = await Promise.all([
-          invoke<
-            Array<{
-              relative_path: string;
-              name: string;
-              size: number;
-              modified: string | null;
-              file_type: string;
-            }>
-          >("list_local_files_recursive", {
-            path: localPath,
-            excludePatterns: syncConfig.excludePatterns,
-          }),
-          invoke<
-            Array<{
-              relative_path: string;
-              name: string;
-              size: number;
-              modified: string | null;
-              file_type: string;
-            }>
-          >("list_remote_files_recursive", {
-            connectionId,
-            path: remotePath,
-            excludePatterns: syncConfig.excludePatterns,
-          }),
-        ]);
-
-        if (cancelRef.current) return;
-
-        // Build comparison from recursive flat lists
-        const results = compareRecursiveEntries(
-          localEntries,
-          remoteEntries,
-          syncConfig,
-        );
-        setEntries(results);
-      } else {
-        // Non-recursive: compare just the top-level
-        const [localEntries, remoteEntries] = await Promise.all([
+      const [localEntries, remoteEntries] = await Promise.all(
+        config.recursive ? [
+          invoke<SyncListingEntry[]>("list_local_files_recursive", { path: localPath, excludePatterns }),
+          invoke<SyncListingEntry[]>("list_remote_files_recursive", { connectionId, path: remotePath, excludePatterns }),
+        ] : [
           onLoadLocalDir(localPath),
           onLoadRemoteDir(remotePath),
-        ]);
-
-        if (cancelRef.current) return;
-
-        const results = compareDirectories(
-          localEntries,
-          remoteEntries,
-          "",
-          syncConfig,
-        );
-        setEntries(results);
-      }
-
+        ],
+      );
+      if (controller.signal.aborted) return;
+      setEntries(compareDirectories(localEntries, remoteEntries, "", { ...config, excludePatterns }));
       setCompared(true);
       setProgress((p) => ({ ...p, phase: "completed" }));
     } catch (err) {
+      if (controller.signal.aborted) return;
       notify.error(t('syncDialog.comparisonFailed'), {
         description: err instanceof Error ? err.message : String(err),
       });
@@ -261,26 +234,12 @@ export function SyncDialog({
       return;
     }
 
-    cancelRef.current = false;
-
-    // Sort: directories first (so we create dirs before uploading into them)
-    const sorted = [...checkedEntries].sort((a, b) => {
-      if (a.action === "create-dir" && b.action !== "create-dir") return -1;
-      if (a.action !== "create-dir" && b.action === "create-dir") return 1;
-      // Delete in reverse order (deepest first)
-      if (a.action === "delete-remote" && b.action === "delete-remote") {
-        return b.relativePath.length - a.relativePath.length;
-      }
-      return a.relativePath.localeCompare(b.relativePath);
-    });
-
-    const totalBytes = sorted.reduce(
-      (s, e) => s + (e.action === "upload" ? (e.localSize ?? 0) : 0),
-      0,
-    );
+    const controller = new AbortController();
+    operation.current = controller;
+    const totalBytes = checkedEntries.reduce((sum, entry) => sum + transferBytes(entry), 0);
     setProgress({
       phase: "syncing",
-      totalItems: sorted.length,
+      totalItems: checkedEntries.length,
       processedItems: 0,
       bytesTransferred: 0,
       totalBytes,
@@ -290,12 +249,8 @@ export function SyncDialog({
     let bytesTransferred = 0;
     let errorCount = 0;
 
-    for (const entry of sorted) {
-      if (cancelRef.current) {
-        setProgress((p) => ({ ...p, phase: "cancelled" }));
-        notify.info(t('syncDialog.syncCancelled'));
-        return;
-      }
+    for (const entry of checkedEntries) {
+      if (controller.signal.aborted) return;
 
       setProgress((p) => ({
         ...p,
@@ -307,105 +262,66 @@ export function SyncDialog({
       try {
         switch (entry.action) {
           case "create-dir": {
-            const remoteDir = pathJoin(remotePath, entry.relativePath);
-            await onCreateRemoteDir(remoteDir);
-            break;
-          }
-          case "upload": {
-            const srcPath = pathJoin(localPath, entry.relativePath);
-            const destPath = pathJoin(remotePath, entry.relativePath);
-            const transfer = submit(
-              {
-                connectionId,
-                fileName: entry.relativePath,
-                direction: "upload",
-                sourcePath: srcPath,
-                destinationPath: destPath,
-                totalBytes: entry.localSize ?? 0,
-              },
-              {
-                onRawProgress: (event) => {
-                  const baseBytes = bytesTransferred;
-                  setProgress((p) => ({
-                    ...p,
-                    bytesTransferred: baseBytes + event.transferred,
-                  }));
-                },
-              },
-            );
-            activeTransferRef.current = transfer;
-            let outcome: "completed" | "failed" | "cancelled";
-            try {
-              outcome = await transfer.done;
-            } finally {
-              activeTransferRef.current = null;
+            if (config.direction === "remote-to-local") {
+              await invoke("create_local_directory_confined", {
+                destinationRoot: localPath,
+                relativePath: entry.relativePath,
+              });
+            } else {
+              await onCreateRemoteDir(pathJoin(remotePath, entry.relativePath));
             }
-            if (outcome === "cancelled") {
-              setProgress((p) => ({ ...p, phase: "cancelled" }));
-              notify.info(t('syncDialog.syncCancelled'));
-              return;
-            }
-            if (outcome === "failed") {
-              throw new Error(
-                getTransferById(transfer.id)?.error ?? "Upload failed",
-              );
-            }
-            bytesTransferred += entry.localSize ?? 0;
             break;
           }
           case "delete-remote": {
-            const delPath = pathJoin(remotePath, entry.relativePath);
-            await onDeleteRemoteItem(delPath, entry.isDirectory);
+            await onDeleteRemoteItem(pathJoin(remotePath, entry.relativePath), entry.isDirectory);
             break;
           }
+          case "upload":
           case "download": {
+            const size = transferBytes(entry);
+            const baseBytes = bytesTransferred;
             const transfer = submit(
-              {
-                connectionId,
-                fileName: entry.relativePath,
-                direction: "download",
-                sourcePath: pathJoin(remotePath, entry.relativePath),
-                destinationPath: pathJoin(localPath, entry.relativePath),
-                totalBytes: entry.remoteSize ?? 0,
-                confined: {
-                  remoteRoot: remotePath,
-                  destinationRoot: localPath,
-                  remoteRelativePath: entry.relativePath,
-                  destinationRelativePath: entry.relativePath,
-                },
-              },
+              entry.action === "download"
+                ? confinedFileDownload(connectionId, remotePath, localPath, entry.relativePath, size)
+                : {
+                    connectionId,
+                    fileName: entry.relativePath,
+                    direction: "upload",
+                    sourcePath: pathJoin(localPath, entry.relativePath),
+                    destinationPath: pathJoin(remotePath, entry.relativePath),
+                    totalBytes: size,
+                  },
               {
                 onRawProgress: (event) => {
-                  const baseBytes = bytesTransferred;
-                  setProgress((p) => ({
-                    ...p,
-                    bytesTransferred: baseBytes + event.transferred,
-                  }));
+                  if (controller.signal.aborted) return;
+                  setProgress((p) => ({ ...p, bytesTransferred: baseBytes + event.transferred }));
                 },
               },
             );
             activeTransferRef.current = transfer;
-            let outcome: "completed" | "failed" | "cancelled";
+            let outcome;
             try {
               outcome = await transfer.done;
             } finally {
               activeTransferRef.current = null;
             }
+            if (controller.signal.aborted) return;
             if (outcome === "cancelled") {
+              setCompared(false);
+              onSyncComplete();
               setProgress((p) => ({ ...p, phase: "cancelled" }));
               notify.info(t('syncDialog.syncCancelled'));
               return;
             }
             if (outcome === "failed") {
-              throw new Error(
-                getTransferById(transfer.id)?.error ?? "Download failed",
-              );
+              throw new Error(getTransferById(transfer.id)?.error ?? t("syncDialog.syncFailed"));
             }
-            bytesTransferred += entry.remoteSize ?? 0;
+            bytesTransferred += size;
             break;
           }
         }
       } catch (err) {
+        if (controller.signal.aborted) return;
         errorCount++;
         notify.error(t('syncDialog.toastFailed', { path: entry.relativePath }), {
           description: err instanceof Error ? err.message : String(err),
@@ -415,6 +331,8 @@ export function SyncDialog({
       processedItems++;
     }
 
+    if (controller.signal.aborted) return;
+    setCompared(false);
     setProgress((p) => ({
       ...p,
       phase: "completed",
@@ -434,6 +352,7 @@ export function SyncDialog({
 
     onSyncComplete();
   }, [
+    config.direction,
     entries,
     localPath,
     remotePath,
@@ -444,18 +363,11 @@ export function SyncDialog({
     t,
   ]);
 
-  // ── Toggle check on entry ──
-  const toggleEntry = (index: number) => {
-    setEntries((prev) =>
-      prev.map((e, i) => (i === index ? { ...e, checked: !e.checked } : e)),
-    );
-  };
-
   // ── Bulk selection ──
   const selectAll = () =>
     setEntries((prev) =>
       prev.map((e) =>
-        e.action !== "skip" ? { ...e, checked: true } : e,
+        e.action !== "skip" && e.action !== "conflict" ? { ...e, checked: true } : e,
       ),
     );
   const selectNone = () =>
@@ -467,6 +379,7 @@ export function SyncDialog({
     : entries.filter((e) => e.action !== "skip");
 
   const summary: SyncSummary = computeSyncSummary(entries);
+  const checkedCount = summary.toUpload + summary.toDownload + summary.toCreateDir + summary.toDelete;
   const isBusy =
     progress.phase === "comparing" || progress.phase === "syncing";
   const progressPercent =
@@ -513,10 +426,7 @@ export function SyncDialog({
               <Select
                 value={config.direction}
                 onValueChange={(v) =>
-                  setConfig((c) => ({
-                    ...c,
-                    direction: v as SyncDirection,
-                  }))
+                  updateConfig({ direction: v as SyncDirection, deleteOrphaned: false })
                 }
                 disabled={isBusy}
               >
@@ -540,10 +450,7 @@ export function SyncDialog({
               <Select
                 value={config.criteria}
                 onValueChange={(v) =>
-                  setConfig((c) => ({
-                    ...c,
-                    criteria: v as SyncCriteria,
-                  }))
+                  updateConfig({ criteria: v as SyncCriteria })
                 }
                 disabled={isBusy}
               >
@@ -568,7 +475,7 @@ export function SyncDialog({
                 id="sync-recursive"
                 checked={config.recursive}
                 onCheckedChange={(v) =>
-                  setConfig((c) => ({ ...c, recursive: v }))
+                  updateConfig({ recursive: v })
                 }
                 disabled={isBusy}
               />
@@ -583,9 +490,9 @@ export function SyncDialog({
                 id="sync-delete"
                 checked={config.deleteOrphaned}
                 onCheckedChange={(v) =>
-                  setConfig((c) => ({ ...c, deleteOrphaned: v }))
+                  updateConfig({ deleteOrphaned: v })
                 }
-                disabled={isBusy}
+                disabled={isBusy || config.direction !== "local-to-remote"}
               />
               <Label htmlFor="sync-delete" className="text-xs text-destructive">
                 {t('syncDialog.deleteOrphaned')}
@@ -606,7 +513,10 @@ export function SyncDialog({
               autoCapitalize="off"
               spellCheck={false}
               value={excludeInput}
-              onChange={(e) => setExcludeInput(e.target.value)}
+              onChange={(e) => {
+                setExcludeInput(e.target.value);
+                setCompared(false);
+              }}
               disabled={isBusy}
             />
           </div>
@@ -741,67 +651,63 @@ export function SyncDialog({
                   </tr>
                 </thead>
                 <tbody>
-                  {displayEntries.map((entry, _idx) => {
-                    // Find index in the original entries array for toggling
-                    const realIdx = entries.indexOf(entry);
-                    return (
-                      <tr
-                        key={entry.relativePath}
-                        className={`border-b border-border/40 ${
-                          entry.action === "delete-remote"
-                            ? "bg-destructive/5"
-                            : entry.action === "skip"
-                              ? "opacity-50"
-                              : ""
-                        }`}
-                      >
-                        <td className="px-1 py-0.5 text-center">
-                          {entry.action !== "skip" && (
-                            <Checkbox
-                              aria-label={entry.relativePath}
-                              checked={entry.checked}
-                              onCheckedChange={() => toggleEntry(realIdx)}
-                              className="h-3.5 w-3.5"
-                              disabled={isBusy}
-                            />
+                  {displayEntries.map((entry) => (
+                    <tr
+                      key={entry.relativePath}
+                      className={`border-b border-border/40 ${
+                        entry.action === "delete-remote"
+                          ? "bg-destructive/5"
+                          : entry.action === "skip"
+                            ? "opacity-50"
+                            : ""
+                      }`}
+                    >
+                      <td className="px-1 py-0.5 text-center">
+                        {entry.action !== "skip" && entry.action !== "conflict" && (
+                          <Checkbox
+                            aria-label={entry.relativePath}
+                            checked={entry.checked}
+                            onCheckedChange={() => setEntries(prev => toggleSyncEntry(prev, entry))}
+                            className="h-3.5 w-3.5"
+                            disabled={isBusy}
+                          />
+                        )}
+                      </td>
+                      <td className="px-2 py-0.5 truncate">
+                        <div className="flex items-center gap-1 min-w-0">
+                          {entry.isDirectory ? (
+                            <FolderPlus className="h-3 w-3 text-yellow-500 shrink-0" />
+                          ) : (
+                            <ChevronRight className="h-3 w-3 text-muted-foreground shrink-0" />
                           )}
-                        </td>
-                        <td className="px-2 py-0.5 truncate">
-                          <div className="flex items-center gap-1 min-w-0">
-                            {entry.isDirectory ? (
-                              <FolderPlus className="h-3 w-3 text-yellow-500 shrink-0" />
-                            ) : (
-                              <ChevronRight className="h-3 w-3 text-muted-foreground shrink-0" />
-                            )}
-                            <span
-                              className="truncate"
-                              title={entry.relativePath}
-                            >
-                              {entry.relativePath}
-                            </span>
-                          </div>
-                        </td>
-                        <td className="px-1 py-0.5">
-                          <div className="flex items-center justify-center gap-1">
-                            {actionIcon(entry.action)}
-                            <span className="text-[11px]">
-                              {actionLabel(entry.action, t)}
-                            </span>
-                          </div>
-                        </td>
-                        <td className="text-right px-2 py-0.5 text-muted-foreground">
-                          {entry.localSize != null
-                            ? formatSize(entry.localSize)
-                            : "—"}
-                        </td>
-                        <td className="text-right px-2 py-0.5 text-muted-foreground">
-                          {entry.remoteSize != null
-                            ? formatSize(entry.remoteSize)
-                            : "—"}
-                        </td>
-                      </tr>
-                    );
-                  })}
+                          <span
+                            className="truncate"
+                            title={entry.relativePath}
+                          >
+                            {entry.relativePath}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="px-1 py-0.5">
+                        <div className="flex items-center justify-center gap-1">
+                          {actionIcon(entry.action)}
+                          <span className="text-[11px]">
+                            {actionLabel(entry.action, t)}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="text-right px-2 py-0.5 text-muted-foreground">
+                        {entry.localSize != null
+                          ? formatSize(entry.localSize)
+                          : "—"}
+                      </td>
+                      <td className="text-right px-2 py-0.5 text-muted-foreground">
+                        {entry.remoteSize != null
+                          ? formatSize(entry.remoteSize)
+                          : "—"}
+                      </td>
+                    </tr>
+                  ))}
                   {displayEntries.length === 0 && (
                     <tr>
                       <td
@@ -809,7 +715,7 @@ export function SyncDialog({
                         className="text-center py-6 text-muted-foreground"
                       >
                         {entries.length === 0
-                          ? t('syncDialog.runComparisonHint')
+                          ? t('syncDialog.noDifferences')
                           : `${t('syncDialog.allIdentical')} ✓`}
                       </td>
                     </tr>
@@ -844,10 +750,14 @@ export function SyncDialog({
               variant="destructive"
               size="sm"
               onClick={() => {
-                cancelRef.current = true;
-                // Stop the in-flight transfer for real; the loop stops at
-                // the next iteration via cancelRef.
+                operation.current?.abort();
                 activeTransferRef.current?.cancel();
+                setProgress(p => ({ ...p, phase: "cancelled" }));
+                if (progress.phase === "syncing") {
+                  setCompared(false);
+                  onSyncComplete();
+                  notify.info(t('syncDialog.syncCancelled'));
+                }
               }}
             >
               <X className="h-4 w-4 mr-1" />
@@ -869,148 +779,14 @@ export function SyncDialog({
             <Button
               size="sm"
               onClick={handleSync}
-              disabled={
-                isBusy ||
-                entries.filter((e) => e.checked).length === 0
-              }
+              disabled={isBusy || checkedCount === 0}
             >
               <Play className="h-4 w-4 mr-1" />
-              {t('syncDialog.syncItems', { count: entries.filter((e) => e.checked).length })}
+              {t('syncDialog.syncItems', { count: checkedCount })}
             </Button>
           )}
         </DialogFooter>
       </DialogContent>
     </Dialog>
   );
-}
-
-// ── Recursive comparison helper ──
-
-function compareRecursiveEntries(
-  localEntries: Array<{
-    relative_path: string;
-    name: string;
-    size: number;
-    modified: string | null;
-    file_type: string;
-  }>,
-  remoteEntries: Array<{
-    relative_path: string;
-    name: string;
-    size: number;
-    modified: string | null;
-    file_type: string;
-  }>,
-  config: SyncConfig,
-): SyncEntry[] {
-  const results: SyncEntry[] = [];
-  const remoteMap = new Map(
-    remoteEntries.map((e) => [e.relative_path, e]),
-  );
-  const localMap = new Map(
-    localEntries.map((e) => [e.relative_path, e]),
-  );
-
-  // Process local entries
-  for (const local of localEntries) {
-    const relPath = local.relative_path;
-    const remote = remoteMap.get(relPath);
-    const isDir = local.file_type === "Directory";
-
-    if (!remote) {
-      if (config.direction === "local-to-remote") {
-        results.push({
-          relativePath: relPath,
-          action: isDir ? "create-dir" : "upload",
-          isDirectory: isDir,
-          localSize: local.size,
-          localModified: local.modified,
-          checked: true,
-        });
-      }
-    } else if (!isDir && remote.file_type !== "Directory") {
-      const action = compareFilesHelper(local, remote, config);
-      results.push({
-        relativePath: relPath,
-        action,
-        isDirectory: false,
-        localSize: local.size,
-        remoteSize: remote.size,
-        localModified: local.modified,
-        remoteModified: remote.modified,
-        checked: action !== "skip",
-      });
-    } else if (isDir && remote.file_type === "Directory") {
-      // Both dirs — skip
-    } else {
-      results.push({
-        relativePath: relPath,
-        action: "conflict",
-        isDirectory: isDir,
-        localSize: local.size,
-        remoteSize: remote.size,
-        checked: false,
-      });
-    }
-  }
-
-  // Remote-only entries (orphans)
-  if (config.deleteOrphaned && config.direction === "local-to-remote") {
-    for (const remote of remoteEntries) {
-      if (!localMap.has(remote.relative_path)) {
-        results.push({
-          relativePath: remote.relative_path,
-          action: "delete-remote",
-          isDirectory: remote.file_type === "Directory",
-          remoteSize: remote.size,
-          remoteModified: remote.modified,
-          checked: false,
-        });
-      }
-    }
-  }
-
-  // Sort: create-dir first, then uploads, then deletes (deepest first)
-  results.sort((a, b) => {
-    const order: Record<string, number> = {
-      "create-dir": 0,
-      upload: 1,
-      download: 1,
-      conflict: 2,
-      skip: 3,
-      "delete-remote": 4,
-    };
-    const diff = (order[a.action] ?? 9) - (order[b.action] ?? 9);
-    if (diff !== 0) return diff;
-    return a.relativePath.localeCompare(b.relativePath);
-  });
-
-  return results;
-}
-
-function compareFilesHelper(
-  local: { size: number; modified: string | null },
-  remote: { size: number; modified: string | null },
-  config: SyncConfig,
-): SyncEntry["action"] {
-  let isDifferent = false;
-
-  if (config.criteria === "size" || config.criteria === "size+modified") {
-    if (local.size !== remote.size) isDifferent = true;
-  }
-  if (
-    config.criteria === "modified" ||
-    config.criteria === "size+modified"
-  ) {
-    if (local.modified && remote.modified) {
-      const lt = new Date(local.modified).getTime();
-      const rt = new Date(remote.modified).getTime();
-      if (Math.abs(lt - rt) > 2000) isDifferent = true;
-    } else if (local.modified !== remote.modified) {
-      isDifferent = true;
-    }
-  }
-
-  if (!isDifferent) return "skip";
-  return config.direction === "local-to-remote" ? "upload" : "download";
 }

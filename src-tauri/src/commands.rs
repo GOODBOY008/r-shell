@@ -3354,6 +3354,7 @@ pub async fn ftp_disconnect(
 pub async fn list_remote_files(
     connection_id: String,
     path: String,
+    for_sync: Option<bool>,
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<Vec<FileEntry>, String> {
     let conn_type = state
@@ -3380,7 +3381,12 @@ pub async fn list_remote_files(
                     .ok_or("FTP connection not found")?
             };
             let mut client = client.lock().await;
-            client.list_dir(&path).await.map_err(|e| e.to_string())
+            if for_sync.unwrap_or(false) {
+                client.folder_entries(&path).await
+            } else {
+                client.list_dir(&path).await
+            }
+            .map_err(|e| e.to_string())
         }
         _ => Err(format!("Unsupported protocol: {}", conn_type)),
     }
@@ -3972,8 +3978,33 @@ pub async fn rename_remote_item(
 
 // ========== Local Filesystem Commands ==========
 
+fn sync_file_name(item: &std::fs::DirEntry) -> Result<String, String> {
+    item.file_name()
+        .into_string()
+        .map_err(|_| format!("Filename is not valid UTF-8: {}", item.path().display()))
+}
+
+fn local_entry_type(metadata: &std::fs::Metadata, for_sync: bool) -> FileEntryType {
+    // Sync must not traverse Windows junctions and other reparse points.
+    let is_link = if for_sync {
+        crate::folder_transfer::is_link(metadata)
+    } else {
+        metadata.is_symlink()
+    };
+    if is_link {
+        FileEntryType::Symlink
+    } else if metadata.is_dir() {
+        FileEntryType::Directory
+    } else {
+        FileEntryType::File
+    }
+}
+
 #[tauri::command]
-pub async fn list_local_files(path: String) -> Result<Vec<FileEntry>, String> {
+pub async fn list_local_files(
+    path: String,
+    for_sync: Option<bool>,
+) -> Result<Vec<FileEntry>, String> {
     use std::fs;
 
     let dir_path = std::path::Path::new(&path);
@@ -3987,29 +4018,32 @@ pub async fn list_local_files(path: String) -> Result<Vec<FileEntry>, String> {
     let read_dir = fs::read_dir(dir_path)
         .map_err(|e| format!("Failed to read directory '{}': {}", path, e))?;
 
+    // Browsing is best effort. Sync must not mistake an unreadable or
+    // unrepresentable name for a missing file and offer to delete its peer.
+    let strict = for_sync.unwrap_or(false);
     let mut entries: Vec<FileEntry> = Vec::new();
     for item in read_dir {
         let item = match item {
             Ok(i) => i,
+            Err(e) if strict => return Err(format!("Failed to read '{}': {}", path, e)),
             Err(_) => continue,
         };
 
-        let name = item.file_name().to_string_lossy().to_string();
-        // Skip hidden files starting with . (optional, but common in FTP clients)
-        // Actually, let's show all files like FileZilla does
+        let name = if strict {
+            sync_file_name(&item)?
+        } else {
+            item.file_name().to_string_lossy().to_string()
+        };
 
         let metadata = match item.metadata() {
             Ok(m) => m,
+            Err(e) if strict => {
+                return Err(format!("Failed to stat '{}': {}", item.path().display(), e))
+            }
             Err(_) => continue,
         };
 
-        let file_type = if metadata.is_dir() {
-            FileEntryType::Directory
-        } else if metadata.file_type().is_symlink() {
-            FileEntryType::Symlink
-        } else {
-            FileEntryType::File
-        };
+        let file_type = local_entry_type(&metadata, strict);
 
         let size = metadata.len();
 
@@ -4067,7 +4101,7 @@ pub async fn list_local_files(path: String) -> Result<Vec<FileEntry>, String> {
 }
 
 /// Format a unix timestamp (seconds since epoch) into an ISO-like datetime string.
-fn format_unix_timestamp(secs: i64) -> String {
+pub(crate) fn format_unix_timestamp(secs: i64) -> String {
     // Simple manual conversion for local display
     // This avoids pulling in chrono — we just need a readable date string
     let days = secs / 86400;
@@ -4217,11 +4251,16 @@ fn resolve_confined_local_path(
     if !destination_root.is_absolute() {
         return Err("Destination root must be absolute".to_string());
     }
-    validate_remote_relative_path(remote_relative_path)?;
-
     let mut resolved = destination_root.to_path_buf();
     for component in remote_relative_path.split('/') {
-        resolved.push(component);
+        resolved.push(crate::folder_transfer::component(component).map_err(|e| e.to_string())?);
+        // A lexical prefix alone cannot prevent a pre-existing link from
+        // directing mkdir or a file write outside the selected root.
+        if let Err(error) = crate::folder_transfer::no_link(&resolved) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error.to_string());
+            }
+        }
     }
 
     if !resolved.starts_with(destination_root) {
@@ -4324,16 +4363,8 @@ pub async fn list_local_files_recursive(
 ) -> Result<Vec<SyncFileEntry>, String> {
     use std::fs;
 
-    fn relative_path_to_string(path: &std::path::Path) -> String {
-        path.components()
-            .map(|component| component.as_os_str().to_string_lossy())
-            .filter(|component| !component.is_empty())
-            .collect::<Vec<_>>()
-            .join("/")
-    }
-
     fn walk_dir(
-        base: &std::path::Path,
+        prefix: &str,
         current: &std::path::Path,
         exclude: &[String],
         results: &mut Vec<SyncFileEntry>,
@@ -4342,36 +4373,25 @@ pub async fn list_local_files_recursive(
             .map_err(|e| format!("Failed to read '{}': {}", current.display(), e))?;
 
         for item in read_dir {
-            let item = match item {
-                Ok(i) => i,
-                Err(_) => continue,
-            };
-            let name = item.file_name().to_string_lossy().to_string();
+            let item =
+                item.map_err(|e| format!("Failed to read '{}': {}", current.display(), e))?;
+            let name = sync_file_name(&item)?;
 
             // Check exclude patterns
             if matches_exclude(&name, exclude) {
                 continue;
             }
 
-            let metadata = match item.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-
-            let rel_path = item
-                .path()
-                .strip_prefix(base)
-                .unwrap_or(item.path().as_path())
-                .to_path_buf();
-            let rel_path = relative_path_to_string(&rel_path);
-
-            let file_type = if metadata.is_dir() {
-                FileEntryType::Directory
-            } else if metadata.file_type().is_symlink() {
-                FileEntryType::Symlink
+            let metadata = item
+                .metadata()
+                .map_err(|e| format!("Failed to stat '{}': {}", item.path().display(), e))?;
+            let rel_path = if prefix.is_empty() {
+                name.clone()
             } else {
-                FileEntryType::File
+                format!("{prefix}/{name}")
             };
+            let file_type = local_entry_type(&metadata, true);
+            let is_directory = file_type == FileEntryType::Directory;
 
             let modified = metadata.modified().ok().map(|t| {
                 let duration = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -4381,15 +4401,15 @@ pub async fn list_local_files_recursive(
 
             results.push(SyncFileEntry {
                 relative_path: rel_path.clone(),
-                name: name.clone(),
+                name,
                 size: metadata.len(),
                 modified,
-                file_type: file_type.clone(),
+                file_type,
             });
 
             // Recurse into directories
-            if metadata.is_dir() {
-                walk_dir(base, &item.path(), exclude, results)?;
+            if is_directory {
+                walk_dir(&rel_path, &item.path(), exclude, results)?;
             }
         }
         Ok(())
@@ -4404,7 +4424,7 @@ pub async fn list_local_files_recursive(
     }
 
     let mut results = Vec::new();
-    walk_dir(base_path, base_path, &exclude_patterns, &mut results)?;
+    walk_dir("", base_path, &exclude_patterns, &mut results)?;
 
     // Sort: directories first, then by relative path
     results.sort_by(|a, b| {
@@ -4435,13 +4455,9 @@ fn walk_sftp<'a>(
             if matches_exclude(&entry.name, exclude) {
                 continue;
             }
-            let full_path = if current == "/" {
-                format!("/{}", entry.name)
-            } else {
-                format!("{}/{}", current, entry.name)
-            };
+            let full_path = sync_child_path(current, &entry.name)?;
             let relative_path = full_path
-                .strip_prefix(base)
+                .strip_prefix(base.trim_end_matches('/'))
                 .unwrap_or(&full_path)
                 .trim_start_matches('/')
                 .to_string();
@@ -4499,18 +4515,17 @@ pub async fn list_remote_files_recursive(
             // FTP recursive walk — iterative with a queue since we need &mut
             let mut dirs_to_visit: Vec<String> = vec![path.clone()];
             while let Some(dir) = dirs_to_visit.pop() {
-                let entries = client.list_dir(&dir).await.map_err(|e| e.to_string())?;
+                let entries = client
+                    .folder_entries(&dir)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 for entry in entries {
                     if matches_exclude(&entry.name, &exclude_patterns) {
                         continue;
                     }
-                    let full_path = if dir == "/" {
-                        format!("/{}", entry.name)
-                    } else {
-                        format!("{}/{}", dir, entry.name)
-                    };
+                    let full_path = sync_child_path(&dir, &entry.name)?;
                     let rel = full_path
-                        .strip_prefix(&path)
+                        .strip_prefix(path.trim_end_matches('/'))
                         .unwrap_or(&full_path)
                         .trim_start_matches('/')
                         .to_string();
@@ -4558,6 +4573,11 @@ pub async fn list_remote_files_recursive(
     });
 
     Ok(results)
+}
+
+fn sync_child_path(parent: &str, name: &str) -> Result<String, String> {
+    crate::folder_transfer::component(name).map_err(|e| e.to_string())?;
+    Ok(format!("{}/{name}", parent.trim_end_matches('/')))
 }
 
 /// Simple glob-like pattern matching for exclude filter.
@@ -6070,7 +6090,7 @@ mod local_fs_tests {
     async fn test_list_local_files() {
         let dir = create_test_dir();
         let path = dir.path().to_string_lossy().to_string();
-        let result = list_local_files(path).await;
+        let result = list_local_files(path, None).await;
         assert!(result.is_ok());
         let entries = result.unwrap();
         // subdir should come first (directories first)
@@ -6084,9 +6104,27 @@ mod local_fs_tests {
 
     #[tokio::test]
     async fn test_list_local_files_nonexistent() {
-        let result = list_local_files("/nonexistent/path/xyz".to_string()).await;
+        let result = list_local_files("/nonexistent/path/xyz".to_string(), None).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("does not exist"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sync_requires_lossless_local_names_while_browsing_remains_best_effort() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = create_test_dir();
+        let path = dir.path().to_string_lossy().into_owned();
+        fs::write(
+            dir.path().join(std::ffi::OsStr::from_bytes(b"bad-\xff")),
+            b"",
+        )
+        .unwrap();
+
+        let browser = list_local_files(path.clone(), None).await.unwrap();
+        assert!(browser.iter().any(|entry| entry.name == "file1.txt"));
+        assert!(list_local_files(path.clone(), Some(true)).await.is_err());
+        assert!(list_local_files_recursive(path, vec![]).await.is_err());
     }
 
     #[tokio::test]
@@ -6164,6 +6202,48 @@ mod local_fs_tests {
 
         assert!(result.is_err());
         assert!(!dir.path().join("outside").exists());
+    }
+
+    #[test]
+    fn sync_requires_one_portable_name_per_remote_entry() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../outside",
+            "nested/file",
+            "bad\\name",
+            "C:",
+        ] {
+            assert!(sync_child_path("/base", name).is_err(), "{name:?}");
+        }
+        assert_eq!(sync_child_path("/", ".env").unwrap(), "/.env");
+        assert_eq!(sync_child_path("/base/", "子目录").unwrap(), "/base/子目录");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn confined_sync_rejects_existing_links_and_does_not_walk_them() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let other = create_test_dir();
+        let root = dir.path().to_string_lossy().into_owned();
+        symlink(other.path(), dir.path().join("link")).unwrap();
+        symlink(other.path().join("missing"), dir.path().join("dangling")).unwrap();
+
+        let entries = list_local_files_recursive(root.clone(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .all(|e| e.file_type == FileEntryType::Symlink));
+        assert!(resolve_confined_local_path(dir.path(), "link/file1.txt").is_err());
+        assert!(resolve_confined_local_path(dir.path(), "dangling").is_err());
+        assert!(create_local_directory_confined(root, "link/sub".into())
+            .await
+            .is_err());
+        assert!(!other.path().join("sub").exists());
     }
 
     #[test]
