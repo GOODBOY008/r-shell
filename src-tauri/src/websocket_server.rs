@@ -756,7 +756,7 @@ impl WebSocketServer {
             match msg {
                 Ok(Message::Binary(data)) => {
                     // Binary INPUT command from frontend (fast path, no JSON).
-                    // Format: [0x00][connection_id: 36 bytes][data bytes]
+                    // Format: [0x00][id length: u16 BE][connection_id][data bytes]
                     if data.is_empty() {
                         continue;
                     }
@@ -768,6 +768,7 @@ impl WebSocketServer {
                                         &local_attachments,
                                         &tx,
                                         &connection_id,
+                                        active_pty_generations.get(&connection_id).copied(),
                                         payload.to_vec(),
                                     )
                                     .await
@@ -940,12 +941,16 @@ impl WebSocketServer {
         local: &HashMap<String, LocalAttachment>,
         tx: &WsTx,
         id: &str,
+        generation: Option<u64>,
         data: Vec<u8>,
     ) -> Result<()> {
         if let Some(attachment) = local.get(id) {
             local::write(attachment, id, data, tx)
         } else {
-            self.connection_manager.write_to_pty(id, data).await
+            let generation = generation.ok_or_else(|| anyhow::anyhow!("No PTY on this socket"))?;
+            self.connection_manager
+                .write_to_pty(id, generation, data)
+                .await
         }
     }
 
@@ -1047,7 +1052,12 @@ impl WebSocketServer {
                     connection_id,
                     data.len()
                 );
-                self.write_terminal_input(local_attachments, &tx, &connection_id, data)
+                let generation = reader_tokens
+                    .lock()
+                    .await
+                    .get(&connection_id)
+                    .map(|(generation, _)| *generation);
+                self.write_terminal_input(local_attachments, &tx, &connection_id, generation, data)
                     .await
                     .map_err(|e| {
                         if local_attachments.contains_key(&connection_id) {

@@ -1666,6 +1666,26 @@
     "nextMatch": "Próxima ocorrência (F3)",
     "close": "Fechar (Esc)"
   },
+  "terminalBroadcast": {
+    "title": "Enviar para vários terminais",
+    "confirm": "Confirme os terminais de destino",
+    "hint": "Escolha os terminais conectados e prepare o texto para colar uma vez. O envio só ocorre após a confirmação.",
+    "warning": "Confira cada terminal. Selecione só uma aba por sessão compartilhada do tmux. Quebras de linha (↵) podem executar comandos mesmo sem um Enter adicional.",
+    "targets": "Terminais selecionados · {{total}}",
+    "location": "Grupo {{group}} · Aba {{tab}}",
+    "clear": "Limpar seleção",
+    "changed": "Um terminal selecionado mudou. Selecione os destinos novamente. Nada foi enviado.",
+    "empty": "Abra um terminal e aguarde a conexão.",
+    "input": "Texto a enviar",
+    "invalid": "Remova tabulações, caracteres de controle e marcadores de direção do texto.",
+    "enter": "Adicionar Enter após colar",
+    "noEnter": "Colar sem Enter adicional",
+    "reselect": "Selecionar novamente",
+    "send": "Confirmar e enviar",
+    "review": "Revisar destinos",
+    "failed": "O envio pode estar incompleto em {{names}}. Confira antes de tentar novamente.",
+    "sent": "Texto enviado · {{total}}"
+  },
   "ptyTerminal": {
     "exitedWithSignal": "O shell foi encerrado pelo sinal {{signal}}.",
     "terminalNotConnected": "Terminal desconectado",

@@ -873,9 +873,19 @@ impl ConnectionManager {
         self.close_connection(connection_id).await
     }
 
-    /// Send data to PTY (user input)
-    /// Uses try_send for better performance (non-blocking)
-    pub async fn write_to_pty(&self, connection_id: &str, data: Vec<u8>) -> Result<()> {
+    /// Bind queued input to the attachment that produced it. A reconnect can
+    /// reuse a tab ID before the old WebSocket has drained. Keep the generation
+    /// lock through the lookup, in the same order as attach_pty.
+    pub async fn write_to_pty(
+        &self,
+        connection_id: &str,
+        generation: u64,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        let generations = self.pty_generations.read().await;
+        if generations.get(connection_id) != Some(&generation) {
+            anyhow::bail!("PTY attachment changed");
+        }
         let pty_sessions = self.pty_sessions.read().await;
         let pty = pty_sessions
             .get(connection_id)
@@ -1765,6 +1775,28 @@ mod tests {
             cancel: CancellationToken::new(),
             end: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn input_from_a_stale_socket_cannot_reach_a_replacement_pty() {
+        let mgr = ConnectionManager::new();
+        let (resize, _sizes) = mpsc::channel(1);
+        let old = mgr
+            .attach_pty("tab", Arc::new(fake_pty_session(resize.clone())), false)
+            .await;
+        let mut replacement = fake_pty_session(resize);
+        let (tx, mut input) = mpsc::channel(2);
+        replacement.input_tx = tx;
+        let live = mgr.attach_pty("tab", Arc::new(replacement), false).await;
+        assert!(mgr
+            .write_to_pty("tab", old.generation, b"stale\r".to_vec())
+            .await
+            .is_err());
+        mgr.write_to_pty("tab", live.generation, b"current\r".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(input.try_recv().unwrap(), b"current\r");
+        assert!(input.try_recv().is_err());
     }
 
     fn insert_ssh_connection(mgr: &ConnectionManager, id: &str) {

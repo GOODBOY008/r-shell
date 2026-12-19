@@ -5,7 +5,8 @@ import { Button } from './ui/button';
 import { openLocalShellSettings } from '../lib/app-events';
 import { LocalShellInput } from '../lib/local-shell-input';
 import { startLocalShell } from '../lib/local-shell-runtime';
-import { getStreamRunId } from '../lib/terminal-stream';
+import { sshSessionRoute } from '@/lib/forwarding-storage';
+import { getStreamRunId, getStreamSource } from '../lib/terminal-stream';
 import { isStreamProtocol } from '../lib/protocol-config';
 import { useCommandShortcuts } from '@/lib/keyboard-shortcuts';
 import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
@@ -27,6 +28,7 @@ import i18n from '../lib/i18n';
 import { useTerminalCallbacks } from '../lib/terminal-callbacks-context';
 import { registerTerminalWorkingDirectoryHandler } from '../lib/terminal-working-directory';
 import { TERMINAL_COMMAND_EVENT, type TerminalCommandDetail } from '../lib/terminal-commands';
+import { registerBroadcastTarget } from '@/lib/terminal-broadcast';
 import { registerDetachHandler } from '../lib/terminal-detach-registry';
 import { APP_SETTINGS_STORAGE_KEY } from '../lib/keyboard-shortcuts';
 import { ConnectionStorageManager } from '../lib/connection-storage';
@@ -284,7 +286,7 @@ export function PtyTerminal({
 
   // Filled only after the native handle is attached to this socket.
   const localInputRef = React.useRef<LocalShellInput | null>(null);
-  const pasteRejectedRef = React.useRef(false);
+  const stagedPasteRef = React.useRef<{ data: string } | null>(null);
 
   // Set once a detach has been requested — the cleanup must skip sending Close
   // so the backend keeps the detached session alive.
@@ -303,13 +305,36 @@ export function PtyTerminal({
     }
 
     if (usesNativeRun) {
-      const accepted = localInputRef.current?.enqueue(data) ?? false;
-      if (!accepted) pasteRejectedRef.current = true;
-      return accepted;
+      return localInputRef.current?.enqueue(data) ?? false;
     }
     sendBinaryInput(ws, connectionIdBytes, inputEncoderRef.current.encode(data));
     return true;
   }, [connectionIdBytes, usesNativeRun]);
+
+  // Quick Commands and confirmed broadcasts share the normal xterm input path. Use
+  // term.paste() so multi-line commands get the same newline normalization
+  // and bracketed-paste wrapping as a real clipboard paste; `execute`
+  // appends Enter so the command runs immediately.
+  const handleSendText = React.useCallback((text: string, execute: boolean) => {
+    if (!text) return false;
+    const term = xtermRef.current;
+    const ws = wsRef.current;
+    if (!term || term.options.disableStdin || !ws || ws.readyState !== WebSocket.OPEN) {
+      notify.error(i18n.t('ptyTerminal.terminalNotConnected'));
+      return false;
+    }
+    // xterm emits the normalized, bracketed paste synchronously. Queue the
+    // trailing Enter in the same write so it cannot overtake a delayed paste,
+    // be accepted on its own, or be lost at the native queue limit.
+    const paste = { data: '' };
+    stagedPasteRef.current = paste;
+    try {
+      term.paste(text);
+    } finally {
+      stagedPasteRef.current = null;
+    }
+    return !!paste.data && sendInputToPty(execute ? paste.data + '\r' : paste.data);
+  }, [sendInputToPty]);
 
   const sendDetach = React.useCallback(() => {
     if (usesNativeRun || detachedRef.current) return;
@@ -640,6 +665,7 @@ export function PtyTerminal({
     }
 
     let isRunning = true;
+    let unregisterBroadcast: (() => void) | undefined;
     const streamRunId = isStream ? getStreamRunId(connectionId) : undefined;
     let transportId = streamRunId ?? connectionId;
     let localRunReady = false;
@@ -785,6 +811,7 @@ export function PtyTerminal({
       }
       
       // Port + per-launch bridge token from the backend (issue #138).
+      const login = usesNativeRun ? undefined : sshSessionRoute(connectionId);
       const attempt = ++socketAttempt;
       const attemptIsCurrent = () => isRunning && !finished && attempt === socketAttempt;
       const retryLocalAttach = () => {
@@ -1088,6 +1115,23 @@ export function PtyTerminal({
                   connectionStatusRef.current = 'connected';
                   onConnectionStatusChange?.(connectionId, 'connected');
                 }
+                const generation = msg.generation;
+                const stream = isStream ? getStreamSource(connectionId) : undefined;
+                const endpoint = stream
+                  ? stream.protocol === 'Serial' ? `Serial ${stream.serialDevice ?? stream.host}`
+                    : `${stream.protocol} ${stream.host}:${stream.port}`
+                  : login?.endpoint;
+                unregisterBroadcast?.();
+                unregisterBroadcast = registerBroadcastTarget({
+                  id: connectionId,
+                  endpoint,
+                  ready: () => isRunning && !finished && !detachedRef.current && !term.options.disableStdin &&
+                    connectionStatusRef.current === 'connected' && wsRef.current === ws && ws.readyState === WebSocket.OPEN &&
+                    (usesNativeRun || sshSessionRoute(connectionId) === login) &&
+                    (!isStream || getStreamRunId(connectionId) === transportId) &&
+                    ptyGenerationRef.current === generation && (!usesNativeRun || localInputRef.current?.generation === generation),
+                  send: handleSendText,
+                });
                 if (!localShell) signalReady(connectionId);
                 // Credit-based flow control: seed the pipeline with initial
                 // credits so the PTY reader can start sending immediately.
@@ -1344,7 +1388,9 @@ export function PtyTerminal({
 
     // Handle user input
     const inputDisposable = term.onData((data: string) => {
-      sendInputToPty(data);
+      const staged = stagedPasteRef.current;
+      if (staged) staged.data += data;
+      else sendInputToPty(data);
     });
 
     // Handle terminal resize — deduplicate to avoid flooding the PTY with
@@ -1449,6 +1495,7 @@ export function PtyTerminal({
     return () => {
       console.log(`[PTY Terminal] [${connectionId}] Cleaning up`);
       isRunning = false;
+      unregisterBroadcast?.();
       clearTimeout(localRetryTimer);
       localInputRef.current = null;
 
@@ -1532,7 +1579,7 @@ export function PtyTerminal({
       term.dispose();
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connectionId, localShell, isStream, usesNativeRun, host, username, terminalKey, reconnectKey, sendInputToPty, onWorkingDirectoryChange]);
+  }, [connectionId, localShell, isStream, usesNativeRun, host, username, terminalKey, reconnectKey, sendInputToPty, handleSendText, onWorkingDirectoryChange]);
   // NOTE: themeKey, appearanceKey, and connectionName are intentionally NOT
   // in the deps above. Including them would tear down the WebSocket + PTY
   // session on every theme change (e.g. macOS auto Dark/Light switch), killing
@@ -1725,27 +1772,6 @@ export function PtyTerminal({
   const handleSearchStateChange = React.useCallback((state: TerminalSearchState) => {
     searchStateRef.current = state;
   }, []);
-
-  // Quick Commands panel: type snippet text into this terminal. Uses
-  // term.paste() so multi-line commands get the same newline normalization
-  // and bracketed-paste wrapping as a real clipboard paste; `execute`
-  // appends Enter so the command runs immediately.
-  const handleSendText = React.useCallback((text: string, execute: boolean) => {
-    if (!text) return;
-    const term = xtermRef.current;
-    const ws = wsRef.current;
-    if (!term || !ws || ws.readyState !== WebSocket.OPEN) {
-      notify.error(i18n.t('ptyTerminal.terminalNotConnected'));
-      return;
-    }
-    // xterm synchronously emits the bracketed paste through onData. If its
-    // local input queue rejected the paste, Enter could execute an older line.
-    pasteRejectedRef.current = false;
-    term.paste(text);
-    if (execute && !pasteRejectedRef.current) {
-      sendInputToPty('\r');
-    }
-  }, [sendInputToPty]);
 
   // Right-click → Type sudo password: the stored secret goes straight to the
   // PTY, then Enter — no paste normalization, exactly like typing it blind.

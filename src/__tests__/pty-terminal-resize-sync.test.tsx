@@ -191,6 +191,7 @@ vi.mock('../lib/restoration-manager', () => ({
 
 vi.mock('../lib/terminal-stream', () => ({
   getStreamRunId: vi.fn(() => 'native-stream'),
+  getStreamSource: vi.fn(),
 }));
 
 vi.mock('../lib/terminal-callbacks-context', () => ({
@@ -586,7 +587,8 @@ describe('PtyTerminal transport lifecycle and resize synchronization', () => {
     });
     const input = mocks.terminals[0].onData.mock.calls[0][0];
     mocks.terminals[0].paste.mockImplementation(input);
-    dispatchTerminalText('paste-tab', 'x'.repeat(5 * 1024 * 1024));
+    // The paste fits exactly on its own, but the requested Enter would not.
+    dispatchTerminalText('paste-tab', 'x'.repeat(4 * 1024 * 1024));
     expect(toast.warning).toHaveBeenCalledTimes(1);
     vi.mocked(toast.warning).mockClear();
     input('first');

@@ -1635,6 +1635,26 @@
     "nextMatch": "Next Match (F3)",
     "close": "Close (Esc)"
   },
+  "terminalBroadcast": {
+    "title": "Broadcast input",
+    "confirm": "Confirm broadcast targets",
+    "hint": "Choose connected terminals and prepare a single paste. Nothing is sent until you confirm.",
+    "warning": "Check each prompt. Select only one tab per shared tmux session. Newlines (↵) can run commands even without an extra Enter.",
+    "targets": "Selected terminals · {{total}}",
+    "location": "Group {{group}} · Tab {{tab}}",
+    "clear": "Clear selection",
+    "changed": "A selected terminal changed. Choose the targets again. No input was sent.",
+    "empty": "Open a terminal and wait for it to connect.",
+    "input": "Text to send",
+    "invalid": "Remove tabs, control characters and text direction overrides.",
+    "enter": "Append Enter after pasting",
+    "noEnter": "Paste without an extra Enter",
+    "reselect": "Choose again",
+    "send": "Confirm and send",
+    "review": "Review targets",
+    "failed": "Input may be incomplete on {{names}}. Check before retrying.",
+    "sent": "Input sent · {{total}}"
+  },
   "ptyTerminal": {
     "exitedWithSignal": "Shell terminated by signal {{signal}}.",
     "terminalNotConnected": "Terminal not connected",

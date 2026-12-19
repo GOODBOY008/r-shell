@@ -1691,6 +1691,26 @@
     "nextMatch": "Następne dopasowanie (F3)",
     "close": "Zamknij (Esc)"
   },
+  "terminalBroadcast": {
+    "title": "Wyślij do wielu terminali",
+    "confirm": "Potwierdź terminale docelowe",
+    "hint": "Wybierz połączone terminale i przygotuj tekst do jednorazowego wklejenia. Wysyłka nastąpi po potwierdzeniu.",
+    "warning": "Sprawdź każdy terminal. Wybierz tylko jedną kartę na wspólną sesję tmux. Nowe wiersze (↵) mogą uruchomić polecenia nawet bez dodatkowego klawisza Enter.",
+    "targets": "Wybrane terminale · {{total}}",
+    "location": "Grupa {{group}} · Karta {{tab}}",
+    "clear": "Wyczyść wybór",
+    "changed": "Wybrany terminal zmienił się. Wybierz cele ponownie. Nic nie wysłano.",
+    "empty": "Otwórz terminal i poczekaj na połączenie.",
+    "input": "Tekst do wysłania",
+    "invalid": "Usuń tabulatory, znaki sterujące oraz znaczniki kierunku tekstu.",
+    "enter": "Dodaj Enter po wklejeniu",
+    "noEnter": "Wklej bez dodatkowego klawisza Enter",
+    "reselect": "Wybierz ponownie",
+    "send": "Potwierdź i wyślij",
+    "review": "Sprawdź cele",
+    "failed": "Tekst mógł dotrzeć tylko częściowo do {{names}}. Sprawdź przed ponowną próbą.",
+    "sent": "Wysłano tekst · {{total}}"
+  },
   "ptyTerminal": {
     "exitedWithSignal": "Powłoka została zakończona sygnałem {{signal}}.",
     "terminalNotConnected": "Terminal nie jest połączony",

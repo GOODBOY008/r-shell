@@ -1629,6 +1629,26 @@
     "nextMatch": "下一个匹配 (F3)",
     "close": "关闭 (Esc)"
   },
+  "terminalBroadcast": {
+    "title": "广播输入",
+    "confirm": "确认广播目标",
+    "hint": "选择已连接的终端并准备一次粘贴。确认前不会发送任何内容。",
+    "warning": "请检查各终端的提示符。同一 tmux 会话只选一个标签。即使不追加回车，换行符（↵）也可能执行命令。",
+    "targets": "已选终端 · {{total}}",
+    "location": "第 {{group}} 组 · 标签 {{tab}}",
+    "clear": "清空选择",
+    "changed": "所选终端已发生变化，请重新选择目标。未发送任何内容。",
+    "empty": "请先打开终端并等待连接成功。",
+    "input": "发送内容",
+    "invalid": "请移除制表符、控制字符和文字方向控制符。",
+    "enter": "粘贴后追加回车",
+    "noEnter": "仅粘贴，不追加回车",
+    "reselect": "重新选择",
+    "send": "确认并发送",
+    "review": "核对目标",
+    "failed": "以下终端可能未完整收到输入，请检查后再重试。{{names}}",
+    "sent": "已发送至 {{total}} 个终端"
+  },
   "ptyTerminal": {
     "exitedWithSignal": "Shell 已因信号 {{signal}} 终止。",
     "terminalNotConnected": "终端未连接",

@@ -11,6 +11,7 @@ import { isSshTerminalTab, reconcileSessionHealth } from './lib/session-health';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { TerminalBroadcastDialog } from '@/components/terminal/terminal-broadcast-dialog';
 import { MenuBar } from './components/menu-bar';
 import { ConnectionManager } from './components/connection-manager';
 import { DashboardSidebar } from './components/dashboard-sidebar';
@@ -219,6 +220,7 @@ function AppContent() {
   }, []);
 
   // Modal states
+  const [broadcastOpen, setBroadcastOpen] = useState(false);
   const [connectionDialogOpen, setConnectionDialogOpen] = useState(false);
   const [connectionInitialFolder, setConnectionInitialFolder] = useState<string | undefined>();
   const [showLocalShellSettings, setShowLocalShellSettings] = useState(false);
@@ -2392,8 +2394,11 @@ function AppContent() {
         onAnnouncement={setUpdateAnnouncement}
       />
 
+      {broadcastOpen && <TerminalBroadcastDialog groups={state.groups} gridLayout={state.gridLayout} onClose={() => setBroadcastOpen(false)} />}
+
       {/* Web menu bar – on macOS shows only layout controls (native system menu handles File/Edit); on Windows/Linux shows full menus */}
       <MenuBar
+        onBroadcast={() => setBroadcastOpen(true)}
         onNewConnection={() => { dispatchShortcutCommand('newSession'); }}
         onRecentConnectionSelect={connection => void handleQuickConnect(connection.id)}
         onNewTab={() => { dispatchShortcutCommand('newSession'); }}
