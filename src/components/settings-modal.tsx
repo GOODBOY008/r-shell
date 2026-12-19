@@ -65,6 +65,8 @@ import {
 } from './settings/shared';
 import { readLocalShellPath, saveLocalShellPath } from '../lib/local-shell-settings';
 import { LocalShellSetting, TerminalMouseSettings, TerminalSection } from './settings/terminal-section';
+import { useSessionLogs } from '@/lib/use-session-logs';
+import { SessionLogSection } from './settings/session-log-section';
 import { EditorSection } from './settings/editor-section';
 import { ConnectionSection } from './settings/connection-section';
 import { SecuritySection } from './settings/security-section';
@@ -110,6 +112,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
   const isMac = currentPlatformIsMac();
 
   const [languagePref, setLanguagePref] = useState<string>(() => getLanguagePreference());
+  const sessionLogs = useSessionLogs(open);
   const [localShellPath, setLocalShellPath] = useState('');
   const [terminalAppearance, setTerminalAppearance] = useState<TerminalAppearanceSettings>(defaultAppearanceSettings);
   const [editorConfig, setEditorConfig] = useState<EditorConfig>(DEFAULT_EDITOR_CONFIG);
@@ -340,8 +343,16 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
     }
 
     saving.current = true;
-    let errorMessage: 'settings.saveError' | 'fontFamilySelect.removeError' = 'settings.saveError';
+    let errorMessage: 'settings.saveError' | 'fontFamilySelect.removeError' | 'sessionLogs.saveFailed' = 'settings.saveError';
     try {
+      // A failure writing unrelated preferences or deleting fonts must not
+      // leave capture running. Enabling waits for those saves.
+      if (sessionLogs.pending && !sessionLogs.config?.enabled) {
+        setIsSaving(true);
+        errorMessage = 'sessionLogs.saveFailed';
+        if (!(await sessionLogs.save())) return;
+        errorMessage = 'settings.saveError';
+      }
       // Drop saved references before deleting the underlying files.
       if (!saveSettings(updateProxy)) {
         notify.error(t('settings.saveError'));
@@ -352,6 +363,11 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
         errorMessage = 'fontFamilySelect.removeError';
         await removeCustomFonts(removedFonts.map(font => font.id));
         setRemovedFonts([]);
+      }
+      if (sessionLogs.pending && sessionLogs.config?.enabled) {
+        setIsSaving(true);
+        errorMessage = 'sessionLogs.saveFailed';
+        if (!(await sessionLogs.save())) return;
       }
     } catch (error) {
       notify.error(t(errorMessage), { description: String(error) });
@@ -379,6 +395,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
       setTerminalAppearance(defaultAppearanceSettings);
       setRemovedFonts([]);
       setLocalShellPath('');
+      sessionLogs.reset();
       setEditorConfig(DEFAULT_EDITOR_CONFIG);
       setShortcutOverrides({});
       setSettings(DEFAULT_SETTINGS);
@@ -408,6 +425,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
           <>
             <LocalShellSetting path={localShellPath} onChange={setLocalShellPath} query={searchQuery} />
             <TerminalMouseSettings settings={settings} onChange={updateSetting} query={searchQuery} />
+            <SessionLogSection logs={sessionLogs} query={searchQuery} />
             <TerminalSection
               customFonts={customFonts}
               onRemoveFont={stageFontRemoval}
