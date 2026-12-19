@@ -1,8 +1,9 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { PtyTerminal } from '../components/pty-terminal';
-import { readText } from '@tauri-apps/plugin-clipboard-manager';
+import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager';
+import { APP_SETTINGS_STORAGE_KEY } from '../lib/keyboard-shortcuts';
 
 const mocks = vi.hoisted(() => {
   const terminals: Array<any> = [];
@@ -32,7 +33,9 @@ const mocks = vi.hoisted(() => {
     };
 
     loadAddon = vi.fn();
-    open = vi.fn();
+    element = document.createElement('div');
+    modes = { mouseTrackingMode: 'none' };
+    open = vi.fn((parent: HTMLElement) => parent.appendChild(this.element));
     focus = vi.fn();
     refresh = vi.fn();
     writeln = vi.fn();
@@ -160,10 +163,6 @@ vi.mock('../lib/terminal-config', () => ({
   })),
 }));
 
-vi.mock('../components/terminal/terminal-context-menu', () => ({
-  TerminalContextMenu: ({ children }: { children: React.ReactNode }) => <>{children}</>,
-}));
-
 vi.mock('../components/terminal/terminal-search-bar', () => ({
   TerminalSearchBar: () => null,
 }));
@@ -238,7 +237,7 @@ async function mountTerminal() {
   return { terminal, handler };
 }
 
-describe('PtyTerminal Ctrl+V paste branch (#194)', () => {
+describe('PtyTerminal clipboard shortcuts and mouse gestures', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.clearAllMocks();
@@ -277,8 +276,91 @@ describe('PtyTerminal Ctrl+V paste branch (#194)', () => {
 
   afterEach(() => {
     cleanup();
+    localStorage.removeItem(APP_SETTINGS_STORAGE_KEY);
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it('copies only completed mouse selections from this terminal after opt-in', async () => {
+    const { terminal } = await mountTerminal();
+    terminal.hasSelection.mockReturnValue(true);
+    terminal.getSelection.mockReturnValue('hello\n中文');
+    fireEvent.mouseDown(terminal.element);
+    fireEvent.mouseUp(terminal.element);
+    expect(writeText).not.toHaveBeenCalled();
+
+    localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ copyOnSelect: true }));
+    // Searching also changes the selection, but must not replace the clipboard.
+    act(() => terminal.onSelectionChange.mock.calls[0][0]());
+    fireEvent.mouseDown(document.body);
+    fireEvent.mouseUp(document);
+    fireEvent.mouseDown(terminal.element);
+    expect(writeText).not.toHaveBeenCalled();
+    fireEvent.mouseUp(document);
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('hello\n中文');
+
+    terminal.getSelection.mockReturnValue('');
+    fireEvent.mouseDown(terminal.element);
+    fireEvent.mouseUp(terminal.element);
+    expect(writeText).toHaveBeenCalledTimes(1);
+
+    // WKWebView missed mouseup. The existing synthetic recovery copies once.
+    terminal.getSelection.mockReturnValue('word');
+    fireEvent.mouseDown(terminal.element, { detail: 2 });
+    fireEvent.mouseMove(document, { buttons: 0 });
+    fireEvent.mouseUp(document);
+    expect(writeText).toHaveBeenCalledTimes(2);
+    expect(writeText).toHaveBeenLastCalledWith('word');
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('keeps the menu accessible (right-click paste enabled: %s)', async enabled => {
+    const { terminal } = await mountTerminal();
+    mocks.webSockets[0].onmessage({ data: JSON.stringify({ type: 'Success', message: 'PTY connection started' }) });
+    localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ rightClickPaste: enabled }));
+    fireEvent.contextMenu(terminal.element, { button: 2, shiftKey: enabled });
+    expect(screen.getByRole('menu')).toBeTruthy();
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it('pastes exactly once via xterm and respects application mouse tracking', async () => {
+    const { terminal } = await mountTerminal();
+    mocks.webSockets[0].onmessage({ data: JSON.stringify({ type: 'Success', message: 'PTY connection started' }) });
+    vi.mocked(readText).mockResolvedValue('echo A\necho B');
+    localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ rightClickPaste: true, copyOnSelect: true }));
+    terminal.modes.mouseTrackingMode = 'drag';
+    terminal.hasSelection.mockReturnValue(true);
+    terminal.getSelection.mockReturnValue('stale');
+    fireEvent.mouseDown(terminal.element);
+    fireEvent.mouseUp(terminal.element);
+    fireEvent.contextMenu(terminal.element, { button: 2 });
+    expect(writeText).not.toHaveBeenCalled();
+    expect(readText).not.toHaveBeenCalled();
+    expect(screen.queryByRole('menu')).toBeNull();
+
+    terminal.modes.mouseTrackingMode = 'none';
+    await act(async () => {
+      fireEvent.mouseDown(terminal.element, { button: 2 });
+      fireEvent.contextMenu(terminal.element, { button: 2 });
+      fireEvent.mouseUp(terminal.element, { button: 2 });
+    });
+    expect(readText).toHaveBeenCalledTimes(1);
+    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith('echo A\necho B');
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it('drops a pending clipboard read when the terminal closes', async () => {
+    const { terminal } = await mountTerminal();
+    mocks.webSockets[0].onmessage({ data: JSON.stringify({ type: 'Success', message: 'PTY connection started' }) });
+    localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ rightClickPaste: true }));
+    let finish!: (value: string) => void;
+    vi.mocked(readText).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    fireEvent.contextMenu(terminal.element, { button: 2 });
+    expect(readText).toHaveBeenCalledTimes(1);
+    cleanup();
+    await act(async () => finish('stale text'));
+    expect(terminal.paste).not.toHaveBeenCalled();
   });
 
   it('pastes the clipboard through term.paste on Windows/Linux Ctrl+V', async () => {

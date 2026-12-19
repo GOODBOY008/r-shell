@@ -18,7 +18,7 @@ import {
   MIN_TERMINAL_SCROLLBACK,
   MAX_TERMINAL_SCROLLBACK,
 } from '../../lib/terminal-config';
-import { englishText, settingMatchesQuery } from './shared';
+import { englishText, settingMatchesQuery, type SettingsState } from './shared';
 import { FontFamilySelect, type CustomFontPickerProps } from '../font-family-select';
 import { TERMINAL_FONT_FAMILIES } from '@/lib/font-families';
 
@@ -469,6 +469,46 @@ export function TerminalSection({ appearance, onChange, query, customFonts, onRe
             </div>
           </div>
         )}
+      </CardContent>
+    </Card>
+  );
+}
+
+type MouseSetting = 'copyOnSelect' | 'rightClickPaste';
+
+export function TerminalMouseSettings({ settings, onChange, query }: {
+  settings: Pick<SettingsState, MouseSetting>;
+  onChange: (key: MouseSetting, value: boolean) => void;
+  query: string;
+}) {
+  const { t } = useTranslation();
+  const visible = (['copyOnSelect', 'rightClickPaste'] as const).filter(key =>
+    settingMatchesQuery(query, [
+      t('settings.terminal.mouse'), 'mouse', 'clipboard',
+      t(`settings.terminal.${key}`), englishText(`settings.terminal.${key}`),
+      t(`settings.terminal.${key}Desc`),
+    ]),
+  );
+  if (!visible.length) return null;
+
+  return (
+    <Card className="gap-4 rounded-lg shadow-none">
+      <CardHeader className="px-4 pt-4">
+        <CardTitle>{t('settings.terminal.mouse')}</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4 px-4 last:pb-4">
+        {visible.map(key => (
+          <div key={key} className="flex items-center justify-between gap-4">
+            <div className="min-w-0 space-y-1">
+              <Label htmlFor={key}>{t(`settings.terminal.${key}`)}</Label>
+              <p id={`${key}-hint`} className="text-sm text-muted-foreground">
+                {t(`settings.terminal.${key}Desc`)}
+              </p>
+            </div>
+            <Switch id={key} aria-describedby={`${key}-hint`} checked={settings[key]}
+              onCheckedChange={checked => onChange(key, checked)} />
+          </div>
+        ))}
       </CardContent>
     </Card>
   );

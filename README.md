@@ -95,6 +95,7 @@ Close a terminal tab to cancel a pending connection or release its socket or ser
 - **WebSocket streaming** — Low-latency bidirectional I/O with bounded flow control
 - **WebGL renderer** — Hardware-accelerated rendering with automatic canvas fallback and recovery
 - **Terminal links** — Hold Cmd on macOS or Ctrl on Windows and Linux while clicking an HTTP(S) URL or OSC 8 web link to open it in your browser.
+- **Mouse and clipboard** — Enable copy on selection and right-click paste independently under **Settings → Terminal**. Shift+right-click opens the menu when right-click paste is on.
 - **Terminal search** — Regex and case-sensitive search with F3 navigation
 - **Context menu** — Copy, paste, select all, clear, save to file, reconnect
 - **IME / CJK input** — Full support for Chinese, Japanese, Korean input methods

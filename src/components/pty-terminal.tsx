@@ -20,6 +20,7 @@ import { readText as readClipboardText, writeText as writeClipboardText } from '
 import { getWebSocketUrl } from '@/lib/websocket-endpoint';
 import { loadAppearanceSettings, getThemeAwareTerminalOptions, getThemeAwareTerminalTheme, terminalThemes, defaultTerminalTheme } from '../lib/terminal-config';
 import { TerminalContextMenu } from './terminal/terminal-context-menu';
+import { loadSettings } from './settings/shared';
 import { TerminalSearchBar, type TerminalSearchState } from './terminal/terminal-search-bar';
 import { notify } from '@/lib/notifications';
 import { signalReady } from '../lib/restoration-manager';
@@ -350,14 +351,18 @@ export function PtyTerminal({
   }, [connectionId, usesNativeRun, sendDetach]);
 
   const pasteClipboardIntoPty = React.useCallback(async () => {
+    const term = xtermRef.current;
+    const ws = wsRef.current;
+    const generation = ptyGenerationRef.current;
+    if (!term || term.options.disableStdin || ws?.readyState !== WebSocket.OPEN) {
+      notify.error(i18n.t('ptyTerminal.terminalNotConnected'));
+      return;
+    }
     try {
       const text = await readClipboardText();
-      if (!text) return;
-      const term = xtermRef.current;
-      if (!term) {
-        notify.error(i18n.t('ptyTerminal.terminalNotConnected'));
-        return;
-      }
+      // Never send clipboard data into a replacement session after a reconnect.
+      if (!text || term !== xtermRef.current || ws !== wsRef.current ||
+          generation !== ptyGenerationRef.current || detachedRef.current || term.options.disableStdin) return;
       // term.paste() routes through xterm's onData handler,
       // which calls sendInputToPty with proper bracketed paste wrapping
       term.paste(text);
@@ -600,14 +605,36 @@ export function PtyTerminal({
     const selectionDoc = term.element?.ownerDocument;
     let selectionDragInProgress = false;
     const trackSelectionDragStart = (e: MouseEvent) => {
-      if (e.button === 0) selectionDragInProgress = true;
+      if (e.button !== 0) return;
+      // Match xterm's forced selection gesture when an application owns the mouse.
+      selectionDragInProgress = term.modes.mouseTrackingMode === 'none' ||
+        (currentPlatformIsMac() ? e.altKey && !!term.options.macOptionClickForcesSelection : e.shiftKey);
     };
-    const trackSelectionDragEnd = () => {
+    const trackSelectionDragEnd = (e: MouseEvent) => {
+      if (e.button !== 0 || !selectionDragInProgress) return;
       selectionDragInProgress = false;
+      // Search highlights and Select All also fire onSelectionChange. Only
+      // copy a completed mouse selection that began in this terminal.
+      if (!term.hasSelection() || !loadSettings().copyOnSelect) return;
+      const selection = term.getSelection();
+      if (selection) {
+        void writeClipboardText(selection).catch(() => notify.error(i18n.t('ptyTerminal.failedToCopyClipboard')));
+      }
+    };
+    const handleRightClick = (e: MouseEvent) => {
+      // Leave modified clicks (including Shift+right-click), keyboard menus
+      // and disconnected terminals to the regular context menu.
+      if (e.button !== 2 || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey ||
+          connectionStatusRef.current !== 'connected' || !loadSettings().rightClickPaste) return;
+      e.preventDefault();
+      e.stopPropagation();
+      // vim, tmux etc. already received the click via xterm's mouse protocol.
+      if (term.modes.mouseTrackingMode !== 'none') return;
+      term.focus();
+      void pasteClipboardIntoPty();
     };
     const detectStuckSelectionDrag = (e: MouseEvent) => {
       if (selectionDragInProgress && e.buttons === 0 && selectionDoc) {
-        selectionDragInProgress = false;
         selectionDoc.dispatchEvent(new MouseEvent('mouseup', {
           bubbles: true,
           cancelable: true,
@@ -621,7 +648,8 @@ export function PtyTerminal({
       }
     };
     if (selectionDoc) {
-      selectionDoc.addEventListener('mousedown', trackSelectionDragStart, true);
+      term.element?.addEventListener('mousedown', trackSelectionDragStart, true);
+      term.element?.addEventListener('contextmenu', handleRightClick, true);
       selectionDoc.addEventListener('mouseup', trackSelectionDragEnd, true);
       selectionDoc.addEventListener('mousemove', detectStuckSelectionDrag, true);
     }
@@ -1507,7 +1535,8 @@ export function PtyTerminal({
       window.removeEventListener('resize', handleWindowResize);
       resizeObserver.disconnect();
       if (selectionDoc) {
-        selectionDoc.removeEventListener('mousedown', trackSelectionDragStart, true);
+        term.element?.removeEventListener('mousedown', trackSelectionDragStart, true);
+        term.element?.removeEventListener('contextmenu', handleRightClick, true);
         selectionDoc.removeEventListener('mouseup', trackSelectionDragEnd, true);
         selectionDoc.removeEventListener('mousemove', detectStuckSelectionDrag, true);
       }

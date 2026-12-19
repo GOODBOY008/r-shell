@@ -12,6 +12,10 @@ import { TERMINAL_PROTOCOLS } from '@/lib/protocol-config';
  * `shortcutBindings` map — none of them are part of this object.
  */
 export interface SettingsState extends ConnectionListAppearance {
+  // Terminal mouse gestures are opt-in on each device.
+  copyOnSelect: boolean;
+  rightClickPaste: boolean;
+
   // Connection settings
   defaultProtocol: string;
   connectionTimeout: number;
@@ -41,6 +45,8 @@ export interface SettingsState extends ConnectionListAppearance {
 /** Single source of the defaults (also what Reset restores). */
 export const DEFAULT_SETTINGS: SettingsState = {
   ...DEFAULT_CONNECTION_LIST_APPEARANCE,
+  copyOnSelect: false,
+  rightClickPaste: false,
   defaultProtocol: 'SSH',
   connectionTimeout: 30,
   keepAliveInterval: 60,
