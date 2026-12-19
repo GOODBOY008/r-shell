@@ -2044,6 +2044,15 @@
       "edit": "Edit",
       "delete": "Delete"
     },
+    "parameters": {
+      "hint": "Use {{parameter}} to ask for a value, {{example}} for a saved default or {{literal}} for literal braces. Keep secrets out of defaults.",
+      "target": "Terminal · {{name}}",
+      "help": "Fill in every value and check the preview. Values with spaces are quoted. Quick Commands discards your entries when you close this dialog.",
+      "invalid": "Enter a single argument, path or URL. Remove line breaks, quotes and shell operators.",
+      "invalidTemplate": "Check the parameter braces. Keep braces out of defaults and remove tabs, control characters and text direction overrides.",
+      "preview": "Command preview",
+      "changed": "The terminal or snippet changed. Open the snippet again to continue."
+    },
     "deleteConfirm": {
       "title": "Delete snippet",
       "description": "Delete \"{{name}}\"? This cannot be undone."

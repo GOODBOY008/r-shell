@@ -2108,6 +2108,15 @@
       "edit": "Edytuj",
       "delete": "Usuń"
     },
+    "parameters": {
+      "hint": "Wpisz {{parameter}}, aby podać wartość przy użyciu, {{example}}, aby zapisać wartość domyślną, lub {{literal}}, aby zachować nawiasy. Nie zapisuj sekretów w wartościach domyślnych.",
+      "target": "Terminal · {{name}}",
+      "help": "Uzupełnij wszystkie pola i sprawdź podgląd. Wartości ze spacjami są ujmowane w cudzysłowy. Szybkie polecenia nie zachowują wpisanych danych po zamknięciu okna.",
+      "invalid": "Wpisz pojedynczy argument, ścieżkę lub adres URL. Usuń podziały wierszy, cudzysłowy i operatory powłoki.",
+      "invalidTemplate": "Sprawdź nawiasy klamrowe parametrów. Usuń nawiasy z wartości domyślnych oraz tabulatory, znaki sterujące i znaczniki kierunku tekstu.",
+      "preview": "Podgląd polecenia",
+      "changed": "Terminal lub polecenie uległo zmianie. Otwórz polecenie ponownie."
+    },
     "deleteConfirm": {
       "title": "Usuń fragment",
       "description": "Usunąć \"{{name}}\"? Tej operacji nie można cofnąć."
