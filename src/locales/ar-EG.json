@@ -1850,6 +1850,7 @@
       "now": "الآن",
       "cpuOverall": "الإجمالي",
       "loadAverage": "متوسط الحمل",
+      "loadAverageShort": "الحمل",
       "loadAverageWindow": "{{minutes}} د",
       "loadAverageScale": "يمتلئ الشريط عند {{value}}",
       "cpuSummary_zero": "الإجمالي · لا معالجات منطقية",

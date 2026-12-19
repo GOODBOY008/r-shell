@@ -98,6 +98,7 @@ describe('SystemMonitor overview', () => {
     const load = within(screen.getByRole('group', { name: 'Load average' }));
     expect(load.queryByRole('meter')).toBeNull();
     await load.findByText('5.25');
+    expect(load.getByText('Load')).toBeTruthy();
     expect(screen.getByTitle('Full bar at 4')).toBe(screen.getByRole('group', { name: 'Load average' }));
     expect(load.getAllByRole('definition').map(item => item.textContent)).toEqual(['0.00', '3.00', '5.25']);
     for (const [minutes, value, text, width, severity] of [

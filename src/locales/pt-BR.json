@@ -1762,6 +1762,7 @@
       "now": "Agora",
       "cpuOverall": "Uso geral",
       "loadAverage": "Carga média",
+      "loadAverageShort": "Carga",
       "loadAverageWindow": "{{minutes}} min",
       "loadAverageScale": "Barra cheia em {{value}}",
       "cpuSummary_one": "Uso geral · {{formattedCount}} CPU lógica",

@@ -232,7 +232,8 @@ export function SystemOverview({ state, emptyMessage }: { state: OverviewState; 
             </div>
             <div className="overview-load" role="group" aria-labelledby={loadAverageId}
               title={loadScale === null ? undefined : t('systemMonitor.overview.loadAverageScale', { value: numberFormat.format(loadScale) })}>
-              <span id={loadAverageId} className="overview-metric-label">{t('systemMonitor.overview.loadAverage')}</span>
+              <span id={loadAverageId} className="sr-only">{t('systemMonitor.overview.loadAverage')}</span>
+              <span className="overview-metric-label" aria-hidden="true">{t('systemMonitor.overview.loadAverageShort')}</span>
               <dl className="overview-load-values">
                 {LOAD_AVERAGE_WINDOWS.map((minutes, index) => {
                   const value = reading?.loadAverage?.[index];
