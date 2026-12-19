@@ -27,6 +27,7 @@ import { signalReady } from '../lib/restoration-manager';
 import i18n from '../lib/i18n';
 import { useTerminalCallbacks } from '../lib/terminal-callbacks-context';
 import { registerTerminalWorkingDirectoryHandler } from '../lib/terminal-working-directory';
+import { registerMacTerminalInput } from '@/lib/terminal-mac-input';
 import { TERMINAL_COMMAND_EVENT, type TerminalCommandDetail } from '../lib/terminal-commands';
 import { registerDetachHandler } from '../lib/terminal-detach-registry';
 import { APP_SETTINGS_STORAGE_KEY } from '../lib/keyboard-shortcuts';
@@ -411,6 +412,7 @@ export function PtyTerminal({
     clipboardAddonRef.current = clipboardAddon;
     
     term.open(terminalRef.current);
+    const macInputDisposable = registerMacTerminalInput(term);
 
     // --- Lazy WebGL renderer lifecycle ---
     // Every mounted terminal used to create a WebGL context at mount and
@@ -1529,6 +1531,7 @@ export function PtyTerminal({
       wsRef.current = null;
       
       inputDisposable.dispose();
+      macInputDisposable?.dispose();
       resizeDisposable.dispose();
       lineFeedDisposable.dispose();
       workingDirectoryDisposable?.dispose();
