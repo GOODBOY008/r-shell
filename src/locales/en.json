@@ -1732,6 +1732,7 @@
       "cpuOverall": "Overall",
       "loadAverage": "Load average",
       "loadAverageWindow": "{{minutes}} min",
+      "loadAverageScale": "Full bar at {{value}}",
       "cpuSummary_one": "Overall · {{formattedCount}} logical CPU",
       "cpuSummary_other": "Overall · {{formattedCount}} logical CPUs",
       "perCpuUsage": "Per-CPU usage",

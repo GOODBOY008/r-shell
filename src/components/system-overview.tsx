@@ -96,6 +96,44 @@ function CpuTopology({ groups, formatCount }: { groups: OverviewReading['cpuCore
   </ul>;
 }
 
+function LoadAverageMeters({ reading }: { reading: OverviewReading | null }) {
+  const { t, i18n } = useTranslation();
+  const labelId = useId();
+  const locale = i18n.resolvedLanguage || i18n.language;
+  const loadFormat = new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const scale = reading?.loadAverage ? reading.cpuCount : null;
+  return (
+    <div className="overview-load" role="group" aria-labelledby={labelId}>
+      <div className="overview-load-heading">
+        <span id={labelId} className="overview-metric-label">{t('systemMonitor.overview.loadAverage')}</span>
+        {scale !== null && <span className="overview-load-scale">{t('systemMonitor.overview.loadAverageScale', { value: scale.toLocaleString(locale) })}</span>}
+      </div>
+      <dl className="overview-load-values">
+        {LOAD_AVERAGE_WINDOWS.map((minutes, index) => {
+          const value = reading?.loadAverage?.[index];
+          const text = value === undefined ? '—' : loadFormat.format(value);
+          const windowId = `${labelId}-${minutes}`;
+          return (
+            <div key={minutes}>
+              <dt id={windowId}>{t('systemMonitor.overview.loadAverageWindow', { minutes: minutes.toLocaleString(locale) })}</dt>
+              <dd className={value === undefined ? 'overview-placeholder' : undefined}>
+                {text}
+                {value !== undefined && scale !== null && (
+                  <span className="overview-load-meter" role="meter" aria-labelledby={`${labelId} ${windowId}`}
+                    aria-valuemin={0} aria-valuemax={scale} aria-valuenow={Math.min(value, scale)} aria-valuetext={text}
+                    data-severity={value >= scale ? 'critical' : value >= 0.75 * scale ? 'warning' : undefined}>
+                    <span style={{ width: `${Math.min(value / scale, 1) * 100}%` }} />
+                  </span>
+                )}
+              </dd>
+            </div>
+          );
+        })}
+      </dl>
+    </div>
+  );
+}
+
 function UsageGauge({ label, value, valueText, color }: {
   label: string;
   value: number | null;
@@ -185,14 +223,12 @@ function MetricRow({ label, value, detail, color, loading, children, formatPerce
 export function SystemOverview({ state, emptyMessage }: { state: OverviewState; emptyMessage?: string }) {
   const { t, i18n } = useTranslation();
   const headingId = useId();
-  const loadAverageId = useId();
   const locale = i18n.resolvedLanguage || i18n.language;
   const { reading, history, status, updatedAt } = state;
   const chartData = useMemo(() => overviewChartData(history), [history]);
   const end = updatedAt ?? 0;
   const domain: [number, number] = [end - OVERVIEW_WINDOW_MS, end];
   const numberFormat = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
-  const loadFormat = new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const timeFormat = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const formatPercent = (value: number | null) => value === null ? '—' : `${numberFormat.format(value)}%`;
   const unavailable = t('systemMonitor.overview.unavailable');
@@ -228,22 +264,7 @@ export function SystemOverview({ state, emptyMessage }: { state: OverviewState; 
               {reading && reading.cpuCores.length > 0
                 ? <CpuCoreGrid key={state.connectionId} reading={reading} formatPercent={formatPercent} />
                 : reading?.cpuCount ? <p className="overview-cpu-unavailable">{t('systemMonitor.overview.perCpuUnavailable')}</p> : null}
-            </div>
-            <div className="overview-load" role="group" aria-labelledby={loadAverageId}>
-              <span id={loadAverageId} className="overview-metric-label">{t('systemMonitor.overview.loadAverage')}</span>
-              <dl className="overview-load-values">
-                {LOAD_AVERAGE_WINDOWS.map((minutes, index) => {
-                  const value = reading?.loadAverage?.[index];
-                  return (
-                    <div key={minutes}>
-                      <dt>{t('systemMonitor.overview.loadAverageWindow', { minutes })}</dt>
-                      <dd className={value === undefined ? 'overview-placeholder' : undefined}>
-                        {value === undefined ? '—' : loadFormat.format(value)}
-                      </dd>
-                    </div>
-                  );
-                })}
-              </dl>
+              <LoadAverageMeters reading={reading} />
             </div>
             <MetricRow label={t('systemMonitor.memory')} value={reading?.memory.percent ?? null} detail={capacity(reading?.memory)} color={MEMORY_COLOR} loading={!reading} formatPercent={formatPercent}>
               <Sparkline data={chartData} metric="memory" color={MEMORY_COLOR} domain={domain} />

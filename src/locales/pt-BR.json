@@ -1763,6 +1763,7 @@
       "cpuOverall": "Uso geral",
       "loadAverage": "Carga média",
       "loadAverageWindow": "{{minutes}} min",
+      "loadAverageScale": "Barra cheia em {{value}}",
       "cpuSummary_one": "Uso geral · {{formattedCount}} CPU lógica",
       "cpuSummary_many": "Uso geral · {{formattedCount}} de CPUs lógicas",
       "cpuSummary_other": "Uso geral · {{formattedCount}} CPUs lógicas",

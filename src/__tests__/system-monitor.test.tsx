@@ -81,7 +81,7 @@ describe('SystemMonitor overview', () => {
     expect(screen.getByRole('meter', { name: 'Memory' }).getAttribute('aria-valuenow')).toBe('0');
   });
 
-  it('shows the load average for each time window when the first sample arrives', async () => {
+  it('shows numeric load averages without guessing a scale when the CPU count is unknown', async () => {
     setupInvoke({ load_average: '0.00 1.23 4.56' });
     render(<SystemMonitor connectionId="conn-1" />);
     const load = within(screen.getByRole('group', { name: 'Load average' }));
@@ -89,6 +89,37 @@ describe('SystemMonitor overview', () => {
     await load.findByText('4.56');
     expect(load.getAllByRole('term').map(item => item.textContent)).toEqual(['1 min', '5 min', '15 min']);
     expect(load.getAllByRole('definition').map(item => item.textContent)).toEqual(['0.00', '1.23', '4.56']);
+    expect(load.queryByRole('meter')).toBeNull();
+  });
+
+  it('scales all three load meters to the host CPU count and preserves readings above it', async () => {
+    setupInvoke({ cpu_logical_count: 4, load_average: '0.00 3.00 5.25' });
+    render(<SystemMonitor connectionId="conn-1" />);
+    const load = within(screen.getByRole('group', { name: 'Load average' }));
+    expect(load.queryByRole('meter')).toBeNull();
+    await load.findByText('Full bar at 4');
+    expect(load.getAllByRole('definition').map(item => item.textContent)).toEqual(['0.00', '3.00', '5.25']);
+    for (const [minutes, value, text, width, severity] of [
+      [1, '0', '0.00', '0%', null],
+      [5, '3', '3.00', '75%', 'warning'],
+      [15, '4', '5.25', '100%', 'critical'],
+    ] as const) {
+      const meter = load.getByRole('meter', { name: `Load average ${minutes} min` });
+      expect(meter.getAttribute('aria-valuemax')).toBe('4');
+      expect(meter.getAttribute('aria-valuenow')).toBe(value);
+      expect(meter.getAttribute('aria-valuetext')).toBe(text);
+      expect(meter.getAttribute('data-severity')).toBe(severity);
+      expect(meter.querySelector('span')?.style.width).toBe(width);
+    }
+  });
+
+  it('leaves load unavailable when the CPU count is known but the sample is incomplete', async () => {
+    setupInvoke({ cpu_logical_count: 8, load_average: '1.23 2.34' });
+    render(<SystemMonitor connectionId="conn-1" />);
+    await screen.findByText('Overall · 8 logical CPUs');
+    const load = within(screen.getByRole('group', { name: 'Load average' }));
+    expect(load.getAllByText('—')).toHaveLength(3);
+    expect(load.queryByRole('meter')).toBeNull();
   });
 
   it('shows the overall average and individual logical CPUs separately', async () => {

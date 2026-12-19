@@ -130,7 +130,7 @@ Close a terminal tab to cancel a pending connection or release its socket or ser
 
 ### 📊 System Monitoring
 
-- **CPU** — Real-time usage with color-coded thresholds
+- **CPU** — Track usage and compare the 1-, 5- and 15-minute load averages. Each bar fills when the load reaches the host's logical CPU count. The number above the bar shows the full reading even when it exceeds that count.
 - **Memory & Swap** — Total, used, free with percentage bars
 - **Disk** — Per-mount filesystem usage with progress bars
 - **Uptime & Load Average** — At a glance

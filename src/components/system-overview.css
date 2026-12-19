@@ -18,10 +18,16 @@
 .overview-placeholder { color: var(--muted-foreground); }
 .overview-capacity { grid-column: 2 / -1; grid-row: 2; font-size: 10px; line-height: 15px; color: var(--muted-foreground); overflow-wrap: anywhere; }
 .overview-sparkline { grid-column: 3; grid-row: 1; height: 32px; min-width: 0; }
-.overview-load { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 9px 0; }
-.overview-load-values { display: grid; flex: 1 1 160px; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; min-width: 0; text-align: end; }
+.overview-load { padding: 5px 0 12px; }
+.overview-load-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 8px; margin-bottom: 5px; }
+.overview-load-scale { font-size: 10px; color: var(--muted-foreground); }
+.overview-load-values { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .overview-load-values dt { font-size: 10px; line-height: 15px; color: var(--muted-foreground); }
 .overview-load-values dd { font-size: 14px; line-height: 20px; font-weight: 600; overflow-wrap: anywhere; }
+.overview-load-meter { display: block; height: 5px; margin-top: 4px; background: var(--muted); border-radius: 3px; overflow: hidden; }
+.overview-load-meter > span { display: block; height: 100%; border-radius: inherit; background: var(--chart-1); transition: width 240ms ease, background-color 240ms ease; }
+.overview-load-meter[data-severity=warning] > span { background: var(--warning); }
+.overview-load-meter[data-severity=critical] > span { background: var(--destructive); }
 .overview-cpu-cores { padding-bottom: 6px; }
 .overview-cpu-heading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; margin-bottom: 4px; font-size: 10px; color: var(--muted-foreground); }
 .overview-cpu-toggle { color: var(--foreground); text-align: start; font-size: 10px; cursor: pointer; border-radius: 3px; padding: 2px 0; }
@@ -46,6 +52,6 @@
   .overview-sparkline { grid-row: 1 / span 2; height: 40px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .overview-gauge-value { transition: none; }
+  .overview-gauge-value, .overview-load-meter > span { transition: none; }
   .overview-cpu-tooltip[data-slot=tooltip-content] { animation: none; }
 }

@@ -1788,6 +1788,7 @@
       "cpuOverall": "Łącznie",
       "loadAverage": "Średnie obciążenie",
       "loadAverageWindow": "{{minutes}} min",
+      "loadAverageScale": "Pełny pasek przy {{value}}",
       "cpuSummary_one": "Łącznie · {{formattedCount}} procesor logiczny",
       "cpuSummary_few": "Łącznie · {{formattedCount}} procesory logiczne",
       "cpuSummary_many": "Łącznie · {{formattedCount}} procesorów logicznych",
