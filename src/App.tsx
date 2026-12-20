@@ -9,7 +9,7 @@ import { useRecentConnections } from './lib/use-recent-connections';
 import { useLazyTabs } from './lib/use-lazy-tabs';
 import { isSshTerminalTab, reconcileSessionHealth } from './lib/session-health';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { listen, type EventCallback, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { TerminalBroadcastDialog } from '@/components/terminal/terminal-broadcast-dialog';
 import { MenuBar } from './components/menu-bar';
@@ -52,7 +52,8 @@ import { SshAuthPromptDialog } from './components/ssh-auth-prompt-dialog';
 import { SshKeyUnlockDialog } from './components/ssh-key-unlock-dialog';
 import { registerRestoration, clearAllRestorations } from './lib/restoration-manager';
 import { requestDetach } from './lib/terminal-detach-registry';
-import { useLayout, LayoutProvider } from './lib/layout-context';
+import { useLayout } from './lib/layout-context';
+import { LayoutProvider } from './lib/layout-provider';
 import {
   APP_SETTINGS_CHANGED_EVENT,
   createCommandShortcuts,
@@ -84,7 +85,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from './components/ui/alert-dialog';
-import { buttonVariants } from './components/ui/button';
+import { buttonVariants } from './components/ui/button-variants';
 import { notify } from '@/lib/notifications';
 import { dispatchTerminalCommand, type TerminalCommand } from './lib/terminal-commands';
 import { OPEN_SETTINGS_EVENT, QUICK_CONNECT_EVENT } from './lib/app-events';
@@ -96,7 +97,8 @@ import {
   type EditorWindowEventPayload,
 } from './lib/editor-windows-store';
 import { createEditorTab } from './lib/editor-tabs';
-import { EditorTabsProvider, useEditorTabs } from './lib/editor-tabs-context';
+import { useEditorTabs } from './lib/editor-tabs-context';
+import { EditorTabsProvider } from './lib/editor-tabs-provider';
 import {
   effectiveConnectTimeoutMs,
   effectiveOverallTimeoutMs,
@@ -175,6 +177,23 @@ function tabConnection({ name, host, username, protocol, terminalOnly }: Connect
 // The viewer uses the tab's protocol to select its rendering and input paths.
 function desktopTransportChanged(tab: TerminalTab, protocol: string): boolean {
   return tab.tabType === 'desktop' ? tab.protocol !== protocol : isDesktopProtocol(protocol);
+}
+
+// A subscription can finish registering after the effect has been cleaned up.
+// Stop delivering events immediately and release a late listener when it arrives.
+function listenUntilCleanup<T>(name: string, handler: EventCallback<T>) {
+  let disposed = false;
+  let unlisten: UnlistenFn | undefined;
+  listen<T>(name, event => {
+    if (!disposed) handler(event);
+  }).then(stop => {
+    if (disposed) stop();
+    else unlisten = stop;
+  }).catch(() => console.warn(`Could not subscribe to ${name}`));
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
 }
 
 function AppContent() {
@@ -259,6 +278,7 @@ function AppContent() {
 
   // Right sidebar tab & log monitor integration
   const rightSidebar = useLazyTabs("monitor");
+  const selectRightTab = rightSidebar.select;
   // The sidebar is removed for file, desktop, and dashboard tabs. Keep the
   // monitor portal's container stable and reattach it when the sidebar returns.
   const [monitorHost] = useState(() => {
@@ -555,7 +575,7 @@ function AppContent() {
   }, [activeGroup, allTabs.length, dispatch, handleCloseTab]);
 
   // Keyboard shortcuts: layout + split view
-  const splitViewShortcuts = useMemo(() => {
+  const splitViewShortcuts = useCallback(() => {
     const groupIds = Object.keys(state.groups);
     const moveTab = (delta: -1 | 1) => {
       if (!activeGroup) return;
@@ -1902,13 +1922,13 @@ function AppContent() {
     setExternalLogPathKey((k) => k + 1);
     // `select` (not just setActive) so the Logs panel is mounted before it is
     // shown — otherwise this entry point would focus an empty panel.
-    rightSidebar.select("logs");
+    selectRightTab("logs");
     // Ensure right sidebar is visible
     if (!layout.rightSidebarVisible) {
       toggleRightSidebar();
     }
     notify.success(t('app.openingInLogMonitor', { filename: filePath.split("/").pop() }));
-  }, [rightSidebar.select, layout.rightSidebarVisible, toggleRightSidebar, t]);
+  }, [selectRightTab, layout.rightSidebarVisible, toggleRightSidebar, t]);
 
   // Keep one live buffer per (connection, path) in the main tab strip.
   const handleOpenInEditor = useCallback((filePath: string, fileName: string) => {
@@ -1921,7 +1941,7 @@ function AppContent() {
   // Track open editor windows (persisted so they can be restored on next
   // launch) via events emitted by the viewer windows themselves.
   useEffect(() => {
-    const unlistenPromise = listen<EditorWindowEventPayload>(EDITOR_WINDOW_CHANGED_EVENT, (event) => {
+    return listenUntilCleanup<EditorWindowEventPayload>(EDITOR_WINDOW_CHANGED_EVENT, (event) => {
       const { event: kind, connectionId, filePath, fileName } = event.payload;
       const entry = { connectionId, filePath, fileName };
       if (kind === 'opened') {
@@ -1943,7 +1963,6 @@ function AppContent() {
         }
       }
     });
-    return () => { unlistenPromise.then(fn => fn()); };
   }, []);
 
   // Bring legacy editor-window entries into their connection's tab group.
@@ -2082,9 +2101,9 @@ function AppContent() {
     setSettingsModalOpen(true);
   }, []);
 
-  useKeyboardShortcuts([
+  useKeyboardShortcuts(() => [
     ...layoutShortcuts,
-    ...splitViewShortcuts,
+    ...splitViewShortcuts(),
     ...createCommandShortcuts({
       newSession: () => handleNewTab(),
       newLocalTerminal: () => openLocalTerminal(),
@@ -2100,20 +2119,9 @@ function AppContent() {
   // re-runs the quit with the session gate satisfied (dirty editor windows
   // are still consulted); Cancel aborts the quit entirely.
   useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    listen<number>('confirm-quit-sessions', (event) => {
-      if (!disposed) setSessionQuitCount(event.payload);
-    })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
+    return listenUntilCleanup<number>('confirm-quit-sessions', event => {
+      setSessionQuitCount(event.payload);
+    });
   }, []);
 
   // Open settings requested from below App-level state (empty terminal group welcome screen)
@@ -2128,7 +2136,7 @@ function AppContent() {
 
   // Listen for native macOS menu events forwarded by Rust via app.emit("menu-action", id)
   useEffect(() => {
-    const unlistenPromise = listen<string>('menu-action', (event) => {
+    return listenUntilCleanup<string>('menu-action', (event) => {
       // Native menu clicks are broadcast; only the focused window handles
       // them. The command router applies the same dialog/recording guards.
       if (!document.hasFocus() || isShortcutRecording()) return;
@@ -2143,8 +2151,7 @@ function AppContent() {
       if (command) dispatchShortcutCommand(command);
       else if (event.payload === 'check_updates') setUpdateCheckSignal(c => c + 1);
     });
-    return () => { unlistenPromise.then(fn => fn()); };
-  }, [activeGroup, activeTab, handleNewTab, handleOpenSettings, handleDuplicateTab, handleCloseActiveTab, runActiveTerminalCommand, dispatch]);
+  }, [activeTab?.tabType]);
 
   const handleEditConnection = useCallback((connection: ConnectionNode) => {
     if (connection.type === 'connection') {
@@ -2429,7 +2436,7 @@ function AppContent() {
 
           const config: ConnectionConfig = toConnectionConfig(connectionData);
 
-          handleConnectionDialogConnect(config);
+          await handleConnectionDialogConnect(config);
 
           notify.success(t('app.quickConnected'), {
             description: t('app.quickConnectedDesc', { name: connectionData.name }),
@@ -2697,7 +2704,7 @@ function AppContent() {
                     defaultSize={rightSizeInGroup}
                     minSize={rightSidebarMinSize / workspaceFraction}
                   >
-                    <Tabs value={rightSidebar.active} onValueChange={rightSidebar.select} className="h-full min-w-0 flex flex-col bg-sidebar">
+                    <Tabs value={rightSidebar.active} onValueChange={selectRightTab} className="h-full min-w-0 flex flex-col bg-sidebar">
                       <TabsList className="flex w-auto shrink-0 justify-start overflow-x-auto mx-2 mt-2">
                         <TabsTrigger value="monitor" className="text-xs px-2">{t('app.monitor')}</TabsTrigger>
                         <TabsTrigger value="logs" className="text-xs px-2">{t('app.logs')}</TabsTrigger>

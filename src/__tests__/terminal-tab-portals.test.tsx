@@ -2,6 +2,7 @@ import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { TerminalGroupState } from '../lib/terminal-group-types';
+import { defaultAppearanceSettings, saveAppearanceSettings, type TerminalAppearanceSettings } from '../lib/terminal-config';
 import type { DesktopScalingMode } from '../lib/desktop-utils';
 import { ConnectionStorageManager } from '../lib/connection-storage';
 import { APP_SETTINGS_CHANGED_EVENT } from '../lib/keyboard-shortcuts';
@@ -37,12 +38,12 @@ vi.mock('../components/pty-terminal', async () => {
   const ReactModule = await import('react');
 
   return {
-    PtyTerminal: ({ connectionId, appearanceKey, protocol }: { connectionId: string; appearanceKey?: number; protocol?: string }) => {
+    PtyTerminal: ({ connectionId, appearance, protocol }: { connectionId: string; appearance: TerminalAppearanceSettings; protocol?: string }) => {
       ReactModule.useEffect(() => {
         lifecycle.mounted(connectionId);
         return () => lifecycle.unmounted(connectionId);
       }, [connectionId]);
-      lifecycle.ptyProps(connectionId, appearanceKey);
+      lifecycle.ptyProps(connectionId, appearance);
 
       return <div data-testid={`pty-${connectionId}`} data-protocol={protocol} />;
     },
@@ -305,17 +306,23 @@ describe('TerminalTabPortalProvider', () => {
     expect(lifecycle.reconnect).toHaveBeenCalledWith(tabA.id);
   });
 
-  it('bumps the terminals\' appearanceKey when settings change, without remounting', async () => {
+  it('updates the shared terminal appearance after saving settings without remounting', async () => {
     render(<PortalHosts split={false} />);
-    expect(lifecycle.ptyProps).toHaveBeenCalledWith(tabA.id, 0);
+    expect(lifecycle.ptyProps).toHaveBeenCalledWith(tabA.id, defaultAppearanceSettings);
     const mountsBefore = lifecycle.mounted.mock.calls.length;
+    lifecycle.ptyProps.mockClear();
 
+    const next = { ...defaultAppearanceSettings, fontSize: 19, backgroundImage: 'data:image/png;base64,AAAA' };
+    saveAppearanceSettings(next);
     await act(async () => {
       window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
     });
 
-    expect(lifecycle.ptyProps).toHaveBeenCalledWith(tabA.id, 1);
-    // Hot update only — no terminal remount (the WS/PTY session must live on).
+    expect(lifecycle.ptyProps).toHaveBeenCalledWith(tabA.id, next);
+    expect(lifecycle.ptyProps).toHaveBeenCalledWith(tabB.id, next);
+    const appearanceA = lifecycle.ptyProps.mock.calls.find(([id]) => id === tabA.id)?.[1];
+    const appearanceB = lifecycle.ptyProps.mock.calls.find(([id]) => id === tabB.id)?.[1];
+    expect(appearanceA).toBe(appearanceB);
     expect(lifecycle.mounted.mock.calls.length).toBe(mountsBefore);
   });
 });

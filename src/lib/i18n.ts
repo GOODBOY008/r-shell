@@ -124,6 +124,8 @@ i18n.use(initReactI18next).init({
   fallbackLng: 'en',
   interpolation: { escapeValue: false },
   returnNull: false,
+}).catch((error: unknown) => {
+  console.error('[i18n] Failed to initialize translations:', error);
 });
 
 /**

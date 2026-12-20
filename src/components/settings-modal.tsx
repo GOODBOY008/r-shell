@@ -150,52 +150,53 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
 
   const searching = searchQuery.trim().length > 0;
 
-  // Load settings when modal opens
-  useEffect(() => {
+  // Reload the draft before showing it. Keep the selected section across
+  // ordinary opens and the session log listener active even while closed.
+  const target = !open ? null : showLocalShell ? 'local-shell' : 'settings';
+  const [loadedTarget, setLoadedTarget] = useState<typeof target>(null);
+  if (target !== loadedTarget) {
+    setLoadedTarget(target);
     if (open) {
-      const appearance = loadAppearanceSettings();
-      setTerminalAppearance(appearance);
+      setTerminalAppearance(loadAppearanceSettings());
       setLocalShellPath(readLocalShellPath() ?? '');
       if (showLocalShell) setActiveSection('terminal');
       setEditorConfig(loadEditorConfig());
       setRemovedFonts([]);
-      fontRemovalHistory.current = [];
       setShortcutOverrides(loadShortcutOverrides());
       setSearchQuery('');
-
-      // Start from persisted values and defaults on every open; cancelled
-      // edits must not survive when a stored field is absent or invalid.
       setSettings(loadSettings());
       setLanguagePref(getLanguagePreference());
-
-      // Load the real autostart state from the OS so the toggle reflects
-      // the actual launch-at-login configuration, not a cached value.
-      // Skip in browser dev mode where the Tauri backend is absent.
-      if (isTauri()) {
-        invoke<UpdateContext>('get_update_context')
-          .then(setUpdateContext)
-          .catch(() => setUpdateContext(null));
-
-        // Current app version shown in the update group (each open re-reads)
-        getVersion()
-          .then(setAppVersion)
-          .catch(() => setAppVersion(null));
-
-        // Each open re-reads the OS state; discard any prior touch flag
-        autostartTouchedRef.current = false;
-        isAutostartEnabled()
-          .then((enabled) => {
-            // A manual toggle made while the query was in flight wins
-            if (!autostartTouchedRef.current) {
-              setSettings(prev => ({ ...prev, autostart: enabled }));
-            }
-          })
-          .catch(() => {
-            // Plugin unavailable — keep stored/default value
-          });
-      }
     }
-  }, [open, showLocalShell]);
+  }
+
+  useEffect(() => {
+    if (!target) return;
+    fontRemovalHistory.current = [];
+    if (!isTauri()) return;
+    let active = true;
+    autostartTouchedRef.current = false;
+
+    invoke<UpdateContext>('get_update_context')
+      .then(context => { if (active) setUpdateContext(context); })
+      .catch(() => { if (active) setUpdateContext(null); });
+
+    getVersion()
+      .then(version => { if (active) setAppVersion(version); })
+      .catch(() => { if (active) setAppVersion(null); });
+
+    // The OS owns the launch-at-login setting. A manual toggle or a new
+    // dialog opened while the query was in flight takes precedence.
+    isAutostartEnabled()
+      .then(enabled => {
+        if (active && !autostartTouchedRef.current) {
+          setSettings(prev => ({ ...prev, autostart: enabled }));
+        }
+      })
+      .catch(() => {
+        // Plugin unavailable — keep stored/default value
+      });
+    return () => { active = false; };
+  }, [target]);
 
   const updateTerminalAppearance = <K extends keyof TerminalAppearanceSettings>(
     key: K,

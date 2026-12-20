@@ -1241,6 +1241,20 @@ export interface ActiveConnectionState {
   protocol?: string; // Protocol used (SSH, SFTP, FTP)
 }
 
+function migrateActiveSession(session: unknown, index: number): ActiveConnectionState | null {
+  if (!session || typeof session !== 'object'
+    || !('tabId' in session) || typeof session.tabId !== 'string'
+    || !('sessionId' in session) || typeof session.sessionId !== 'string') return null;
+  const order = 'order' in session ? session.order : undefined;
+  const originalId = 'originalSessionId' in session ? session.originalSessionId : undefined;
+  return {
+    tabId: session.tabId,
+    connectionId: session.sessionId,
+    order: typeof order === 'number' && Number.isFinite(order) ? order : index,
+    originalConnectionId: typeof originalId === 'string' ? originalId : undefined,
+  };
+}
+
 export class ActiveConnectionsManager {
   /**
    * Migrate active sessions to active connections
@@ -1252,15 +1266,9 @@ export class ActiveConnectionsManager {
       
       if (!hasNewData && hasLegacyData) {
         console.log('[Migration] Migrating active sessions to active connections...');
-        const legacySessions = JSON.parse(hasLegacyData);
-        
-        // Convert old ActiveSessionState to new ActiveConnectionState
-        const activeConnections = legacySessions.map((session: any) => ({
-          tabId: session.tabId,
-          connectionId: session.sessionId,
-          order: session.order,
-          originalConnectionId: session.originalSessionId
-        }));
+        const legacySessions: unknown = JSON.parse(hasLegacyData);
+        if (!Array.isArray(legacySessions)) return;
+        const activeConnections = legacySessions.map(migrateActiveSession).filter(entry => entry !== null);
         
         localStorage.setItem(ACTIVE_CONNECTIONS_KEY, JSON.stringify(activeConnections));
         console.log(`[Migration] Migrated ${activeConnections.length} active sessions to active connections`);

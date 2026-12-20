@@ -224,6 +224,7 @@ const FOLLOW_TERMINAL_DIRECTORY_KEY = 'rshell-follow-terminal-directory';
 
 export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, terminalWorkingDirectory, onClose: _onClose, onOpenInLogMonitor, onOpenInEditor }: IntegratedFileBrowserProps) {
   const { t } = useTranslation();
+  const [restoredFor, setRestoredFor] = useState<string | null>(null);
   const [currentPath, setCurrentPath] = useState('/home');
   // Real remote home directory. `/home` is only the provisional fallback used
   // until `get_remote_home_dir` answers for the current connection.
@@ -252,24 +253,15 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   const lastFailedFollowPathRef = useRef<string | null>(null);
   // Monotonic counter: each loadFiles call stamps its own gen; stale responses are discarded.
   const loadGenRef = useRef(0);
-  useEffect(() => () => {
-    // Discard late loads as well as overlay timers already scheduled before unmount.
-    loadGenRef.current += 1;
-    if (loadingTimerRef.current !== null) clearTimeout(loadingTimerRef.current);
-    loadingTimerRef.current = null;
-  }, []);
   // A successful follow load already fetched its target before committing the
   // breadcrumb path. Skip the normal path-change load once to avoid a duplicate request.
   const followedPathLoadRef = useRef<string | null>(null);
-  // Tracks the path that is authoritative for the current connectionId.
-  // Updated synchronously in the restore effect (before setState), so the load
-  // effect always uses the correct path even before React re-renders with the
-  // new state value. This prevents the stale-path → error-toast race on tab switch.
-  const committedPathRef = useRef('/home');
-  committedPathRef.current = currentPath; // mirror latest state every render
-  const homePathRef = useRef('/home');
-  // Connection whose state had no cache at restore time. We only auto-navigate
-  // such a fresh connection to the resolved home; cached paths must be kept.
+  const committedPathRef = useRef(currentPath);
+  const homePathRef = useRef(homePath);
+  useLayoutEffect(() => {
+    committedPathRef.current = currentPath;
+    homePathRef.current = homePath;
+  }, [currentPath, homePath, connectionId]);
   const freshConnectionRef = useRef<string | null>(null);
   const [fileClipboard, setFileClipboard] = useState<FileClipboard | null>(null);
   const clipboard = fileClipboard?.connectionId === connectionId ? fileClipboard : null;
@@ -328,25 +320,40 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     { name: 'data.json', type: 'file', size: 5120, modified: new Date('2024-01-12'), permissions: '-rw-r--r--', owner: 'www-data', group: 'www-data', path: 'data.json' }
   ];
 
-  // Restore path, home and visible entries together. A render between the tab
-  // switch and the first listing must never mirror the previous tab's path.
-  useEffect(() => {
+  // Restore the whole listing before rendering the next session. The clipboard
+  // and ongoing paste belong to the browser and must survive a tab switch.
+  if (restoredFor !== connectionId) {
     const cached = sessionStateCache.get(connectionId);
     const path = cached?.currentPath ?? '/home';
-    const home = cached?.homePath ?? '/home';
-    loadGenRef.current += 1;
-    followedPathLoadRef.current = null;
-    freshConnectionRef.current = cached ? null : connectionId;
-    committedPathRef.current = path;
-    homePathRef.current = home;
+    setRestoredFor(connectionId);
     setHomeResolvedFor(cached ? connectionId : null);
-    setHomePath(home);
+    setHomePath(cached?.homePath ?? '/home');
     setCurrentPath(path);
     setFiles(cached?.files ?? []);
     setSelectedFiles(cached?.selectedFiles ?? new Set());
     setSearchTerm(cached?.searchTerm ?? '');
     setNavHistory([path]);
     setNavIndex(0);
+    setIsLoading(false);
+    setShowLoadingOverlay(false);
+    setIsEditingPath(false);
+    setRenamingFile(null);
+    setDeletingFiles(null);
+    setDirectoryTransfer(null);
+  }
+  if (createTarget && (!isConnected || createTarget.connectionId !== connectionId)) {
+    setCreateTarget(null);
+  }
+
+  useLayoutEffect(() => {
+    followedPathLoadRef.current = null;
+    freshConnectionRef.current = sessionStateCache.has(connectionId) ? null : connectionId;
+    return () => {
+      // Invalidate outstanding listings and timers on switch or unmount.
+      loadGenRef.current += 1;
+      if (loadingTimerRef.current !== null) clearTimeout(loadingTimerRef.current);
+      loadingTimerRef.current = null;
+    };
   }, [connectionId]);
 
   // Resolve the real home directory before the first listing of a fresh
@@ -388,10 +395,6 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       sessionStateCache.set(connectionId, { currentPath, homePath, files, selectedFiles, searchTerm });
     }
   }, [connectionId, currentPath, homePath, homeReady, files, selectedFiles, searchTerm]);
-
-  useEffect(() => {
-    setCreateTarget(null);
-  }, [connectionId, isConnected]);
 
   useEffect(() => {
     if (!isConnected || !connectionId || !homeReady) return;

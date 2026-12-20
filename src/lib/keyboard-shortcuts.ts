@@ -140,9 +140,13 @@ export function dispatchShortcutCommand(commandId: ShortcutCommandId): boolean {
   return true;
 }
 
-export function useKeyboardShortcuts(shortcuts: KeyboardShortcut[], enabled = true) {
-  const current = useRef(shortcuts);
-  useLayoutEffect(() => { current.current = shortcuts; });
+// Build ref-dependent bindings only after the render commits. The window
+// router always sees handlers from the last committed tree.
+export function useKeyboardShortcuts(shortcuts: KeyboardShortcut[] | (() => KeyboardShortcut[]), enabled = true) {
+  const current = useRef<KeyboardShortcut[]>([]);
+  useLayoutEffect(() => {
+    current.current = typeof shortcuts === 'function' ? shortcuts() : shortcuts;
+  }, [shortcuts]);
   useLayoutEffect(() => {
     if (!enabled) return;
     layers.add(current);

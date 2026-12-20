@@ -19,7 +19,7 @@ import { ClipboardAddon } from '@xterm/addon-clipboard';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { readText as readClipboardText, writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-manager';
 import { getWebSocketUrl } from '@/lib/websocket-endpoint';
-import { loadAppearanceSettings, getThemeAwareTerminalOptions, getThemeAwareTerminalTheme, terminalThemes, defaultTerminalTheme } from '../lib/terminal-config';
+import { type TerminalAppearanceSettings, loadAppearanceSettings, getThemeAwareTerminalOptions, getThemeAwareTerminalTheme, terminalThemes, defaultTerminalTheme } from '../lib/terminal-config';
 import { TerminalContextMenu } from './terminal/terminal-context-menu';
 import { loadSettings } from './settings/shared';
 import { TerminalSearchBar, type TerminalSearchState } from './terminal/terminal-search-bar';
@@ -37,6 +37,8 @@ import { ConnectionStorageManager } from '../lib/connection-storage';
 import { openSecret } from '../lib/credential-crypto';
 import { linkedCredential, getCredentials } from '../lib/credential-links';
 import '@xterm/xterm/css/xterm.css';
+
+const inputEncoder = new TextEncoder();
 
 function sendBinaryInput(ws: WebSocket, id: Uint8Array, payload: Uint8Array): void {
   // [0x00][id length: u16 BE][UTF-8 session id][raw input bytes]
@@ -81,7 +83,7 @@ interface PtyTerminalProps {
   connectionName: string;
   host?: string;
   username?: string;
-  appearanceKey?: number;
+  appearance?: TerminalAppearanceSettings;
   themeKey?: number;
   isActive?: boolean;
   /** Non-empty PTY output only, not local status banners or scrollback rendering. */
@@ -178,7 +180,7 @@ export function PtyTerminal({
   connectionName,
   host = 'localhost', 
   username = 'user',
-  appearanceKey = 0,
+  appearance: suppliedAppearance,
   themeKey = 0,
   isActive = true,
   onOutput,
@@ -254,8 +256,6 @@ export function PtyTerminal({
   // injected via <style> from bleeding across multiple mounted terminals on the page.
   const scopeId = React.useId().replace(/:/g, '');
   
-  // Track whether terminal was created with background image (determines renderer choice)
-  const hadBackgroundImageRef = React.useRef<boolean | null>(null);
   // Track connection status to avoid duplicate notifications
   const connectionStatusRef = React.useRef<'connected' | 'connecting' | 'disconnected'>('connecting');
   
@@ -278,11 +278,10 @@ export function PtyTerminal({
   const autoReconnectAfterDropRef = React.useRef(0);
   const MAX_AUTO_RECONNECT_AFTER_DROP = 5;
 
-  const inputEncoderRef = React.useRef(new TextEncoder());
   // Encoded connection id for the binary input fast path — computed once per
   // connection, not per keystroke (hot path: must stay allocation-light).
   const connectionIdBytes = React.useMemo(
-    () => inputEncoderRef.current.encode(connectionId),
+    () => inputEncoder.encode(connectionId),
     [connectionId],
   );
 
@@ -309,7 +308,7 @@ export function PtyTerminal({
     if (usesNativeRun) {
       return localInputRef.current?.enqueue(data) ?? false;
     }
-    sendBinaryInput(ws, connectionIdBytes, inputEncoderRef.current.encode(data));
+    sendBinaryInput(ws, connectionIdBytes, inputEncoder.encode(data));
     return true;
   }, [connectionIdBytes, usesNativeRun]);
 
@@ -397,26 +396,15 @@ export function PtyTerminal({
     }
   }, []);
 
-  // Get appearance settings - reloads when appearanceKey changes
-  const appearance = React.useMemo(() => loadAppearanceSettings(), [appearanceKey]);
-  
-  // Track whether we need to switch renderers due to background image change
-  // This is necessary because WebGL renderer doesn't support transparency
+  // The portal shares a snapshot across tabs. Standalone terminals load once.
+  const appearance = React.useMemo(() => suppliedAppearance ?? loadAppearanceSettings(), [suppliedAppearance]);
+  // Switching transparency modes requires recreating xterm. Other appearance
+  // changes update the existing terminal without interrupting the PTY.
   const hasBackgroundImage = !!appearance.backgroundImage;
-  
-  // Use a key that only changes when we need to switch renderers
-  const terminalKey = React.useMemo(() => {
-    // Update the ref to track current state
-    const key = hasBackgroundImage ? 'bg' : 'no-bg';
-    hadBackgroundImageRef.current = hasBackgroundImage;
-    return key;
-  }, [hasBackgroundImage]);
-  
+
   React.useEffect(() => {
     if (!terminalRef.current) return;
 
-    // Load appearance settings
-    const appearance = loadAppearanceSettings();
     const termOptions = getThemeAwareTerminalOptions(appearance);
 
     // Create terminal with user's appearance settings
@@ -452,7 +440,7 @@ export function PtyTerminal({
     const ensureWebglRenderer = () => {
       if (webglAddonRef.current) return;
       // WebGL can't render transparency, so background images stay on canvas.
-      if (hadBackgroundImageRef.current) return;
+      if (hasBackgroundImage) return;
       try {
         const webglAddon = new WebglAddon();
         webglAddon.onContextLoss(() => {
@@ -1135,7 +1123,7 @@ export function PtyTerminal({
                 console.log(`[PTY Terminal] [${connectionId}] PTY generation: ${msg.generation}`);
                 if (usesNativeRun) {
                   if (localInputRef.current?.generation === msg.generation) break;
-                  const id = inputEncoderRef.current.encode(transportId);
+                  const id = inputEncoder.encode(transportId);
                   localInputRef.current = new LocalShellInput(
                     msg.generation,
                     bytes => sendBinaryInput(ws, id, bytes),
@@ -1373,7 +1361,7 @@ export function PtyTerminal({
 
             setTimeout(() => {
               if (isRunning) {
-                connectWebSocket();
+                void connectWebSocket();
               }
             }, delay);
             return;
@@ -1400,7 +1388,7 @@ export function PtyTerminal({
           term.write(`\r\n\x1b[33m${i18n.t('ptyTerminal.reconnectingAfterClose', { seconds: Math.round(delay / 1000), attempt: attempts + 1, max: MAX_RECONNECT_ATTEMPTS })}\x1b[0m\r\n`);
           setTimeout(() => {
             if (isRunning) {
-              connectWebSocket();
+              void connectWebSocket();
             }
           }, delay);
         }
@@ -1609,12 +1597,13 @@ export function PtyTerminal({
         try { clipboardAddonRef.current.dispose(); } catch (_e) { /* already disposed */ }
         clipboardAddonRef.current = null;
       }
+      searchRef.current = null;
       term.reset(); // clear scrollback + viewport so GC can reclaim xterm buffers sooner
       term.dispose();
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connectionId, localShell, isStream, usesNativeRun, host, username, terminalKey, reconnectKey, sendInputToPty, handleSendText, onWorkingDirectoryChange]);
-  // NOTE: themeKey, appearanceKey, and connectionName are intentionally NOT
+  }, [connectionId, localShell, isStream, usesNativeRun, host, username, hasBackgroundImage, reconnectKey, sendInputToPty, handleSendText, onWorkingDirectoryChange]);
+  // NOTE: themeKey, appearance, and connectionName are intentionally NOT
   // in the deps above. Including them would tear down the WebSocket + PTY
   // session on every theme change (e.g. macOS auto Dark/Light switch), killing
   // any running remote processes. Including connectionName would do the same
@@ -1625,8 +1614,7 @@ export function PtyTerminal({
   React.useEffect(() => {
     const term = xtermRef.current;
     if (!term) return;
-    const currentAppearance = loadAppearanceSettings();
-    const opts = getThemeAwareTerminalOptions(currentAppearance);
+    const opts = getThemeAwareTerminalOptions(appearance);
     term.options.theme = opts.theme;
     term.options.fontSize = opts.fontSize;
     term.options.fontFamily = opts.fontFamily;
@@ -1637,7 +1625,7 @@ export function PtyTerminal({
     term.options.scrollback = opts.scrollback;
     // Refit so any font-size change propagates as a PTY resize.
     fitRef.current?.fit();
-  }, [themeKey, appearanceKey]);
+  }, [themeKey, appearance]);
 
   // X11 failure UX (spec §4.5): when the Rust dispatcher cannot reach the local
   // X server while X11 forwarding is enabled, it emits this event (macOS only).
@@ -1961,15 +1949,13 @@ export function PtyTerminal({
         />
       )}
       {/* Search bar */}
-      {searchRef.current && (
-        <TerminalSearchBar
-          searchAddon={searchRef.current}
-          visible={searchVisible}
-          focusTrigger={searchFocusTrigger}
-          onClose={() => setSearchVisible(false)}
-          onSearchStateChange={handleSearchStateChange}
-        />
-      )}
+      <TerminalSearchBar
+        searchAddonRef={searchRef}
+        visible={searchVisible}
+        focusTrigger={searchFocusTrigger}
+        onClose={() => setSearchVisible(false)}
+        onSearchStateChange={handleSearchStateChange}
+      />
       
       {/* Terminal wrapper — inset-0 fills the container; p-2 keeps the
            terminal content from sitting flush against the group edges. The

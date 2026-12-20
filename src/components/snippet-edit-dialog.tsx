@@ -4,7 +4,7 @@
  * Create/edit form for Quick Commands snippets: name, command (multi-line,
  * sent to the terminal as a paste), optional description and tags.
  */
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { notify } from '@/lib/notifications';
 import {
@@ -54,16 +54,19 @@ function formFromSnippet(snippet: CommandSnippet | null | undefined): SnippetFor
 
 export function SnippetEditDialog({ open, onOpenChange, snippet }: SnippetEditDialogProps) {
   const { t } = useTranslation();
-  const [form, setForm] = useState<SnippetFormState>(emptyForm);
+  // Undefined represents a closed dialog, null represents a new snippet.
+  const source = open ? snippet ?? null : undefined;
+  const [previous, setPrevious] = useState(source);
+  const [form, setForm] = useState(() => formFromSnippet(source));
   const [errors, setErrors] = useState<{ name?: boolean; command?: 'required' | 'invalid' }>({});
 
-  // Re-seed the form each time the dialog opens (or switches target snippet).
-  useEffect(() => {
+  if (source !== previous) {
+    setPrevious(source);
     if (open) {
-      setForm(formFromSnippet(snippet));
+      setForm(formFromSnippet(source));
       setErrors({});
     }
-  }, [open, snippet]);
+  }
 
   const setField = (field: keyof SnippetFormState, value: string) => {
     setForm(prev => ({ ...prev, [field]: value }));

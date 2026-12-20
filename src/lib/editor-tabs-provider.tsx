@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -9,26 +9,7 @@ import { useTerminalGroups } from './terminal-group-context';
 import { currentPlatformIsMac } from './keyboard-shortcut-model';
 import type { TerminalTab } from './terminal-group-types';
 import type { SessionHealth } from './session-health';
-
-interface EditorHandle {
-  isDirty: () => boolean;
-  save: () => Promise<boolean>;
-  focus: () => void;
-}
-
-interface EditorTabsContextValue {
-  register: (tabId: string, editor: EditorHandle) => () => void;
-  reportDirty: (tabId: string, dirty: boolean) => void;
-  dirtyTabIds: ReadonlySet<string>;
-  confirmCloseTabs: (tabIds: string[]) => Promise<boolean>;
-  focusTab: (tabId: string) => void;
-}
-
-const EditorTabsContext = createContext<EditorTabsContextValue | null>(null);
-
-export function useEditorTabs() {
-  return useContext(EditorTabsContext);
-}
+import { EditorTabsContext, type EditorHandle } from './editor-tabs-context';
 
 /** One guard for all embedded editors. Hidden tabs retain their mounted buffers;
  * a close/quit resolves them sequentially without overlapping modal dialogs. */
@@ -236,24 +217,4 @@ export function EditorTabsProvider({ children }: { children: React.ReactNode }) 
       </AlertDialog>
     </EditorTabsContext.Provider>
   );
-}
-
-/** Registers a mounted editor without replacing its handle as the user types. */
-export function useEditorTab(tabId: string | undefined, dirty: boolean, save: () => Promise<boolean>, focus: () => void) {
-  const context = useEditorTabs();
-  const register = context?.register;
-  const reportDirty = context?.reportDirty;
-  const latest = useRef({ dirty, save, focus });
-  useLayoutEffect(() => { latest.current = { dirty, save, focus }; }, [dirty, save, focus]);
-  useLayoutEffect(() => {
-    if (!tabId || !register) return;
-    return register(tabId, {
-      isDirty: () => latest.current.dirty,
-      save: () => latest.current.save(),
-      focus: () => latest.current.focus(),
-    });
-  }, [tabId, register]);
-  useLayoutEffect(() => {
-    if (tabId) reportDirty?.(tabId, dirty);
-  }, [tabId, dirty, reportDirty]);
 }

@@ -9,7 +9,7 @@ import {
 import { DayPicker, getDefaultClassNames } from "react-day-picker";
 
 import { cn } from "./utils";
-import { buttonVariants } from "./button";
+import { buttonVariants } from "./button-variants";
 
 /**
  * Calendar built on react-day-picker v9+ (v10) — the redesigned API that

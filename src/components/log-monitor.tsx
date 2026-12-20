@@ -14,6 +14,7 @@
 import React, {
   useState,
   useEffect,
+  useEffectEvent,
   useRef,
   useMemo,
   useCallback,
@@ -371,7 +372,7 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
     } finally {
       setIsDiscovering(false);
     }
-  }, [connectionId]);
+  }, [connectionId, t]);
 
   // Discover when the panel is looked at — on first activation, and again for
   // each new connection the user switches to *while watching*. A connection
@@ -523,16 +524,17 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
         if (!isAutoRefresh) setIsLoading(false);
       }
     },
-    [connectionId, selectedSourceId, selectedSource, lineCount, scrollLocked]
+    [connectionId, selectedSourceId, selectedSource, lineCount, scrollLocked, t]
   );
 
-  // Load when source changes
+  // Scrolling and language changes must not clear a paused log.
+  const loadSelectedSource = useEffectEvent(() => {
+    setRawLines([]);
+    void loadLog();
+  });
   useEffect(() => {
-    if (selectedSourceId) {
-      setRawLines([]);
-      loadLog();
-    }
-  }, [selectedSourceId]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (selectedSourceId) loadSelectedSource();
+  }, [selectedSourceId]);
 
   // Auto-refresh timer. Suspended while hidden so a live tail does not keep
   // reading the remote file for a panel the user cannot see.

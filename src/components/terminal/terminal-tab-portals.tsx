@@ -18,7 +18,7 @@ import { useTerminalGroups } from '../../lib/terminal-group-context';
 import { useTerminalCallbacks } from '../../lib/terminal-callbacks-context';
 import { APP_SETTINGS_CHANGED_EVENT } from '../../lib/keyboard-shortcuts';
 import { ensureCustomFont } from '../../lib/custom-fonts';
-import { loadAppearanceSettings } from '../../lib/terminal-config';
+import { loadAppearanceSettings, type TerminalAppearanceSettings } from '../../lib/terminal-config';
 import { isInteractiveTerminalTab, type TerminalTab } from '../../lib/terminal-group-types';
 import { isTerminalTabVisible } from '../../lib/terminal-group-reducer';
 import { ConnectionStorageManager } from '../../lib/connection-storage';
@@ -68,22 +68,18 @@ function useThemeKey(): number {
   return themeKey;
 }
 
-/**
- * Bumped every time Settings are saved (APP_SETTINGS_CHANGED_EVENT) so
- * terminals re-read the terminal-appearance settings without a remount —
- * previously the value was wired in the prop but never updated by any
- * parent, so appearance changes only applied after reconnect.
- */
-function useAppearanceKey(): number {
-  const [appearanceKey, setAppearanceKey] = useState(0);
+// Read settings (including any wallpaper) once per change for all live tabs.
+function useTerminalAppearance() {
+  const [appearance, setAppearance] = useState(loadAppearanceSettings);
 
   useEffect(() => {
     let revision = 0;
     const onSettingsChanged = () => {
       // xterm builds its glyph atlas as soon as the font option changes.
       const current = ++revision;
-      void ensureCustomFont(loadAppearanceSettings().fontFamily).catch(() => {}).then(() => {
-        if (current === revision) setAppearanceKey((key) => key + 1);
+      const next = loadAppearanceSettings();
+      void ensureCustomFont(next.fontFamily).catch(() => {}).then(() => {
+        if (current === revision) setAppearance(next);
       });
     };
     window.addEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
@@ -93,10 +89,14 @@ function useAppearanceKey(): number {
     };
   }, []);
 
-  return appearanceKey;
+  return appearance;
 }
 
-function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab; themeKey: number; appearanceKey: number }) {
+function TerminalTabContent({ tab, themeKey, appearance }: {
+  tab: TerminalTab;
+  themeKey: number;
+  appearance: TerminalAppearanceSettings;
+}) {
   const { t } = useTranslation();
   const { state, dispatch } = useTerminalGroups();
   const editorTabs = useEditorTabs();
@@ -299,7 +299,7 @@ function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab
         host={tab.host}
         username={tab.username}
         themeKey={themeKey}
-        appearanceKey={appearanceKey}
+        appearance={appearance}
         isActive={isActive}
         onOutput={!isVisible && !tab.hasUnreadOutput ? handleOutput : undefined}
         onConnectionStatusChange={handleConnectionStatusChange}
@@ -334,7 +334,7 @@ export function TerminalTabPortalProvider({ children }: { children: React.ReactN
   const { state } = useTerminalGroups();
   const [portalNodes] = useState(() => new Map<string, HTMLDivElement>());
   const themeKey = useThemeKey();
-  const appearanceKey = useAppearanceKey();
+  const appearance = useTerminalAppearance();
 
   const allTabs = useMemo(
     () => Object.values(state.groups).flatMap((group) => group.tabs),
@@ -369,7 +369,7 @@ export function TerminalTabPortalProvider({ children }: { children: React.ReactN
       {children}
       {allTabs.map((tab) =>
         createPortal(
-          <TerminalTabContent tab={tab} themeKey={themeKey} appearanceKey={appearanceKey} />,
+          <TerminalTabContent tab={tab} themeKey={themeKey} appearance={appearance} />,
           getPortalNode(tab.id),
           tab.id,
         ),

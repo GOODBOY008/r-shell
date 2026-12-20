@@ -138,6 +138,13 @@ describe('UpdateChecker', () => {
       expect(mockInvoke).toHaveBeenCalledWith('updater_check', expect.anything());
     });
 
+    it.each(['null', 'not json', '{"updateProxy":false}'])('falls back to defaults for invalid settings %s', async raw => {
+      localStorage.setItem(APP_SETTINGS_STORAGE_KEY, raw);
+      render(<UpdateChecker />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(FIRST_CHECK_DELAY_MS); });
+      expect(mockInvoke).toHaveBeenCalledWith('updater_check', { channel: 'stable', proxy: null });
+    });
+
     it('runs updater_check when checkUpdates is true in localStorage', async () => {
       localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ checkUpdates: true }));
       render(<UpdateChecker />);

@@ -1,5 +1,5 @@
 import { type SshExtendedOptions, sshExtendedOptions, type SshJumpHost } from '@/lib/ssh-options';
-import { useState, useEffect, useRef } from 'react';
+import { useState, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from './ui/dialog';
@@ -205,7 +205,7 @@ function savedSecretsSource(config: ConnectionConfig): ConnectionConfig {
   return stripLinkedSecrets(source);
 }
 
-function legacyJump(config: ConnectionConfig): SshJumpHost[] | undefined {
+function legacyJump(config: ConnectionConfig, removed: readonly SecretField[] = []): SshJumpHost[] | undefined {
   if (config.jumpHosts !== undefined) return config.jumpHosts;
   if (!config.tunnelEnabled) return undefined;
   return [{
@@ -214,10 +214,10 @@ function legacyJump(config: ConnectionConfig): SshJumpHost[] | undefined {
     username: config.tunnelUsername ?? '',
     credentialId: config.tunnelCredentialId,
     authMethod: config.tunnelAuthMethod ?? 'password',
-    password: config.tunnelPassword,
+    password: removed.includes('tunnelPassword') ? '' : config.tunnelPassword,
     privateKeyPath: config.tunnelKeyPath,
     managedKeyId: config.tunnelManagedKeyId,
-    passphrase: config.tunnelPassphrase,
+    passphrase: removed.includes('tunnelPassphrase') ? '' : config.tunnelPassphrase,
   }];
 }
 function retainedJumpSecrets(
@@ -298,9 +298,18 @@ function getDefaultKeepAliveIntervalSetting(): number {
 }
 
 export function ConnectionDialog(props: ConnectionDialogProps) {
+  // A new edit snapshot can arrive for the same ID after a failed login.
+  // Never carry typed credentials or retained secrets to another draft.
+  const source = props.open ? props.editingConnection : undefined;
+  const folder = folderPathFromArg(props.initialFolder);
+  const [draft, setDraft] = useState({ source, folder, revision: 0 });
+  if (draft.source !== source || draft.folder !== folder) {
+    setDraft({ source, folder, revision: draft.revision + 1 });
+  }
+
+  if (!props.open) return null;
   // A saved website never needs the session editor's credentials or SSH defaults.
   if (props.editingWebConnection) {
-    if (!props.open) return null;
     return (
       <Dialog open={props.open} onOpenChange={props.onOpenChange}>
         <WebConnectionForm
@@ -313,20 +322,10 @@ export function ConnectionDialog(props: ConnectionDialogProps) {
       </Dialog>
     );
   }
-  return <SessionConnectionDialog {...props} />;
+  return <SessionConnectionDialog key={draft.revision} {...props} initialFolder={folder} />;
 }
 
-function SessionConnectionDialog({
-  open,
-  onOpenChange,
-  onConnect,
-  onSave,
-  onWebSaved,
-  onOpenWeb,
-  editingConnection,
-  pendingLogin = false,
-  initialFolder
-}: ConnectionDialogProps) {
+function loadSessionDraft(editingConnection?: ConnectionConfig | null, initialFolder?: string) {
   const prefilledProtocol = editingConnection ? 'SSH' : getDefaultProtocolSetting();
   const defaultConfig: ConnectionConfig = {
     name: '',
@@ -365,11 +364,73 @@ function SessionConnectionDialog({
     serverAliveCountMax: 3
   };
 
+  const folders = ConnectionStorageManager.getValidFolders();
+  const owner = !editingConnection && initialFolder && folders.find(f => f.path === initialFolder);
+  const saved = editingConnection && savedSecretsSource(editingConnection);
+  const formConfig = editingConnection ? mergeWithDefaults(defaultConfig, editingConnection) : defaultConfig;
+  const latest = editingConnection?.id ? ConnectionStorageManager.getConnection(editingConnection.id) : undefined;
+  let savedTmuxRoute: string | undefined;
+  if (editingConnection) {
+    // Failed-login dialogs can arrive with a pre-login snapshot. Never
+    // bring back an old listener when the user only corrects credentials.
+    formConfig.forwardRules = (latest ?? editingConnection).forwardRules;
+    if (latest?.protocol === 'SSH' && ConnectionStorageManager.getTmuxSession(latest.id)) {
+      const resolved = savedForwardingRoute(latest);
+      if (resolved) savedTmuxRoute = forwardingRouteKey(resolved);
+    }
+    if (formConfig.protocol === 'Serial') {
+      // Older serial profiles stored the device in the only address field.
+      formConfig.serialDevice ??= editingConnection.host;
+      formConfig.host = '';
+    }
+    // StoredSecretInput shows a fixed mask. Never echo a sealed value or
+    // transient plaintext from a failed login back into the editable form.
+    for (const field of SECRET_FIELDS) formConfig[field] = '';
+    formConfig.jumpHosts = formConfig.jumpHosts?.map(h => ({ ...h, password: '', passphrase: '' }));
+  }
+
+  const previousSecrets = { ...EMPTY_STORED_SECRETS };
+  if (saved) {
+    for (const field of SECRET_FIELDS) previousSecrets[field] = saved[field] ?? '';
+  }
+
+  return {
+    defaultConfig,
+    formConfig,
+    previousSecrets,
+    savedTmuxRoute,
+    originalForwardRoute: latest && forwardingRouteKey(latest),
+    availableFolders: folders.map(f => f.path).sort(),
+    suggestion: owner ? folderSuggestion(owner.id) : undefined,
+    displayValues: {
+      port: editingConnection?.port ?? defaultPortInput(formConfig.protocol),
+      baudRate: editingConnection?.baudRate ?? DEFAULT_BAUD_RATE,
+      proxyPort: editingConnection?.proxyPort ?? 8080,
+      tunnelPort: editingConnection?.tunnelPort ?? 22,
+      keepAliveInterval: editingConnection ? editingConnection.keepAliveInterval ?? 60 : defaultConfig.keepAliveInterval ?? 60,
+      serverAliveCountMax: editingConnection?.serverAliveCountMax ?? 3,
+    },
+  };
+}
+
+function SessionConnectionDialog({
+  open,
+  onOpenChange,
+  onConnect,
+  onSave,
+  onWebSaved,
+  onOpenWeb,
+  editingConnection,
+  pendingLogin = false,
+  initialFolder
+}: ConnectionDialogProps) {
+  const [initial] = useState(() => loadSessionDraft(editingConnection, initialFolder));
+  const { defaultConfig, savedTmuxRoute, availableFolders } = initial;
   const [webMode, setWebMode] = useState(false);
-  const [formConfig, setConfig] = useState<ConnectionConfig>(defaultConfig);
+  const [formConfig, setConfig] = useState(initial.formConfig);
   const stream = isStreamProtocol(formConfig.protocol);
   const credentials = useSharedCredentials();
-  const [suggestion, setSuggestion] = useState<ReturnType<typeof folderSuggestion>>();
+  const [suggestion, setSuggestion] = useState(initial.suggestion);
   const mac = isMacScreenSharing(formConfig);
   const standardVnc = formConfig.protocol === 'VNC' && !mac;
   const applySuggestion = !editingConnection && suggestion && formConfig.authMethod === 'password' &&
@@ -387,7 +448,7 @@ function SessionConnectionDialog({
   // Sealed secrets of the connection being edited (empty for a new one). A
   // blank form field on save resolves back to these — plaintext is never
   // echoed into the form.
-  const [previousSecrets, setPreviousSecrets] = useState<StoredSecrets>(EMPTY_STORED_SECRETS);
+  const [previousSecrets, setPreviousSecrets] = useState(initial.previousSecrets);
   // Stored secrets the user chose to delete; saving writes them as empty.
   const [removedSecrets, setRemovedSecrets] = useState<SecretField[]>([]);
   // What a blank field keeps: the stored secret, unless the user removed it.
@@ -400,10 +461,7 @@ function SessionConnectionDialog({
     const saved = profile ? undefined : editingConnection && savedSecretsSource(editingConnection);
     // Removing a legacy tunnel secret also removes the retained value when
     // that tunnel is converted to the ordered jump-host editor.
-    if (saved && saved.jumpHosts === undefined) {
-      for (const field of removedSecrets) saved[field] = '';
-    }
-    const previous = saved ? legacyJump(saved) : profile?.jumpHosts;
+    const previous = saved ? legacyJump(saved, removedSecrets) : profile?.jumpHosts;
     return previous?.map(h => removedHopPasswords.current.has(hopIdentity(h))
       ? { ...h, password: undefined } : h);
   };
@@ -411,19 +469,12 @@ function SessionConnectionDialog({
   // Track number input display values separately from config to allow
   // the field to be empty while editing — React controlled inputs need
   // value="" to render empty, but ConnectionConfig uses strict number types.
-  const initialDisplayValues = {
-    port: defaultPortInput(prefilledProtocol),
-    baudRate: DEFAULT_BAUD_RATE as number | '',
-    proxyPort: 8080 as number | '',
-    tunnelPort: 22 as number | '',
-    keepAliveInterval: getDefaultKeepAliveIntervalSetting() as number | '',
-    serverAliveCountMax: 3 as number | '',
-  };
-  const [displayValues, setDisplayValues] = useState(initialDisplayValues);
+  type DisplayValues = Record<keyof typeof initial.displayValues, number | ''>;
+  const [displayValues, setDisplayValues] = useState<DisplayValues>(initial.displayValues);
 
   /** Handle onChange for a controlled number input that must allow empty. */
   const handleNumberInput = (
-    field: keyof typeof initialDisplayValues,
+    field: keyof DisplayValues,
     rawValue: string,
     onValid: (n: number) => void,
   ) => {
@@ -438,17 +489,11 @@ function SessionConnectionDialog({
     }
   };
 
-  /** Sync display values when the form re-opens with new data. */
-  const syncDisplayValues = (config_: typeof initialDisplayValues) => {
-    setDisplayValues(config_);
-  };
-
   const [isConnecting, setIsConnecting] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
-  const [_savedProfiles, setSavedProfiles] = useState<ConnectionProfile[]>([]);
+  const [_savedProfiles, setSavedProfiles] = useState(() => ConnectionProfileManager.getProfiles());
   const [_showSaveProfile, setShowSaveProfile] = useState(false);
-  const [saveAsConnection, setSaveAsConnection] = useState(true);
-  const [savedTmuxRoute, setSavedTmuxRoute] = useState<string>();
+  const [saveAsConnection, setSaveAsConnection] = useState(!editingConnection);
   const [tmuxEdit, setTmuxEdit] = useState<{ route: string; enabled: boolean }>();
   const canRestoreTmux = config.protocol === 'SSH' && !config.terminalOnly && (!!editingConnection?.id || saveAsConnection);
   const tmuxRoute = canRestoreTmux ? forwardingRouteKey(config) : undefined;
@@ -493,118 +538,10 @@ function SessionConnectionDialog({
     !isStreamProtocol(editingConnection.protocol) || SECRET_FIELDS.some(field => !!previousSecrets[field])
     || LINK_FIELDS.some(field => !!editingConnection[field]) || !!editingConnection.jumpHosts?.length
   );
-  const [connectionFolder, setConnectionFolder] = useState('All Connections');
-  const [availableFolders, setAvailableFolders] = useState<string[]>([]);
+  const [connectionFolder, setConnectionFolder] = useState(initialFolder ?? 'All Connections');
   const connectionIdRef = useRef<string | null>(null);
   const authTab = useRef<HTMLButtonElement>(null);
   const cancelRequestedRef = useRef(false);
-  const originalRules = useRef<ForwardRule[]>([]);
-  const originalForwardRoute = useRef<string | undefined>(undefined);
-
-  // Reset connection state and load saved profiles when dialog opens/closes
-  useEffect(() => {
-    if (open) {
-      // Reset connection state when dialog opens
-      resetConnectionState();
-      removedHopPasswords.current.clear();
-      loadedProfile.current = undefined;
-
-      setSavedProfiles(ConnectionProfileManager.getProfiles());
-      setTmuxEdit(undefined);
-      setSavedTmuxRoute(undefined);
-
-      // Load only valid folders from connection manager (excludes orphaned/deleted folders)
-      const folders = ConnectionStorageManager.getValidFolders();
-      const folderPaths = folders.map(f => f.path).sort();
-      setAvailableFolders(folderPaths);
-
-      // Pre-select folder when initialFolder is provided (new connection from
-      // folder context menu). Guarded: a caller wired into onClick can hand
-      // us a click event instead of a path (#218).
-      const presetFolder = folderPathFromArg(initialFolder);
-      if (!editingConnection) {
-        setConnectionFolder(presetFolder ?? 'All Connections');
-        const owner = presetFolder && folders.find(f => f.path === presetFolder);
-        setSuggestion(owner ? folderSuggestion(owner.id) : undefined);
-      }
-
-      // Load editing connection data into config when dialog opens.
-      // mergeWithDefaults falls back to defaultConfig for fields a historical
-      // connection never stored (advanced/proxy options), matching the
-      // pre-filled values a new connection gets.
-      if (editingConnection) {
-        const saved = savedSecretsSource(editingConnection);
-        // Remember the stored (sealed) secrets so a blank field on save means
-        // "keep the stored one". The form itself never shows them. A sealed
-        // value handed in is the stored one. For a stored connection anything
-        // else may be plaintext App decrypted for a failed connect (#283),
-        // which storage would strip on save, deleting the secret: take the
-        // sealed value from storage instead.
-        setPreviousSecrets({
-          password: saved.password ?? '',
-          passphrase: saved.passphrase ?? '',
-          proxyPassword: saved.proxyPassword ?? '',
-          vncPassword: saved.vncPassword ?? '',
-          tunnelPassword: saved.tunnelPassword ?? '',
-          tunnelPassphrase: saved.tunnelPassphrase ?? '',
-          sudoPassword: saved.sudoPassword ?? '',
-        });
-        setRemovedSecrets([]);
-        const merged = mergeWithDefaults(defaultConfig, editingConnection);
-        // Failed-login dialogs can arrive with a pre-login snapshot. Never
-        // bring back an old listener when the user only corrects credentials.
-        const latest = editingConnection.id ? ConnectionStorageManager.getConnection(editingConnection.id) : undefined;
-        merged.forwardRules = (latest ?? editingConnection).forwardRules;
-        originalRules.current = merged.forwardRules ?? [];
-        originalForwardRoute.current = latest && forwardingRouteKey(latest);
-        if (latest?.protocol === 'SSH' && ConnectionStorageManager.getTmuxSession(latest.id)) {
-          const resolved = savedForwardingRoute(latest);
-          if (resolved) setSavedTmuxRoute(forwardingRouteKey(resolved));
-        }
-        if (merged.protocol === 'Serial') {
-          // Older serial profiles stored the device in the only address field.
-          merged.serialDevice ??= editingConnection.host;
-          merged.host = '';
-        }
-        // Stored secrets are never echoed back into the form: the values stay
-        // empty and StoredSecretInput shows a fixed mask with Change / Remove.
-        merged.password = '';
-        merged.passphrase = '';
-        merged.proxyPassword = '';
-        merged.vncPassword = '';
-        merged.tunnelPassword = '';
-        merged.tunnelPassphrase = '';
-        merged.sudoPassword = '';
-        merged.jumpHosts = merged.jumpHosts?.map(h => ({ ...h, password: '', passphrase: '' }));
-        setConfig(merged);
-        syncDisplayValues({
-          port: editingConnection.port ?? defaultPortInput(merged.protocol),
-          baudRate: editingConnection.baudRate ?? DEFAULT_BAUD_RATE,
-          proxyPort: editingConnection.proxyPort ?? 8080,
-          tunnelPort: editingConnection.tunnelPort ?? 22,
-          keepAliveInterval: editingConnection.keepAliveInterval ?? 60,
-          serverAliveCountMax: editingConnection.serverAliveCountMax ?? 3,
-        });
-        // When editing, don't show "save as connection" since it already exists
-        setSaveAsConnection(false);
-      } else {
-        // Reset to defaults for a new connection. Clear previousSecrets too:
-        // it survives dialog reopens, so after editing connection A a blank
-        // field on connection B would silently resolve to A's stored secrets.
-        setConfig(defaultConfig);
-        setPreviousSecrets(EMPTY_STORED_SECRETS);
-        setRemovedSecrets([]);
-        setSaveAsConnection(true);
-        syncDisplayValues(initialDisplayValues);
-      }
-    } else {
-      // Reset connection state when dialog closes
-      resetConnectionState();
-      setWebMode(false);
-      setPreviousSecrets(EMPTY_STORED_SECRETS);
-      setRemovedSecrets([]);
-    }
-  }, [open, editingConnection, initialFolder]);
 
   const secretInput = (field: SecretField, id: string, label: string, placeholder: string) => (
     <StoredSecretInput
@@ -769,12 +706,12 @@ function SessionConnectionDialog({
   function forwardingEdits(id: string) {
     if (config.protocol !== 'SSH') return { forwardRules: undefined };
     const draft = config.forwardRules ?? [];
-    const original = originalRules.current;
+    const original = initial.formConfig.forwardRules ?? [];
     if (JSON.stringify(draft) === JSON.stringify(original)) return {};
     // A destination with no rules can still have been deleted or repointed
     // while the picker was open. Compare the saved route, not the user's edits.
     const current = ConnectionStorageManager.getConnection(id);
-    if (!current || forwardingRouteKey(current) !== originalForwardRoute.current ||
+    if (!current || forwardingRouteKey(current) !== initial.originalForwardRoute ||
         JSON.stringify(current.forwardRules ?? []) !== JSON.stringify(original)) {
       notify.error(t('portForwarding.saveFailed'));
       return null;
@@ -1365,7 +1302,7 @@ const handleCancelConnectionAttempt = async () => {
     // If trying to close while connecting, cancel first then close
     if (!newOpen && isConnecting) {
       // Cancel connection and then close
-      handleCancelConnectionAttempt().then(() => {
+      void handleCancelConnectionAttempt().then(() => {
         resetConnectionState();
         onOpenChange(false);
       });

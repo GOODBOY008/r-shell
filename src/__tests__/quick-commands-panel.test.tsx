@@ -270,6 +270,12 @@ describe('QuickCommandsPanel', () => {
     expect(screen.getByText('Name is required')).toBeTruthy();
     expect(screen.getByText('Command is required')).toBeTruthy();
     expect(SnippetStorageManager.getSnippets()).toHaveLength(0);
+
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Discard me' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'New snippet' }));
+    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('');
+    expect(screen.queryByText('Command is required')).toBeNull();
   });
 
   it('edits an existing snippet through the dialog', () => {

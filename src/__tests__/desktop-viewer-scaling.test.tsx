@@ -663,8 +663,13 @@ describe('DesktopViewer window-fit scaling', () => {
     expect(screen.getByRole('status').textContent).toContain('Signed in');
     expect(screen.getByRole('status').textContent).toContain('Session 7');
     expect(screen.getByRole('status').closest('[role="group"]')).not.toBeNull();
+    desktopStarted(ws, false);
+    expect(screen.getByRole('button', { name: 'Mute remote audio' })).toBeTruthy();
     view.rerender(<DesktopViewer {...viewerProps({ isConnected: false })} />);
     expect(screen.queryByRole('status')).toBeNull();
+    await act(async () => view.rerender(<DesktopViewer {...viewerProps()} />));
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.queryByRole('button', { name: /remote audio/i })).toBeNull();
   });
 
   it('passes the display preference to a native window and keeps receiving its diagnostics', async () => {

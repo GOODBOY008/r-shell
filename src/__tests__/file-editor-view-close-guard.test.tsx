@@ -137,6 +137,22 @@ describe('FileEditorView window close guard', () => {
     expect(screen.getByRole('alert').textContent).toContain('network unavailable');
   });
 
+  it('ignores a read from before a disconnect after the new read completes', async () => {
+    let resolveOld!: (text: string) => void;
+    const firstRead = new Promise<string>(resolve => { resolveOld = resolve; });
+    const read = vi.fn().mockReturnValueOnce(firstRead).mockResolvedValue('fresh');
+    mockedInvoke.mockImplementation(async command => command === 'read_file_content' ? read() : undefined);
+    const result = renderEditor();
+    result.rerender(<FileEditorView {...PROPS} guardWindowClose isConnected={false} />);
+    result.rerender(<FileEditorView {...PROPS} guardWindowClose />);
+    const editor = await screen.findByTestId('code-editor') as HTMLTextAreaElement;
+    expect(editor.value).toBe('fresh');
+    fireEvent.change(editor, { target: { value: 'new edit' } });
+    await act(async () => resolveOld('stale'));
+    expect(editor.value).toBe('new edit');
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
   it('preserves edits through disconnect and reconnect without silently reloading', async () => {
     let result!: ReturnType<typeof renderEditor>;
     await act(async () => { result = renderEditor(); });

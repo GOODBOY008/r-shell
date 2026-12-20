@@ -1,13 +1,13 @@
 import React, { useState, useCallback, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import { SearchAddon } from '@xterm/addon-search';
+import type { SearchAddon } from '@xterm/addon-search';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 
 import { ChevronUp, ChevronDown, X, CaseSensitive, Regex } from 'lucide-react';
 
 interface TerminalSearchBarProps {
-  searchAddon: SearchAddon;
+  searchAddonRef: React.RefObject<Pick<SearchAddon, 'findNext' | 'findPrevious'> | null>;
   visible: boolean;
   focusTrigger: number;
   onClose: () => void;
@@ -20,13 +20,11 @@ export interface TerminalSearchState {
   regex: boolean;
 }
 
-export function TerminalSearchBar({ searchAddon, visible, focusTrigger, onClose, onSearchStateChange }: TerminalSearchBarProps) {
+export function TerminalSearchBar({ searchAddonRef, visible, focusTrigger, onClose, onSearchStateChange }: TerminalSearchBarProps) {
   const { t } = useTranslation();
   const [query, setQuery] = useState('');
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [useRegex, setUseRegex] = useState(false);
-  const [_currentIndex, _setCurrentIndex] = useState(0);
-  const [_totalMatches, _setTotalMatches] = useState(0);
   const inputRef = React.useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -57,7 +55,8 @@ export function TerminalSearchBar({ searchAddon, visible, focusTrigger, onClose,
   }, [visible, focusTrigger]);
 
   const performSearch = useCallback((direction: 'next' | 'previous' = 'next') => {
-    if (!query) return;
+    const searchAddon = searchAddonRef.current;
+    if (!query || !searchAddon) return;
 
     const searchOptions = {
       caseSensitive,
@@ -76,7 +75,7 @@ export function TerminalSearchBar({ searchAddon, visible, focusTrigger, onClose,
     } else {
       console.log('No match found');
     }
-  }, [query, caseSensitive, useRegex, searchAddon]);
+  }, [query, caseSensitive, useRegex, searchAddonRef]);
 
   const handleSearch = useCallback((e: React.FormEvent) => {
     e.preventDefault();
@@ -93,14 +92,11 @@ export function TerminalSearchBar({ searchAddon, visible, focusTrigger, onClose,
     }
   }, [onClose, performSearch]);
 
-  // Clear selection when closing
-  useEffect(() => {
-    if (!visible) {
-      setQuery('');
-    }
-  }, [visible]);
-
-  if (!visible) return null;
+  if (!visible) {
+    // Reset only the query. Match options persist when the bar reopens.
+    if (query) setQuery('');
+    return null;
+  }
 
   return (
     <div 

@@ -102,6 +102,18 @@ export function DesktopViewer({
   // Show the reconnect panel if the bridge is unavailable or the backend
   // reports that the desktop session is gone.
   const [sessionMissing, setSessionMissing] = useState(false);
+  // Keep diagnostics on disconnect, but clear the previous session before
+  // displaying a new connection. The reconnect watchdog spans reconnects.
+  const [stream, setStream] = useState({ connectionId, protocol, isConnected });
+  const changedSession = stream.connectionId !== connectionId || stream.protocol !== protocol;
+  if (changedSession || stream.isConnected !== isConnected) {
+    setStream({ connectionId, protocol, isConnected });
+    if (changedSession || isConnected) {
+      setSessionInfo(null);
+      setAudio(null);
+      setSessionMissing(false);
+    }
+  }
   const startedRef = useRef(false);
   const reconnectAttemptRef = useRef(0);
   const lastAutoReconnectRef = useRef(0);
@@ -163,8 +175,6 @@ export function DesktopViewer({
     if (!isConnected) return;
 
     const pressedKeys = pressedKeysRef.current;
-    setSessionInfo(null);
-    syncAudio();
     let ws: WebSocket | null = null;
     let cancelled = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -172,7 +182,6 @@ export function DesktopViewer({
     activeCloseRef.current = false;
     lastFrameRef.current = 0;
     startedRef.current = false;
-    setSessionMissing(false);
 
     let renderer: DesktopFrameRenderer | null = null;
     const connect = async () => {
@@ -708,7 +717,7 @@ export function DesktopViewer({
     for (const key of keys) {
       sendWsEvent({ type: 'DesktopKeyEvent', connection_id: connectionId, key_code: key.keyCode, down: key.down });
     }
-  }, [connectionId, isConnected]);
+  }, [connectionId, isConnected, sendWsEvent]);
 
   const handleToggleFullScreen = useCallback(() => {
     const container = containerRef.current;
