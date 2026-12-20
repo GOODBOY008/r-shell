@@ -162,6 +162,24 @@ describe('SSH unlock attempt lifecycle', () => {
     expect(JSON.stringify(seen.two)).toContain('pass-2');
     expect(JSON.stringify(seen.two)).not.toContain('pass-1');
   });
+  it('asks for interaction again when a failed login is retried', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    invoke.mockImplementation(async (_command, { request: req }) => {
+      seen.push(structuredClone(req));
+      return {
+        success: false,
+        error: 'The server rejected the authentication response and ended the interactive login. Reconnect to sign in again — the server may send a new one-time code.',
+      };
+    });
+    await connectWithDecisions('ssh_connect', request());
+    await connectWithDecisions('ssh_connect', request());
+    expect(seen).toHaveLength(2);
+    // A retry is a fresh login: it may ask for a code again and carries no
+    // state from the attempt that just ended.
+    expect(seen.map((req) => req.allow_interaction)).toEqual([true, true]);
+    expect(seen[0].attempt_id).not.toBe(seen[1].attempt_id);
+    expect(seen[1].auth_responses).toEqual([]);
+  });
   it('treats a native rejection arriving after cancellation as cancelled', async () => {
     let reject!: (error: Error) => void;
     invoke.mockImplementation((command) => command === 'ssh_connect'

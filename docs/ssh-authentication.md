@@ -16,6 +16,14 @@ order shown. **Continue** sends the answers, including any fields left empty.
 allows up to three minutes for input, with a maximum of four rounds. The
 connection timeout applies to the server's reply separately.
 
+A rejected answer is not automatically the end of the login. When the server
+keeps the interactive method open, the dialog reports that the code was
+incorrect and lets you type another one — at most three submissions per login,
+and only when you submit, so a gateway never sends a code on its own. When the
+server closes the login instead, R-Shell says so and asks you to reconnect: the
+tab keeps its **Connect** action, and reconnecting starts a fresh login, which
+can request a new one-time code.
+
 ## Connecting to a menu
 
 To use a gateway's own asset menu, save the gateway itself as an SSH connection

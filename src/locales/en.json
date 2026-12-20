@@ -2933,6 +2933,11 @@
     "description": "{{username}} is signing in to {{host}}.",
     "submit": "Continue",
     "response": "Response {{number}}",
-    "sendFailed": "Could not send your response. Try again."
+    "sendFailed": "Could not send your response. Try again.",
+    "verifying": "Verifying…",
+    "retryRejected": "Incorrect verification code. Please try again (attempt {{attempt}} of {{max}}).",
+    "endedTitle": "Authentication ended",
+    "endedDescription": "The code may have been incorrect, or the server ended the login to {{host}}. Reconnect to sign in again; the server may send a new code.",
+    "endedDescriptionNoHost": "The code may have been incorrect, or the server ended the login. Reconnect to sign in again; the server may send a new code."
   }
 }

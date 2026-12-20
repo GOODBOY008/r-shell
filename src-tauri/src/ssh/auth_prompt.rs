@@ -42,7 +42,37 @@ pub(crate) struct AuthPromptRequest {
 
 pub(crate) enum PromptEvent {
     Ask(AuthPromptRequest),
+    /// The server rejected the answers sent for `id`. `retryable` is true when
+    /// the server still offers the same method, so the next round can reuse
+    /// the dialog with an "incorrect code" notice instead of an error page.
+    Rejected {
+        id: String,
+        host: String,
+        port: u16,
+        retryable: bool,
+        attempt: usize,
+        max_attempts: usize,
+    },
     Closed(String),
+}
+
+/// How an answered round ended. Only answers the user actually sent have an
+/// outcome; a cancelled or dropped round closes itself.
+pub(super) enum RoundOutcome {
+    /// Accepted: the dialog has nothing left to show.
+    Accepted,
+    Rejected {
+        retryable: bool,
+        attempt: usize,
+        max_attempts: usize,
+    },
+}
+
+/// Answers to one challenge round, tagged with the round they answer.
+#[derive(Debug)]
+pub(super) struct Answers {
+    pub(super) id: String,
+    pub(super) values: Vec<String>,
 }
 
 pub(crate) type PromptSink = Arc<dyn Fn(PromptEvent) -> Result<()> + Send + Sync>;
@@ -74,13 +104,36 @@ impl Drop for PendingGuard<'_> {
     }
 }
 
+/// Tell the UI how an answered round ended. Best effort: a window that can no
+/// longer receive events must not turn a rejected code into a transport error.
+pub(super) fn settle(context: &AuthPromptContext, id: &str, outcome: RoundOutcome) {
+    let event = match outcome {
+        RoundOutcome::Accepted => PromptEvent::Closed(id.to_string()),
+        RoundOutcome::Rejected {
+            retryable,
+            attempt,
+            max_attempts,
+        } => PromptEvent::Rejected {
+            id: id.to_string(),
+            host: context.host.clone(),
+            port: context.port,
+            retryable,
+            attempt,
+            max_attempts,
+        },
+    };
+    if let Err(error) = (context.sink)(event) {
+        tracing::debug!(%error, "authentication prompt outcome could not be delivered");
+    }
+}
+
 pub(super) async fn request(
     context: &AuthPromptContext,
     username: &str,
     name: String,
     instructions: String,
     prompts: Vec<AuthPromptField>,
-) -> Result<Vec<String>> {
+) -> Result<Answers> {
     let expected = prompts.len();
     let (sender, receiver) = oneshot::channel();
     let guard = PendingGuard {
@@ -110,7 +163,10 @@ pub(super) async fn request(
         "Expected {expected} authentication responses, received {}",
         answers.len()
     );
-    Ok(answers)
+    Ok(Answers {
+        id: guard.id.clone(),
+        values: answers,
+    })
 }
 
 #[cfg(test)]

@@ -2983,6 +2983,11 @@
     "description": "{{username}} está se conectando a {{host}}.",
     "submit": "Continuar",
     "response": "Resposta {{number}}",
-    "sendFailed": "Não foi possível enviar a resposta. Tente novamente."
+    "sendFailed": "Não foi possível enviar a resposta. Tente novamente.",
+    "verifying": "Verificando…",
+    "retryRejected": "Código de verificação incorreto. Tente novamente (tentativa {{attempt}} de {{max}}).",
+    "endedTitle": "Autenticação encerrada",
+    "endedDescription": "O código pode estar incorreto ou o servidor encerrou o login em {{host}}. Reconecte para entrar novamente; o servidor pode enviar um novo código.",
+    "endedDescriptionNoHost": "O código pode estar incorreto ou o servidor encerrou o login. Reconecte para entrar novamente; o servidor pode enviar um novo código."
   }
 }

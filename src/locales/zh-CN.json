@@ -2913,6 +2913,11 @@
     "description": "{{username}} 正在登录 {{host}}。",
     "submit": "继续",
     "response": "回答 {{number}}",
-    "sendFailed": "无法发送回答，请重试。"
+    "sendFailed": "无法发送回答，请重试。",
+    "verifying": "正在验证…",
+    "retryRejected": "验证码不正确，请重试（第 {{attempt}} 次，共 {{max}} 次）。",
+    "endedTitle": "认证已结束",
+    "endedDescription": "验证码可能不正确，或服务器已结束到 {{host}} 的登录。请重新连接后再登录，服务器可能会重新发送短信验证码。",
+    "endedDescriptionNoHost": "验证码可能不正确，或服务器已结束本次登录。请重新连接后再登录，服务器可能会重新发送短信验证码。"
   }
 }

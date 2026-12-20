@@ -2897,11 +2897,14 @@ mod keyboard_interactive_tests {
         })
         .await
         .expect("a silent server must time out after a reply");
-        let error = result.unwrap_err();
+        let error = result.unwrap_err().to_string();
+        // The dialog is already open when the server goes quiet, so the error
+        // names the reconnect instead of only the deadline.
         assert!(
-            error.to_string().contains("Authentication timed out"),
+            error.contains("did not answer the authentication response in time"),
             "{error}"
         );
+        assert!(error.contains("Reconnect"), "{error}");
     }
 
     #[tokio::test]
@@ -2966,6 +2969,438 @@ mod keyboard_interactive_tests {
         };
         assert!(error.is::<auth_prompt::Cancelled>(), "{error:#}");
         assert!(error.to_string().contains("Jump host"), "{error:#}");
+    }
+}
+
+/// A gateway that takes a password and then texts a one-time code, modelled
+/// after the two behaviours seen on real bastions. Each accepted TCP
+/// connection is one login attempt, like a real sshd.
+#[cfg(test)]
+mod mfa_retry_tests {
+    use crate::ssh::{auth_prompt, authenticate_session, AuthMethod, HostKeyPolicy, SshConfig};
+    use russh::keys::{Algorithm, PrivateKey};
+    use russh::server::{Auth, Response, Server};
+    use russh::MethodKind;
+    use std::borrow::Cow;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    const CODE: &str = "654321";
+
+    /// What the server does with a wrong code.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum AfterWrongCode {
+        /// OpenSSH/PAM with attempts left: reject the answer, stay in the
+        /// authentication phase and offer keyboard-interactive again.
+        AllowRetry,
+        /// The server stops offering the method, so only a new connection can
+        /// sign in.
+        EndLogin,
+        /// The server drops the connection on the wrong code.
+        Disconnect,
+    }
+
+    #[derive(Default)]
+    struct Counters {
+        /// Code prompts sent, i.e. how many codes a real gateway would text.
+        prompts: AtomicUsize,
+        /// keyboard-interactive method starts (one per sent code here).
+        starts: AtomicUsize,
+    }
+
+    struct Bastion {
+        after: AfterWrongCode,
+        counters: Arc<Counters>,
+    }
+
+    impl Bastion {
+        fn code_prompt() -> Auth {
+            Auth::Partial {
+                name: Cow::Borrowed("Two-step verification"),
+                instructions: Cow::Borrowed(""),
+                prompts: Cow::Owned(vec![(Cow::Borrowed("Verification code: "), false)]),
+            }
+        }
+    }
+
+    impl russh::server::Handler for Bastion {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            password: &str,
+        ) -> Result<Auth, Self::Error> {
+            Ok(if password == "secret" {
+                Auth::Reject {
+                    proceed_with_methods: Some([MethodKind::KeyboardInteractive].as_slice().into()),
+                    partial_success: true,
+                }
+            } else {
+                Auth::reject()
+            })
+        }
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            _user: &str,
+            _submethods: &str,
+            response: Option<Response<'a>>,
+        ) -> Result<Auth, Self::Error> {
+            let Some(mut answers) = response else {
+                self.counters.starts.fetch_add(1, Ordering::SeqCst);
+                self.counters.prompts.fetch_add(1, Ordering::SeqCst);
+                return Ok(Self::code_prompt());
+            };
+            if answers.next().as_deref() == Some(CODE.as_bytes()) {
+                return Ok(Auth::Accept);
+            }
+            Ok(match self.after {
+                AfterWrongCode::AllowRetry => Auth::Reject {
+                    proceed_with_methods: Some([MethodKind::KeyboardInteractive].as_slice().into()),
+                    partial_success: false,
+                },
+                // Only a password is offered now: the client must stop instead
+                // of asking for another code.
+                AfterWrongCode::EndLogin => Auth::Reject {
+                    proceed_with_methods: Some([MethodKind::Password].as_slice().into()),
+                    partial_success: false,
+                },
+                AfterWrongCode::Disconnect => return Err(russh::Error::Disconnect),
+            })
+        }
+    }
+
+    struct BastionServer {
+        after: AfterWrongCode,
+        counters: Arc<Counters>,
+    }
+
+    impl Server for BastionServer {
+        type Handler = Bastion;
+
+        fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> Bastion {
+            Bastion {
+                after: self.after,
+                counters: self.counters.clone(),
+            }
+        }
+    }
+
+    /// A gateway that accepts one login attempt per TCP connection and keeps
+    /// listening, like a real sshd behind a bastion.
+    async fn spawn_bastion(after: AfterWrongCode) -> (u16, Arc<Counters>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let counters = Arc::new(Counters::default());
+        let mut server = BastionServer {
+            after,
+            counters: counters.clone(),
+        };
+        let config = Arc::new(russh::server::Config {
+            keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        });
+        tokio::spawn(async move {
+            let _ = server.run_on_socket(config, &listener).await;
+        });
+        (port, counters)
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Seen {
+        Ask(String),
+        Rejected { retryable: bool, attempt: usize },
+        Closed(String),
+    }
+
+    struct Run {
+        result: anyhow::Result<()>,
+        seen: Vec<Seen>,
+    }
+
+    impl Run {
+        fn asks(&self) -> usize {
+            self.seen
+                .iter()
+                .filter(|event| matches!(event, Seen::Ask(_)))
+                .count()
+        }
+    }
+
+    /// One answer per challenge round; `None` cancels the round the way the
+    /// dialog's Cancel button does.
+    async fn login(port: u16, method: AuthMethod, script: &[Option<&str>]) -> Run {
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut prompt = crate::ssh::AuthPromptContext {
+            watch: None,
+            host: "127.0.0.1".into(),
+            port,
+            sink: Arc::new(move |event| {
+                tx.send(event)
+                    .map_err(|_| anyhow::anyhow!("test UI disconnected"))
+            }),
+        };
+        let mut session = crate::ssh::dial_ssh(
+            russh::client::Config::default(),
+            "127.0.0.1",
+            port,
+            HostKeyPolicy::Off,
+            false,
+            None,
+            None,
+            crate::ssh::fresh_x11_registry(),
+            Duration::from_secs(5),
+            Some(&mut prompt),
+        )
+        .await
+        .expect("handshake against the in-process gateway")
+        .0;
+        let login = authenticate_session(
+            &mut session,
+            "user",
+            &method,
+            Duration::from_secs(5),
+            Some(&prompt),
+        );
+        tokio::pin!(login);
+        let seen = Vec::new();
+        let (result, seen) = timeout(Duration::from_secs(10), async {
+            let mut seen: Vec<Seen> = seen;
+            let mut index = 0;
+            let mut record = |seen: &mut Vec<Seen>, event: auth_prompt::PromptEvent| {
+                match event {
+                    auth_prompt::PromptEvent::Ask(request) => {
+                        assert_eq!(request.prompts.len(), 1, "one code field");
+                        assert_eq!(request.prompts[0].prompt, "Verification code: ");
+                        seen.push(Seen::Ask(request.id.clone()));
+                        let answer = script.get(index).copied().flatten();
+                        index += 1;
+                        assert!(auth_prompt::respond(
+                            &request.id,
+                            answer.map(|value| vec![value.to_string()]),
+                        ));
+                    }
+                    auth_prompt::PromptEvent::Rejected {
+                        id,
+                        retryable,
+                        attempt,
+                        max_attempts,
+                        ..
+                    } => {
+                        assert_eq!(max_attempts, 3);
+                        seen.push(Seen::Rejected { retryable, attempt });
+                        // The dialog is told to explain the reconnect; no round
+                        // stays open.
+                        assert!(!auth_prompt::respond(&id, Some(vec![])));
+                    }
+                    auth_prompt::PromptEvent::Closed(id) => seen.push(Seen::Closed(id)),
+                }
+            };
+            let result = loop {
+                tokio::select! {
+                    result = &mut login => break result,
+                    Some(event) = events.recv() => record(&mut seen, event),
+                }
+            };
+            // The last outcome is emitted just before the login future
+            // resolves; take it before reporting the run.
+            while let Ok(event) = events.try_recv() {
+                record(&mut seen, event);
+            }
+            (result, seen)
+        })
+        .await
+        .expect("the login must finish");
+        Run { result, seen }
+    }
+
+    fn password() -> AuthMethod {
+        AuthMethod::Password {
+            password: "secret".into(),
+        }
+    }
+
+    /// Case (a): a gateway with attempts left keeps the login open, so a wrong
+    /// code is answered in the same dialog and a correct one still signs in.
+    #[tokio::test]
+    async fn a_wrong_code_is_retried_in_place_when_the_server_allows_it() {
+        let (port, counters) = spawn_bastion(AfterWrongCode::AllowRetry).await;
+        let run = login(port, password(), &[Some("000000"), Some(CODE)]).await;
+        assert!(run.result.is_ok(), "the second code must sign in");
+        assert_eq!(
+            run.asks(),
+            2,
+            "one dialog per submitted code: {:?}",
+            run.seen
+        );
+        assert!(
+            run.seen.contains(&Seen::Rejected {
+                retryable: true,
+                attempt: 1
+            }),
+            "{:?}",
+            run.seen
+        );
+        assert_eq!(counters.prompts.load(Ordering::SeqCst), 2);
+        assert_eq!(counters.starts.load(Ordering::SeqCst), 2);
+        // One restart per submitted answer: no code is texted on our own.
+        assert_eq!(run.asks(), counters.starts.load(Ordering::SeqCst));
+    }
+
+    /// The retry loop is bounded by the application limit even when the server
+    /// would keep offering attempts, and it never prompts without an answer.
+    #[tokio::test]
+    async fn wrong_codes_stop_at_the_attempt_limit() {
+        let (port, counters) = spawn_bastion(AfterWrongCode::AllowRetry).await;
+        let run = login(
+            port,
+            password(),
+            &[Some("1"), Some("2"), Some("3"), Some("4")],
+        )
+        .await;
+        let error = run.result.as_ref().unwrap_err().to_string();
+        assert!(error.contains("too many times"), "{error}");
+        assert!(error.contains("Reconnect"), "{error}");
+        assert_eq!(run.asks(), 3, "three codes, then stop: {:?}", run.seen);
+        assert_eq!(counters.prompts.load(Ordering::SeqCst), 3);
+        assert!(
+            run.seen.contains(&Seen::Rejected {
+                retryable: false,
+                attempt: 3
+            }),
+            "{:?}",
+            run.seen
+        );
+    }
+
+    /// Case (b): the server ends the login, so the error must name the
+    /// reconnect instead of a bare credential failure.
+    #[tokio::test]
+    async fn a_server_that_ends_the_login_is_explained_to_the_user() {
+        let (port, counters) = spawn_bastion(AfterWrongCode::EndLogin).await;
+        let run = login(port, password(), &[Some("000000")]).await;
+        let error = run.result.as_ref().unwrap_err().to_string();
+        assert!(error.contains("ended the interactive login"), "{error}");
+        assert!(error.contains("Reconnect"), "{error}");
+        assert_eq!(run.asks(), 1);
+        assert!(run.seen.contains(&Seen::Rejected {
+            retryable: false,
+            attempt: 1
+        }));
+        assert_eq!(counters.starts.load(Ordering::SeqCst), 1);
+    }
+
+    /// Reconnecting after that explanation must ask the gateway for a new
+    /// code, on the same listener and connection id.
+    #[tokio::test]
+    async fn reconnecting_asks_the_server_for_a_new_code() {
+        let (port, counters) = spawn_bastion(AfterWrongCode::EndLogin).await;
+        let first = login(port, password(), &[Some("000000")]).await;
+        assert!(first.result.is_err());
+        let second = login(port, password(), &[Some(CODE)]).await;
+        assert!(second.result.is_ok(), "the retry must sign in");
+        assert_eq!(first.asks(), 1);
+        assert_eq!(second.asks(), 1, "the retry must prompt again");
+        assert_eq!(counters.prompts.load(Ordering::SeqCst), 2);
+    }
+
+    /// A gateway that drops the connection on a wrong code must also leave the
+    /// user with the reconnect explanation, not a bare transport error.
+    #[tokio::test]
+    async fn a_dropped_connection_after_a_wrong_code_is_explained() {
+        let (port, _counters) = spawn_bastion(AfterWrongCode::Disconnect).await;
+        let run = login(port, password(), &[Some("000000")]).await;
+        let error = run.result.as_ref().unwrap_err().to_string();
+        assert!(error.contains("ended the interactive login"), "{error}");
+        assert!(error.contains("Reconnect"), "{error}");
+        assert_eq!(run.asks(), 1);
+        assert!(run.seen.contains(&Seen::Rejected {
+            retryable: false,
+            attempt: 1
+        }));
+    }
+
+    /// Cancelling a round closes it without being reported as a rejected code,
+    /// so a cancelled dialog is never explained as a wrong code.
+    #[tokio::test]
+    async fn cancelling_a_round_closes_it_without_a_rejection_notice() {
+        let (port, _counters) = spawn_bastion(AfterWrongCode::AllowRetry).await;
+        let run = login(port, password(), &[None]).await;
+        assert!(run
+            .result
+            .as_ref()
+            .unwrap_err()
+            .is::<auth_prompt::Cancelled>());
+        assert_eq!(run.asks(), 1);
+        assert!(
+            !run.seen
+                .iter()
+                .any(|event| matches!(event, Seen::Rejected { .. })),
+            "{:?}",
+            run.seen
+        );
+    }
+
+    /// The connection manager must publish nothing for a login that ended and
+    /// must re-prompt on the next attempt for the same connection id.
+    #[tokio::test]
+    async fn a_failed_login_leaves_no_state_that_suppresses_the_next_attempt() {
+        let (port, _counters) = spawn_bastion(AfterWrongCode::EndLogin).await;
+        let manager = crate::connection_manager::ConnectionManager::new();
+        let config = SshConfig {
+            host: "127.0.0.1".into(),
+            port,
+            username: "user".into(),
+            auth_method: password(),
+            compression: false,
+            keepalive_interval: None,
+            keepalive_max: None,
+            proxy: None,
+            tunnel: None,
+            host_key_policy: HostKeyPolicy::Off,
+            require_known_host_key: false,
+            connect_timeout: 5,
+            terminal_only: false,
+            x11: None,
+        };
+
+        for (round, answer) in [(1, "000000"), (2, CODE)] {
+            let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let sink: auth_prompt::PromptSink = Arc::new(move |event| {
+                tx.send(event)
+                    .map_err(|_| anyhow::anyhow!("test UI disconnected"))
+            });
+            let connect =
+                manager.create_ssh_connection("bastion".into(), config.clone(), false, Some(sink));
+            let answer = async {
+                let Some(auth_prompt::PromptEvent::Ask(request)) = events.recv().await else {
+                    panic!("attempt {round} must ask for a code");
+                };
+                assert!(auth_prompt::respond(
+                    &request.id,
+                    Some(vec![answer.to_string()])
+                ));
+            };
+            let (connected, ()) = timeout(Duration::from_secs(10), async {
+                tokio::join!(connect, answer)
+            })
+            .await
+            .expect("attempt must finish without parking on a stale prompt");
+            if round == 1 {
+                let error = connected.expect_err("a wrong code cannot sign in");
+                assert!(
+                    error.to_string().contains("ended the interactive login"),
+                    "{error}"
+                );
+                assert!(manager.get_connection("bastion").await.is_none());
+            } else {
+                connected.expect("the reconnect must sign in");
+            }
+        }
     }
 }
 

@@ -241,6 +241,33 @@ pub(crate) fn auth_timeout_for(connect_timeout_secs: u64) -> Duration {
 /// plus a one-time code use one or two; more than that is a server loop.
 const MAX_KEYBOARD_INTERACTIVE_ROUNDS: usize = 4;
 
+/// How many times one login may answer a challenge that the server then
+/// rejects. Each retry restarts the method, which a gateway may turn into
+/// another text message, so a wrong code is retried only on the user's own
+/// submission and only this many times. The server's own limit applies first
+/// whenever it ends the login earlier.
+const MAX_KEYBOARD_INTERACTIVE_ATTEMPTS: usize = 3;
+
+/// The server refused the last challenge answers and will not offer another.
+const INTERACTIVE_ENDED: &str = "The server rejected the authentication response and ended the interactive login. Reconnect to sign in again — the server may send a new one-time code.";
+
+/// The user used up every local attempt while the server still allowed more.
+const INTERACTIVE_RETRIES_EXHAUSTED: &str = "The authentication response was rejected too many times and the login was stopped. Reconnect to sign in again — the server may send a new one-time code.";
+
+/// The server never answered the submitted answer.
+const INTERACTIVE_SILENT: &str =
+    "The server did not answer the authentication response in time. Reconnect to sign in again.";
+
+/// Why the exchange after a submitted answer did not produce a reply.
+enum ExchangeFailure {
+    /// The transport or session failed.
+    Ended(anyhow::Error),
+    /// The server stayed silent past the network deadline.
+    Silent,
+    /// A prompt-free exchange failed; the server never saw a user answer.
+    Transient(anyhow::Error),
+}
+
 /// Agent-backed logins may wait on the user approving the request in a
 /// password manager (Bitwarden, 1Password), so they get a longer deadline.
 pub(crate) fn auth_timeout_for_method(timeout: Duration, method: &AuthMethod) -> Duration {
@@ -1118,6 +1145,11 @@ fn require_interactive_method(remaining: &MethodSet) -> Result<()> {
 
 /// Each challenge has a bounded reply wait in the UI. Only the start/respond
 /// exchanges use the network timeout, including the final success or rejection.
+///
+/// A rejected answer is not automatically fatal: a bastion that still offers
+/// keyboard-interactive keeps the dialog open for another code (bounded by
+/// [`MAX_KEYBOARD_INTERACTIVE_ATTEMPTS`]). When the server closes the method,
+/// the error names the reconnect instead of leaving a bare login failure.
 async fn keyboard_interactive_login(
     session: &mut client::Handle<Client>,
     username: &str,
@@ -1134,6 +1166,10 @@ async fn keyboard_interactive_login(
     .await?;
     let mut rounds = 0;
     let mut method_starts = 1;
+    // Answers the user sent in the current round, and how many of them the
+    // server has already rejected. Only a real answer may be retried.
+    let mut answered: Option<String> = None;
+    let mut rejected = 0;
     let limit = || {
         anyhow::anyhow!(
         "Keyboard-interactive authentication did not finish after {MAX_KEYBOARD_INTERACTIVE_ROUNDS} rounds."
@@ -1141,11 +1177,25 @@ async fn keyboard_interactive_login(
     };
     loop {
         match reply {
-            client::KeyboardInteractiveAuthResponse::Success => return Ok(()),
+            client::KeyboardInteractiveAuthResponse::Success => {
+                settle_answered(
+                    context,
+                    answered.take(),
+                    auth_prompt::RoundOutcome::Accepted,
+                );
+                return Ok(());
+            }
             client::KeyboardInteractiveAuthResponse::Failure {
                 partial_success: true,
                 remaining_methods,
             } => {
+                // A second keyboard-interactive method may follow. The round the
+                // user just answered is done; the next one opens its own dialog.
+                settle_answered(
+                    context,
+                    answered.take(),
+                    auth_prompt::RoundOutcome::Accepted,
+                );
                 require_interactive_method(&remaining_methods)?;
                 // Some servers require a second keyboard-interactive method.
                 // Bound restarts as well as prompts, including prompt-free loops.
@@ -1161,8 +1211,47 @@ async fn keyboard_interactive_login(
                 )
                 .await?;
             }
-            client::KeyboardInteractiveAuthResponse::Failure { .. } => {
-                anyhow::bail!("Keyboard-interactive authentication failed. Please check your credentials and try again.");
+            client::KeyboardInteractiveAuthResponse::Failure {
+                partial_success: false,
+                remaining_methods,
+            } => {
+                let Some(id) = answered.take() else {
+                    // Nothing was asked in this method, so there is no answer
+                    // to retry: the server rejected the method itself.
+                    anyhow::bail!("Keyboard-interactive authentication failed. Please check your credentials and try again.");
+                };
+                let retryable = remaining_methods.contains(&MethodKind::KeyboardInteractive)
+                    && rejected + 1 < MAX_KEYBOARD_INTERACTIVE_ATTEMPTS
+                    && rounds < MAX_KEYBOARD_INTERACTIVE_ROUNDS
+                    && method_starts < MAX_KEYBOARD_INTERACTIVE_ROUNDS;
+                auth_prompt::settle(
+                    context,
+                    &id,
+                    auth_prompt::RoundOutcome::Rejected {
+                        retryable,
+                        attempt: rejected + 1,
+                        max_attempts: MAX_KEYBOARD_INTERACTIVE_ATTEMPTS,
+                    },
+                );
+                if !retryable {
+                    anyhow::bail!(
+                        if remaining_methods.contains(&MethodKind::KeyboardInteractive) {
+                            INTERACTIVE_RETRIES_EXHAUSTED
+                        } else {
+                            INTERACTIVE_ENDED
+                        }
+                    );
+                }
+                // The server stays in the authentication phase: ask it again and
+                // let the user correct the code. One restart per submitted
+                // answer keeps a gateway from texting codes on its own.
+                rejected += 1;
+                method_starts += 1;
+                reply = auth_exchange(
+                    timeout,
+                    session.authenticate_keyboard_interactive_start(username, None),
+                )
+                .await?;
             }
             client::KeyboardInteractiveAuthResponse::InfoRequest {
                 name,
@@ -1170,11 +1259,29 @@ async fn keyboard_interactive_login(
                 prompts,
             } => {
                 if rounds >= MAX_KEYBOARD_INTERACTIVE_ROUNDS {
+                    // Release the round that ran out of budget so the dialog is
+                    // never left waiting for a verdict.
+                    settle_answered(
+                        context,
+                        answered.take(),
+                        auth_prompt::RoundOutcome::Rejected {
+                            retryable: false,
+                            attempt: rejected + 1,
+                            max_attempts: MAX_KEYBOARD_INTERACTIVE_ATTEMPTS,
+                        },
+                    );
                     return Err(limit());
                 }
                 rounds += 1;
-                let answers = if prompts.is_empty() && name.is_empty() && instructions.is_empty() {
-                    Vec::new()
+                // Only a real question reaches the UI; a bare instruction
+                // round is acknowledged without a dialog.
+                let exchange = if prompts.is_empty() && name.is_empty() && instructions.is_empty() {
+                    auth_exchange(
+                        timeout,
+                        session.authenticate_keyboard_interactive_respond(Vec::new()),
+                    )
+                    .await
+                    .map_err(ExchangeFailure::Transient)
                 } else {
                     let fields = prompts
                         .into_iter()
@@ -1189,22 +1296,62 @@ async fn keyboard_interactive_login(
                         Some(watch) => watch(cx),
                         None => Poll::Pending,
                     });
-                    tokio::select! {
+                    let answers = tokio::select! {
                         biased;
                         result = closed => {
                             result?;
                             anyhow::bail!("SSH connection closed during keyboard-interactive authentication");
                         }
                         answers = auth_prompt::request(context, username, name, instructions, fields) => answers?,
+                    };
+                    answered = Some(answers.id.clone());
+                    // The reply to an answer is the only exchange where a
+                    // silent server and a closed one must be told apart: the
+                    // dialog stays open in between and needs the right words.
+                    match tokio::time::timeout(
+                        timeout,
+                        session.authenticate_keyboard_interactive_respond(answers.values),
+                    )
+                    .await
+                    {
+                        Ok(reply) => reply.map_err(|error| ExchangeFailure::Ended(error.into())),
+                        Err(_) => Err(ExchangeFailure::Silent),
                     }
                 };
-                reply = auth_exchange(
-                    timeout,
-                    session.authenticate_keyboard_interactive_respond(answers),
-                )
-                .await?;
+                match exchange {
+                    Ok(next) => reply = next,
+                    Err(failure) => {
+                        // The transport died or the server never answered:
+                        // release the dialog instead of leaving it "sending".
+                        settle_answered(
+                            context,
+                            answered.take(),
+                            auth_prompt::RoundOutcome::Rejected {
+                                retryable: false,
+                                attempt: rejected + 1,
+                                max_attempts: MAX_KEYBOARD_INTERACTIVE_ATTEMPTS,
+                            },
+                        );
+                        return Err(match failure {
+                            ExchangeFailure::Transient(error) => error,
+                            ExchangeFailure::Ended(error) => error.context(INTERACTIVE_ENDED),
+                            ExchangeFailure::Silent => anyhow::anyhow!(INTERACTIVE_SILENT),
+                        });
+                    }
+                }
             }
         }
+    }
+}
+
+/// Release the dialog of an answered round, if there is one.
+fn settle_answered(
+    context: &AuthPromptContext,
+    id: Option<String>,
+    outcome: auth_prompt::RoundOutcome,
+) {
+    if let Some(id) = id {
+        auth_prompt::settle(context, &id, outcome);
     }
 }
 
@@ -1490,14 +1637,27 @@ impl SshClient {
         )
         .await?;
 
-        authenticate_session(
+        if let Err(error) = authenticate_session(
             &mut ssh_session,
             &config.username,
             &config.auth_method,
             auth_timeout_for(config.connect_timeout),
             prompt.as_ref(),
         )
-        .await?;
+        .await
+        {
+            // A login that failed after the server started the second factor
+            // leaves a half-open session that a gateway with one login per
+            // account still counts. Tell the server we are done instead of
+            // waiting for it to notice the closed socket, so the immediate
+            // retry can be challenged again.
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                ssh_session.disconnect(russh::Disconnect::ByApplication, "", "en"),
+            )
+            .await;
+            return Err(error);
+        }
         self.session = Some(Arc::new(ssh_session));
         self.remote_forwards = remote_forwards;
         self.config = Some(SshConfig {

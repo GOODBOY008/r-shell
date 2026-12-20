@@ -364,6 +364,25 @@ fn prompt_sink(app: tauri::AppHandle) -> PromptSink {
     Arc::new(move |event| {
         match event {
             PromptEvent::Ask(prompt) => app.emit_to("main", "ssh-auth-prompt", prompt)?,
+            PromptEvent::Rejected {
+                id,
+                host,
+                port,
+                retryable,
+                attempt,
+                max_attempts,
+            } => app.emit_to(
+                "main",
+                "ssh-auth-prompt-rejected",
+                serde_json::json!({
+                    "id": id,
+                    "host": host,
+                    "port": port,
+                    "retryable": retryable,
+                    "attempt": attempt,
+                    "max_attempts": max_attempts,
+                }),
+            )?,
             PromptEvent::Closed(id) => app.emit_to(
                 "main",
                 "ssh-auth-prompt-closed",

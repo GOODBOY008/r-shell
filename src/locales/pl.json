@@ -3019,6 +3019,11 @@
     "description": "Użytkownik {{username}} loguje się do {{host}}.",
     "submit": "Kontynuuj",
     "response": "Odpowiedź {{number}}",
-    "sendFailed": "Nie udało się wysłać odpowiedzi. Spróbuj ponownie."
+    "sendFailed": "Nie udało się wysłać odpowiedzi. Spróbuj ponownie.",
+    "verifying": "Weryfikowanie…",
+    "retryRejected": "Nieprawidłowy kod weryfikacyjny. Spróbuj ponownie (próba {{attempt}} z {{max}}).",
+    "endedTitle": "Uwierzytelnianie zakończone",
+    "endedDescription": "Kod mógł być nieprawidłowy albo serwer zakończył logowanie do {{host}}. Połącz ponownie, aby się zalogować; serwer może wysłać nowy kod.",
+    "endedDescriptionNoHost": "Kod mógł być nieprawidłowy albo serwer zakończył logowanie. Połącz ponownie, aby się zalogować; serwer może wysłać nowy kod."
   }
 }

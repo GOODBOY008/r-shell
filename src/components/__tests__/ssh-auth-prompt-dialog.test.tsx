@@ -7,7 +7,9 @@ import i18n from '@/lib/i18n';
 import {
   SSH_AUTH_PROMPT_CLOSED_EVENT,
   SSH_AUTH_PROMPT_EVENT,
+  SSH_AUTH_PROMPT_REJECTED_EVENT,
   SshAuthPromptDialog,
+  type SshAuthPromptRejected,
   type SshAuthPromptRequest,
 } from '../ssh-auth-prompt-dialog';
 
@@ -32,6 +34,16 @@ const request = (overrides: Partial<SshAuthPromptRequest> = {}): SshAuthPromptRe
   name: 'Authentication challenge',
   instructions: 'Choose how to verify your identity.',
   prompts: [{ prompt: 'Verification code:', echo: false }],
+  ...overrides,
+});
+
+const rejection = (overrides: Partial<SshAuthPromptRejected> = {}): SshAuthPromptRejected => ({
+  id: 'round-1',
+  host: 'bastion.example.com',
+  port: 2222,
+  retryable: true,
+  attempt: 1,
+  max_attempts: 3,
   ...overrides,
 });
 
@@ -72,10 +84,14 @@ describe('SSH keyboard-interactive authentication', () => {
     expect(input.getAttribute('type')).toBe('password');
     fireEvent.change(input, { target: { value: '1' } });
     click('Continue');
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(invoke).toHaveBeenCalledWith('ssh_auth_respond', {
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('ssh_auth_respond', {
       id: 'round-1', responses: ['1'], cancelled: false,
-    });
+    }));
+    // The round stays on screen until the server reports its verdict.
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Verifying…' })).toBeTruthy();
+    emit(SSH_AUTH_PROMPT_CLOSED_EVENT, { id: 'round-1' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 
   it('submits empty and whitespace answers verbatim in order regardless of echo', async () => {
@@ -124,7 +140,9 @@ describe('SSH keyboard-interactive authentication', () => {
     vi.mocked(invoke).mockImplementationOnce(() => new Promise<boolean>(resolve => { acknowledge = resolve; }));
     await mountAndPrompt();
     click('Continue');
-    click('Continue');
+    const verifying = screen.getByRole('button', { name: 'Verifying…' }) as HTMLButtonElement;
+    expect(verifying.disabled).toBe(true);
+    fireEvent.click(verifying);
     expect(invoke).toHaveBeenCalledTimes(1);
     emit(SSH_AUTH_PROMPT_CLOSED_EVENT, { id: 'round-1' });
     emit(SSH_AUTH_PROMPT_EVENT, request({ id: 'round-2', name: 'Second round' }));
@@ -140,8 +158,63 @@ describe('SSH keyboard-interactive authentication', () => {
     await screen.findByRole('alert');
     expect((screen.getByLabelText('Verification code:') as HTMLInputElement).value).toBe('123');
     click('Continue');
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    emit(SSH_AUTH_PROMPT_CLOSED_EVENT, { id: 'round-1' });
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the dialog open with a correction hint after a rejected code', async () => {
+    await mountAndPrompt();
+    fireEvent.change(screen.getByLabelText('Verification code:'), { target: { value: '000000' } });
+    click('Continue');
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('ssh_auth_respond', {
+      id: 'round-1', responses: ['000000'], cancelled: false,
+    }));
+    emit(SSH_AUTH_PROMPT_REJECTED_EVENT, rejection());
+    expect(screen.queryByRole('dialog')).toBeNull();
+    emit(SSH_AUTH_PROMPT_EVENT, request({ id: 'round-2' }));
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('Incorrect verification code');
+    expect(screen.getByRole('alert').textContent).toContain('attempt 2 of 3');
+    const input = screen.getByLabelText('Verification code:') as HTMLInputElement;
+    expect(input.value).toBe('');
+    expect(input.disabled).toBe(false);
+    fireEvent.change(input, { target: { value: '654321' } });
+    click('Continue');
+    await waitFor(() => expect(invoke).toHaveBeenLastCalledWith('ssh_auth_respond', {
+      id: 'round-2', responses: ['654321'], cancelled: false,
+    }));
+    // Submitting again clears the hint for the round being verified.
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('explains a reconnect when the server ended the login', async () => {
+    await mountAndPrompt();
+    click('Continue');
+    emit(SSH_AUTH_PROMPT_REJECTED_EVENT, rejection({ retryable: false }));
+    await waitFor(() =>
+      expect(screen.getByRole('dialog', { name: 'Authentication ended' })).toBeTruthy());
+    expect(screen.getByText(/ended the login to bastion\.example\.com:2222/)).toBeTruthy();
+    expect(screen.getByText(/Reconnect to sign in again/)).toBeTruthy();
+    // The dialog's own close control and this panel both read "Close".
+    fireEvent.click(screen.getAllByRole('button', { name: 'Close' }).pop()!);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('does not apply a rejection notice to another endpoint', async () => {
+    await mountAndPrompt();
+    fireEvent.change(screen.getByLabelText('Verification code:'), { target: { value: '000000' } });
+    click('Continue');
+    emit(SSH_AUTH_PROMPT_REJECTED_EVENT, rejection());
+    // A second connection asks while the first one is retrying.
+    emit(SSH_AUTH_PROMPT_EVENT, request({
+      id: 'round-2', host: 'other.example.com', port: 22, username: 'bob',
+    }));
+    expect(screen.getByText(/bob.*other\.example\.com/)).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    emit(SSH_AUTH_PROMPT_CLOSED_EVENT, { id: 'round-2' });
+    emit(SSH_AUTH_PROMPT_EVENT, request({ id: 'round-3' }));
+    expect(screen.getByRole('alert').textContent).toContain('Incorrect verification code');
   });
 
   it('skips native listeners in a browser', () => {
