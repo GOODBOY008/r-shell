@@ -264,6 +264,25 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     expect(lifecycle.toast.info).not.toHaveBeenCalled();
   });
 
+  it('does not dial a menu gateway at startup and offers Connect instead', async () => {
+    // A terminal-only profile is a bastion menu: the password clears the first
+    // factor and the server then wants a one-time code it has usually already
+    // sent. Dialing at startup would spend a code on nobody, so the tab comes
+    // back untouched.
+    ConnectionStorageManager.updateConnection(TAB_IDS[0], { terminalOnly: true });
+    seedLayout();
+    render(<App />);
+
+    expect(await screen.findByRole('button', { name: 'Connect' })).toBeTruthy();
+    expect(sshConnectCalls()).toHaveLength(0);
+    expect(screen.queryByTestId('pty')).toBeNull();
+    // Waiting for the user is not a failed restore: the summary must not raise
+    // the "Connection Restore Failed" error on every launch.
+    await vi.waitFor(() => expect(lifecycle.toast.info).toHaveBeenCalled(), { interval: 50 });
+    expect(lifecycle.toast.info.mock.calls[0][0]).toBe('Workspace Restored');
+    expect(lifecycle.toast.error).not.toHaveBeenCalled();
+  });
+
   it('offers a retry when restoring a busy Serial device, then opens it without SSH (#402)', async () => {
     const layout = makeSavedLayout();
     layout.groups['group-1'].tabs[0].protocol = 'Serial';

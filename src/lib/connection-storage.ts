@@ -161,13 +161,22 @@ export function connectionHasCredentials(data: ConnectionData): boolean {
  * Keyboard-interactive logins are complete credentials-wise, but they need a
  * one-time code typed by the user, so an unattended restore would sit on a
  * prompt nobody is looking at. Those tabs restore to a placeholder instead.
+ *
+ * A terminal-only profile is a menu gateway. Its login is a password plus a
+ * second factor the server asks for *after* accepting the password, and a
+ * gateway commonly sends the one-time code as soon as the password clears —
+ * so dialing unattended would text a code to nobody and still end on a
+ * placeholder. Only an explicit Connect starts that login.
  */
 export function connectionRestoresUnattended(data: ConnectionData): boolean {
   if (isStreamProtocol(data.protocol)) return true;
   const interactiveJump = data.jumpHosts
     ? data.jumpHosts.some(hop => hop.authMethod === 'keyboard-interactive')
     : data.tunnelEnabled && data.tunnelAuthMethod === 'keyboard-interactive';
-  return connectionHasCredentials(data) && data.authMethod !== 'keyboard-interactive' && !interactiveJump;
+  return connectionHasCredentials(data)
+    && !data.terminalOnly
+    && data.authMethod !== 'keyboard-interactive'
+    && !interactiveJump;
 }
 
 const CONNECTIONS_STORAGE_KEY = 'r-shell-connections';

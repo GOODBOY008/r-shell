@@ -2493,6 +2493,7 @@ mod keyboard_interactive_tests {
     use russh::server::{Auth, Response, VerifiedPublicKey};
     use russh::MethodKind;
     use std::borrow::Cow;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::time::timeout;
@@ -2508,18 +2509,24 @@ mod keyboard_interactive_tests {
         SilentAfterReply,
     }
 
-    struct InteractiveAuth(Flow);
+    struct InteractiveAuth {
+        flow: Flow,
+        /// Set once the server starts the keyboard-interactive method, i.e.
+        /// once it would send a one-time code. A headless login must never
+        /// reach this point: the code would be texted to nobody.
+        challenged: Arc<AtomicBool>,
+    }
 
     impl InteractiveAuth {
         fn first_factor(&mut self, method: MethodKind) -> Auth {
-            let next = match self.0 {
+            let next = match self.flow {
                 Flow::FirstFactor(expected) if method == expected => {
                     MethodKind::KeyboardInteractive
                 }
                 Flow::RequirePublicKey if method == MethodKind::Password => MethodKind::PublicKey,
                 _ => return Auth::reject(),
             };
-            self.0 = Flow::Rounds(1);
+            self.flow = Flow::Rounds(1);
             Self::require_next(next)
         }
 
@@ -2556,13 +2563,14 @@ mod keyboard_interactive_tests {
             _submethods: &str,
             response: Option<Response<'a>>,
         ) -> Result<Auth, Self::Error> {
-            if matches!(self.0, Flow::FirstFactor(_) | Flow::RequirePublicKey) {
+            self.challenged.store(true, Ordering::SeqCst);
+            if matches!(self.flow, Flow::FirstFactor(_) | Flow::RequirePublicKey) {
                 return Ok(Auth::reject());
             }
-            if matches!(self.0, Flow::RepeatWithoutQuestions) {
+            if matches!(self.flow, Flow::RepeatWithoutQuestions) {
                 return Ok(Self::require_next(MethodKind::KeyboardInteractive));
             }
-            if let Flow::NoQuestions(instructions) = self.0 {
+            if let Flow::NoQuestions(instructions) = self.flow {
                 return Ok(match response {
                     None => Auth::Partial {
                         name: Cow::Borrowed(""),
@@ -2582,14 +2590,14 @@ mod keyboard_interactive_tests {
                 if answers.next().as_deref() != Some(&b"123456"[..]) || answers.next().is_some() {
                     return Ok(Auth::reject());
                 }
-                match self.0 {
+                match self.flow {
                     Flow::AfterInteractive(next) => {
-                        self.0 = Flow::Rounds(1);
+                        self.flow = Flow::Rounds(1);
                         return Ok(Self::require_next(next));
                     }
                     Flow::SilentAfterReply => return std::future::pending().await,
                     Flow::Rounds(1) => return Ok(Auth::Accept),
-                    Flow::Rounds(left) => self.0 = Flow::Rounds(left - 1),
+                    Flow::Rounds(left) => self.flow = Flow::Rounds(left - 1),
                     _ => unreachable!(),
                 }
             }
@@ -2633,6 +2641,20 @@ mod keyboard_interactive_tests {
     async fn spawn_server_with_handle(
         flow: Flow,
     ) -> (u16, tokio::sync::oneshot::Receiver<russh::server::Handle>) {
+        let (port, handle, _) = spawn_server_observing(flow).await;
+        (port, handle)
+    }
+
+    /// Spawn the flow server and return the flag that records whether it ever
+    /// started the keyboard-interactive method (i.e. sent a one-time code).
+    async fn spawn_server_observing(
+        flow: Flow,
+    ) -> (
+        u16,
+        tokio::sync::oneshot::Receiver<russh::server::Handle>,
+        Arc<AtomicBool>,
+    ) {
+        let challenged = Arc::new(AtomicBool::new(false));
         let (tx, handle) = tokio::sync::oneshot::channel();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2641,15 +2663,19 @@ mod keyboard_interactive_tests {
             auth_rejection_time: Duration::ZERO,
             ..Default::default()
         });
+        let handler = InteractiveAuth {
+            flow,
+            challenged: challenged.clone(),
+        };
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let connection = russh::server::run_stream(config, stream, InteractiveAuth(flow))
+            let connection = russh::server::run_stream(config, stream, handler)
                 .await
                 .unwrap();
             let _ = tx.send(connection.handle());
             let _ = connection.await;
         });
-        (port, handle)
+        (port, handle, challenged)
     }
 
     fn password() -> AuthMethod {
@@ -2927,6 +2953,188 @@ mod keyboard_interactive_tests {
                 "{error}"
             );
         }
+    }
+
+    /// A password the server accepts as the first factor, followed by a wrong
+    /// one-time code, must fail the login instead of looping on prompts. Every
+    /// retry would send the user another code.
+    #[tokio::test]
+    async fn a_rejected_one_time_code_ends_the_login_without_asking_again() {
+        let port = spawn_server(Flow::FirstFactor(MethodKind::Password)).await;
+        let (mut prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+        let mut session = connect(port, Some(&mut prompt)).await;
+        let method = password();
+        let login = authenticate_session(
+            &mut session,
+            "user",
+            &method,
+            Duration::from_secs(2),
+            Some(&prompt),
+        );
+        let answer = async {
+            let request = requests.recv().await.expect("one code prompt");
+            assert_eq!(request.prompts[0].prompt, "Verification code: ");
+            assert!(auth_prompt::respond(
+                &request.id,
+                Some(vec!["000000".into()])
+            ));
+            // No second dialog may follow a rejected code.
+            assert!(
+                timeout(Duration::from_millis(300), requests.recv())
+                    .await
+                    .is_err(),
+                "a rejected code must not prompt again"
+            );
+        };
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(login, answer)
+        })
+        .await
+        .expect("a rejected code must finish the login");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("Keyboard-interactive"), "{error}");
+    }
+
+    /// Unattended restore of a password-then-code gateway accepts the password,
+    /// so it must stop *before* the server starts the second factor. Otherwise
+    /// the gateway texts a one-time code that nobody can type.
+    #[tokio::test]
+    async fn a_headless_login_never_starts_the_one_time_code_factor() {
+        let (port, _handle, challenged) =
+            spawn_server_observing(Flow::FirstFactor(MethodKind::Password)).await;
+        let mut session = connect(port, None).await;
+        let error = timeout(
+            Duration::from_secs(2),
+            authenticate_session(
+                &mut session,
+                "user",
+                &password(),
+                Duration::from_secs(5),
+                None,
+            ),
+        )
+        .await
+        .expect("headless login must not wait for user input")
+        .unwrap_err();
+        assert!(error.is::<auth_prompt::NeedsInput>(), "{error}");
+        assert!(
+            !challenged.load(Ordering::SeqCst),
+            "the gateway must not be asked for a second factor without a user"
+        );
+    }
+
+    /// The second factor belongs to the session that asks for it: a target that
+    /// requires a code behind a jump host must prompt for the target, while the
+    /// hop that only needed a password never prompts.
+    #[tokio::test]
+    async fn the_target_behind_a_jump_host_prompts_for_its_own_second_factor() {
+        use russh::server::{self, ChannelOpenHandle, Session};
+        use tokio::io::AsyncWriteExt;
+
+        /// Accepts a password and forwards every direct-tcpip channel to the
+        /// address the client asked for, like a plain `sshd` jump host.
+        struct RelayingBastion;
+
+        impl server::Handler for RelayingBastion {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _: &str,
+                _: &str,
+            ) -> std::result::Result<server::Auth, Self::Error> {
+                Ok(server::Auth::Accept)
+            }
+
+            async fn channel_open_direct_tcpip(
+                &mut self,
+                channel: russh::Channel<server::Msg>,
+                host_to_connect: &str,
+                port_to_connect: u32,
+                _: &str,
+                _: u32,
+                reply: ChannelOpenHandle,
+                _: &mut Session,
+            ) -> std::result::Result<(), Self::Error> {
+                reply.accept().await;
+                let address = (host_to_connect.to_string(), port_to_connect as u16);
+                let mut hop_side = channel.into_stream();
+                tokio::spawn(async move {
+                    let Ok(mut target) = tokio::net::TcpStream::connect(address).await else {
+                        return;
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut hop_side, &mut target).await;
+                    let _ = hop_side.shutdown().await;
+                });
+                Ok(())
+            }
+        }
+
+        let target_port = spawn_server(Flow::FirstFactor(MethodKind::Password)).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hop_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let config = Arc::new(server::Config {
+                keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
+                auth_rejection_time: Duration::ZERO,
+                ..Default::default()
+            });
+            let (stream, _) = listener.accept().await.unwrap();
+            if let Ok(connection) = server::run_stream(config, stream, RelayingBastion).await {
+                let _ = connection.await;
+            }
+        });
+
+        let jump = TunnelConfig {
+            host: "127.0.0.1".into(),
+            port: hop_port,
+            username: "jump".into(),
+            auth_method: password(),
+            options: None,
+            via: None,
+        };
+        let method = password();
+        let (mut prompt, mut requests) = auth_prompt::test_context("127.0.0.1", target_port);
+        let (mut session, _) = crate::ssh::dial_ssh(
+            russh::client::Config::default(),
+            "127.0.0.1",
+            target_port,
+            HostKeyPolicy::Off,
+            false,
+            Some(&jump),
+            None,
+            crate::ssh::fresh_x11_registry(),
+            Duration::from_secs(5),
+            Some(&mut prompt),
+        )
+        .await
+        .expect("the tunnel to the target must open");
+
+        // Only the target still needs a factor: the hop's password login never
+        // prompted, and this one is labelled with the target endpoint.
+        let login = authenticate_session(
+            &mut session,
+            "user",
+            &method,
+            Duration::from_secs(2),
+            Some(&prompt),
+        );
+        let answer = async {
+            let request = requests.recv().await.expect("the target's challenge");
+            assert_eq!(request.host, "127.0.0.1");
+            assert_eq!(request.port, target_port, "the prompt must name the target");
+            assert_eq!(request.username, "user");
+            assert!(auth_prompt::respond(
+                &request.id,
+                Some(vec!["123456".into()])
+            ));
+        };
+        let (result, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(login, answer)
+        })
+        .await
+        .expect("the target login must finish");
+        result.expect("the target must accept the code entered for it");
     }
 
     #[tokio::test]

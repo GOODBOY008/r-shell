@@ -739,7 +739,11 @@ function AppContent() {
   // stays `pending` and is marked failed so its placeholder offers a Connect
   // action — mounting a PTY for a tab whose backend connect never succeeded
   // only surfaces a misleading "Connection not found" error.
-  const connectRestoredTab = useCallback(async (tab: TerminalTab): Promise<boolean> => {
+  //
+  // `manual` separates "this login needs a human" (a menu gateway's one-time
+  // code) from a real failure: the tab gets the same Connect placeholder, but
+  // it is not reported as a failed restore.
+  const connectRestoredTab = useCallback(async (tab: TerminalTab): Promise<'restored' | 'manual' | 'failed'> => {
     const markFailed = () => {
       setFailedPendingTabIds(prev => new Set(prev).add(tab.id));
     };
@@ -749,29 +753,30 @@ function AppContent() {
     if (!connectionData || connectionData.protocol === 'WEB') {
       console.warn(`[Restore] Connection ${connectionIdToLoad} not found in storage`);
       markFailed();
-      return false;
+      return 'failed';
     }
     if (!checkProtocol(connectionData.protocol, tab.protocol)) {
       markFailed();
-      return false;
+      return 'failed';
     }
     if (isStreamProtocol(connectionData.protocol)) {
-      if (tab.tabType === 'editor') return false;
-      return connectStream(connectionData, tab.id, { existing: true, originalConnectionId: tab.originalConnectionId });
+      if (tab.tabType === 'editor') return 'failed';
+      return await connectStream(connectionData, tab.id, { existing: true, originalConnectionId: tab.originalConnectionId })
+        ? 'restored' : 'failed';
     }
     if (isStreamProtocol(tab.protocol) || desktopTransportChanged(tab, connectionData.protocol)) {
       // A saved profile changed transport since this tab was last used.
       // Show the new identity and wait for an explicit Connect before login.
       dispatch({ type: 'UPDATE_TAB_CONNECTION', tabId: tab.id, connection: tabConnection(toConnectionConfig(connectionData)) });
       markFailed();
-      return false;
+      return 'failed';
     }
 
     if (!await prepareSavedConnection(connectionData, false)) {
       // Missing credentials and server-driven prompts both need an explicit Connect.
       console.log(`[Restore] Connection ${connectionData.name} needs input`);
       markFailed();
-      return false;
+      return 'manual';
     }
 
     // A configured Connection Timeout above the restore default must not be
@@ -817,7 +822,7 @@ function AppContent() {
         if (!result.success) {
           console.error(`[Restore] Failed to restore connection ${connectionData.name}:`, result.error);
           markFailed();
-          return false;
+          return 'failed';
         }
         if (liveTabIdsRef.current.has(tab.id)) startSavedForwards(tab.id, connectionData);
       }
@@ -832,7 +837,7 @@ function AppContent() {
         ...(isDesktop ? desktopTabDisplay(connectionData) : {}),
         terminalOnly: !isDesktop && !isFileBrowser && !!connectionData.terminalOnly,
       });
-      return true;
+      return 'restored';
     } catch (error) {
       if (isDesktop) {
         void invoke('desktop_disconnect', { connectionId: tab.id }).catch(() => {});
@@ -842,7 +847,7 @@ function AppContent() {
       }
       console.error(`[Restore] Error restoring connection ${connectionData.name}:`, error);
       markFailed();
-      return false;
+      return 'failed';
     }
   }, [dispatch, checkProtocol, connectStream]);
 
@@ -972,13 +977,19 @@ function AppContent() {
             break;
           }
 
-          if (await connectRestoredTab(eager[i])) {
+          const outcome = await connectRestoredTab(eager[i]);
+          if (outcome === 'restored') {
             restoredCount++;
             // Pace serial PTY attaches so the next connect's WebSocket does
             // not race this one's PtyStarted handshake.
             if (i < eager.length - 1) {
               await registerRestoration(eager[i].id, RESTORE_PACING_TIMEOUT_MS);
             }
+          } else if (outcome === 'manual') {
+            // A login that needs a human is not a failed restore: hand it to
+            // the lazy path so the summary reports it as waiting rather than
+            // raising a "restore failed" error on every start.
+            lazyRestoreTabIdsRef.current.add(eager[i].id);
           } else {
             failedCount++;
           }

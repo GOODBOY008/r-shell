@@ -116,6 +116,17 @@ describe('connectionRestoresUnattended', () => {
     expect(connectionRestoresUnattended(makeConnection({ authMethod: 'keyboard-interactive' }))).toBe(false);
   });
 
+  it('leaves a menu gateway to the placeholder even when the first factor is a stored password', () => {
+    // A gateway verifies the password, then asks for a one-time code it has
+    // usually already sent. Dialing it at startup would text a code to nobody
+    // and still end on a placeholder, so only an explicit Connect runs it.
+    const gateway = makeConnection({ authMethod: 'password', password: 'secret', terminalOnly: true });
+    expect(connectionHasCredentials(gateway)).toBe(true);
+    expect(connectionRestoresUnattended(gateway)).toBe(false);
+    // The same profile without the gateway marker still restores on its own.
+    expect(connectionRestoresUnattended({ ...gateway, terminalOnly: false })).toBe(true);
+  });
+
   it('defers a key-authenticated target when its route requires an interactive jump login', () => {
     const target = makeConnection({ authMethod: 'publickey' });
     const legacy = { ...target, tunnelEnabled: true, tunnelAuthMethod: 'keyboard-interactive' as const };
