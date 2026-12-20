@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import type { EventCallback } from '@tauri-apps/api/event';
-import i18n from '@/lib/i18n';
+import i18n, { changeLanguage } from '@/lib/i18n';
 import {
   SSH_AUTH_PROMPT_CLOSED_EVENT,
   SSH_AUTH_PROMPT_EVENT,
@@ -76,6 +76,26 @@ describe('SSH keyboard-interactive authentication', () => {
     expect(invoke).toHaveBeenCalledWith('ssh_auth_respond', {
       id: 'round-1', responses: ['1'], cancelled: false,
     });
+  });
+
+  it('translates its own copy and keeps the server challenge verbatim', async () => {
+    // A bastion's prompt text arrives in whatever language its administrators
+    // wrote. Only the dialog's own chrome follows the app language.
+    expect(await changeLanguage('zh-CN')).toBe('applied');
+    const prompt = 'Verification code: ';
+    await mountAndPrompt(request({
+      name: 'Authentication challenge',
+      instructions: 'Enter the code we texted you.',
+      prompts: [{ prompt, echo: false }, { prompt: '', echo: true }],
+    }));
+    expect(screen.getByRole('dialog', { name: 'SSH 身份验证' })).toBeTruthy();
+    expect(screen.getByText(/alice.*正在登录.*bastion\.example\.com:2222/)).toBeTruthy();
+    expect(screen.getByText('Authentication challenge')).toBeTruthy();
+    expect(screen.getByText('Enter the code we texted you.')).toBeTruthy();
+    expect(screen.getByLabelText(prompt.trim())).toBeTruthy();
+    expect(screen.getByLabelText('回答 2')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '取消' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '继续' })).toBeTruthy();
   });
 
   it('submits empty and whitespace answers verbatim in order regardless of echo', async () => {
