@@ -1,6 +1,8 @@
-import { clearInteractiveCredentials, credentialError, resolveSharedCredentials } from './credential-links';
+import { clearInteractiveCredentials, resolveSharedCredentials } from './credential-links';
 import type { SshJumpHost } from './ssh-options';
 import { APP_SETTINGS_STORAGE_KEY } from './keyboard-shortcut-model';
+import i18n from './i18n';
+import { notify } from './notifications';
 /**
  * Credential encryption for locally stored connection secrets.
  *
@@ -104,19 +106,145 @@ export async function sealLegacySecrets(
   return migrated;
 }
 
+/** Text field of a loosely typed stored record. */
+function text(record: Record<string, unknown>, field: string): string {
+  const value = record[field];
+  return typeof value === 'string' ? value : '';
+}
+
+/**
+ * Secret fields a login built from this record will actually send.
+ *
+ * A stored field the request builders never read must not decide whether the
+ * connection can be used: switching auth method or key source leaves values
+ * behind in storage (a sealed password from an old password login, a
+ * passphrase after moving to a managed key, a tunnel secret after disabling
+ * the tunnel) and the editor renders no field for them, so the user has no way
+ * to clear them. The rules mirror `buildSshConnectRequest` /
+ * `buildSftpConnectRequest` / the desktop request:
+ *
+ * - `password` is the first factor of a password (or `auto`) login. Public-key
+ *   auth ignores it and keyboard-interactive clears it before the request.
+ * - `passphrase` unlocks a private-key file; a managed key holds the secret in
+ *   the keychain and the request drops the passphrase.
+ * - proxy and tunnel secrets are only sent while that route is configured, and
+ *   the tunnel passphrase is dropped for a tunnel managed key.
+ * - `vncPassword` is the legacy VNC password field: records saved before VNC
+ *   used the shared `password` field keep the secret there and leave
+ *   `password` empty. Ignoring it would dial with no password at all, while the
+ *   editor renders a password field for a VNC connection. Mac screen sharing
+ *   is the exception: it logs in with an account, and `credential-links.ts`
+ *   strips `vncPassword` for it.
+ *
+ * sudoPassword is absent: it is typed into the terminal on demand.
+ */
+export function usedSecretFields(record: Record<string, unknown>): SecretField[] {
+  const authMethod = text(record, 'authMethod') || 'password';
+  const tunnelAuthMethod = text(record, 'tunnelAuthMethod') || 'password';
+  const fields: SecretField[] = [];
+  if (authMethod === 'password' || authMethod === 'auto') fields.push('password');
+  if ((authMethod === 'publickey' || authMethod === 'auto') && !record.managedKeyId) {
+    fields.push('passphrase');
+  }
+  const proxyType = text(record, 'proxyType');
+  if (proxyType && proxyType !== 'none') fields.push('proxyPassword');
+  if (text(record, 'protocol') === 'VNC' && text(record, 'vncAuth') !== 'macos') {
+    fields.push('vncPassword');
+  }
+  if (record.tunnelEnabled === true) {
+    if (tunnelAuthMethod === 'password' || tunnelAuthMethod === 'auto') fields.push('tunnelPassword');
+    if ((tunnelAuthMethod === 'publickey' || tunnelAuthMethod === 'auto') && !record.tunnelManagedKeyId) {
+      fields.push('tunnelPassphrase');
+    }
+  }
+  return fields;
+}
+
+/**
+ * Secrets whose stored value could not be decrypted this session, keyed by
+ * connection and field. The failure is reported to the user once; a second
+ * restore attempt must not stack an identical notification.
+ */
+const reportedUnreadableSecrets = new Set<string>();
+
+/**
+ * Tell the user a stored secret is unusable, once per connection and field.
+ *
+ * `owner` is the saved connection, not the record being opened: jump hosts
+ * carry neither an id nor a name, and reporting from a hop without the owner
+ * would produce one nameless toast for every connection that shares it.
+ */
+function reportUnreadableSecret(
+  owner: Record<string, unknown>, field: SecretField, notifyUser: boolean,
+): void {
+  if (!notifyUser) return;
+  const name = text(owner, 'name').trim();
+  const key = `${text(owner, 'id') || name}:${field}`;
+  if (reportedUnreadableSecrets.has(key)) return;
+  reportedUnreadableSecrets.add(key);
+  notify.error(i18n.t('sharedCredentials.unreadableSecret'), name ? { description: name } : undefined);
+}
+
+/**
+ * A stored secret that could not be decrypted. Its message is the user-facing
+ * "enter the password again" prompt, so callers do not wrap it in a generic
+ * "credentials" error or repeat it as a second notification.
+ */
+export class UnreadableSecretError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnreadableSecretError';
+  }
+}
+
+export interface OpenSecretsOptions {
+  /**
+   * Report an unreadable secret as a notification. False for an unattended
+   * restore: the caller summarizes the launch instead of raising one toast per
+   * stored connection that needs a password typed again.
+   */
+  notify?: boolean;
+}
+
 /**
  * Decrypt the connect-time secret fields on a connection object in place, so
- * the values can be used to build a connect request. Sealed fields that fail
- * to decrypt normally stay sealed. A Mac login fails closed before sending
- * an unreadable password to the Mac or its proxy.
+ * the values can be used to build a connect request.
+ *
+ * A sealed field that fails to decrypt is *not* a credential: the ciphertext
+ * would be sent as the password and the server would reject it with a generic
+ * "check your credentials" error. Every field the login will send therefore
+ * fails closed — the same path as a missing or unusable linked credential — so
+ * the connect flow asks for the password again and reports why. On failure the
+ * caller's record keeps its sealed values (it is not a plaintext leak).
+ *
+ * A field this login will not send (see `usedSecretFields`) is only warned
+ * about and stays sealed: the request builders drop it, so an old method's
+ * residue can no longer block a connection the user fixed in the editor.
  */
-export async function openConnectionSecrets(connection: Record<string, unknown>): Promise<void> {
+export async function openConnectionSecrets(
+  connection: Record<string, unknown>,
+  options: OpenSecretsOptions = {},
+): Promise<void> {
+  await openSecrets(connection, connection, options.notify !== false);
+}
+
+/**
+ * `owner` is the saved connection that owns `connection`: a jump host has no
+ * id or name of its own, so a failure there is reported against the connection
+ * the user can actually repair.
+ */
+async function openSecrets(
+  connection: Record<string, unknown>,
+  owner: Record<string, unknown>,
+  notifyUser: boolean,
+): Promise<void> {
   clearInteractiveCredentials(connection);
   if (Array.isArray(connection.jumpHosts)) {
     const hops = (connection.jumpHosts as Record<string, unknown>[]).map((h) => ({ ...h }));
-    for (const hop of hops) await openConnectionSecrets(hop);
+    for (const hop of hops) await openSecrets(hop, owner, notifyUser);
     connection.jumpHosts = hops;
   }
+  const used = usedSecretFields(connection);
   for (const field of CONNECT_SECRET_FIELDS) {
     if ((field === 'password' && (connection.credentialId || connection.vncCredentialId))
       || (field === 'proxyPassword' && connection.proxyCredentialId)
@@ -126,11 +254,15 @@ export async function openConnectionSecrets(connection: Record<string, unknown>)
       try {
         connection[field] = await openSecret(value);
       } catch (error) {
-        if (connection.protocol === 'VNC' && connection.vncAuth === 'macos'
-            && (field === 'password' || field === 'proxyPassword')) {
-          throw credentialError('unavailable');
+        if (!used.includes(field)) {
+          // Left in storage form on purpose: it is not part of this login, and
+          // a later edit that switches back to it must find the value intact.
+          console.warn(`[Credential] Failed to decrypt unused ${field}; keeping it sealed:`, error);
+          continue;
         }
-        console.error(`[Credential] Failed to decrypt ${field}:`, error);
+        console.error(`[Credential] Failed to decrypt ${field}; treating the credential as unavailable:`, error);
+        reportUnreadableSecret(owner, field, notifyUser);
+        throw new UnreadableSecretError(i18n.t('sharedCredentials.unreadableSecret'));
       }
     }
   }

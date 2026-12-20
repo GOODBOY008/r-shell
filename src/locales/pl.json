@@ -53,6 +53,7 @@
     "saveAs": "Zapisz jako nowe poświadczenia",
     "missingSelection": "Poświadczenia niedostępne. Wybierz inne lub wpisz hasło ręcznie.",
     "unavailable": "Nie można odszyfrować zapisanych poświadczeń. Sprawdź je i spróbuj ponownie.",
+    "unreadableSecret": "Nie można odszyfrować zapisanego sekretu. Wpisz hasło ponownie, aby się połączyć.",
     "stale": "Poświadczenia zmieniły się podczas edycji. Otwórz edytor ponownie przed zapisaniem.",
     "corrupt": "Nie można odczytać poświadczeń lub powiązań. Nie wprowadzono zmian.",
     "disabled": "Najpierw włącz zapisywanie haseł w ustawieniach zabezpieczeń.",

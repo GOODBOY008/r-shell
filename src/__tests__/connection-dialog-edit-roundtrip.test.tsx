@@ -273,6 +273,42 @@ it('connects and saves a new RDP connection with the selected audio and clipboar
   expect(ConnectionStorageManager.getConnection(onConnect.mock.calls[0][0].id)).toMatchObject(expected);
 });
 
+it('reports a pasted sealed secret once, by name, and never dials with it', async ({ onTestFinished }) => {
+  // The form never decrypts a stored secret, so a value in this field is
+  // whatever the user typed or pasted — an exported `v1:` block, for example.
+  // The dialog must treat it exactly like an unreadable retained secret: no
+  // login with ciphertext, and one notification naming the connection instead
+  // of a second, generic "unable to open the saved credential" toast.
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const error = vi.spyOn(notify, 'error').mockImplementation(() => {});
+  onTestFinished(() => { vi.unstubAllGlobals(); error.mockRestore(); });
+  vi.mocked(invoke).mockImplementation(async (command: string) => {
+    if (command === 'credential_open') throw new Error('invalid tag');
+    if (command === 'credential_seal') return 'v1:test:sealed';
+    if (command === 'ssh_connect') return { success: true };
+    return [];
+  });
+  const onConnect = vi.fn();
+  render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={onConnect} />);
+  fireEvent.change(screen.getByLabelText('Connection Name'), { target: { value: 'Menu Gateway' } });
+  fireEvent.change(screen.getByLabelText('Host'), { target: { value: 'menu.example.com' } });
+  fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'ops' } });
+  fireEvent.mouseDown(screen.getByRole('tab', { name: 'Auth' }), { button: 0 });
+  fireEvent.change(screen.getByLabelText('Password'), {
+    target: { value: 'v1:bm9uY2U=:Z2F0ZXdheS1wYXNzd29yZA==' },
+  });
+
+  fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+
+  await waitFor(() => expect(error).toHaveBeenCalledTimes(1));
+  expect(error).toHaveBeenCalledWith(
+    'A saved secret could not be decrypted. Enter the password again to connect.',
+    { description: 'Menu Gateway' },
+  );
+  expect(onConnect).not.toHaveBeenCalled();
+  expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === 'ssh_connect')).toBe(false);
+});
+
 it.each([
   ['rdpClipboard', 'Share Clipboard'],
   ['rdpAudio', 'Play remote audio on this device'],

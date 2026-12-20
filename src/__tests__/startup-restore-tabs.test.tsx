@@ -264,6 +264,40 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     expect(lifecycle.toast.info).not.toHaveBeenCalled();
   });
 
+  it('asks for the password instead of dialing with an undecryptable secret', async () => {
+    // A master key mismatch (restored app data, re-signed build) makes
+    // credential_open reject. The sealed value must never be sent as the
+    // password: the server would reject it and blame the user's credentials.
+    ConnectionStorageManager.updateConnection(TAB_IDS[0], {
+      password: 'v1:bm9uY2U=:Y2lwaGVydGV4dA==',
+    });
+    seedLayout();
+    lifecycle.invoke.mockImplementation((command: string) => {
+      if (command === 'credential_open') return Promise.reject(new Error('invalid tag'));
+      return Promise.resolve({});
+    });
+
+    render(<App />);
+
+    // The tab waits on its Connect placeholder instead of logging in ...
+    expect(await screen.findByRole('button', { name: 'Connect' })).toBeTruthy();
+    expect(sshConnectCalls()).toHaveLength(0);
+    // ... and the launch reports it once, as a restore summary. A per-connection
+    // "enter the password again" toast for every stored connection would stack
+    // up on every start before the user has looked at any of them.
+    await vi.waitFor(
+      () => expect(lifecycle.toast.error).toHaveBeenCalledWith(
+        'Connection Restore Failed',
+        { description: 'No connection could be restored automatically; 2 tab(s) will retry when you open them' },
+      ),
+      { timeout: 5000, interval: 50 },
+    );
+    expect(lifecycle.toast.error).toHaveBeenCalledTimes(1);
+    expect(lifecycle.toast.error.mock.calls[0][0]).not.toBe(
+      'A saved secret could not be decrypted. Enter the password again to connect.',
+    );
+  });
+
   it('offers a retry when restoring a busy Serial device, then opens it without SSH (#402)', async () => {
     const layout = makeSavedLayout();
     layout.groups['group-1'].tabs[0].protocol = 'Serial';

@@ -28,7 +28,7 @@ import { ConnectionStorageManager, forwardingRouteKey, type ConnectionData, type
 import { getForwards, type ForwardRule } from '../lib/port-forwarding';
 import { WebConnectionForm } from './web-connection-form';
 import { ForwardRuleList } from './forward-rule-list';
-import { SECRET_FIELDS, CONNECT_SECRET_FIELDS, isSealed, sealSecret, openSecret, openConnectionSecrets, sealJumpHosts, isPasswordSavingAllowed, type SecretField } from '../lib/credential-crypto';
+import { SECRET_FIELDS, CONNECT_SECRET_FIELDS, isSealed, sealSecret, openSecret, openConnectionSecrets, sealJumpHosts, isPasswordSavingAllowed, UnreadableSecretError, usedSecretFields, type SecretField } from '../lib/credential-crypto';
 import { buildSshConnectRequest } from '../lib/ssh-connect-request';
 import { validateStreamEndpoint } from '@/lib/terminal-stream';
 import { editedKeyRequirements } from '../lib/config-sync/key-bindings';
@@ -868,22 +868,37 @@ function SessionConnectionDialog({
     };
     try {
       await openConnectionSecrets(connectConfig as unknown as Record<string, unknown>);
-    } catch {
-      notify.error(t('sharedCredentials.unavailable'));
+    } catch (error) {
+      // An unreadable secret is already reported by the credential layer with
+      // the connection's name; a second, generic toast would bury that prompt.
+      if (!(error instanceof UnreadableSecretError)) {
+        notify.error(t('sharedCredentials.unavailable'), { description: connectConfig.name });
+      }
       resetConnectionState();
       return;
     }
+    const usedSecrets = usedSecretFields(connectConfig as unknown as Record<string, unknown>);
+    let unreadableSecret = false;
     for (const field of CONNECT_SECRET_FIELDS) {
       if (field === 'password' && (targetCredential || config.askForPassword)) continue;
       if (connectConfig[field] === '' && keptSecret(field)) {
         try {
           connectConfig[field] = await openSecret(keptSecret(field));
         } catch (error) {
-          // Decrypt failed (keychain hiccup etc.) — leave blank; auth will
-          // fail with a clear error rather than a wrong password.
+          // A retained secret that cannot be opened is not a password. Sending
+          // the blank field would authenticate without a credential and the
+          // server would answer "check your credentials" — advice the user can
+          // never act on. Stop and ask for the password instead. A field this
+          // login does not send is left blank and only logged.
           console.error(`[Credential] Failed to decrypt ${field} for connect:`, error);
+          if (usedSecrets.includes(field)) unreadableSecret = true;
         }
       }
+    }
+    if (unreadableSecret) {
+      notify.error(t('sharedCredentials.unreadableSecret'), { description: connectConfig.name });
+      resetConnectionState();
+      return;
     }
 
     if (mac && !validMacLogin(connectConfig)) {

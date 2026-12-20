@@ -53,6 +53,7 @@
     "saveAs": "Salvar como nova credencial",
     "missingSelection": "Credencial indisponível. Escolha outra ou insira a senha manualmente.",
     "unavailable": "Não foi possível abrir a credencial salva. Verifique-a e tente novamente.",
+    "unreadableSecret": "Não foi possível descriptografar um segredo salvo. Insira a senha novamente para conectar.",
     "stale": "As credenciais mudaram durante a edição. Reabra o editor antes de salvar.",
     "corrupt": "Não foi possível ler as credenciais ou seus vínculos. Nenhuma alteração foi feita.",
     "disabled": "Primeiro, ative o salvamento de senhas nas configurações de segurança.",

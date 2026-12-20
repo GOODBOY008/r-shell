@@ -53,6 +53,7 @@
     "saveAs": "Save as a new credential",
     "missingSelection": "Credential unavailable. Select another credential or enter the password manually.",
     "unavailable": "Unable to open the saved credential. Check the credential and try again.",
+    "unreadableSecret": "A saved secret could not be decrypted. Enter the password again to connect.",
     "stale": "Credentials changed during editing. Reopen the editor before saving.",
     "corrupt": "Cannot read credentials or their references. No changes were made.",
     "disabled": "Enable password saving in Security settings first.",

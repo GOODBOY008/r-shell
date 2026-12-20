@@ -37,12 +37,12 @@ import { buildFtpConnectRequest } from './lib/ftp-connect-request';
 import { type ConnectionData, ActiveConnectionsManager, ConnectionStorageManager, connectionHasCredentials, connectionRestoresUnattended, getStorageCorruption, markSealFailed, clearSealFailed } from './lib/connection-storage';
 import { beginConnect, endConnect, nextDuplicateId } from './lib/connect-guard';
 import { ConnectionProfileManager } from './lib/connection-profiles';
-import { openConnectionSecrets, sealLegacySecrets, sealSecret, isLegacyPlaintext, CONNECT_SECRET_FIELDS, SECRET_FIELDS } from './lib/credential-crypto';
+import { openConnectionSecrets, sealLegacySecrets, sealSecret, isLegacyPlaintext, CONNECT_SECRET_FIELDS, SECRET_FIELDS, UnreadableSecretError } from './lib/credential-crypto';
 import type { DetachedSession } from './components/connection-manager';
 import { isDesktopProtocol, isStreamProtocol, isSupportedProtocol } from './lib/protocol-config';
 import { isMacScreenSharing, validMacLogin } from './lib/vnc-auth';
 import { closeTerminalStream, getStreamSource, openTerminalStream, type StreamSource } from './lib/terminal-stream';
-import { buildSftpConnectRequest, buildSshConnectRequest, getConnectionTimeoutSetting } from './lib/ssh-connect-request';
+import { buildSftpConnectRequest, buildSshConnectRequest, getConnectionTimeoutSetting, unopenedCredentialFields } from './lib/ssh-connect-request';
 import { sshConnect } from '@/lib/ssh-connect';
 import { sftpConnect, cancelSshConnect, sshRouteTimeoutMs, SshConnectionError } from '@/lib/ssh-auth-flow';
 import { SshAuthPromptDialog } from './components/ssh-auth-prompt-dialog';
@@ -83,6 +83,7 @@ import {
 } from './components/ui/alert-dialog';
 import { buttonVariants } from './components/ui/button';
 import { notify } from '@/lib/notifications';
+import i18n from './lib/i18n';
 import { dispatchTerminalCommand, type TerminalCommand } from './lib/terminal-commands';
 import { OPEN_SETTINGS_EVENT, QUICK_CONNECT_EVENT } from './lib/app-events';
 import {
@@ -152,12 +153,29 @@ async function prepareSavedConnection(connection: ConnectionData, interactive = 
   if (!interactive && !connectionRestoresUnattended(connection)) return false;
   const opened = { ...connection };
   try {
-    await openConnectionSecrets(opened);
+    // An unattended restore must not raise one toast per stored connection
+    // that needs its password typed again; its summary reports the launch.
+    await openConnectionSecrets(opened, { notify: interactive });
   } catch (error) {
-    if (interactive && error instanceof Error && error.message) notify.error(error.message);
+    // The credential layer already reported an unreadable secret with the
+    // "enter the password again" prompt; a second, generic toast would bury it.
+    if (interactive && !(error instanceof UnreadableSecretError)
+        && error instanceof Error && error.message) {
+      notify.error(error.message);
+    }
     return false;
   }
   if (!connectionHasCredentials(opened)) return false;
+  // Every stored secret that this login would send must be plaintext by now.
+  // One that is still sealed could not be decrypted; the request builder drops
+  // it, so dialing would authenticate with no credential and the server would
+  // answer "check your credentials" — advice the user cannot act on.
+  if (unopenedCredentialFields(opened).length > 0) {
+    if (interactive) {
+      notify.error(i18n.t('sharedCredentials.unreadableSecret'), { description: opened.name });
+    }
+    return false;
+  }
   if (isMacScreenSharing(opened) && !validMacLogin(opened)) return false;
   Object.assign(connection, opened);
   return true;
@@ -2129,7 +2147,16 @@ function AppContent() {
       try {
         await openConnectionSecrets(connect);
       } catch (error) {
-        notify.error(error instanceof Error ? error.message : t('sharedCredentials.unavailable'));
+        if (!(error instanceof UnreadableSecretError)) {
+          notify.error(error instanceof Error ? error.message : t('sharedCredentials.unavailable'));
+        }
+        return;
+      }
+      // The editor's blank password field resolves back to the stored value;
+      // if that value still could not be decrypted, ask for it instead of
+      // authenticating with an empty credential.
+      if (unopenedCredentialFields(connect).length > 0) {
+        notify.error(t('sharedCredentials.unreadableSecret'), { description: connect.name });
         return;
       }
       Object.assign(config, connect);

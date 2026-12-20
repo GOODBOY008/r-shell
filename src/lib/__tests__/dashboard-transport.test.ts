@@ -5,7 +5,13 @@ import { sshConnect } from '../ssh-connect';
 import { cancelSshConnect } from '../ssh-auth-flow';
 import type { ConnectionData } from '../connection-storage';
 
-vi.mock('../credential-crypto', () => ({ openConnectionSecrets: vi.fn(), isSealed: () => true, SECRET_FIELDS: [] }));
+vi.mock('../credential-crypto', () => ({
+  openConnectionSecrets: vi.fn(),
+  // Mirror the real sealed shape: the connect request builder strips sealed
+  // values, so an "always sealed" double would hide the decrypted password.
+  isSealed: (value: unknown) => typeof value === 'string' && value.startsWith('v1:') && value.split(':').length === 3,
+  SECRET_FIELDS: [],
+}));
 vi.mock('../ssh-connect', () => ({ sshConnect: vi.fn() }));
 vi.mock('../ssh-auth-flow', () => ({ cancelSshConnect: vi.fn(), sshRouteTimeoutMs: () => 30_000 }));
 vi.mock('../i18n', () => ({ default: { t: (key: string) => key } }));

@@ -1,3 +1,4 @@
+import { isSealed, usedSecretFields, type SecretField } from './credential-crypto';
 import { clearInteractiveCredentials } from './credential-links';
 import { assertLocalKeyBindings } from './config-sync/key-bindings';
 import { type SshExtendedOptions, type SshIdentityRequest, sshIdentityRequest } from './ssh-options';
@@ -131,6 +132,56 @@ export interface SshConnectRequest extends SshIdentityRequest, ProxyConnectField
 }
 
 /**
+ * A sealed value is storage form, not a secret. `openConnectionSecrets` turns
+ * it into one before a connect request is built; anything still sealed means
+ * the secret could not be decrypted, so it must never travel as a credential —
+ * the server would reject the ciphertext and report a misleading login error.
+ */
+function openedSecret(value: string | undefined): string | undefined {
+  return isSealed(value) ? undefined : value;
+}
+
+/** Drop sealed hop secrets so no ciphertext reaches the backend. */
+function openedJumpHosts(identity: SshIdentityRequest): SshIdentityRequest {
+  if (!identity.jump_hosts) return identity;
+  return {
+    ...identity,
+    jump_hosts: identity.jump_hosts.map((hop) => {
+      const opened = { ...hop };
+      if (isSealed(opened.password)) delete opened.password;
+      if (isSealed(opened.passphrase)) delete opened.passphrase;
+      return opened;
+    }),
+  };
+}
+
+/**
+ * Credentials this request would send that are still in storage form (`v1:`
+ * sealed), i.e. fields `openConnectionSecrets` could not decrypt.
+ *
+ * A connect flow must ask for the password again instead of dialing: the
+ * request builder strips these values, so the server would either receive no
+ * credential (a misleading "check your credentials") or, in a build without the
+ * strip, the ciphertext as the password.
+ *
+ * `usedSecretFields` decides which fields the login sends at all, so a stale
+ * sealed password on a managed-key login, a passphrase with a managed key or a
+ * disabled tunnel's secret is not reported here either.
+ */
+export function unopenedCredentialFields(source: SshConnectRequestSource): SecretField[] {
+  const fields = sealedFieldsOf(source as unknown as Record<string, unknown>);
+  for (const hop of source.jumpHosts ?? []) {
+    fields.push(...sealedFieldsOf(hop as unknown as Record<string, unknown>));
+  }
+  return fields;
+}
+
+/** Used secret fields of one record that are still sealed. */
+function sealedFieldsOf(record: Record<string, unknown>): SecretField[] {
+  return usedSecretFields(record).filter((field) => isSealed(record[field]));
+}
+
+/**
  * Build the `ssh_connect` request payload from a connection config.
  *
  * Defaults mirror the connection dialog UI: compression and keepalive enabled
@@ -153,7 +204,7 @@ export function buildSshConnectRequest(
   const tunnelEnabled = source.tunnelEnabled === true;
 
   return {
-    ...sshIdentityRequest(source),
+    ...openedJumpHosts(sshIdentityRequest(source)),
     connection_id: connectionId,
     terminal_only: source.terminalOnly === true,
     host: source.host,
@@ -162,10 +213,10 @@ export function buildSshConnectRequest(
     auth_method: source.authMethod || 'password',
     // Nullish coalescing so an intentionally empty password stays `""` instead
     // of becoming `null` (the backend rejects `null` with "Password required").
-    password: source.password ?? null,
+    password: openedSecret(source.password) ?? null,
     ...(source.managedKeyId && { managed_key_id: source.managedKeyId }),
     key_path: source.managedKeyId ? null : source.privateKeyPath || null,
-    passphrase: source.managedKeyId ? null : source.passphrase || null,
+    passphrase: source.managedKeyId ? null : openedSecret(source.passphrase) || null,
     host_key_policy: getHostKeyPolicy(),
     require_known_host_key: source.requireKnownHostKey,
     connect_timeout: source.connectTimeout ?? getConnectionTimeoutSetting(),
@@ -179,10 +230,10 @@ export function buildSshConnectRequest(
     tunnel_port: tunnelEnabled ? (source.tunnelPort ?? null) : null,
     tunnel_username: tunnelEnabled ? (source.tunnelUsername || null) : null,
     tunnel_auth_method: tunnelEnabled ? (source.tunnelAuthMethod || 'password') : null,
-    tunnel_password: tunnelEnabled ? (source.tunnelPassword || null) : null,
+    tunnel_password: tunnelEnabled ? openedSecret(source.tunnelPassword) || null : null,
     ...(tunnelEnabled && source.tunnelManagedKeyId && { tunnel_managed_key_id: source.tunnelManagedKeyId }),
     tunnel_key_path: tunnelEnabled && !source.tunnelManagedKeyId ? (source.tunnelKeyPath || null) : null,
-    tunnel_passphrase: tunnelEnabled && !source.tunnelManagedKeyId ? (source.tunnelPassphrase || null) : null,
+    tunnel_passphrase: tunnelEnabled && !source.tunnelManagedKeyId ? openedSecret(source.tunnelPassphrase) || null : null,
     x11: source.x11 ?? null,
   };
 }
@@ -256,7 +307,7 @@ export function buildSftpConnectRequest(
   const tunnelEnabled = source.tunnelEnabled === true;
 
   return {
-    ...sshIdentityRequest(source),
+    ...openedJumpHosts(sshIdentityRequest(source)),
     compression: source.compression,
     keepalive_enabled: source.keepAlive,
     keepalive_interval: source.keepAliveInterval,
@@ -266,10 +317,10 @@ export function buildSftpConnectRequest(
     port: source.port || 22,
     username: source.username,
     auth_method: source.authMethod || 'password',
-    password: source.authMethod === 'keyboard-interactive' ? null : source.password || '',
+    password: source.authMethod === 'keyboard-interactive' ? null : openedSecret(source.password) || '',
     ...(source.managedKeyId && { managed_key_id: source.managedKeyId }),
     key_path: source.managedKeyId ? null : source.privateKeyPath || null,
-    passphrase: source.managedKeyId ? null : source.passphrase || null,
+    passphrase: source.managedKeyId ? null : openedSecret(source.passphrase) || null,
     host_key_policy: getHostKeyPolicy(),
     require_known_host_key: source.requireKnownHostKey,
     connect_timeout: source.connectTimeout ?? getConnectionTimeoutSetting(),
@@ -278,9 +329,9 @@ export function buildSftpConnectRequest(
     tunnel_port: tunnelEnabled ? (source.tunnelPort ?? null) : null,
     tunnel_username: tunnelEnabled ? (source.tunnelUsername || null) : null,
     tunnel_auth_method: tunnelEnabled ? (source.tunnelAuthMethod || 'password') : null,
-    tunnel_password: tunnelEnabled ? (source.tunnelPassword || null) : null,
+    tunnel_password: tunnelEnabled ? openedSecret(source.tunnelPassword) || null : null,
     ...(tunnelEnabled && source.tunnelManagedKeyId && { tunnel_managed_key_id: source.tunnelManagedKeyId }),
     tunnel_key_path: tunnelEnabled && !source.tunnelManagedKeyId ? (source.tunnelKeyPath || null) : null,
-    tunnel_passphrase: tunnelEnabled && !source.tunnelManagedKeyId ? (source.tunnelPassphrase || null) : null,
+    tunnel_passphrase: tunnelEnabled && !source.tunnelManagedKeyId ? openedSecret(source.tunnelPassphrase) || null : null,
   };
 }

@@ -31,7 +31,10 @@ export const dashboardTransport: DashboardRuntimeDependencies = {
       const connection = structuredClone(saved);
       try {
         if (!connection.askForPassword || connection.authMethod === 'keyboard-interactive') {
-          await openConnectionSecrets(connection as unknown as Record<string, unknown>);
+          // An unattended refresh must not toast once per board it cannot open.
+          await openConnectionSecrets(
+            connection as unknown as Record<string, unknown>, { notify: interactive },
+          );
         }
       } catch {
         return { success: false, needsInput: true, error: i18n.t('dashboard.credentialsRequired') };
