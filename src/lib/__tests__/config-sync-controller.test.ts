@@ -34,6 +34,91 @@ async function controller() { const module = await import('../config-sync/contro
 const called = (command: string) => invoke.mock.calls.some(args => args[0] === command);
 
 describe('sync commit coordination', () => {
+  const hop = { host: 'gate', port: 22, username: 'ops', loginPolicy: 'manual' };
+  const connection = { protocol: 'SSH', name: 'Production', host: 'example.org', port: 22, username: 'app' };
+  function prepareManualRoute() {
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...connection, id: 'a', jumpHosts: [hop] }]));
+    preview.snapshot.version = 6;
+    preview.snapshot.records['connections/a'] = { ...connection, folderId: '$root' };
+  }
+
+  it('holds a remote relaxation until the separate login decision and never connects on consent', async () => {
+    prepareManualRoute();
+    const sync = await controller();
+    await sync.prepareSync(false);
+    expect(sync.getSyncView().phase).toBe('review');
+    expect(called('config_sync_commit')).toBe(false);
+    const review = sync.getSyncView().preview!.reviewLogin!({});
+    expect(review.changes).toMatchObject([{ owner: 'Production', endpoint: 'ops@gate:22', effect: 'removed' }]);
+    await sync.commitSync({});
+    await sync.commitSync({}, true, review.consent);
+    expect(called('config_sync_commit')).toBe(false);
+    await sync.commitSync({}, false, review.consent);
+    expect(invoke).toHaveBeenCalledWith('config_sync_commit', expect.objectContaining({
+      allowUpgrade: false, loginConsent: { planId: 'plan', choices: {}, affected: ['connections/a'] },
+    }));
+    expect(sync.getSyncView().phase).toBe('synced');
+    expect(called('ssh_connect')).toBe(false);
+  });
+
+  it.each(['connections/a', '@relationships'])('recalculates consent for the selected %s conflict', async key => {
+    prepareManualRoute();
+    const remote = preview.snapshot.records['connections/a'];
+    const local = captureConfig()['connections/a'];
+    const side = (value: unknown) => key === '@relationships'
+      ? { 'connections/a': value, 'folders/$root': { name: 'All Connections' } } : value;
+    preview.conflicts = [{ key, local: side(local), remote: side(remote) }];
+    preview.upgradeRequired = true;
+    const sync = await controller();
+    await sync.prepareSync();
+    const plan = sync.getSyncView().preview!;
+    const confirmed = plan.reviewLogin!({ [key]: 'remote' });
+    expect(confirmed.changes).toHaveLength(1);
+    expect(plan.reviewLogin!({ [key]: 'local' }).changes).toEqual([]);
+    await sync.commitSync({ [key]: 'remote' });
+    expect(called('config_sync_commit')).toBe(false);
+    await sync.commitSync({ [key]: 'local' }, false, confirmed.consent);
+    expect(sync.getSyncView().error).toBe('SYNC_STALE');
+    expect(called('config_sync_commit')).toBe(false);
+  });
+
+  it('invalidates consent after local edits, a new plan or an unexpected applied route', async () => {
+    prepareManualRoute();
+    const sync = await controller();
+    await sync.prepareSync();
+    const consent = sync.getSyncView().preview!.reviewLogin!({}).consent;
+    preview.planId = 'new';
+    await sync.prepareSync();
+    await sync.commitSync({}, false, consent);
+    expect(called('config_sync_commit')).toBe(false);
+    await sync.prepareSync();
+    const current = sync.getSyncView().preview!.reviewLogin!({}).consent;
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...connection, id: 'a', username: 'changed', jumpHosts: [hop] }]));
+    await sync.commitSync({}, false, current);
+    expect(called('config_sync_commit')).toBe(false);
+    await sync.prepareSync();
+    const last = sync.getSyncView().preview!.reviewLogin!({}).consent;
+    preview.snapshot.records['connections/a'] = { ...connection, folderId: '$root', host: 'another' };
+    await sync.commitSync({}, false, last);
+    expect(sync.getSyncView().error).toBe('SYNC_STALE');
+    expect(called('config_sync_stage_apply')).toBe(false);
+  });
+
+  it('applies new manual rows in background, but never removes such a row unattended', async () => {
+    prepareManualRoute();
+    localStorage.clear();
+    preview.snapshot.records['connections/a'] = { ...connection, folderId: '$root', jumpHosts: [hop] };
+    const sync = await controller();
+    await sync.prepareSync(false);
+    expect(sync.getSyncView().phase).toBe('synced');
+    expect(captureConfig()['connections/a']).toMatchObject({ jumpHosts: [hop] });
+    delete preview.snapshot.records['connections/a'];
+    await sync.prepareSync(false);
+    expect(sync.getSyncView().phase).toBe('review');
+    sync.discardSyncPreview();
+    expect(captureConfig()['connections/a']).toMatchObject({ jumpHosts: [hop] });
+  });
+
   it('requires explicit review before upgrading an existing sync space', async () => {
     preview.upgradeRequired = true;
     preview.snapshot.version = 2;

@@ -19,6 +19,8 @@ pub const MAX_JUMPS: usize = 8;
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SshEndpoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) login_policy: Option<crate::ssh::login::Policy>,
     pub host: String,
     pub port: u16,
     pub username: String,
@@ -592,6 +594,7 @@ impl Parser {
     ) -> SshEndpoint {
         let value = |key: &str| values.get(key).and_then(|n| n.args.first()).cloned();
         let mut endpoint = SshEndpoint {
+            login_policy: None,
             host: alias.into(),
             port: port
                 .or_else(|| value("port").and_then(|p| p.parse().ok()))
@@ -653,6 +656,7 @@ impl Parser {
         )?;
         let value = |key: &str| values.get(key).and_then(|n| n.args.first()).cloned();
         let mut endpoint = SshEndpoint {
+            login_policy: None,
             host: value("hostname").unwrap_or_else(|| alias.into()),
             port: 22,
             username: user

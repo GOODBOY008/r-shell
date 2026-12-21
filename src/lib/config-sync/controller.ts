@@ -1,5 +1,6 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import { reviewLoginPolicies, type LoginConsent, type LoginReview } from './login-policy';
 import { minimumConnectionVersion } from '../connection-format';
 import { pruneTmuxPreferences } from '../tmux-restore';
 import { isPasswordSavingAllowed } from '../credential-crypto';
@@ -14,7 +15,7 @@ export interface SyncView {
   phase: SyncPhase;
   busy: boolean;
   error: string | null;
-  preview: SyncPreview | null;
+  preview: (SyncPreview & { reviewLogin?: (choices: SyncChoices) => LoginReview }) | null;
   reviewOpen: boolean;
   lastSuccess: string | null;
 }
@@ -203,12 +204,14 @@ export async function prepareSync(manual = true): Promise<void> {
       if (!hasChoice) throw error;
     }
     if (!preview.conflicts.length) buildStorageImage(preview.snapshot, readStorageImage(), view.status.options.credentials);
-    update({ busy: false, preview, reviewOpen: manual, phase: preview.conflicts.length ? 'conflict' : 'review' });
-    if (!manual && !preview.firstSync && !preview.upgradeRequired && !preview.conflicts.length) await commitSync({}, true);
+    const reviewLogin = (choices: SyncChoices) => reviewLoginPolicies(records, preview, choices);
+    const loginReviewRequired = reviewLogin({}).changes.length > 0;
+    update({ busy: false, preview: { ...preview, reviewLogin }, reviewOpen: manual, phase: preview.conflicts.length ? 'conflict' : 'review' });
+    if (!manual && !preview.firstSync && !preview.upgradeRequired && !preview.conflicts.length && !loginReviewRequired) await commitSync({}, true);
   } catch (error) { fail(error); }
 }
 
-export async function commitSync(choices: SyncChoices, automatic = false): Promise<void> {
+export async function commitSync(choices: SyncChoices, automatic = false, loginConsent?: LoginConsent): Promise<void> {
   const preview = view.preview;
   if (!preview || !previewRecords || view.busy || !view.status) return;
   if (editing()) {
@@ -225,14 +228,25 @@ export async function commitSync(choices: SyncChoices, automatic = false): Promi
     const records = recordsNow();
     if (stable(records) !== stable(previewRecords)) throw new Error('SYNC_STALE');
     // Validate the selected public records before any remote mutation.
-    buildStorageImage(resolvedPublicSnapshot(preview, choices), readStorageImage(), false);
-    const batch = await invoke<SyncBatch>('config_sync_commit', { planId: preview.planId, records, choices, allowUpgrade: !automatic && preview.upgradeRequired });
+    const resolved = resolvedPublicSnapshot(preview, choices);
+    buildStorageImage(resolved, readStorageImage(), false);
+    const review = reviewLoginPolicies(records, preview, choices, resolved.records);
+    if (review.changes.length && (automatic || !loginConsent)) {
+      update({ busy: false, phase: 'review' });
+      return;
+    }
+    if (loginConsent && stable(loginConsent) !== stable(review.consent)) throw new Error('SYNC_STALE');
+    const batch = await invoke<SyncBatch>('config_sync_commit', { planId: preview.planId, records, choices, loginConsent: loginConsent ?? null, allowUpgrade: !automatic && preview.upgradeRequired });
     // Network I/O never holds a UI editing lock. If edits raced it, retain the
     // old baseline and merge again; never treat un-applied records as deletions.
     if (stable(recordsNow()) !== stable(records) || editing()) throw new Error('SYNC_STALE');
     unlock = lockInterface();
     const before = readStorageImage();
     const after = buildStorageImage(batch.snapshot, before, view.status.options.credentials);
+    // The returned device batch may include fresh sealed values, but its
+    // public login decisions must match the candidate the user reviewed.
+    const applied = reviewLoginPolicies(records, preview, choices, batch.snapshot.records);
+    if (stable(applied) !== stable(review)) throw new Error('SYNC_STALE');
     journalId = batch.id;
     await invoke('config_sync_stage_apply', { journal: { id: batch.id, before, after } });
     if (stable(readStorageImage()) !== stable(before)) throw new Error('SYNC_STALE');

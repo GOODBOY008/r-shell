@@ -3,6 +3,7 @@ import {
   compareSshImport,
   importSnapshot,
   mergeSshImport,
+  SshImportPolicyReview,
   type SshImportEntry,
   type SshImportPreview,
 } from '../ssh-config-import';
@@ -73,6 +74,92 @@ describe('OpenSSH import merge', () => {
     expect(updated.askForPassword).toBe(true);
     expect(updated.jumpHosts![0].credentialId).toBe('bastion');
   });
+  it('keeps policies for unchanged account paths only and never copies them into source snapshots', () => {
+    const saved = initial();
+    saved[0].loginPolicy = 'auto';
+    saved[0].jumpHosts![0].loginPolicy = 'manual';
+    const incoming = entry();
+    incoming.config.jumpHosts[0].compression = true;
+    incoming.config.loginPolicy = 'manual';
+    incoming.config.jumpHosts[0].loginPolicy = 'auto';
+    const update = () => mergeSshImport(saved, preview(incoming), [{ alias: 'prod' }], 'All Connections')[0];
+    const tuned = update();
+    expect(tuned.loginPolicy).toBe('auto');
+    expect(tuned.jumpHosts![0].loginPolicy).toBe('manual');
+    expect(JSON.stringify(tuned.sshConfigSource)).not.toContain('loginPolicy');
+    incoming.config.username = 'replacement';
+    expect(update().loginPolicy).toBeUndefined();
+    expect(update().jumpHosts![0].loginPolicy).toBe('manual');
+  });
+
+  it('does not move auto to a different upstream path even when the final host is unchanged', () => {
+    const saved = initial();
+    saved[0].loginPolicy = 'auto';
+    saved[0].jumpHosts![0].loginPolicy = 'auto';
+    const incoming = entry();
+    incoming.config.jumpHosts.unshift({ host: 'outer', username: 'ops', port: 22, authMethod: 'auto' });
+    const [updated] = mergeSshImport(saved, preview(incoming), [{ alias: 'prod' }], 'All Connections');
+    expect(updated.loginPolicy).toBeUndefined();
+    expect(updated.jumpHosts!.map(hop => hop.loginPolicy)).toEqual([undefined, undefined]);
+  });
+
+  it('distinguishes repeated visits to the same jump account', () => {
+    const repeated = entry();
+    repeated.config.jumpHosts.push({ ...repeated.config.jumpHosts[0] });
+    const saved = mergeSshImport([], preview(repeated), [{ alias: 'prod' }], 'All Connections');
+    saved[0].jumpHosts![0].loginPolicy = 'auto';
+    saved[0].jumpHosts![1].loginPolicy = 'manual';
+    repeated.config.jumpHosts[1].compression = true;
+    const [updated] = mergeSshImport(saved, preview(repeated), [{ alias: 'prod' }], 'All Connections');
+    expect(updated.jumpHosts!.map(hop => hop.loginPolicy)).toEqual(['auto', 'manual']);
+  });
+
+  it('carries a matching legacy tunnel restriction into an ordered jump', () => {
+    const saved = initial();
+    delete saved[0].jumpHosts;
+    Object.assign(saved[0], { tunnelEnabled: true, tunnelHost: 'bastion', tunnelPort: 2222,
+      tunnelUsername: 'admin', tunnelAuthMethod: 'password', tunnelLoginPolicy: 'manual' });
+    const incoming = entry();
+    incoming.config.jumpHosts[0].authMethod = 'password';
+    const [updated] = mergeSshImport(saved, preview(incoming), [{ alias: 'prod', useSource: ['jumpHosts'] }], 'All Connections');
+    expect(updated.jumpHosts![0].loginPolicy).toBe('manual');
+    expect(updated.tunnelLoginPolicy).toBeUndefined();
+    expect(updated.tunnelEnabled).toBe(false);
+  });
+
+  it('requires a new decision for removed manual hops, changed choices or changed accounts', () => {
+    const saved = initial();
+    saved[0].jumpHosts![0].loginPolicy = 'manual';
+    saved[0].jumpHosts![0].password = 'v1:nonce:secret';
+    saved[0].jumpHosts![0].compression = true; // makes this a conflict
+    const before = JSON.stringify(saved);
+    localStorage.setItem('r-shell-connections', before);
+    const incoming = entry();
+    incoming.config.jumpHosts = [];
+    const source = preview(entry('new'), incoming);
+    const importRows = (loginConsent?: string) => ConnectionStorageManager.importSshConfig(source, [
+      { alias: 'prod', useSource: ['jumpHosts'], loginConsent }, { alias: 'new', loginConsent },
+    ], 'All Connections');
+    expect(mergeSshImport(saved, source, [{ alias: 'prod' }], 'All Connections')[0].jumpHosts![0].loginPolicy).toBe('manual');
+    let decision: SshImportPolicyReview | undefined;
+    try { importRows(); } catch (error) {
+      if (error instanceof SshImportPolicyReview) decision = error;
+      else throw error;
+    }
+    expect(decision?.changes).toMatchObject([{ endpoint: 'admin@bastion:2222', effect: 'removed' }]);
+    expect(JSON.stringify(decision)).not.toContain('secret');
+    const loginConsent = decision!.consent;
+    expect(() => ConnectionStorageManager.importSshConfig(source, [
+      { alias: 'prod', useSource: ['jumpHosts', 'port'], loginConsent },
+    ], 'All Connections')).toThrow(SshImportPolicyReview);
+    incoming.config.username = 'other';
+    expect(() => importRows(loginConsent)).toThrow(SshImportPolicyReview);
+    expect(localStorage.getItem('r-shell-connections')).toBe(before);
+    incoming.config.username = 'app';
+    expect(importRows(loginConsent)).toBe(2);
+    expect(ConnectionStorageManager.getConnections()[0].jumpHosts).toEqual([]);
+  });
+
   it('keeps aliases on the same endpoint distinct and embeds unselected jump hosts', () => {
     const result = mergeSshImport(
       [],

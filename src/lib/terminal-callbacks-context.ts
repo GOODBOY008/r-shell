@@ -5,6 +5,7 @@ import { createContext, useContext } from 'react';
  * but need to be invoked deep inside the terminal grid tree.
  */
 export interface TerminalCallbacks {
+  sshLogin?: import('./ssh-login').LoginActions;
   onDuplicateTab?: (tabId: string) => void | Promise<void>;
   onNewTab?: () => void;
   onNewLocalTerminal?: (groupId: string) => void;

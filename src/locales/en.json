@@ -1,4 +1,23 @@
 {
+  "sshLoginPolicy": {
+    "label": "Automatic login",
+    "default": "Default ({{policy}})",
+    "auto": "Automatic",
+    "manual": "Manual only",
+    "hint": "If any hop requires manual login, background tasks can only reuse an existing connection. Interactive prompts always require your input.",
+    "unreadable": "Unable to open a saved credential for {{name}}. Update the credential to connect."
+  },
+  "loginPolicySync": {
+    "title": "Review manual login changes",
+    "description": "These changes remove manual login requirements. Background logins may trigger verification, including one-time codes. Confirming does not start a login.",
+    "auto": "Manual → automatic",
+    "default": "Manual → default",
+    "removed": "Manual requirement removed",
+    "allowed": "Background login allowed",
+    "restricted": "Manual login still required",
+    "confirm": "Allow these changes",
+    "stale": "Your connections or credentials changed. Review the import again."
+  },
   "webConnection": {
     "form": {
       "new": "New Web Connection",
@@ -3000,6 +3019,23 @@
       "keepSecret": "Leave the secret key blank to keep the saved credentials. To rotate them, enter the new key and its session token if required.",
       "savedToken": "The saved credentials include a session token. Supply its replacement when entering a new secret key."
     }
+  },
+  "sshLogin": {
+    "waiting": "Waiting to connect",
+    "input": "SSH login needs your attention",
+    "retry": "Verify again",
+    "retryHint": "Trying again may send a new verification code.",
+    "rejected": "Verification was unsuccessful",
+    "verifying": "Verifying…",
+    "backoff": "Waiting to reconnect…",
+    "repair": "Repair credentials",
+    "hop": "Jump host {{number}}",
+    "target": "Target · {{target}}",
+    "manualHop": "Sign in to {{host}} manually to reach this target.",
+    "busy": "This account is being verified in “{{owner}}”.",
+    "go": "Go to verification",
+    "upstreamLost": "The jump host session ended. Reconnecting may send another verification code.",
+    "summary": "Ready {{ready}} · Manual login {{waiting}} · Credentials to repair {{repair}} · Failed {{failed}} · On demand {{lazy}}"
   },
   "sshAuthPrompt": {
     "title": "SSH authentication",

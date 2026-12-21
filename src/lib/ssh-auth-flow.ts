@@ -1,4 +1,6 @@
-import { invoke } from '@tauri-apps/api/core';
+import { revisionIsCurrent } from './login-revision';
+import type { SshLoginProgress } from './ssh-login';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { requestHostKeyDecision, type HostKeyChangedInfo } from './host-key';
 import type { SshConnectRequest, SftpConnectRequest } from './ssh-connect-request';
 import type { SshAuthRequired, SshAuthReply, SshJumpHost } from './ssh-options';
@@ -14,6 +16,14 @@ export interface SshConnectResult {
   missing_managed_key_id?: string;
   cancelled?: boolean;
   needs_input?: boolean;
+  credential_error?: boolean;
+  credential_field?: string;
+  authentication_started?: boolean;
+  busy_connection_id?: string;
+  busy_attempt_id?: string;
+  busy_hop_index?: number;
+  needs_reconnect?: boolean;
+  resume_id?: string;
 }
 export class SshConnectionError extends Error {
   constructor(readonly result: SshConnectResult) {
@@ -23,6 +33,8 @@ export class SshConnectionError extends Error {
 }
 export interface ConnectInteraction {
   interactive?: boolean;
+  resumeId?: string;
+  onProgress?: (progress: SshLoginProgress) => void;
 }
 export const SSH_KEY_UNLOCK_EVENT = 'rshell-ssh-key-unlock';
 type KeyUnlockReply = Pick<SshAuthReply, 'passphrase' | 'skip' | 'remember'>;
@@ -35,17 +47,28 @@ export interface KeyUnlockRequest {
 }
 
 interface Attempt {
+  id: string;
   controller: AbortController;
   finished: Promise<void>;
   cancellation?: Promise<void>;
+  progress?: (event: SshLoginProgress) => void;
 }
 const attempts = new Map<string, Attempt>();
+// A portal that becomes visible can recover a lost event. The same revision
+// check used for channel messages prevents stale snapshots replacing a form.
+export function refreshSshLogin(connectionId: string): void {
+  const attempt = attempts.get(connectionId);
+  if (!attempt?.progress || attempt.controller.signal.aborted) return;
+  void invoke<SshLoginProgress | null>('ssh_login_snapshot', { connectionId, attemptId: attempt.id })
+    .then(snapshot => { if (snapshot) attempt.progress?.(snapshot); }).catch(() => {});
+}
+
 export function cancelSshConnect(connectionId: string): void {
   const attempt = attempts.get(connectionId);
   if (!attempt || attempt.controller.signal.aborted) return;
-  // Native cancellation is keyed by connection ID. Keep it inside this
-  // attempt's cleanup barrier so it cannot cancel a replacement attempt.
-  attempt.cancellation = invoke<void>('ssh_cancel_connect', { connection_id: connectionId }).catch(
+  attempt.cancellation = invoke<void>('ssh_cancel_connect', {
+    connection_id: connectionId, attempt_id: attempt.id,
+  }).catch(
     () => {}
   );
   attempt.controller.abort();
@@ -97,20 +120,25 @@ export async function connectWithDecisions(
   const controller = new AbortController();
   let release!: () => void;
   const attempt: Attempt = {
+    id: crypto.randomUUID(),
     controller,
     finished: new Promise<void>((resolve) => {
       release = resolve;
     }),
   };
   attempts.set(original.connection_id, attempt);
-  const attemptId = crypto.randomUUID();
+  const attemptId = attempt.id;
   let request = {
     ...original,
     attempt_id: attemptId,
     auth_responses: [] as SshAuthReply[],
     // A second factor can be requested during native login on any hop,
     // before invoke returns. Background attempts must never park on the UI.
-    ...(command === 'ssh_connect' && { allow_interaction: interaction.interactive !== false }),
+    login_origin: interaction.interactive === false ? 'background' : 'user',
+    ...(command === 'ssh_connect' && {
+      allow_interaction: interaction.interactive !== false,
+      resume_id: interaction.interactive === false ? undefined : interaction.resumeId,
+    }),
   };
   // Read the current language for each cancellation result: the user may
   // switch languages while an agent approval or key-unlock request is pending.
@@ -128,9 +156,31 @@ export async function connectWithDecisions(
     // A cancelled predecessor must finish cleaning up its native session before
     // a new attempt can reuse this id. It can never disconnect the new session.
     await previous?.finished;
+    // SSH owns one native task for the entire route. Only SFTP can return a
+    // decision which requires rebuilding its request.
+    const progress = command === 'ssh_connect' && interaction.onProgress && interaction.interactive !== false
+      ? new Channel<SshLoginProgress>() : undefined;
+    if (progress) {
+      let revision = -1;
+      attempt.progress = update => {
+        if (attempts.get(original.connection_id) !== attempt || controller.signal.aborted ||
+            update.connection_id !== original.connection_id || update.attempt_id !== attemptId ||
+            update.revision <= revision) return;
+        revision = update.revision;
+        interaction.onProgress?.(update);
+      };
+      progress.onmessage = attempt.progress;
+    }
     while (!controller.signal.aborted) {
-      const result = await invoke<SshConnectResult>(command, { request });
+      if (request.saved_connection_id && !await revisionIsCurrent(request.saved_connection_id, request.login_revision)) {
+        return { success: false, needs_input: true };
+      }
+      if (controller.signal.aborted) return cancelled();
+      const result = await invoke<SshConnectResult>(command, { request, ...(progress && { onProgress: progress }) });
       if (controller.signal.aborted) {
+        if (result.resume_id) {
+          await invoke('ssh_cancel_connect', { connection_id: request.connection_id, attempt_id: result.resume_id });
+        }
         if (result.success)
           await invoke(
             command === 'ssh_connect' ? 'ssh_disconnect' : 'sftp_standalone_disconnect',
@@ -139,10 +189,10 @@ export async function connectWithDecisions(
         return cancelled();
       }
       const missing = result.error && missingManagedKey(result.error);
-      if (missing) return missing;
+      if (missing) return { ...result, ...missing };
       if (result.passphrase_save_failed) notify.warning(i18n.t('openSsh.unlock.saveFailed'));
       if (result.cancelled) return cancelled();
-      if (result.success || interaction.interactive === false) return result;
+      if (command === 'ssh_connect' || result.success || interaction.interactive === false) return result;
       if (result.host_key_changed) {
         const { host, port } = result.host_key_changed;
         const key = `${host}:${port}`;

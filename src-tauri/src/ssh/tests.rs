@@ -2493,6 +2493,7 @@ mod keyboard_interactive_tests {
     use russh::server::{Auth, Response, VerifiedPublicKey};
     use russh::MethodKind;
     use std::borrow::Cow;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::time::timeout;
@@ -2506,9 +2507,10 @@ mod keyboard_interactive_tests {
         RepeatWithoutQuestions,
         NoQuestions(&'static str),
         SilentAfterReply,
+        WithdrawInteractive,
     }
 
-    struct InteractiveAuth(Flow);
+    struct InteractiveAuth(Flow, Arc<AtomicUsize>);
 
     impl InteractiveAuth {
         fn first_factor(&mut self, method: MethodKind) -> Auth {
@@ -2556,6 +2558,9 @@ mod keyboard_interactive_tests {
             _submethods: &str,
             response: Option<Response<'a>>,
         ) -> Result<Auth, Self::Error> {
+            if response.is_none() {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
             if matches!(self.0, Flow::FirstFactor(_) | Flow::RequirePublicKey) {
                 return Ok(Auth::reject());
             }
@@ -2580,9 +2585,20 @@ mod keyboard_interactive_tests {
             }
             if let Some(mut answers) = response {
                 if answers.next().as_deref() != Some(&b"123456"[..]) || answers.next().is_some() {
-                    return Ok(Auth::reject());
+                    return Ok(Auth::Reject {
+                        partial_success: false,
+                        proceed_with_methods: Some(
+                            [MethodKind::KeyboardInteractive].as_slice().into(),
+                        ),
+                    });
                 }
                 match self.0 {
+                    Flow::WithdrawInteractive => {
+                        return Ok(Auth::Reject {
+                            partial_success: false,
+                            proceed_with_methods: Some([MethodKind::PublicKey].as_slice().into()),
+                        })
+                    }
                     Flow::AfterInteractive(next) => {
                         self.0 = Flow::Rounds(1);
                         return Ok(Self::require_next(next));
@@ -2632,7 +2648,11 @@ mod keyboard_interactive_tests {
 
     async fn spawn_server_with_handle(
         flow: Flow,
-    ) -> (u16, tokio::sync::oneshot::Receiver<russh::server::Handle>) {
+    ) -> (
+        u16,
+        tokio::sync::oneshot::Receiver<russh::server::Handle>,
+        Arc<AtomicUsize>,
+    ) {
         let (tx, handle) = tokio::sync::oneshot::channel();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2641,15 +2661,17 @@ mod keyboard_interactive_tests {
             auth_rejection_time: Duration::ZERO,
             ..Default::default()
         });
+        let starts = Arc::new(AtomicUsize::new(0));
+        let handler = InteractiveAuth(flow, starts.clone());
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let connection = russh::server::run_stream(config, stream, InteractiveAuth(flow))
+            let connection = russh::server::run_stream(config, stream, handler)
                 .await
                 .unwrap();
             let _ = tx.send(connection.handle());
             let _ = connection.await;
         });
-        (port, handle)
+        (port, handle, starts)
     }
 
     fn password() -> AuthMethod {
@@ -2713,7 +2735,7 @@ mod keyboard_interactive_tests {
     async fn server_disconnect_closes_pending_challenge_and_rejects_late_answers() {
         use auth_prompt::PromptEvent;
 
-        let (port, server) = spawn_server_with_handle(Flow::Rounds(1)).await;
+        let (port, server, _) = spawn_server_with_handle(Flow::Rounds(1)).await;
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         let mut prompt = crate::ssh::AuthPromptContext {
             watch: None,
@@ -2730,6 +2752,10 @@ mod keyboard_interactive_tests {
             Some(&prompt),
         );
         let disconnect = async {
+            assert!(matches!(
+                events.recv().await,
+                Some(PromptEvent::Interactive)
+            ));
             let Some(PromptEvent::Ask(request)) = events.recv().await else {
                 panic!("expected a challenge")
             };
@@ -2757,6 +2783,162 @@ mod keyboard_interactive_tests {
         .await
         .expect("server disconnect must release the login and close the prompt");
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejected_answers_need_one_fresh_confirmation_per_retry_and_stop_at_two() {
+        for succeed in [true, false] {
+            let (port, _, starts) = spawn_server_with_handle(Flow::Rounds(1)).await;
+            let (mut prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+            let mut session = connect(port, Some(&mut prompt)).await;
+            let login = authenticate_session(
+                &mut session,
+                "user",
+                &AuthMethod::KeyboardInteractive,
+                Duration::from_secs(3),
+                Some(&prompt),
+            );
+            let respond = async {
+                for attempt in 1..=3 {
+                    let question = requests.recv().await.unwrap();
+                    assert_eq!(question.kind, "challenge");
+                    let value = if attempt == 3 && succeed {
+                        "123456"
+                    } else {
+                        "wrong"
+                    };
+                    assert!(auth_prompt::respond(&question.id, Some(vec![value.into()])));
+                    if attempt == 3 {
+                        break;
+                    }
+                    let retry = requests.recv().await.unwrap();
+                    assert_eq!(retry.kind, "retry");
+                    assert!(!auth_prompt::respond(&question.id, None));
+                    assert!(!auth_prompt::respond(
+                        &retry.id,
+                        Some(vec!["123456".into()])
+                    ));
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    assert_eq!(starts.load(Ordering::SeqCst), attempt);
+                    assert!(auth_prompt::respond(&retry.id, Some(vec!["yes".into()])));
+                    assert!(!auth_prompt::respond(&retry.id, Some(vec!["yes".into()])));
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(5), async {
+                tokio::join!(login, respond)
+            })
+            .await
+            .expect("retry authorization cannot loop");
+            assert_eq!(result.is_ok(), succeed, "{result:?}");
+            assert_eq!(starts.load(Ordering::SeqCst), 3);
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_is_unavailable_before_questions_and_after_method_withdrawal() {
+        for (flow, prompts) in [
+            (Flow::FirstFactor(MethodKind::Password), 0),
+            (Flow::WithdrawInteractive, 1),
+        ] {
+            let error = login(flow, AuthMethod::KeyboardInteractive, prompts)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("authentication failed"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_while_waiting_to_retry_revokes_the_button() {
+        let (port, server, starts) = spawn_server_with_handle(Flow::Rounds(1)).await;
+        let (mut prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+        let mut session = connect(port, Some(&mut prompt)).await;
+        let login = authenticate_session(
+            &mut session,
+            "user",
+            &AuthMethod::KeyboardInteractive,
+            Duration::from_secs(5),
+            Some(&prompt),
+        );
+        let disconnect = async {
+            let question = requests.recv().await.unwrap();
+            assert!(auth_prompt::respond(
+                &question.id,
+                Some(vec![String::new()])
+            ));
+            let retry = requests.recv().await.unwrap();
+            assert_eq!(retry.kind, "retry");
+            server
+                .await
+                .unwrap()
+                .disconnect(
+                    russh::Disconnect::ByApplication,
+                    "Closed".into(),
+                    String::new(),
+                )
+                .await
+                .unwrap();
+            retry.id
+        };
+        let (result, id) = timeout(Duration::from_secs(3), async {
+            tokio::join!(login, disconnect)
+        })
+        .await
+        .expect("disconnect must end the retry wait");
+        assert!(result.is_err());
+        assert!(!auth_prompt::respond(&id, Some(vec!["yes".into()])));
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_submitted_login_closes_the_verifying_round() {
+        use auth_prompt::PromptEvent;
+        let port = spawn_server(Flow::SilentAfterReply).await;
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut prompt = crate::ssh::AuthPromptContext {
+            watch: None,
+            host: "127.0.0.1".into(),
+            port,
+            sink: Arc::new(move |event| tx.send(event).map_err(|_| anyhow::anyhow!("UI dropped"))),
+        };
+        let mut session = connect(port, Some(&mut prompt)).await;
+        let login = tokio::spawn(async move {
+            authenticate_session(
+                &mut session,
+                "user",
+                &AuthMethod::KeyboardInteractive,
+                Duration::from_secs(5),
+                Some(&prompt),
+            )
+            .await
+        });
+        timeout(Duration::from_secs(3), async {
+            assert!(matches!(
+                events.recv().await,
+                Some(PromptEvent::Interactive)
+            ));
+            let Some(PromptEvent::Ask(question)) = events.recv().await else {
+                panic!("expected challenge")
+            };
+            assert!(auth_prompt::respond(
+                &question.id,
+                Some(vec!["123456".into()])
+            ));
+            assert!(
+                matches!(events.recv().await, Some(PromptEvent::Verifying(id)) if id == question.id)
+            );
+            login.abort();
+            assert!(login.await.unwrap_err().is_cancelled());
+            assert!(
+                matches!(events.recv().await, Some(PromptEvent::Closed(id)) if id == question.id)
+            );
+            assert!(!auth_prompt::respond(&question.id, None));
+        })
+        .await
+        .expect("dropping a login should dismiss verification");
     }
 
     #[tokio::test]
@@ -2803,6 +2985,182 @@ mod keyboard_interactive_tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn encrypted_file_and_managed_keys_unlock_in_place_before_the_second_factor() {
+        use crate::managed_keys::{ManagedAuth, Vault};
+        use crate::ssh::passphrase_store::PassphraseAttempt;
+        use openssl::{rsa::Rsa, symm::Cipher};
+
+        let directory = tempfile::tempdir().unwrap();
+        let phrase = "fixture passphrase";
+        let pem = Rsa::generate(2048)
+            .unwrap()
+            .private_key_to_pem_passphrase(Cipher::aes_256_cbc(), phrase.as_bytes())
+            .unwrap();
+        let path = directory.path().join("identity");
+        let skipped = directory.path().join("skip");
+        std::fs::write(&path, &pem).unwrap();
+        std::fs::write(&skipped, b"-----BEGIN ENCRYPTED PRIVATE KEY-----\n").unwrap();
+        let vault = Vault::for_test(directory.path().join("vault/keys"), [7; 32]);
+        let id = vault
+            .import(
+                String::from_utf8(pem).unwrap(),
+                "fixture".into(),
+                Some(phrase.into()),
+                false,
+                true,
+                None,
+            )
+            .unwrap()
+            .id;
+        let store = || PassphraseAttempt::for_test(directory.path().join("store"));
+        for managed in [false, true] {
+            let attempt = store();
+            let method = if managed {
+                AuthMethod::ManagedKey {
+                    revision: vault.revision_for_key(&id).unwrap(),
+                    id: id.clone(),
+                    runtime: Some(ManagedAuth::new(
+                        vault.clone(),
+                        "attempt".into(),
+                        "target".into(),
+                        None,
+                        Some(attempt.clone()),
+                    )),
+                }
+            } else {
+                AuthMethod::AutoKey {
+                    options: AutoKeyOptions {
+                        attempt_id: "attempt".into(),
+                        endpoint: "target".into(),
+                        identity_files: Some(vec![
+                            skipped.display().to_string(),
+                            path.display().to_string(),
+                        ]),
+                        identity_agent: Some("none".into()),
+                        identities_only: true,
+                        passphrases: Some(attempt.clone()),
+                        ..Default::default()
+                    },
+                }
+            };
+            let port = spawn_key_server().await;
+            let (mut prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+            let mut session = connect(port, Some(&mut prompt)).await;
+            let login = authenticate_session(
+                &mut session,
+                "operator",
+                &method,
+                Duration::from_secs(5),
+                Some(&prompt),
+            );
+            let respond = async {
+                if !managed {
+                    let skip = requests.recv().await.unwrap();
+                    assert_eq!(skip.unlock.unwrap().key_path, skipped.display().to_string());
+                    assert!(auth_prompt::respond(&skip.id, Some(vec![])));
+                }
+                let first = requests.recv().await.unwrap();
+                assert_eq!(first.kind, "unlock");
+                assert_eq!(first.username, "operator");
+                let required = first.unlock.unwrap();
+                assert_eq!(required.attempt_id, "attempt");
+                assert_eq!(required.managed_key_id.as_ref(), managed.then_some(&id));
+                assert_eq!(required.reason, "encrypted_key");
+                if managed {
+                    assert!(!auth_prompt::respond(&first.id, Some(vec![])));
+                }
+                assert!(auth_prompt::respond(
+                    &first.id,
+                    Some(vec!["incorrect".into(), "once".into()])
+                ));
+                let second = requests.recv().await.unwrap();
+                assert_eq!(second.unlock.unwrap().reason, "incorrect_passphrase");
+                assert!(!auth_prompt::respond(&first.id, None));
+                assert!(auth_prompt::respond(
+                    &second.id,
+                    Some(vec![phrase.into(), "remember".into()])
+                ));
+                let challenge = requests.recv().await.unwrap();
+                assert_eq!(challenge.kind, "challenge");
+                assert!(store().load(&required.key_digest).is_none());
+                assert!(vault.snapshot(true).unwrap().keys[&id].passphrase.is_none());
+                assert!(auth_prompt::respond(
+                    &challenge.id,
+                    Some(vec!["123456".into()])
+                ));
+                required.key_digest
+            };
+            let (result, digest) = timeout(Duration::from_secs(15), async {
+                tokio::join!(login, respond)
+            })
+            .await
+            .expect("unlocking should resume the same SSH session");
+            result.unwrap();
+            assert!(!attempt.save().await.failed);
+            if managed {
+                assert_eq!(
+                    vault.snapshot(true).unwrap().keys[&id]
+                        .passphrase
+                        .as_deref(),
+                    Some(phrase)
+                );
+            } else {
+                assert_eq!(store().load(&digest).as_deref(), Some(phrase));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_while_unlocking_invalidates_the_decision() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("locked");
+        std::fs::write(&path, b"-----BEGIN ENCRYPTED PRIVATE KEY-----\n").unwrap();
+        let method = AuthMethod::AutoKey {
+            options: AutoKeyOptions {
+                identity_files: Some(vec![path.display().to_string()]),
+                identity_agent: Some("none".into()),
+                ..Default::default()
+            },
+        };
+        let (port, server, _) =
+            spawn_server_with_handle(Flow::FirstFactor(MethodKind::PublicKey)).await;
+        let (mut prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+        let mut session = connect(port, Some(&mut prompt)).await;
+        let login = authenticate_session(
+            &mut session,
+            "user",
+            &method,
+            Duration::from_secs(5),
+            Some(&prompt),
+        );
+        let disconnect = async {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.kind, "unlock");
+            server
+                .await
+                .unwrap()
+                .disconnect(
+                    russh::Disconnect::ByApplication,
+                    "Closed".into(),
+                    String::new(),
+                )
+                .await
+                .unwrap();
+            request.id
+        };
+        let (result, id) = timeout(Duration::from_secs(3), async {
+            tokio::join!(login, disconnect)
+        })
+        .await
+        .expect("disconnect must end the unlock wait");
+        assert!(result.is_err());
+        assert!(!auth_prompt::respond(
+            &id,
+            Some(vec!["late".into(), "once".into()])
+        ));
     }
 
     #[tokio::test]

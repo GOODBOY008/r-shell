@@ -296,7 +296,7 @@ describe('App connection dialog and reconnect', () => {
     expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'start_forward')).toHaveLength(0);
     fireEvent.click(screen.getByTestId('trigger-onconnect'));
 
-    // ssh_connect resolves success → onConnect → existing-tab branch.
+    // The pending tab is published only after the native login succeeds.
     // The fix must dispatch RECONNECT_TAB so the terminal remounts.
     await vi.waitFor(() => {
       expect(lifecycle.ptyMounts.length).toBe(2);
@@ -314,7 +314,7 @@ describe('App connection dialog and reconnect', () => {
   });
 
   it('stops monitoring and browsing after reconnecting to a terminal-only profile, independently of MFA', async () => {
-    lifecycle.invoke.mockResolvedValue({});
+    lifecycle.invoke.mockImplementation(async command => command === 'ssh_connect' ? { success: true } : {});
     mockDialogConfig.authMethod = 'keyboard-interactive';
     render(<App />);
     expect(await screen.findByTestId('session-files')).toBeTruthy();
@@ -505,7 +505,7 @@ describe('App connection dialog and reconnect', () => {
     mockState.tabToGroupMap = { [editor.id]: 'group-1' };
     if (promptForCredentials) {
       const connections = JSON.parse(localStorage.getItem('r-shell-connections')!);
-      // An absent password must show the settings dialog; an empty string is valid.
+      // An absent password must prompt on the tab. An empty string is valid.
       delete connections[0].password;
       localStorage.setItem('r-shell-connections', JSON.stringify(connections));
     }
@@ -516,7 +516,8 @@ describe('App connection dialog and reconnect', () => {
     });
     if (promptForCredentials) {
       expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'ssh_connect')).toHaveLength(0);
-      await act(async () => { fireEvent.click(screen.getByTestId('trigger-onsave')); });
+      fireEvent.change(await screen.findByLabelText('Password'), { target: { value: 'use-once' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     }
     await vi.waitFor(() => {
       const group = lifecycle.stateHistory[lifecycle.stateHistory.length - 1].groups['group-1'];

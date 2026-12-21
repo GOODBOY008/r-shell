@@ -8,6 +8,8 @@ import { ConfigSyncRuntime } from './components/config-sync-review';
 import { isTauri } from '@tauri-apps/api/core';
 import { recoverManagedBackup } from './lib/config-export-import';
 import { recoverConfigSync } from './lib/config-sync/controller';
+import { watchLoginRevisions } from './lib/login-revision';
+import { ConnectionStorageManager } from './lib/connection-storage';
 import { loadCustomFonts } from './lib/custom-fonts';
 import { loadAppearanceSettings } from './lib/terminal-config';
 import { loadEditorConfig } from './lib/editor-config';
@@ -39,6 +41,7 @@ async function bootstrap() {
       const { FileViewerWindow } = await import("./FileViewerWindow.tsx");
       root.render(<FileViewerWindow />);
     } else {
+      if (isTauri()) watchLoginRevisions(() => ConnectionStorageManager.getConnections());
       root.render(<><App /><ConfigSyncRuntime /></>);
     }
   } catch {

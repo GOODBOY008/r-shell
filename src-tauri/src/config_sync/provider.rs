@@ -345,6 +345,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_devices_review_manual_hop_removal_through_webdav() {
+        let (dav, server) = fixture(false).await;
+        super::super::s3_integration::exercise_login_policy(&dav)
+            .await
+            .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn two_devices_sync_shared_credentials_through_webdav() {
         let (dav, server) = fixture(false).await;
         super::super::s3_integration::exercise_shared_credentials(&dav).await;

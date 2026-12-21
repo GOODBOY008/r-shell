@@ -137,6 +137,8 @@ fn main() {
             "sftp_upload_file",
             "ssh_cancel_connect",
             "ssh_auth_respond",
+            "ssh_login_snapshot",
+            "ssh_invalidate_login_policy",
             "ssh_connect",
             "preview_ssh_config_import",
             "ssh_disconnect",

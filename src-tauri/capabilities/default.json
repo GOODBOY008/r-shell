@@ -108,6 +108,8 @@
     "allow-sftp-upload-file",
     "allow-ssh-cancel-connect",
     "allow-ssh-auth-respond",
+    "allow-ssh-login-snapshot",
+    "allow-ssh-invalidate-login-policy",
     "allow-ssh-connect",
     "allow-preview-ssh-config-import",
     "allow-ssh-disconnect",

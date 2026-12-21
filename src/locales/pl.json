@@ -1,4 +1,23 @@
 {
+  "sshLoginPolicy": {
+    "label": "Automatyczne logowanie",
+    "default": "Domyślnie ({{policy}})",
+    "auto": "Automatycznie",
+    "manual": "Tylko ręcznie",
+    "hint": "Jeśli którykolwiek etap wymaga ręcznego logowania, zadania w tle mogą tylko używać istniejącego połączenia. Pytania interaktywne wymagają odpowiedzi.",
+    "unreadable": "Nie można odczytać zapisanych danych logowania dla {{name}}. Zaktualizuj je, aby się połączyć."
+  },
+  "loginPolicySync": {
+    "title": "Sprawdź zmiany logowania ręcznego",
+    "description": "Te zmiany znoszą wymóg ręcznego logowania. Logowanie w tle może uruchomić weryfikację, także kodem jednorazowym. Samo potwierdzenie nie rozpoczyna logowania.",
+    "auto": "Ręczne → automatyczne",
+    "default": "Ręczne → domyślne",
+    "removed": "Usunięto wymóg ręcznego logowania",
+    "allowed": "Logowanie w tle dozwolone",
+    "restricted": "Nadal wymagane logowanie ręczne",
+    "confirm": "Zezwól na te zmiany",
+    "stale": "Połączenia lub dane logowania uległy zmianie. Sprawdź import ponownie."
+  },
   "webConnection": {
     "form": {
       "new": "Nowe połączenie WWW",
@@ -3088,6 +3107,23 @@
       "keepSecret": "Pozostaw pole tajnego klucza puste, aby zachować zapisane dane. Aby je zmienić, podaj nowy klucz i ewentualny token sesji.",
       "savedToken": "Zapisane dane zawierają token sesji. Wprowadzając nowy tajny klucz, podaj odpowiedni nowy token."
     }
+  },
+  "sshLogin": {
+    "waiting": "Oczekiwanie na połączenie",
+    "input": "Logowanie SSH wymaga uwagi",
+    "retry": "Zweryfikuj ponownie",
+    "retryHint": "Ponowna próba może spowodować wysłanie nowego kodu weryfikacyjnego.",
+    "rejected": "Weryfikacja nie powiodła się",
+    "verifying": "Trwa weryfikacja…",
+    "backoff": "Oczekiwanie na ponowne połączenie…",
+    "repair": "Napraw dane logowania",
+    "hop": "Host pośredniczący {{number}}",
+    "target": "Cel · {{target}}",
+    "manualHop": "Aby połączyć się z hostem docelowym, zaloguj się ręcznie do {{host}}.",
+    "busy": "Trwa weryfikacja tego konta na karcie „{{owner}}”.",
+    "go": "Przejdź do weryfikacji",
+    "upstreamLost": "Sesja hosta pośredniczącego zakończyła się. Ponowne połączenie może spowodować wysłanie kolejnego kodu weryfikacyjnego.",
+    "summary": "Gotowe {{ready}} · Logowanie ręczne {{waiting}} · Dane do naprawy {{repair}} · Błędy {{failed}} · Na żądanie {{lazy}}"
   },
   "sshAuthPrompt": {
     "title": "Uwierzytelnianie SSH",

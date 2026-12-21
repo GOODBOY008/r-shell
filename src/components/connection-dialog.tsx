@@ -1,7 +1,11 @@
 import { type SshExtendedOptions, sshExtendedOptions, type SshJumpHost } from '@/lib/ssh-options';
-import { useState, useRef } from 'react';
+import { useLayoutEffect, useState, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { invoke } from '@tauri-apps/api/core';
+import { manualStage } from '@/lib/ssh-login';
+import { LoginPolicySelect } from './login-policy-select';
+import { LoginPolicyWarning } from './login-policy-warning';
+import { loginPolicyRelaxations } from '@/lib/login-policy-review';
+import type { OpenSecretsOptions } from '@/lib/login-secrets';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from './ui/dialog';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -30,13 +34,10 @@ import { getForwards, type ForwardRule } from '../lib/port-forwarding';
 import { WebConnectionForm } from './web-connection-form';
 import { ForwardRuleList } from './forward-rule-list';
 import { SECRET_FIELDS, CONNECT_SECRET_FIELDS, isSealed, sealSecret, openSecret, openConnectionSecrets, sealJumpHosts, isPasswordSavingAllowed, type SecretField } from '../lib/credential-crypto';
-import { buildSshConnectRequest } from '../lib/ssh-connect-request';
 import { validateStreamEndpoint } from '@/lib/terminal-stream';
 import { editedKeyRequirements } from '../lib/config-sync/key-bindings';
 import { folderPathFromArg } from '../lib/connection-folder';
 import { APP_SETTINGS_STORAGE_KEY } from '../lib/keyboard-shortcuts';
-import { sshConnect } from '@/lib/ssh-connect';
-import { cancelSshConnect } from '@/lib/ssh-auth-flow';
 import { SshIdentityEditor, SshJumpHostsEditor } from './ssh-options-editor';
 import { notify } from '@/lib/notifications';
 import {
@@ -59,7 +60,7 @@ import { normalizeRdpScalingPreference, type DesktopScalingMode, type RdpScaling
 interface ConnectionDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onConnect: (config: ConnectionConfig) => void;
+  onConnect: (config: ConnectionConfig, typed?: OpenSecretsOptions) => void;
   onSave?: (config: ConnectionConfig) => void | Promise<void>;
   editingConnection?: ConnectionConfig | null;
   editingWebConnection?: ConnectionData | null;
@@ -205,7 +206,9 @@ function savedSecretsSource(config: ConnectionConfig): ConnectionConfig {
   return stripLinkedSecrets(source);
 }
 
-function legacyJump(config: ConnectionConfig, removed: readonly SecretField[] = []): SshJumpHost[] | undefined {
+function legacyJump(config: SshExtendedOptions & Pick<ConnectionConfig,
+  'tunnelEnabled' | 'tunnelHost' | 'tunnelPort' | 'tunnelUsername' | 'tunnelPassword' |
+  'tunnelAuthMethod' | 'tunnelKeyPath' | 'tunnelPassphrase'>, removed: readonly SecretField[] = []): SshJumpHost[] | undefined {
   if (config.jumpHosts !== undefined) return config.jumpHosts;
   if (!config.tunnelEnabled) return undefined;
   return [{
@@ -214,6 +217,7 @@ function legacyJump(config: ConnectionConfig, removed: readonly SecretField[] = 
     username: config.tunnelUsername ?? '',
     credentialId: config.tunnelCredentialId,
     authMethod: config.tunnelAuthMethod ?? 'password',
+    loginPolicy: config.tunnelLoginPolicy,
     password: removed.includes('tunnelPassword') ? '' : config.tunnelPassword,
     privateKeyPath: config.tunnelKeyPath,
     managedKeyId: config.tunnelManagedKeyId,
@@ -443,6 +447,7 @@ function SessionConnectionDialog({
     syncKeyRequirements: editedKeyRequirements(formConfig, editingConnection),
   }, credentials);
   const isVnc = config.protocol === 'VNC';
+  const manualHop = config.protocol === 'SSH' ? manualStage(config) : undefined;
   const targetCredential = standardVnc ? config.vncCredentialId : config.credentialId;
   const serial = config.protocol === 'Serial';
   // Sealed secrets of the connection being edited (empty for a new one). A
@@ -490,7 +495,11 @@ function SessionConnectionDialog({
   };
 
   const [isConnecting, setIsConnecting] = useState(false);
-  const [isCancelling, setIsCancelling] = useState(false);
+  const [pendingProfile, setPendingProfile] = useState<{
+    source: ConnectionProfile;
+    candidate: ConnectionProfile;
+    changes: ReturnType<typeof loginPolicyRelaxations>;
+  }>();
   const [_savedProfiles, setSavedProfiles] = useState(() => ConnectionProfileManager.getProfiles());
   const [_showSaveProfile, setShowSaveProfile] = useState(false);
   const [saveAsConnection, setSaveAsConnection] = useState(!editingConnection);
@@ -541,7 +550,9 @@ function SessionConnectionDialog({
   const [connectionFolder, setConnectionFolder] = useState(initialFolder ?? 'All Connections');
   const connectionIdRef = useRef<string | null>(null);
   const authTab = useRef<HTMLButtonElement>(null);
-  const cancelRequestedRef = useRef(false);
+  // A close or a replacement draft can unmount this editor while a
+  // credential is being sealed. The retired draft must not start a login.
+  useLayoutEffect(() => () => { connectionIdRef.current = null; }, []);
 
   const secretInput = (field: SecretField, id: string, label: string, placeholder: string) => (
     <StoredSecretInput
@@ -569,7 +580,9 @@ function SessionConnectionDialog({
         // or connection-specific proxy and privilege settings.
         vncCredentialId: undefined, proxyCredentialId: undefined,
         tunnelCredentialId: undefined, sudoCredentialId: undefined,
-        jumpHosts: secrets.jumpHosts,
+        tunnelLoginPolicy: undefined, tunnelManagedKeyId: undefined,
+        jumpHosts: legacyJump({ ...config, jumpHosts: secrets.jumpHosts,
+          tunnelPassword: secrets.tunnelPassword, tunnelPassphrase: secrets.tunnelPassphrase }),
         sshConfigSource: undefined,
         name: config.name,
         host: config.host,
@@ -588,6 +601,28 @@ function SessionConnectionDialog({
   };
 
   const _handleLoadProfile = (profile: ConnectionProfile) => {
+    const candidate = withCredentialNames({ ...profile, jumpHosts: legacyJump(profile) }, credentials);
+    const changes = loginPolicyRelaxations(config, candidate);
+    if (changes.length) setPendingProfile({ source: profile, candidate, changes });
+    else applyProfile(candidate);
+  };
+
+  const confirmProfile = () => {
+    if (!pendingProfile) return;
+    const { source, candidate, changes } = pendingProfile;
+    const latest = ConnectionProfileManager.getProfile(source.id);
+    if (JSON.stringify(latest) !== JSON.stringify(source) ||
+        JSON.stringify(loginPolicyRelaxations(config, candidate)) !== JSON.stringify(changes) ||
+        JSON.stringify(withCredentialNames(candidate, credentials)) !== JSON.stringify(candidate)) {
+      setPendingProfile(undefined);
+      notify.error(t('loginPolicySync.stale'));
+      return;
+    }
+    applyProfile(candidate);
+  };
+
+  const applyProfile = (profile: ConnectionProfile) => {
+    setPendingProfile(undefined);
     // Loading a profile replaces the previous authentication source, including
     // any retained password from the last connection displayed by the editor.
     loadedProfile.current = profile;
@@ -604,6 +639,7 @@ function SessionConnectionDialog({
       port: profile.port,
       username: profile.username,
       ...sshExtendedOptions(profile),
+      tunnelLoginPolicy: undefined, tunnelManagedKeyId: undefined, tunnelCredentialId: undefined,
       jumpHosts: profile.jumpHosts?.map(h => ({ ...h, password: '', passphrase: '' })),
       authMethod: profile.authMethod === 'key' ? 'publickey' : profile.authMethod,
       password: '',
@@ -629,9 +665,7 @@ function SessionConnectionDialog({
 
   function resetConnectionState() {
     setIsConnecting(false);
-    setIsCancelling(false);
     connectionIdRef.current = null;
-    cancelRequestedRef.current = false;
   }
 
   /**
@@ -754,8 +788,6 @@ function SessionConnectionDialog({
     }
 
     setIsConnecting(true);
-    setIsCancelling(false);
-    cancelRequestedRef.current = false;
     // A random id, never a timestamp: connection ids address sessions on the
     // local bridge, so they must not be guessable (issue #138).
     const connectionId = editingConnection?.id || crypto.randomUUID();
@@ -789,7 +821,7 @@ function SessionConnectionDialog({
       resetConnectionState();
       return;
     }
-    if (config.askForPassword && !config.password) {
+    if (config.protocol !== 'SSH' && config.askForPassword && !config.password) {
       notify.error(t('connectionDialog.toast.passwordRequired'), {
         description: t('connectionDialog.toast.passwordRequiredDesc'),
       });
@@ -814,10 +846,9 @@ function SessionConnectionDialog({
       return;
     }
 
-    // Build the connect-only config. The form never echoes stored secrets, so
-    // a blank field while editing means "use the retained credential" — decrypt
-    // it here (plaintext exists transiently in memory only). The persisted
-    // payload above keeps the sealed form.
+    if (connectionIdRef.current !== connectionId) return;
+    // Resolve retained values separately from the encrypted settings being
+    // saved. The SSH tab owns all credential access after this handoff.
     const connectConfig: ConnectionConfig = {
       ...config,
       jumpHosts: retainedJumpSecrets(
@@ -825,35 +856,34 @@ function SessionConnectionDialog({
         previousJumpHosts(),
       ),
     };
-    try {
-      await openConnectionSecrets(connectConfig as unknown as Record<string, unknown>);
-    } catch {
-      notify.error(t('sharedCredentials.unavailable'));
-      resetConnectionState();
-      return;
-    }
-    for (const field of CONNECT_SECRET_FIELDS) {
-      if (field === 'password' && (targetCredential || config.askForPassword)) continue;
-      if (connectConfig[field] === '' && keptSecret(field)) {
-        try {
-          connectConfig[field] = await openSecret(keptSecret(field));
-        } catch (error) {
-          // Decrypt failed (keychain hiccup etc.) — leave blank; auth will
-          // fail with a clear error rather than a wrong password.
-          console.error(`[Credential] Failed to decrypt ${field} for connect:`, error);
+    if (config.protocol !== 'SSH') {
+      try {
+        await openConnectionSecrets(connectConfig as unknown as Record<string, unknown>);
+      } catch {
+        notify.error(t('sharedCredentials.unavailable'));
+        resetConnectionState();
+        return;
+      }
+      for (const field of CONNECT_SECRET_FIELDS) {
+        if (field === 'password' && (targetCredential || config.askForPassword)) continue;
+        if (connectConfig[field] === '' && keptSecret(field)) {
+          try {
+            connectConfig[field] = await openSecret(keptSecret(field));
+          } catch (error) {
+            // Decrypt failed (keychain hiccup etc.) — leave blank; auth will
+            // fail with a clear error rather than a wrong password.
+            console.error(`[Credential] Failed to decrypt ${field} for connect:`, error);
+          }
         }
       }
-    }
 
-    if (mac && !validMacLogin(connectConfig)) {
-      notify.error(t('connectionDialog.vnc.macosCredentials'));
-      resetConnectionState();
-      return;
-    }
+      if (mac && !validMacLogin(connectConfig)) {
+        notify.error(t('connectionDialog.vnc.macosCredentials'));
+        resetConnectionState();
+        return;
+      }
 
-    // For SFTP/FTP/RDP/VNC protocols, delegate connection to App.tsx (via onConnect)
-    // which calls the appropriate Tauri commands.
-    if (config.protocol !== 'SSH') {
+      if (connectionIdRef.current !== connectionId) return;
       try {
         // Save connection if requested
         if (editingConnection?.id) {
@@ -959,7 +989,6 @@ function SessionConnectionDialog({
       return;
     }
 
-    // SSH — connect via ssh_connect
     // Save connection config FIRST (consistent with SFTP/FTP/Desktop),
     // so the config is preserved even if the remote server is temporarily unreachable.
     if (editingConnection?.id) {
@@ -1049,96 +1078,26 @@ function SessionConnectionDialog({
       return;
     }
 
-    try {
-      const result = await sshConnect(buildSshConnectRequest(connectionId, connectConfig));
-
-      if (result.success) {
-        onConnect({
-          ...connectConfig,
-          id: connectionId
-        });
-        if (!editingConnection) {
-          setConfig(defaultConfig);
-        }
-      } else {
-        // Connection failed — config was already saved above, user can retry from sidebar
-        console.error('Connection failed:', result.error);
-        if (result.cancelled || (cancelRequestedRef.current && result.error?.toLowerCase().includes('cancelled'))) {
-          notify.info(t('connectionDialog.toast.connectionCancelled'));
-        } else {
-          notify.error(t('connectionDialog.toast.connectionFailed'), {
-            description: result.error || t('connectionDialog.toast.connectionFailedDesc'),
-            duration: 5000,
-          });
-        }
-      }
-    } catch (error) {
-      console.error('Connection error:', error);
-      if (cancelRequestedRef.current) {
-        notify.info(t('connectionDialog.toast.connectionCancelled'));
-      } else {
-        notify.error(t('connectionDialog.toast.connectionError'), {
-          description: typeof error === 'string'
-            ? error
-            : error instanceof Error
-              ? error.message
-              : t('connectionDialog.toast.connectionErrorDesc'),
-          duration: 5000,
-        });
-      }
-    } finally {
-      // Close dialog — config was already saved above
-      onOpenChange(false);
-      if (!editingConnection) {
-        setConfig(defaultConfig);
-      }
-      resetConnectionState();
+    // Leave retained credentials sealed until the tab owns this login.
+    // The origin flags distinguish freshly typed values even when the user
+    // typed text which happens to look like a sealed credential.
+    for (const field of CONNECT_SECRET_FIELDS) {
+      if (!connectConfig[field] && keptSecret(field)) connectConfig[field] = keptSecret(field);
     }
-
-  }
-
-const handleCancelConnectionAttempt = async () => {
-    if (!isConnecting) {
-      onOpenChange(false);
-      return;
-    }
-
-    if (isCancelling) {
-      return;
-    }
-
-    const connectionId = connectionIdRef.current;
-    if (!connectionId) {
-      resetConnectionState();
-      return;
-    }
-
-    cancelRequestedRef.current = true;
-    setIsCancelling(true);
-
-    if (connectionId) cancelSshConnect(connectionId);
-    try {
-      const response = await invoke<{ success: boolean; error?: string }>('ssh_cancel_connect', {
-        connection_id: connectionId
-      });
-      if (response.success) {
-        notify.info(t('connectionDialog.toast.connectionCancelled'));
-      }
-      // Whether successful or not, we want to reset the state
-      // The user clicked cancel, so we should stop the "connecting" state
-    } catch (error) {
-      console.error('Failed to cancel connection:', error);
-      // Don't show error toast - user just wants to stop, we'll reset the state
-    } finally {
-      // Always reset the state when user requests cancel
-      resetConnectionState();
-    }
+    if (config.askForPassword && !config.password) delete connectConfig.password;
+    onConnect({ ...connectConfig, id: connectionId }, {
+      typed: CONNECT_SECRET_FIELDS.filter(field => !!config[field]),
+      typedHops: config.jumpHosts?.map(hop => ({ password: !!hop.password, passphrase: !!hop.passphrase })),
+    });
+    onOpenChange(false);
+    if (!editingConnection) setConfig(defaultConfig);
+    resetConnectionState();
   };
 
   const handleSave = async () => {
     if (!editingConnection?.id || !canSubmit) return;
     if (!validateVncLogin(pendingLogin)) return;
-    if (!stream && pendingLogin && config.askForPassword && !config.password) {
+    if (!stream && pendingLogin && config.protocol !== 'SSH' && config.askForPassword && !config.password) {
       notify.error(t('connectionDialog.toast.passwordRequired'), {
         description: t('connectionDialog.toast.passwordRequiredDesc'),
       });
@@ -1146,6 +1105,7 @@ const handleCancelConnectionAttempt = async () => {
     }
 
     // Encrypt secrets for persistence (blank field = keep stored value).
+    connectionIdRef.current = editingConnection.id;
     let sealed: SavedSecrets;
     try {
       sealed = streamProfile ? {} : await resolveSecretsForSave();
@@ -1154,6 +1114,7 @@ const handleCancelConnectionAttempt = async () => {
       return;
     }
 
+    if (connectionIdRef.current !== editingConnection.id) return;
     // The nested manager can bulk-reassign this connection while it is open.
     // Never overwrite that newer binding (or restore an old inline password).
     const latest = ConnectionStorageManager.getConnection(editingConnection.id);
@@ -1245,9 +1206,8 @@ const handleCancelConnectionAttempt = async () => {
       return;
     }
 
-    // A pending desktop login is now owned by the tab. Release the modal
-    // before the network handshake so closing the tab can cancel it.
-    if (pendingLogin && isDesktopProtocol(config.protocol)) {
+    // Release the modal before the tab starts authentication.
+    if (pendingLogin && (config.protocol === 'SSH' || isDesktopProtocol(config.protocol))) {
       onOpenChange(false);
       resetConnectionState();
       await onSave?.({ ...config, id: editingConnection.id });
@@ -1299,14 +1259,9 @@ const handleCancelConnectionAttempt = async () => {
   };
 
   const handleOpenChange = (newOpen: boolean) => {
-    // If trying to close while connecting, cancel first then close
-    if (!newOpen && isConnecting) {
-      // Cancel connection and then close
-      void handleCancelConnectionAttempt().then(() => {
-        resetConnectionState();
-        onOpenChange(false);
-      });
-      return;
+    if (!newOpen) {
+      setPendingProfile(undefined);
+      resetConnectionState();
     }
     onOpenChange(newOpen);
   };
@@ -2021,7 +1976,7 @@ const handleCancelConnectionAttempt = async () => {
                       setPreviousSecrets(prev => ({ ...prev, ...clear }));
                       updateConfig({
                         ...clear, jumpHosts: legacyJump(config) ?? [],
-                        tunnelCredentialId: undefined, tunnelManagedKeyId: undefined, tunnelEnabled: false,
+                        tunnelCredentialId: undefined, tunnelManagedKeyId: undefined, tunnelLoginPolicy: undefined, tunnelEnabled: false,
                       });
                     }}>
                       {t('openSsh.editor.editChain')}
@@ -2099,6 +2054,9 @@ const handleCancelConnectionAttempt = async () => {
                           </Select>
                         </div>
 
+                        <LoginPolicySelect id="tunnel-login-policy" value={config.tunnelLoginPolicy}
+                          manualDefault={config.tunnelAuthMethod === 'keyboard-interactive'}
+                          onChange={tunnelLoginPolicy => updateConfig({ tunnelLoginPolicy })} />
                         {config.tunnelAuthMethod === 'password' && (
                           <div className="space-y-2">
                             <SharedCredentialPicker
@@ -2260,6 +2218,14 @@ const handleCancelConnectionAttempt = async () => {
                             onCheckedChange={enabled => { if (tmuxRoute) setTmuxEdit({ route: tmuxRoute, enabled }); }}
                           />
                         </div>
+                      )}
+                      {config.protocol === 'SSH' && (
+                        <LoginPolicySelect id="ssh-login-policy" value={config.loginPolicy}
+                          manualDefault={!!config.terminalOnly || config.authMethod === 'keyboard-interactive'}
+                          onChange={loginPolicy => updateConfig({ loginPolicy })} />
+                      )}
+                      {manualHop && (
+                        <p className="break-words text-sm text-muted-foreground">{t('sshLogin.manualHop', { host: manualHop })}</p>
                       )}
                       {!isCompHidden && (
                         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2437,23 +2403,34 @@ const handleCancelConnectionAttempt = async () => {
             <div className="flex justify-end gap-2">
               <Button
                 variant={isConnecting ? "destructive" : "outline"}
-                onClick={handleCancelConnectionAttempt}
-                disabled={isCancelling}
+                onClick={() => handleOpenChange(false)}
               >
-                {isConnecting ? (isCancelling ? t('connectionDialog.button.cancelling') : t('connectionDialog.button.stop')) : t('connectionDialog.button.cancel')}
+                {t('connectionDialog.button.cancel')}
               </Button>
               {editingConnection ? (
                 <Button onClick={handleSave} disabled={!canSubmit} className="min-w-[140px]">
-                  {t(!stream && pendingLogin && (config.askForPassword || isDesktopProtocol(config.protocol)) ? 'connectionDialog.button.connect' : 'connectionDialog.button.save')}
+                  {t(!stream && pendingLogin && (config.askForPassword || config.protocol === 'SSH' || isDesktopProtocol(config.protocol)) ? 'connectionDialog.button.connect' : 'connectionDialog.button.save')}
                 </Button>
               ) : (
-                <Button onClick={handleConnect} disabled={!canSubmit || isConnecting || isCancelling} className="min-w-[140px]">
+                <Button onClick={handleConnect} disabled={!canSubmit || isConnecting} className="min-w-[140px]">
                   {isConnecting ? t('connectionDialog.button.connecting') : t('connectionDialog.button.connect')}
                 </Button>
               )}
             </div>
           </div>
         </DialogFooter>
+        {pendingProfile && (
+          <Dialog open onOpenChange={visible => { if (!visible) setPendingProfile(undefined); }}>
+            <DialogContent className="inset-0! m-auto! translate-x-0! translate-y-0! max-h-[90dvh] overflow-auto">
+              <DialogHeader><DialogTitle>{t('loginPolicySync.title')}</DialogTitle></DialogHeader>
+              <LoginPolicyWarning changes={pendingProfile.changes} />
+              <DialogFooter>
+                <Button variant="outline" onClick={() => setPendingProfile(undefined)}>{t('common.cancel')}</Button>
+                <Button onClick={confirmProfile}>{t('loginPolicySync.confirm')}</Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+        )}
       </DialogContent>
     </Dialog>
   );

@@ -361,7 +361,7 @@ describe('edit advanced options round-trip (real storage)', () => {
     const saved = ConnectionStorageManager.saveConnectionWithId('convert-tunnel', {
       name: 'Legacy', host: 'target', port: 22, username: 'app', protocol: 'SSH', authMethod: 'auto',
       tunnelEnabled: true, tunnelHost: 'jump', tunnelPort: 22, tunnelUsername: 'ops',
-      tunnelAuthMethod: 'password', tunnelPassword: 'v1:nonce:jump',
+      tunnelAuthMethod: 'password', tunnelPassword: 'v1:nonce:jump', tunnelLoginPolicy: 'manual',
     });
     const onSave = vi.fn();
     render(<ConnectionDialog open onOpenChange={vi.fn()} onConnect={vi.fn()} onSave={onSave} editingConnection={toConnectionConfig(saved)} />);
@@ -371,7 +371,7 @@ describe('edit advanced options round-trip (real storage)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(onSave).toHaveBeenCalled());
     expect(ConnectionStorageManager.getConnection('convert-tunnel')).toMatchObject({
-      tunnelPassword: '', jumpHosts: [{ host: 'jump', username: 'ops', password: '' }],
+      tunnelPassword: '', jumpHosts: [{ host: 'jump', username: 'ops', password: '', loginPolicy: 'manual' }],
     });
   });
 
@@ -429,7 +429,7 @@ describe('edit advanced options round-trip (real storage)', () => {
       editingConnection={toConnectionConfig(saved)} />);
     await switchToAdvancedTab();
     fireEvent.click(screen.getByRole('switch', { name: 'Automatically restore tmux' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
     await waitFor(() => expect(error).toHaveBeenCalledWith('Could not save settings'));
     expect(onSave).not.toHaveBeenCalled();
   });
@@ -447,7 +447,7 @@ describe('edit advanced options round-trip (real storage)', () => {
     fireEvent.change(screen.getByLabelText('Host'), { target: { value: 'second.test' } });
     await switchToAdvancedTab();
     expect(screen.getByRole('switch', { name: 'Automatically restore tmux' }).getAttribute('aria-checked')).toBe('false');
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
     await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
     expect(ConnectionStorageManager.getConnection(saved.id)?.host).toBe('second.test');
     expect(ConnectionStorageManager.getTmuxSession(saved.id)).toBeUndefined();

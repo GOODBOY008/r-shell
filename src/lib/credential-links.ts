@@ -153,7 +153,7 @@ export function validTargetCredentialLinks(row: Target): boolean {
 /** The VNC client consumes password, not vncPassword. sudo stays sealed
  * until the explicit terminal command. Hops are opened by openConnectionSecrets. */
 export async function resolveSharedCredentials(
-  row: Target, open: (sealed: string) => Promise<string>,
+  row: Target, open: (sealed: string, field: string) => Promise<string>,
 ): Promise<void> {
   const fields = LINK_FIELDS.filter(field => field !== 'sudoCredentialId' && row[field] !== undefined);
   if (!fields.length) return;
@@ -165,7 +165,7 @@ export async function resolveSharedCredentials(
   for (const field of fields) {
     const entry = linkedCredential(row, field, credentials);
     const target = field === 'vncCredentialId' ? 'password' : CREDENTIAL_LINKS[field];
-    try { resolved[target] = await open(entry.password); }
+    try { resolved[target] = await open(entry.password, target); }
     catch { throw credentialError('unavailable'); }
   }
   Object.assign(row, resolved);

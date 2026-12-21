@@ -7,8 +7,8 @@
  * terminal remounts (RECONNECT_TAB); on a permanent failure the tab is marked
  * so the explicit Connect action is offered again instead of a dead terminal
  * or a misleading "waiting" placeholder. A pending tab whose connection has no
- * stored credentials opens the credentials dialog and reconnects the exact
- * clicked tab after saving.
+ * stored credentials prompts in its own tab. Only an explicit repair action
+ * opens the editor when stored credentials cannot be read.
  *
  * The startup layout is mocked with pending tabs (as TerminalGroupProvider
  * would restore them) and the "Reconnect Sessions on Startup" setting is off,
@@ -101,7 +101,8 @@ vi.mock('@/lib/connection-storage', async (importOriginal) => {
   };
 });
 
-vi.mock('@tauri-apps/api/core', () => ({
+vi.mock('@tauri-apps/api/core', async () => ({
+  Channel: (await import('./helpers/tauri-channel-stub')).ChannelStub,
   invoke: (...args: unknown[]) => lifecycle.invoke(...args),
   isTauri: () => false,
 }));
@@ -344,12 +345,8 @@ describe('pending tab reconnect', () => {
     render(<App />);
 
     await reconnectTabFromContextMenu('Server 1');
-    await vi.waitFor(
-      () => {
-        expect(lifecycle.toast.error).toHaveBeenCalledTimes(1);
-      },
-      { timeout: 5000, interval: 50 },
-    );
+    expect(lifecycle.toast.error).not.toHaveBeenCalled();
+    expect(await screen.findByText('Authentication failed')).toBeTruthy();
 
     // The tab is back to pending with the explicit Connect action offered,
     // and no terminal was mounted for a session that never existed.
@@ -363,75 +360,171 @@ describe('pending tab reconnect', () => {
     expect(sshConnectCalls()).toHaveLength(1);
   }, 15_000);
 
-  it('stops reconnecting when the user cancels private-key unlock', async () => {
+  function deferredLogin() {
     const original = lifecycle.invoke.getMockImplementation()!;
-    lifecycle.invoke.mockImplementation((command: string, args: { request?: { attempt_id: string } }) => {
-      if (command === 'ssh_connect') return Promise.resolve({
-        success: false,
-        auth_required: {
-          attempt_id: args.request!.attempt_id,
-          endpoint: 'target root@example.com:22',
-          key_path: '/fixture/encrypted',
-          reason: 'encrypted_key',
-        },
-      });
+    let finish!: (result: object) => void;
+    lifecycle.invoke.mockImplementation((command, args) => {
+      if (command === 'ssh_connect') return new Promise(resolve => { finish = resolve; });
+      if (command === 'ssh_auth_respond') return Promise.resolve(true);
       return original(command, args);
     });
+    return async (result: object) => { await act(async () => { finish(result); }); };
+  }
+
+  function progress(index: number, revision: number, state: string, fields?: object) {
+    const { request, onProgress } = sshConnectCalls()[index][1];
+    const stage = { host: 'gateway.example', port: 2222, username: 'ops', hop_index: 0, hop_count: 2 };
+    const id = 'round-' + revision;
+    const event = {
+      connection_id: request.connection_id, attempt_id: request.attempt_id, ...stage, revision, state, id,
+      request: state === 'ask' ? { ...stage, id, kind: 'challenge', prompts: [{ prompt: 'Code', echo: false }], ...fields } : undefined,
+    };
+    act(() => onProgress.onmessage(event));
+  }
+
+  it('accepts one answer per round and ignores a late acknowledgement, stale revision and late success', async () => {
+    const finish = deferredLogin();
     render(<App />);
     await reconnectTabFromContextMenu('Server 1');
-    const dialog = await screen.findByRole('dialog');
-    vi.useFakeTimers();
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel', exact: true }));
-    await act(async () => { await vi.advanceTimersByTimeAsync(65_000); });
-    expect(sshConnectCalls()).toHaveLength(1);
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
+    progress(0, 1, 'stage');
+    progress(0, 2, 'ask');
     expect(screen.queryByRole('dialog')).toBeNull();
-    expect(screen.getAllByText(CONNECT_FAILED_HINT)).toHaveLength(1);
+    expect(screen.getByText((_, node) => node?.nodeName === 'BDI' && node.textContent === 'ops@gateway.example:2222')).toBeTruthy();
+    expect(screen.getByText(/Jump host 1/).textContent).toContain('Target · Server 1');
+    fireEvent.change(screen.getByLabelText('Code'), { target: { value: '123456' } });
+    const original = lifecycle.invoke.getMockImplementation()!;
+    let late!: (value: boolean) => void;
+    lifecycle.invoke.mockImplementation((command, args) => command === 'ssh_auth_respond'
+      ? new Promise(resolve => { late = resolve; }) : original(command, args));
+    const submit = screen.getByRole('button', { name: 'Continue' });
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+    expect(screen.getByText('Verifying…')).toBeTruthy();
+    const replies = () => lifecycle.invoke.mock.calls.filter(([command]) => command === 'ssh_auth_respond');
+    expect(replies()).toEqual([['ssh_auth_respond', {
+      id: 'round-2', attemptId: sshConnectCalls()[0][1].request.attempt_id,
+      connectionId: TAB_IDS[0], responses: ['123456'], cancelled: false,
+    }]]);
+    progress(0, 4, 'ask');
+    progress(0, 3, 'closed');
+    await act(async () => { late(false); });
+    expect((screen.getByLabelText('Code') as HTMLInputElement).value).toBe('');
+    expect(screen.queryByText('Verification was unsuccessful')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.getByText('Waiting to connect')).toBeTruthy();
+    expect(screen.queryByTestId('pty')).toBeNull();
+    await finish({ success: true });
+    progress(0, 5, 'ask');
+    expect(screen.queryByLabelText('Code')).toBeNull();
+    expect(screen.queryByTestId('pty')).toBeNull();
+    expect(sshConnectCalls()).toHaveLength(1);
+    expect(JSON.stringify(localStorage)).not.toContain('123456');
+  });
+
+  it('holds a retry for a click and releases a busy tab at the end of the hop without starting it', async () => {
+    const finish = deferredLogin();
+    render(<App />);
+    await reconnectTabFromContextMenu('Server 1');
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
+    progress(0, 1, 'stage');
+    progress(0, 2, 'ask', { kind: 'retry', prompts: [] });
+    expect(screen.getByText(/may send a new verification code/)).toBeTruthy();
+    const original = lifecycle.invoke.getMockImplementation()!;
+    lifecycle.invoke.mockImplementation((command, args) => command === 'ssh_connect'
+      ? Promise.resolve({ success: false, busy_connection_id: TAB_IDS[0] }) : original(command, args));
+    fireEvent.click(screen.getByText('Server 2'));
+    await reconnectTabFromContextMenu('Server 2');
+    const go = await screen.findByRole('button', { name: 'Go to verification' });
+    expect(screen.getByLabelText('SSH login needs your attention')).toBeTruthy();
+    fireEvent.click(go);
+    const retry = screen.getByRole('button', { name: 'Verify again' });
+    const replies = () => lifecycle.invoke.mock.calls.filter(([command]) => command === 'ssh_auth_respond');
+    expect(replies()).toHaveLength(0);
+    fireEvent.click(retry);
+    fireEvent.click(retry);
+    expect(replies()).toHaveLength(1);
+    expect(replies()[0][1].responses).toEqual(['yes']);
+    progress(0, 3, 'released');
+    progress(0, 4, 'ask', { kind: 'unlock', prompts: [], host: 'target', username: 'alice', port: 22,
+      unlock: { key_path: '/fixture/encrypted', reason: 'encrypted_key' } });
+    expect(screen.getByText('/fixture/encrypted')).toBeTruthy();
+    fireEvent.click(screen.getByText('Server 2'));
+    expect(screen.queryByRole('button', { name: 'Go to verification' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Connect' })).toBeTruthy();
+    expect(sshConnectCalls()).toHaveLength(2);
+    await finish({ success: true });
+    expect(sshConnectCalls()).toHaveLength(2);
+  });
+
+  it('restores a newer native snapshot on activation and ignores stale channel delivery', async () => {
+    const finish = deferredLogin();
+    render(<App />);
+    await reconnectTabFromContextMenu('Server 1');
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
+    const { request } = sshConnectCalls()[0][1];
+    progress(0, 1, 'stage');
+    fireEvent.click(screen.getByText('Server 2'));
+    const original = lifecycle.invoke.getMockImplementation()!;
+    lifecycle.invoke.mockImplementation((command, args) => command === 'ssh_login_snapshot'
+      ? Promise.resolve({
+        connection_id: request.connection_id, attempt_id: request.attempt_id, revision: 4, id: 'new', state: 'ask',
+        request: { id: 'new', kind: 'challenge', prompts: [{ prompt: 'Recovered prompt', echo: false }] },
+      }) : original(command, args));
+    fireEvent.click(screen.getByText('Server 1'));
+    expect(await screen.findByLabelText('Recovered prompt')).toBeTruthy();
+    progress(0, 2, 'ask');
+    expect(screen.queryByLabelText('Code')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await finish({ success: false, cancelled: true });
+  });
+
+  it('discards a cancelled unlock and never restarts the route automatically', async () => {
+    const finish = deferredLogin();
+    render(<App />);
+    await reconnectTabFromContextMenu('Server 1');
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
+    progress(0, 1, 'ask', { kind: 'unlock', prompts: [],
+      unlock: { key_path: '/fixture/encrypted', reason: 'encrypted_key' } });
+    expect(screen.getByText('/fixture/encrypted')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await finish({ success: false, cancelled: true });
+    expect(screen.getByText('Waiting to connect')).toBeTruthy();
+    expect(sshConnectCalls()).toHaveLength(1);
     expect(screen.queryByTestId('pty')).toBeNull();
     expect(lifecycle.toast.error).not.toHaveBeenCalled();
   });
 
-  it('keeps an automatic retry requiring unlock pending until the user connects', async () => {
+  it('sends the retained prefix only on explicit reconnect, never silently signs in again on expiry', async () => {
     const original = lifecycle.invoke.getMockImplementation()!;
     let count = 0;
-    lifecycle.invoke.mockImplementation((command: string, args: { request?: { attempt_id: string } }) => {
-      if (command === 'ssh_connect') return Promise.resolve(++count === 1
-        ? { success: false, error: 'Network unavailable' }
-        : {
-          success: false,
-          auth_required: {
-            attempt_id: args.request!.attempt_id,
-            endpoint: 'target root@example.com:22',
-            key_path: '/fixture/encrypted',
-            reason: 'encrypted_key',
-          },
-        });
-      return original(command, args);
-    });
+    lifecycle.invoke.mockImplementation((command, args) => command === 'ssh_connect'
+      ? Promise.resolve(++count === 1 ? { success: false, error: 'Target disconnected', resume_id: 'prefix' }
+        : { success: false, needs_reconnect: true }) : original(command, args));
     render(<App />);
     await reconnectTabFromContextMenu('Server 1');
-    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(2), { timeout: 5000 });
-    // The invoke is recorded before React commits the resulting pending state.
-    expect(await screen.findAllByText(CONNECT_FAILED_HINT)).toHaveLength(1);
-    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(await screen.findByText('Target disconnected')).toBeTruthy();
+    expect(sshConnectCalls()).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+    expect(await screen.findByText(/jump host session ended/)).toBeTruthy();
+    expect(sshConnectCalls()).toHaveLength(2);
+    expect(sshConnectCalls()[1][1].request.resume_id).toBe('prefix');
     expect(screen.queryByTestId('pty')).toBeNull();
-    // Only a new, explicit request is allowed to show the unlock form.
-    await reconnectTabFromContextMenu('Server 1');
-    const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText('/fixture/encrypted')).toBeTruthy();
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel', exact: true }));
   });
 
-  it('reconnects the exact clicked tab after credentials are supplied in the dialog', async () => {
-    // conn-1 is saved without a password: Reconnect must open the credentials
-    // dialog instead of connecting.
-    const saved = JSON.parse(localStorage.getItem('r-shell-connections') ?? '[]') as Array<Record<string, unknown>>;
-    delete saved[0].password;
-    localStorage.setItem('r-shell-connections', JSON.stringify(saved));
+  it('opens repair only by explicit action, then reconnects the exact clicked tab after saving', async () => {
+    const original = lifecycle.invoke.getMockImplementation()!;
+    lifecycle.invoke.mockImplementation((command, args) => command === 'credential_open'
+      ? Promise.reject(new Error('locked')) : original(command, args));
     lifecycle.dialogProps = null;
 
     render(<App />);
 
     await reconnectTabFromContextMenu('Server 1');
+    const repair = await screen.findByRole('button', { name: 'Repair credentials' });
+    expect(lifecycle.dialogProps?.open).toBe(false);
+    fireEvent.click(repair);
     await vi.waitFor(
       () => {
         expect(lifecycle.dialogProps?.open).toBe(true);

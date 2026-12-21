@@ -1,5 +1,5 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { ConnectionDialog } from '../components/connection-dialog';
@@ -83,7 +83,7 @@ function create() {
 it('shows the actual tmux opt-in for the resolved SSH account and lets a pending login turn it off', async () => {
   const saved = store.saveConnectionWithId('saved', {
     name: 'Server', host: 'server.test', port: 22, protocol: 'SSH', authMethod: 'password',
-    username: 'stale-display-name', credentialId: 'account',
+    username: 'stale-display-name', credentialId: 'account', loginPolicy: 'manual',
   });
   store.setTmuxRestore(saved.id, true);
   const onSave = vi.fn();
@@ -93,13 +93,40 @@ it('shows the actual tmux opt-in for the resolved SSH account and lets a pending
   const toggle = screen.getByRole('switch', { name: 'Automatically restore tmux' });
   expect(toggle.getAttribute('aria-checked')).toBe('true');
   fireEvent.click(toggle);
-  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
   await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
   expect(store.getTmuxSession(saved.id)).toBeUndefined();
+  expect(store.getConnection(saved.id)?.loginPolicy).toBe('manual');
+  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ loginPolicy: 'manual', credentialId: 'account' }));
+  expect(invoke).not.toHaveBeenCalledWith('credential_open', expect.anything());
 });
 
 describe('connection dialog shared credentials', () => {
-  it('links independent login, sudo, proxy and jump credentials and opens only the ones needed at connect', async () => {
+  it('does not start a login from a replaced draft when sealing finishes late', async () => {
+    const saved = store.saveConnectionWithId('retry', {
+      name: 'Server', host: 'server.test', port: 22, protocol: 'SSH',
+      username: 'ops', authMethod: 'password', loginPolicy: 'manual',
+    });
+    const props = { open: true, pendingLogin: true, onOpenChange: vi.fn(), onConnect: vi.fn(), onSave: vi.fn() };
+    const dialog = render(<ConnectionDialog {...props} editingConnection={toConnectionConfig(saved)} />);
+    tab('Auth');
+    type('Password', 'one-time');
+    tab('Advanced');
+    fireEvent.click(screen.getByRole('switch', { name: 'Automatically restore tmux' }));
+    let finish!: (sealed: string) => void;
+    vi.mocked(invoke).mockReturnValueOnce(new Promise<string>(resolve => { finish = resolve; }));
+    click('Connect');
+    expect(invoke).toHaveBeenCalledWith('credential_seal', { secret: 'one-time' });
+
+    dialog.rerender(<ConnectionDialog {...props} editingConnection={toConnectionConfig(saved)} />);
+    await act(async () => { finish('v1:test:too-late'); });
+    expect(props.onOpenChange).not.toHaveBeenCalled();
+    expect(props.onSave).not.toHaveBeenCalled();
+    expect(store.getConnection(saved.id)?.password).toBeFalsy();
+    expect(store.getTmuxSession(saved.id)).toBeUndefined();
+  });
+
+  it('hands login, sudo, proxy and jump references to the tab without opening them', async () => {
     const onConnect = create();
     tab('Auth');
     choose('Password', /Production/);
@@ -120,11 +147,12 @@ describe('connection dialog shared credentials', () => {
     choose('Jump host 1', /Production/);
     click('Connect');
     await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
-    expect(invoke).toHaveBeenCalledWith('ssh_connect', { request: expect.objectContaining({
-      username: 'ops', password: 'opened-target', proxy_username: 'gateway', proxy_password: 'opened-proxy',
-      jump_hosts: [expect.objectContaining({ username: 'ops', password: 'opened-target' })],
-    }) });
-    expect(invoke).not.toHaveBeenCalledWith('credential_open', { sealed: 'v1:test:sudo' });
+    expect(onConnect.mock.calls[0][0]).toMatchObject({
+      username: 'ops', credentialId: 'account', proxyUsername: 'gateway', proxyCredentialId: 'network',
+      jumpHosts: [expect.objectContaining({ username: 'ops', credentialId: 'account' })],
+    });
+    expect(invoke).not.toHaveBeenCalledWith('credential_open', expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith('ssh_connect', expect.anything());
     const [saved] = store.getConnections();
     expect(saved).toMatchObject({
       credentialId: 'account', sudoCredentialId: 'secret', proxyCredentialId: 'network',
@@ -146,9 +174,8 @@ describe('connection dialog shared credentials', () => {
     click('Connect');
     await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
 
-    expect(invoke).toHaveBeenCalledWith('ssh_connect', { request: expect.objectContaining({
-      auth_method: 'keyboard-interactive', password: null,
-    }) });
+    expect(onConnect.mock.calls[0][0].authMethod).toBe('keyboard-interactive');
+    expect(onConnect.mock.calls[0][0].password).toBeFalsy();
     expect(invoke).not.toHaveBeenCalledWith('credential_seal', { secret: 'draft-password' });
     expect(invoke).not.toHaveBeenCalledWith('credential_open', { sealed: 'v1:test:target' });
     const [saved] = store.getConnections();
@@ -414,22 +441,19 @@ describe('connection dialog shared credentials', () => {
     expect(JSON.stringify(saved)).not.toContain('v1:test:legacy');
   });
 
-  it('keeps the editor open and makes no connection attempt when an account cannot be unsealed', async () => {
+  it('defers credential access until the tab owns the login', async () => {
     const onConnect = create();
     tab('Auth');
     choose('Password', /Production/);
-    vi.mocked(invoke).mockRejectedValueOnce(new Error('locked'));
     click('Connect');
-    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
+    expect(invoke).not.toHaveBeenCalledWith('credential_open', expect.anything());
     expect(invoke).not.toHaveBeenCalledWith('ssh_connect', expect.anything());
-    expect(onConnect).not.toHaveBeenCalled();
-    expect(store.getConnections()).toHaveLength(0);
+    expect(store.getConnections()[0].credentialId).toBe('account');
   });
 
   it('requests a transient password before continuing a pending login', async () => {
     const onSave = edit({ askForPassword: true }, true);
-    click('Connect');
-    expect(onSave).not.toHaveBeenCalled();
     type('Password', 'use-once');
     click('Connect');
     await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ password: 'use-once' })));

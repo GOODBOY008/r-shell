@@ -9,6 +9,7 @@ import {
   type ConfigBundle,
   type ImportResult,
 } from '../lib/config-export-import';
+import { LoginPolicyReviewError } from '../lib/login-policy-review';
 import { notify } from '../lib/notifications';
 
 vi.mock('../lib/config-export-import', async (importOriginal) => ({
@@ -81,6 +82,28 @@ describe('encrypted credential import prompt', () => {
     expect(onConfigImported).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])('requires an independent manual-login decision after skipping credentials (%s)', async allow => {
+    vi.mocked(applyConfigBundle).mockImplementation(async (_bundle, options) => {
+      const accepted = await options?.confirmLoginPolicy?.([{
+        owner: 'App', endpoint: 'ops@gate:22', effect: 'removed', destination: 'ops@app:22', backgroundAllowed: true,
+      }]);
+      if (!accepted) throw new LoginPolicyReviewError('cancelled');
+      return imported;
+    });
+    const { onConfigImported } = renderImport();
+    fireEvent.click(await screen.findByRole('button', { name: 'Skip credentials' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Review manual login changes' });
+    expect(dialog.textContent).toContain('ops@gate:22');
+    expect(dialog.textContent).toContain('Background login allowed');
+    expect(onConfigImported).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: allow ? 'Allow these changes' : 'Cancel' }));
+    if (allow) await waitFor(() => expect(onConfigImported).toHaveBeenCalledOnce());
+    else {
+      await waitFor(() => expect(notify.info).toHaveBeenCalledWith('Import cancelled'));
+      expect(onConfigImported).not.toHaveBeenCalled();
+    }
+  });
+
   it('requires an explicit skip after credentials fail to open', async () => {
     vi.mocked(applyConfigBundle)
       .mockRejectedValueOnce(new WrongPassphraseError())
@@ -91,13 +114,13 @@ describe('encrypted credential import prompt', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Import Config' }));
     await screen.findByText('Wrong passphrase or damaged credentials. Try again or skip the credentials.');
     expect(applyConfigBundle).toHaveBeenCalledWith(bundle, {
-      merge: false, credentialsPassphrase: 'passphrase', skipCredentials: false,
+      merge: false, confirmLoginPolicy: expect.any(Function), credentialsPassphrase: 'passphrase', skipCredentials: false,
     });
     expect(onConfigImported).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Skip credentials' }));
     await waitFor(() => expect(onConfigImported).toHaveBeenCalledOnce());
     expect(applyConfigBundle).toHaveBeenLastCalledWith(bundle, {
-      merge: false, credentialsPassphrase: undefined, skipCredentials: true,
+      merge: false, confirmLoginPolicy: expect.any(Function), credentialsPassphrase: undefined, skipCredentials: true,
     });
   });
 
@@ -147,7 +170,7 @@ describe('encrypted credential import prompt', () => {
     fireEvent.keyDown(input, { key: 'Enter', keyCode: 13, isComposing: false });
     await waitFor(() => expect(applyConfigBundle).toHaveBeenCalledOnce());
     expect(applyConfigBundle).toHaveBeenCalledWith(bundle, {
-      merge: false, credentialsPassphrase: '我的口令', skipCredentials: false,
+      merge: false, confirmLoginPolicy: expect.any(Function), credentialsPassphrase: '我的口令', skipCredentials: false,
     });
   });
 });

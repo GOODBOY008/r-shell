@@ -46,6 +46,39 @@ describe('portable configuration projection', () => {
     expect(() => assertLocalKeyBindings(restored)).not.toThrow();
   });
 
+  it('syncs explicit policies without authentication state and retains local opt-outs', () => {
+    const hop = { host: 'gate', username: 'ops', port: 22, authMethod: 'password', loginPolicy: 'manual' };
+    const record = { ...conn(), loginPolicy: 'auto', tunnelLoginPolicy: 'manual', jumpHosts: [hop] };
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...record, attemptId: 'private', authResponses: ['private'] }]));
+    localStorage.setItem('r-shell-connection-profiles', JSON.stringify([{ ...record, id: 'profile' }]));
+    const records = captureConfig();
+    expect(JSON.stringify(records)).not.toContain('private');
+    expect(() => buildStorageImage(snapshot(records, 5), readStorageImage(), false)).toThrow('SYNC_VERSION');
+    localStorage.clear();
+    localStorage.setItem('sshClientSettings', JSON.stringify({ autoReconnect: false, restoreSessionsOnStartup: false }));
+    writeStorageImage(buildStorageImage(snapshot(records, 6), readStorageImage(), false));
+    for (const key of ['r-shell-connections', 'r-shell-connection-profiles']) {
+      expect(JSON.parse(localStorage.getItem(key)!)[0]).toMatchObject({
+        loginPolicy: 'auto', tunnelLoginPolicy: 'manual', jumpHosts: [hop],
+      });
+    }
+    expect(JSON.parse(localStorage.getItem('sshClientSettings')!)).toMatchObject({
+      autoReconnect: false, restoreSessionsOnStartup: false,
+    });
+  });
+
+  it.each([{ loginPolicy: 'default' }, { tunnelLoginPolicy: null },
+    { jumpHosts: [{ host: 'gw', port: 22, username: 'ops', loginPolicy: false }] },
+  ])('rejects a malformed policy locally and in remote v6 data (%#)', fields => {
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...conn(), ...fields }]));
+    expect(() => captureConfig()).toThrow('SYNC_INVALID_DATA');
+    localStorage.clear();
+    const records = captureConfig();
+    const { id: _id, folder: _folder, createdAt: _at, ...row } = conn();
+    records['connections/a'] = { ...row, folderId: '$root', ...fields };
+    expect(() => buildStorageImage(snapshot(records, 6), readStorageImage(), false)).toThrow('SYNC_INVALID_DATA');
+  });
+
   it('preserves terminal-only mode when a gateway is synced to another device', () => {
     localStorage.setItem('r-shell-connections', JSON.stringify([{ ...conn(), terminalOnly: true }]));
     const records = captureConfig();

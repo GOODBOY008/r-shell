@@ -2,6 +2,8 @@
 
 Open a saved SSH connection, choose **Advanced**, turn on **Automatically restore tmux** and save. The setting is off by default and applies the next time R-Shell opens a fresh SSH terminal. You can also turn it on while creating a connection with **Save as persistent connection** enabled.
 
+R-Shell restores tmux after SSH authentication. If the destination or a jump host requires [manual login](ssh-authentication.md#automatic-login), choose **Connect** in the tab to sign in first.
+
 The remote host needs `sh` and a version of `tmux` that supports `new-session -A`. Both must be available to SSH commands. If the availability check fails, R-Shell opens the usual shell. A failed tmux launch falls back to a login shell. The switch is unavailable for **Terminal only** gateways and one-off logins.
 
 ## What persists

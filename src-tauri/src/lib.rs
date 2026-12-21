@@ -410,6 +410,15 @@ pub fn run() {
             }
             let _ = app.emit("menu-action", event.id().0.as_str());
         })
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+            {
+                if let Some(manager) = webview.try_state::<Arc<ConnectionManager>>() {
+                    manager.logins.reset();
+                }
+            }
+        })
         .on_window_event(|window, event| {
             crate::rdp::clipboard::window_event(window.label(), event);
             #[cfg(target_os = "macos")]
@@ -485,6 +494,9 @@ pub fn run() {
                         crate::rdp::keyboard_capture::release_window(&label);
                     });
                 }
+                if window.label() == "main" {
+                    window.state::<Arc<ConnectionManager>>().logins.reset();
+                }
                 quit_guard::window_destroyed(window.app_handle(), window.label());
 
                 // Native RDP windows: the softbuffer surface belongs to the
@@ -555,6 +567,8 @@ pub fn run() {
             commands::preview_ssh_config_import,
             commands::ssh_cancel_connect,
             commands::ssh_auth_respond,
+            commands::ssh_login_snapshot,
+            commands::ssh_invalidate_login_policy,
             commands::ssh_disconnect,
             commands::get_session_health,
             commands::list_detached_sessions,

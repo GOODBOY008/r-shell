@@ -8,7 +8,9 @@ A workspace saves a set of tabs and the way you arranged them. For example, you 
 2. Choose **Workspaces** in the left sidebar, then **Save current workspace**. Review the tab count, enter a unique name and choose **Save**.
 3. Click the saved name to open the set. R-Shell keeps existing sessions and unsaved editors open, placing the saved layout alongside them. In an empty window the saved layout fills the available space.
 
-R-Shell restores tab order, split directions and proportions, each pane's selected tab and the focused pane. Visible connections start first. Background connections wait until you select their tabs. Select **Connect** when a login needs your input.
+R-Shell restores tab order, split directions and proportions, each pane's selected tab and the focused pane. Visible connections start first. Background connections wait until you select their tabs.
+
+If an SSH destination or jump host requires [manual login](ssh-authentication.md#automatic-login), choose **Connect** in that tab. A tab opened with this restriction still waits for your click if you later change the policy to automatic.
 
 If a pending connection changes while the app is running, R-Shell pauses before signing in. This includes changes to the host, port, protocol, linked account name, proxy or jump host, serial device or baud rate. Check the saved profile and choose **Connect** to accept the new settings. The tab menu’s **Reconnect** action performs the same check. A tab waiting for your approval still needs it after restarting the app.
 

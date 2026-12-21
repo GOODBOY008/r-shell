@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Layers, MoreHorizontal, Pencil, Save, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { ConnectionStorageManager } from '@/lib/connection-storage';
+import { ConnectionStorageManager, type ConnectionData } from '@/lib/connection-storage';
 import { useDashboards } from '@/lib/use-dashboards';
 import { useTerminalGroups } from '@/lib/terminal-group-context';
 import { notify } from '@/lib/notifications';
@@ -21,7 +21,9 @@ function load() {
 
 type Action = { mode: 'create' } | { mode: 'rename' | 'update' | 'delete'; item: NamedWorkspace };
 
-export function NamedWorkspacesSidebar({ onPending }: { onPending: (pending: ReadonlyMap<string, string>) => void }) {
+export function NamedWorkspacesSidebar({ onPending }: {
+  onPending: (id: string, endpoint: string, source: ConnectionData) => void;
+}) {
   const { t } = useTranslation();
   const { state, dispatch } = useTerminalGroups();
   const catalog = useDashboards();
@@ -86,12 +88,18 @@ export function NamedWorkspacesSidebar({ onPending }: { onPending: (pending: Rea
   }
 
   function open(item: NamedWorkspace) {
+    const connections = ConnectionStorageManager.getConnections();
     const { layout, existingBoard, skipped, pending } = resolveWorkspace(item, {
-      connections: ConnectionStorageManager.getConnections(), boards: catalog.boards,
+      connections, boards: catalog.boards,
     }, state);
     if (layout) {
-      onPending(pending);
       dispatch({ type: 'OPEN_WORKSPACE', layout });
+      const profiles = new Map(connections.map(row => [row.id, row]));
+      for (const tab of workspaceTabs(layout)) {
+        const source = tab.originalConnectionId && profiles.get(tab.originalConnectionId);
+        const endpoint = pending.get(tab.id);
+        if (source && endpoint) onPending(tab.id, endpoint, source);
+      }
     } else if (existingBoard) {
       const groupId = state.tabToGroupMap[existingBoard];
       dispatch({ type: 'ACTIVATE_GROUP', groupId });

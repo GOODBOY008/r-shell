@@ -318,6 +318,78 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     return view;
   }
 
+  it('keeps a manual workspace hop idle even if its policy changes before first activation', async () => {
+    ConnectionStorageManager.updateConnection('conn-1', { password: 'v1:test:sealed' });
+    const gateway = { host: 'jump.example', port: 22, username: 'ops', authMethod: 'password' as const };
+    ConnectionStorageManager.updateConnection('conn-2', {
+      password: 'v1:test:sealed', loginPolicy: 'auto', jumpHosts: [{ ...gateway, loginPolicy: 'manual' }],
+    });
+    await openPendingWorkspace();
+    ConnectionStorageManager.updateConnection('conn-2', { jumpHosts: [{ ...gateway, loginPolicy: 'auto' }] });
+    fireEvent.click(screen.getByText('Server 2'));
+    expect(await screen.findByText(/Sign in to jump.example manually/)).toBeTruthy();
+    expect(sshConnectCalls()).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(2));
+    expect(sshConnectCalls()[1][1].request).toMatchObject({
+      connection_id: expect.stringMatching(/^conn-2-dup-/), login_origin: 'user',
+    });
+  });
+
+  it('checks the previous workspace endpoint before showing a manual login on restart', async () => {
+    const view = await openPendingWorkspace();
+    const id = Object.keys(loadState()!.tabToGroupMap).find(id => id.startsWith('conn-2-dup-'))!;
+    view.unmount();
+    ConnectionStorageManager.updateConnection('conn-2', { host: 'new.example', loginPolicy: 'manual' });
+    lifecycle.activeConnections = [{ tabId: id, connectionId: id, order: 0, tabType: 'terminal', protocol: 'SSH' }];
+    render(<App />);
+    await vi.waitFor(() => expect(lifecycle.toast.info).toHaveBeenCalledWith(expect.stringContaining('Server 2'), {
+      description: 'SSH · new.example:22',
+    }));
+    expect(sshConnectCalls()).toHaveLength(1);
+    fireEvent.click(screen.getByText('Server 2'));
+    expect(await screen.findByRole('button', { name: 'Connect' })).toBeTruthy();
+    expect(sshConnectCalls()).toHaveLength(1);
+  });
+
+  it('drops a manual SSH prompt when a workspace profile changes to SFTP', async () => {
+    ConnectionStorageManager.updateConnection('conn-1', { password: 'v1:test:sealed' });
+    ConnectionStorageManager.updateConnection('conn-2', { loginPolicy: 'manual' });
+    await openPendingWorkspace();
+    fireEvent.click(screen.getByText('Server 2'));
+    const connect = await screen.findByRole('button', { name: 'Connect' });
+    ConnectionStorageManager.updateConnection('conn-2', { protocol: 'SFTP' });
+    fireEvent.click(connect);
+    expect(screen.queryByText('Waiting to connect')).toBeNull();
+    expect(await screen.findByRole('button', { name: 'Connect' })).toBeTruthy();
+    expect(lifecycle.toast.info).toHaveBeenCalledWith(expect.stringContaining('Server 2'), {
+      description: 'SFTP · example.com:22',
+    });
+    expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'sftp_connect')).toBe(false);
+    expect(sshConnectCalls()).toHaveLength(1);
+  });
+
+  it('keeps a hidden SFTP workspace tab idle after a manual hop is changed to automatic', async () => {
+    ConnectionStorageManager.updateConnection('conn-1', { password: 'v1:test:sealed' });
+    const hop = { host: 'jump.example', port: 22, username: 'ops', authMethod: 'password' as const };
+    ConnectionStorageManager.updateConnection('conn-2', {
+      protocol: 'SFTP', password: 'v1:test:sealed', jumpHosts: [{ ...hop, loginPolicy: 'manual' }],
+    });
+    const state = makeSavedLayout();
+    const tabs = state.groups['group-1'].tabs;
+    tabs[1] = { ...tabs[1], protocol: 'SFTP', tabType: 'file-browser' };
+    const layout = captureWorkspace(state, { connections: ConnectionStorageManager.getConnections(), boards: [] })!;
+    saveWorkspaces([{ id: 'ws', name: 'Review', layout }]);
+    render(<App />);
+    openSidebar();
+    fireEvent.click(screen.getByRole('button', { name: 'Open Review' }));
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
+    ConnectionStorageManager.updateConnection('conn-2', { jumpHosts: [{ ...hop, loginPolicy: 'auto' }] });
+    fireEvent.click(screen.getByText('Server 2'));
+    expect(await screen.findByRole('button', { name: 'Connect' })).toBeTruthy();
+    expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'sftp_connect')).toBe(false);
+  });
+
   function reconnectFromMenu(label: string) {
     fireEvent.contextMenu(screen.getByText(label));
     fireEvent.click(screen.getByRole('menuitem', { name: 'Reconnect' }));
@@ -495,6 +567,28 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     const secondId = (sshConnectCalls()[1][1] as { request: { connection_id: string } }).request.connection_id;
     expect(secondId).toBe('conn-2');
     expect(lifecycle.toast.info).not.toHaveBeenCalled();
+  });
+
+  it('restores ordinary SSH but keeps manual jump hosts and menu gateways idle on activation', async () => {
+    seedLayout();
+    ConnectionStorageManager.updateConnection(TAB_IDS[0], { password: 'v1:test:sealed' });
+    ConnectionStorageManager.updateConnection(TAB_IDS[1], { loginPolicy: 'auto', jumpHosts: [
+      { host: 'gateway', port: 22, username: 'ops', authMethod: 'password', loginPolicy: 'manual' },
+    ] });
+    ConnectionStorageManager.updateConnection(TAB_IDS[2], { terminalOnly: true, password: 'v1:test:sealed' });
+    render(<App />);
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
+    expect(sshConnectCalls()[0][1].request).toMatchObject({ connection_id: TAB_IDS[0], login_origin: 'background' });
+    fireEvent.click(screen.getByText('Server 2'));
+    expect(await screen.findByText(/Sign in to gateway manually/)).toBeTruthy();
+    fireEvent.click(screen.getByText('Server 3'));
+    expect(sshConnectCalls()).toHaveLength(1);
+    expect(lifecycle.toast.error).not.toHaveBeenCalled();
+    expect(lifecycle.toast.info).toHaveBeenCalledWith('Workspace Restored',
+      expect.objectContaining({ description: expect.stringContaining('Manual login 2') }));
+    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(2));
+    expect(sshConnectCalls()[1][1].request).toMatchObject({ connection_id: TAB_IDS[2], login_origin: 'user' });
   });
 
   it('offers a retry when restoring a busy Serial device, then opens it without SSH (#402)', async () => {

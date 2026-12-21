@@ -18,11 +18,14 @@ import { Label } from './ui/label';
 import { Checkbox } from './ui/checkbox';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { Badge } from './ui/badge';
+import { LoginPolicyWarning } from './login-policy-warning';
+import { displayCredentials } from '@/lib/credential-links';
 import { ConnectionStorageManager } from '@/lib/connection-storage';
 import {
   compareSshImport,
   isSshImportDiagnosticReason,
   SshImportError,
+  SshImportPolicyReview,
   type SshImportPreview,
   type SshImportField,
   type SshImportDiagnostic,
@@ -46,6 +49,8 @@ function Diagnostics({ items }: { items: SshImportDiagnostic[] }) {
     </ul>
   );
 }
+
+const credentialAccounts = () => JSON.stringify(displayCredentials().map(c => [c.id, c.username]));
 
 const formatValue = (value: unknown) =>
   value === undefined ? '—' : typeof value === 'string' ? value : JSON.stringify(value, null, 2);
@@ -72,6 +77,7 @@ export function SshConfigImportDialog({
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [sourceChoices, setSourceChoices] = useState<Record<string, SshImportField[]>>({});
+  const [review, setReview] = useState<{ decision: SshImportPolicyReview; accounts: string }>();
   const generation = useRef(0);
   useEffect(
     () => () => {
@@ -83,6 +89,7 @@ export function SshConfigImportDialog({
     generation.current++;
     setPath(nextPath);
     setPreview(undefined);
+    setReview(undefined);
     setSelected(new Set());
     setError('');
     setBusy(false);
@@ -99,17 +106,29 @@ export function SshConfigImportDialog({
       setError(e instanceof SshImportError ? t(`openSsh.import.errors.${e.code}`) : String(e));
     }
   };
-  const read = async () => {
+  const read = async (approval?: typeof review) => {
     const version = ++generation.current;
     setBusy(true);
     setError('');
-    setPreview(undefined);
-    setSelected(new Set());
+    if (!approval) {
+      setPreview(undefined);
+      setSelected(new Set());
+    }
     try {
       const result = await invoke<SshImportPreview>('preview_ssh_config_import', {
         path: path.trim() || undefined,
       });
       if (version !== generation.current) return;
+      // A source or Include file may have changed while consent was open.
+      // Apply only the snapshot whose final choices were reviewed.
+      if (approval && JSON.stringify(result) === JSON.stringify(preview)) {
+        commit(approval);
+        return;
+      }
+      if (approval) {
+        setReview(undefined);
+        setError(t('loginPolicySync.stale'));
+      }
       const current = ConnectionStorageManager.getConnections();
       setConnections(current);
       setPreview(result);
@@ -131,6 +150,9 @@ export function SshConfigImportDialog({
       );
     } catch (e) {
       if (version === generation.current) {
+        setReview(undefined);
+        setPreview(undefined);
+        setSelected(new Set());
         setError(
           isSshImportDiagnosticReason(e)
             ? t(`openSsh.diagnostic.${e.code}`, e.params ?? {})
@@ -159,11 +181,18 @@ export function SshConfigImportDialog({
     (e) =>
       e.importable && compareSshImport(preview!.sourcePath, e, connections).status !== 'ambiguous'
   );
-  const commit = () => {
+  const dismissReview = () => {
+    generation.current++;
+    setReview(undefined);
+    setBusy(false);
+  };
+  const commit = (approval?: typeof review) => {
+    setReview(undefined);
     if (!preview || blocked) return;
     try {
       const current = ConnectionStorageManager.getConnections();
-      if (JSON.stringify(current) !== JSON.stringify(connections)) {
+      if (JSON.stringify(current) !== JSON.stringify(connections) ||
+          (approval && approval.accounts !== credentialAccounts())) {
         setConnections(current);
         setSelected(new Set());
         setSourceChoices({});
@@ -172,13 +201,19 @@ export function SshConfigImportDialog({
       }
       const count = ConnectionStorageManager.importSshConfig(
         preview,
-        [...selected].map((alias) => ({ alias, useSource: sourceChoices[alias] })),
+        [...selected].map((alias) => ({
+          alias, useSource: sourceChoices[alias], loginConsent: approval?.decision.consent,
+        })),
         folder
       );
       notify.success(t('openSsh.import.success', { count }));
       onImported();
       onClose();
     } catch (e) {
+      if (e instanceof SshImportPolicyReview) {
+        setReview({ decision: e, accounts: credentialAccounts() });
+        return;
+      }
       setError(e instanceof SshImportError ? t(`openSsh.import.errors.${e.code}`) : String(e));
     }
   };
@@ -430,10 +465,25 @@ export function SshConfigImportDialog({
           <Button variant="outline" onClick={onClose}>
             {t('common.cancel')}
           </Button>
-          <Button onClick={commit} disabled={!selected.size || busy || blocked}>
+          <Button onClick={() => commit()} disabled={!selected.size || busy || blocked}>
             {t('openSsh.import.submit', { count: selected.size })}
           </Button>
         </DialogFooter>
+        {review && (
+          <Dialog open onOpenChange={open => { if (!open) dismissReview(); }}>
+            <DialogContent className="inset-0! m-auto! translate-x-0! translate-y-0! max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-md">
+              <DialogHeader>
+                <DialogTitle>{t('loginPolicySync.title')}</DialogTitle>
+                <DialogDescription>{t('openSsh.import.title')}</DialogDescription>
+              </DialogHeader>
+              <LoginPolicyWarning changes={review.decision.changes} />
+              <DialogFooter>
+                <Button variant="outline" autoFocus onClick={dismissReview}>{t('common.cancel')}</Button>
+                <Button disabled={busy} onClick={() => { void read(review); }}>{t('loginPolicySync.confirm')}</Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+        )}
       </DialogContent>
     </Dialog>
   );
