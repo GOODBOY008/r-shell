@@ -30,6 +30,8 @@ pub use pty::{PtyEnd, PtyRead, PtySession};
 pub(crate) mod auth_prompt;
 mod auth_transport;
 pub(crate) mod login;
+#[cfg(test)]
+mod login_tests;
 pub(crate) mod remote_shell;
 
 /// Preferred host-key algorithms advertised to the server, ordered from most to

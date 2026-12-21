@@ -8188,3 +8188,84 @@ mod custom_font_storage_tests {
         assert!(store.list().unwrap().is_empty());
     }
 }
+
+#[cfg(test)]
+mod login_request_tests {
+    use super::{manual_route, proxy_config_tests::request, Policy};
+    use serde_json::json;
+
+    #[test]
+    fn resolve_active_fields_once_before_building_a_route() {
+        let mut req = request(None);
+        req.password = None;
+        req.jump_hosts = Some(serde_json::from_value(json!([
+            {"host":"gateway","username":"ops","port":22,"authMethod":"password","loginPolicy":"manual"},
+            {"host":"proxy","username":"ops","port":22,"authMethod":"publickey"}
+        ])).unwrap());
+        req.identity.sealed_secrets = [
+            ("password".into(), "target".into()),
+            ("password.0".into(), "hop".into()),
+            ("passphrase.1".into(), "key".into()),
+        ]
+        .into();
+        assert!(manual_route(
+            &req.identity,
+            false,
+            req.jump_hosts.as_deref(),
+            None
+        ));
+        req.open_saved(|v| Ok(format!("opened-{v}"))).unwrap();
+        assert_eq!(req.password.as_deref(), Some("opened-target"));
+        let hops = req.jump_hosts.unwrap();
+        assert_eq!(hops[0].password.as_deref(), Some("opened-hop"));
+        assert_eq!(hops[1].passphrase.as_deref(), Some("opened-key"));
+        assert!(req.identity.sealed_secrets.is_empty());
+    }
+
+    #[test]
+    fn unreadable_secrets_stop_preflight_and_do_not_report_the_secret() {
+        for field in ["password", "proxyPassword", "tunnelPassword", "passphrase"] {
+            let mut req = request(Some("http"));
+            req.password = None;
+            req.tunnel_enabled = Some(field == "tunnelPassword");
+            if field == "passphrase" {
+                req.auth_method = "publickey".into();
+            }
+            req.identity
+                .sealed_secrets
+                .insert(field.into(), "sensitive".into());
+            let error = req
+                .open_saved(|_| Err("keychain details".into()))
+                .unwrap_err();
+            assert_eq!(error, field);
+        }
+    }
+
+    #[test]
+    fn never_infer_storage_origin_from_a_typed_secret_or_replace_it_silently() {
+        let mut req = request(None);
+        for secret in ["", "v1:looks:sealed"] {
+            req.password = Some(secret.into());
+            req.open_saved(|_| panic!("typed input reached the vault"))
+                .unwrap();
+            assert_eq!(req.password.as_deref(), Some(secret));
+        }
+        req.identity
+            .sealed_secrets
+            .insert("password".into(), "conflict".into());
+        assert!(req
+            .open_saved(|_| panic!("ambiguous input reached the vault"))
+            .is_err());
+    }
+
+    #[test]
+    fn ordered_hops_override_legacy_policy_and_menu_default_is_overridable() {
+        let mut req = request(None);
+        req.identity.tunnel_login_policy = Some(Policy::Manual);
+        assert!(manual_route(&req.identity, false, None, Some(true)));
+        assert!(!manual_route(&req.identity, false, Some(&[]), Some(true)));
+        assert!(manual_route(&req.identity, true, None, None));
+        req.identity.login_policy = Some(Policy::Auto);
+        assert!(!manual_route(&req.identity, true, None, None));
+    }
+}
