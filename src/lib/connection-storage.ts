@@ -1,3 +1,4 @@
+import { allowsBackgroundLogin } from './login-policy';
 import { normalizeWebConnection, rejectWebData, webOrigin, type WebConfig } from './web-connection';
 import { minimumConnectionVersion, validateArchivedVnc } from './connection-format';
 import { credentialError, displayCredentials, stripLinkedSecrets, withCredentialNames } from './credential-links';
@@ -164,10 +165,7 @@ export function connectionHasCredentials(data: ConnectionData): boolean {
  */
 export function connectionRestoresUnattended(data: ConnectionData): boolean {
   if (isStreamProtocol(data.protocol)) return true;
-  const interactiveJump = data.jumpHosts
-    ? data.jumpHosts.some(hop => hop.authMethod === 'keyboard-interactive')
-    : data.tunnelEnabled && data.tunnelAuthMethod === 'keyboard-interactive';
-  return connectionHasCredentials(data) && data.authMethod !== 'keyboard-interactive' && !interactiveJump;
+  return connectionHasCredentials(data) && allowsBackgroundLogin(data);
 }
 
 const CONNECTIONS_STORAGE_KEY = 'r-shell-connections';

@@ -1,7 +1,9 @@
+import type { LoginPolicy } from './login-policy';
 import { clearInteractiveCredentials, type CredentialLinks } from './credential-links';
 
 /** Options shared by saved connections, the editor and SSH/SFTP requests. */
 export interface SshIdentityOptions {
+  loginPolicy?: LoginPolicy;
   managedKeyId?: string;
   identityFiles?: string[];
   identityAgent?: string;
@@ -38,6 +40,7 @@ export interface SshConfigSource {
 export interface SshExtendedOptions extends SshIdentityOptions, CredentialLinks {
   /** Open a fresh login for each tab and avoid auxiliary sessions on menu gateways. */
   terminalOnly?: boolean;
+  tunnelLoginPolicy?: LoginPolicy;
   tunnelManagedKeyId?: string;
   syncKeyRequirements?: import('./config-sync/key-bindings').LocalKeyRequirements;
   requireKnownHostKey?: boolean;
@@ -49,6 +52,8 @@ export interface SshExtendedOptions extends SshIdentityOptions, CredentialLinks 
 export function sshExtendedOptions(source: SshExtendedOptions): SshExtendedOptions {
   return {
     terminalOnly: source.terminalOnly,
+    loginPolicy: source.loginPolicy,
+    tunnelLoginPolicy: source.tunnelLoginPolicy,
     credentialId: source.credentialId,
     proxyCredentialId: source.proxyCredentialId,
     vncCredentialId: source.vncCredentialId,
