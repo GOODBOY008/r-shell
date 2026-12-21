@@ -1,4 +1,12 @@
 {
+  "sshLoginPolicy": {
+    "label": "Automatyczne logowanie",
+    "default": "Domyślnie ({{policy}})",
+    "auto": "Automatycznie",
+    "manual": "Tylko ręcznie",
+    "hint": "Jeśli którykolwiek etap wymaga ręcznego logowania, zadania w tle mogą tylko używać istniejącego połączenia. Pytania interaktywne wymagają odpowiedzi.",
+    "unreadable": "Nie można odczytać zapisanych danych logowania dla {{name}}. Zaktualizuj je, aby się połączyć."
+  },
   "loginPolicySync": {
     "title": "Sprawdź zmiany logowania ręcznego",
     "description": "Te zmiany znoszą wymóg ręcznego logowania. Logowanie w tle może uruchomić weryfikację, także kodem jednorazowym. Samo potwierdzenie nie rozpoczyna logowania.",

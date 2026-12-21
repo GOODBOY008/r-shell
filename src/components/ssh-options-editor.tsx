@@ -1,3 +1,4 @@
+import { LoginPolicySelect } from './login-policy-select';
 import { useId } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowUp, ArrowDown, Plus, Trash2 } from 'lucide-react';
@@ -193,6 +194,12 @@ export function SshJumpHostsEditor({
               </SelectItem>
             </SelectContent>
           </Select>
+          <LoginPolicySelect
+            id={'hop-login-policy-' + index}
+            value={hop.loginPolicy}
+            manualDefault={hop.authMethod === 'keyboard-interactive'}
+            onChange={loginPolicy => update(index, { loginPolicy })}
+          />
           {hop.authMethod === 'auto' && (
             <SshIdentityEditor value={hop} onChange={(change) => update(index, change)} />
           )}

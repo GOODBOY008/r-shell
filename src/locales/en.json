@@ -1,4 +1,12 @@
 {
+  "sshLoginPolicy": {
+    "label": "Automatic login",
+    "default": "Default ({{policy}})",
+    "auto": "Automatic",
+    "manual": "Manual only",
+    "hint": "If any hop requires manual login, background tasks can only reuse an existing connection. Interactive prompts always require your input.",
+    "unreadable": "Unable to open a saved credential for {{name}}. Update the credential to connect."
+  },
   "loginPolicySync": {
     "title": "Review manual login changes",
     "description": "These changes remove manual login requirements. Background logins may trigger verification, including one-time codes. Confirming does not start a login.",
