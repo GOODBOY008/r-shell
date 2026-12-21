@@ -201,9 +201,16 @@ async fn accepted_local_and_agent_keys_preserve_the_remaining_auth_methods() {
             identity_files: Some(files),
             ..options()
         };
-        let result = authenticate_with_candidates(&mut session, "user", &options, Ok(agents))
-            .await
-            .unwrap();
+        let result = authenticate_with_candidates(
+            &mut session,
+            "user",
+            &options,
+            Ok(agents),
+            AGENT_APPROVAL_TIMEOUT,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             result,
             client::AuthResult::Failure {
@@ -283,9 +290,16 @@ async fn nonempty_system_agent_does_not_hide_the_matching_bitwarden_identity() {
             }),
             ..options()
         };
-        authenticate_with_candidates(&mut session, "user", &options, candidates)
-            .await
-            .unwrap();
+        authenticate_with_candidates(
+            &mut session,
+            "user",
+            &options,
+            candidates,
+            AGENT_APPROVAL_TIMEOUT,
+            None,
+        )
+        .await
+        .unwrap();
     }
     assert_eq!(
         system.signatures(),
@@ -318,7 +332,14 @@ async fn stalled_system_agent_does_not_hide_a_later_agent() {
     let candidates = default_agent_candidates(Some(system.path.clone()), Some(dir.path()));
     tokio::time::timeout(
         Duration::from_secs(8),
-        authenticate_with_candidates(&mut session, "user", &options(), candidates),
+        authenticate_with_candidates(
+            &mut session,
+            "user",
+            &options(),
+            candidates,
+            AGENT_APPROVAL_TIMEOUT,
+            None,
+        ),
     )
     .await
     .expect("a stalled candidate must not consume the whole authentication deadline")
@@ -351,6 +372,8 @@ async fn signer_refusal_does_not_suppress_the_same_key_in_another_agent() {
         "user",
         &options(),
         Ok(vec![first.path.clone(), second.path.clone()]),
+        AGENT_APPROVAL_TIMEOUT,
+        None,
     )
     .await
     .unwrap();
@@ -383,7 +406,9 @@ async fn identities_only_does_not_offer_unconfigured_keys_from_any_agent() {
         &mut session,
         "user",
         &options,
-        Ok(vec![first.path.clone(), second.path.clone()])
+        Ok(vec![first.path.clone(), second.path.clone()]),
+        AGENT_APPROVAL_TIMEOUT,
+        None,
     )
     .await
     .is_err());

@@ -10,7 +10,9 @@ use std::task::{ready, Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::{client, AuthPromptContext, Client};
+use super::{auth_prompt, client, AuthPromptContext, Client, HostKeyChanged};
+use std::time::Duration;
+use tokio::sync::oneshot;
 
 pub(super) type Watch = Arc<dyn Fn(&mut Context<'_>) -> Poll<io::Result<()>> + Send + Sync>;
 
@@ -99,18 +101,58 @@ fn watch_stream<S: AsyncRead + Unpin + Send + 'static>(stream: S) -> (LoginStrea
     )
 }
 
+/// Dropping the pending handshake drops the approval channel too. The
+/// detached russh task can never keep a prompt alive after cancellation.
+pub(super) type HostKeyCheck = oneshot::Sender<(HostKeyChanged, oneshot::Sender<()>)>;
+
 pub(super) async fn connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     config: Arc<client::Config>,
     stream: S,
-    handler: Client,
+    mut handler: Client,
     prompt: Option<&mut AuthPromptContext>,
-) -> Result<client::Handle<Client>, russh::Error> {
+    username: &str,
+    timeout: Duration,
+) -> anyhow::Result<client::Handle<Client>> {
+    let timed_out = || {
+        anyhow::anyhow!(
+            "SSH handshake timed out after {} seconds",
+            timeout.as_secs()
+        )
+    };
     let Some(prompt) = prompt else {
-        return client::connect_stream(config, stream, handler).await;
+        return Ok(
+            tokio::time::timeout(timeout, client::connect_stream(config, stream, handler))
+                .await
+                .map_err(|_| timed_out())??,
+        );
     };
     let (stream, watch) = watch_stream(stream);
     prompt.watch = Some(watch);
-    client::connect_stream(config, stream, handler).await
+    let (tx, rx) = oneshot::channel();
+    handler.host_key_check = Some(tx);
+    let handshake = client::connect_stream(config, stream, handler);
+    tokio::pin!(handshake);
+    let start = tokio::time::Instant::now();
+    let check = tokio::select! {
+        result = &mut handshake => return Ok(result?),
+        check = rx => check,
+        _ = tokio::time::sleep(timeout) => return Err(timed_out()),
+    };
+    let remaining = timeout.saturating_sub(start.elapsed());
+    let _round = if let Ok((changed, approve)) = check {
+        // Suspend only the network deadline. The one-shot approval goes
+        // back to the same callback holding the actual presented key.
+        let round = auth_prompt::host_key(prompt, username, changed).await?;
+        approve
+            .send(())
+            .map_err(|_| anyhow::anyhow!("SSH handshake ended before confirmation"))?;
+        Some(round)
+    } else {
+        None
+    };
+    Ok(tokio::time::timeout(remaining, handshake)
+        .await
+        .map_err(|_| timed_out())??)
 }
 
 #[cfg(test)]
@@ -141,5 +183,100 @@ mod tests {
         peer.write_all(&vec![0; MAX_PENDING + 1]).await.unwrap();
         peer.shutdown().await.unwrap();
         assert!(std::future::poll_fn(|cx| watch(cx)).await.is_err());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn changed_keys_are_bound_to_one_live_handshake_and_respect_strict_checking() {
+        use crate::ssh::{fresh_x11_registry, verify_host_key, HostKeyPolicy, HostKeyVerdict};
+        use russh::keys::{Algorithm, HashAlg, PrivateKey};
+        use russh::server;
+        struct Peer;
+        impl server::Handler for Peer {
+            type Error = russh::Error;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        let key = || PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let host = "target.test";
+        let port = 2202;
+        let mut known = key();
+        assert_eq!(
+            verify_host_key(host, port, known.public_key(), &path, false).unwrap(),
+            HostKeyVerdict::Learned
+        );
+        let mut previous = None;
+        for (policy, accept) in [
+            (HostKeyPolicy::Strict, true),
+            (HostKeyPolicy::Strict, false),
+            (HostKeyPolicy::KnownHostsOnly, false),
+        ] {
+            let presented = key();
+            let (client, peer) = tokio::io::duplex(65536);
+            let config = server::Config {
+                keys: vec![presented.clone()],
+                ..Default::default()
+            };
+            tokio::spawn(async move {
+                if let Ok(server) = server::run_stream(Arc::new(config), peer, Peer).await {
+                    let _ = server.await;
+                }
+            });
+            let (handler, _) = Client::with_known_hosts(
+                host,
+                port,
+                Some(path.clone()),
+                policy.clone(),
+                fresh_x11_registry(),
+            );
+            let (mut context, mut requests) = auth_prompt::test_context(host, port);
+            let handshake = connect(
+                Arc::new(client::Config::default()),
+                client,
+                handler,
+                Some(&mut context),
+                "operator",
+                Duration::from_secs(3),
+            );
+            let decision = async {
+                if policy == HostKeyPolicy::KnownHostsOnly {
+                    return;
+                }
+                let request = requests.recv().await.unwrap();
+                assert_eq!(request.kind, "host-key");
+                assert_eq!(request.username, "operator");
+                let changed = request.host_key.unwrap();
+                assert_eq!(changed.algorithm, "ssh-ed25519");
+                assert_eq!(
+                    changed.fingerprint,
+                    presented
+                        .public_key()
+                        .fingerprint(HashAlg::Sha256)
+                        .to_string()
+                );
+                if let Some(id) = previous.as_deref() {
+                    assert!(!auth_prompt::respond(id, Some(vec!["yes".into()])));
+                }
+                tokio::time::advance(Duration::from_secs(5)).await;
+                assert!(auth_prompt::respond(
+                    &request.id,
+                    accept.then(|| vec!["yes".into()])
+                ));
+                previous = Some(request.id);
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::join!(handshake, decision)
+            })
+            .await
+            .expect("host trust decision timed out");
+            assert_eq!(result.is_ok(), accept);
+            assert!(requests.try_recv().is_err());
+            if accept {
+                known = presented;
+            }
+            assert_eq!(
+                verify_host_key(host, port, known.public_key(), &path, false).unwrap(),
+                HostKeyVerdict::Known
+            );
+        }
     }
 }
