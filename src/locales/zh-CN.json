@@ -2927,6 +2927,23 @@
       "savedToken": "已保存的凭据包含会话令牌。填写新密钥时请同时填写相应的新令牌。"
     }
   },
+  "sshLogin": {
+    "waiting": "等待连接",
+    "input": "SSH 登录需要处理",
+    "retry": "再次验证",
+    "retryHint": "再次验证可能会发送新验证码。",
+    "rejected": "本次验证未通过",
+    "verifying": "验证中…",
+    "backoff": "等待重新连接…",
+    "repair": "修复凭据",
+    "hop": "跳板机 {{number}}",
+    "target": "目标主机 · {{target}}",
+    "manualHop": "需要手动登录 {{host}} 才能访问目标主机。",
+    "busy": "此账号正在“{{owner}}”中验证。",
+    "go": "前往验证",
+    "upstreamLost": "跳板机连接已断开。重新连接可能再次发送验证码。",
+    "summary": "已就绪 {{ready}} · 等待手动登录 {{waiting}} · 需修复凭据 {{repair}} · 失败 {{failed}} · 按需连接 {{lazy}}"
+  },
   "sshAuthPrompt": {
     "title": "SSH 身份验证",
     "description": "{{username}} 正在登录 {{host}}。",

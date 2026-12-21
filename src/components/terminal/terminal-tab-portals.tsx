@@ -25,6 +25,7 @@ import { ConnectionStorageManager } from '../../lib/connection-storage';
 import { isStreamProtocol } from '../../lib/protocol-config';
 import { desktopTabDisplay } from '../../lib/desktop-connect';
 import type { DesktopScalingMode } from '../../lib/desktop-utils';
+import { SshLoginPanel } from './ssh-login-panel';
 import { PtyTerminal } from '../pty-terminal';
 import { FileBrowserView } from '../file-browser-view';
 import { DesktopViewer } from '../desktop-viewer';
@@ -100,7 +101,8 @@ function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab
   const { t } = useTranslation();
   const { state, dispatch } = useTerminalGroups();
   const editorTabs = useEditorTabs();
-  const { onReconnectTab, onDetachTab, onCloseTab, failedPendingTabIds } = useTerminalCallbacks();
+  const { onReconnectTab, onDetachTab, onCloseTab, failedPendingTabIds, sshLogin } = useTerminalCallbacks();
+  const login = sshLogin?.displays.get(tab.id);
   const savedConnectionId = tab.originalConnectionId || tab.id;
   const groupId = state.tabToGroupMap[tab.id];
   const group = groupId ? state.groups[groupId] : undefined;
@@ -175,14 +177,23 @@ function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab
     [handleReconnect, isActive, tab.connectionStatus, tab.tabType],
   );
 
+  // A stale PTY may report closed after a new login has already started.
+  // A pending pane cannot accept status from the previous PTY generation.
+  const mountedGeneration = useRef<number | undefined>(undefined);
+  useLayoutEffect(() => {
+    mountedGeneration.current = login ? undefined : tab.reconnectCount;
+    return () => { mountedGeneration.current = undefined; };
+  }, [login, tab.reconnectCount]);
   const handleConnectionStatusChange = useCallback(
     (
       connectionId: string,
       status: 'connected' | 'connecting' | 'disconnected' | 'pending',
     ) => {
-      dispatch({ type: 'UPDATE_TAB_STATUS', tabId: connectionId, status });
+      if (mountedGeneration.current === tab.reconnectCount) {
+        dispatch({ type: 'UPDATE_TAB_STATUS', tabId: connectionId, status });
+      }
     },
-    [dispatch],
+    [dispatch, tab.reconnectCount],
   );
 
   const handleScalingChange = useCallback((mode: DesktopScalingMode) => {
@@ -264,6 +275,9 @@ function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab
     );
   } else if (isLocal && !isVisible && !localMounted) {
     content = null;
+  } else if (sshLogin && login && !isStream) {
+    const owner = login.owner ? state.groups[state.tabToGroupMap[login.owner]]?.tabs.find(item => item.id === login.owner) : undefined;
+    content = <SshLoginPanel tab={tab} view={login} login={sshLogin} active={isActive} ownerName={owner?.name} connect={handleReconnect} />;
   } else if (!isLocal && tab.connectionStatus === 'pending') {
     // A `pending` tab whose latest connect attempt failed is not waiting for
     // anything: offer an explicit Connect action instead of the pulsing

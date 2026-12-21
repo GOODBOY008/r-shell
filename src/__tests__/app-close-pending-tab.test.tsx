@@ -15,7 +15,7 @@
  * lingered until its own timeout.
  *
  * Fix: closing a pending terminal tab invokes `ssh_cancel_connect`, and the
- * post-await success/failure branches check a live-tab-ids ref — a connect
+ * post-await branches check the exact attempt — a connect
  * that settles for a removed tab stays silent (failure) or tears the
  * orphaned backend session back down (success racing the cancel).
  *
@@ -174,7 +174,8 @@ vi.mock('../lib/connection-storage', async (importOriginal) => {
   };
 });
 
-vi.mock('@tauri-apps/api/core', () => ({
+vi.mock('@tauri-apps/api/core', async () => ({
+  Channel: (await import('./helpers/tauri-channel-stub')).ChannelStub,
   invoke: (...args: unknown[]) => lifecycle.invoke(...args),
   isTauri: () => false,
 }));
@@ -337,7 +338,55 @@ describe('closing a pending tab while its connect is in flight', () => {
     expect(starts()).toEqual([first, { ...first, sessionId: duplicate }, first]);
   });
 
-  it('disconnects a slow duplicate without opening listeners when the source was closed', async () => {
+  it('keeps automatic reconnect on its original permissions and stops on a challenge', async () => {
+    enableForwarding();
+    const { sessionId, settle } = await startSidebarConnect();
+    await act(async () => { settle.resolve({ success: true }); });
+    let count = 0;
+    lifecycle.invoke.mockImplementation(async command => command === 'ssh_connect'
+      ? ++count === 1 ? { success: false, error: 'Network unavailable' }
+        : { success: false, needs_input: true } : {});
+    vi.useFakeTimers();
+    try {
+      let reconnect: void | Promise<void>;
+      await act(async () => { reconnect = lifecycle.callbacks.onReconnectTab?.(sessionId, true); });
+      expect(count).toBe(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); await reconnect; });
+      expect(count).toBe(2);
+      const calls = lifecycle.invoke.mock.calls.filter(([command]) => command === 'ssh_connect');
+      expect(calls.slice(1).map(([, args]) => args.request.login_origin)).toEqual(['background', 'background']);
+      expect(lifecycle.callbacks.sshLogin?.displays.get(sessionId)).toMatchObject({ phase: 'waiting', reconnect: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels an automatic retry if the saved route switches to manual during backoff', async () => {
+    enableForwarding();
+    const { sessionId, settle } = await startSidebarConnect();
+    await act(async () => { settle.resolve({ success: true }); });
+    let dials = 0;
+    lifecycle.invoke.mockImplementation(async command => {
+      if (command !== 'ssh_connect') return {};
+      dials++;
+      return { success: false, error: 'Connection refused' };
+    });
+    vi.useFakeTimers();
+    try {
+      let reconnect: void | Promise<void>;
+      await act(async () => { reconnect = lifecycle.callbacks.onReconnectTab?.(sessionId, true); });
+      expect(dials).toBe(1);
+      const [saved] = JSON.parse(localStorage.getItem('r-shell-connections')!);
+      localStorage.setItem('r-shell-connections', JSON.stringify([{ ...saved, loginPolicy: 'manual' }]));
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); await reconnect; });
+      expect(dials).toBe(1);
+      expect(lifecycle.callbacks.sshLogin?.displays.get(sessionId)?.phase).toBe('waiting');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('disconnects a slow duplicate without opening listeners when its own pending tab was closed', async () => {
     enableForwarding();
     const { sessionId, settle } = await startSidebarConnect();
     await act(async () => { settle.resolve({ success: true }); });
@@ -352,7 +401,9 @@ describe('closing a pending tab while its connect is in flight', () => {
     });
     const pending = lifecycle.callbacks.onDuplicateTab?.(sessionId);
     await vi.waitFor(() => expect(duplicateId).not.toBe(''));
-    await act(async () => { await lifecycle.callbacks.onCloseTab?.(sessionId); });
+    expect(lifecycle.stateHistory.at(-1)!.groups['group-1'].tabs).toContainEqual(
+      expect.objectContaining({ id: duplicateId, originalConnectionId: 'conn-x', connectionStatus: 'pending' }));
+    await act(async () => { await lifecycle.callbacks.onCloseTab?.(duplicateId); });
     await act(async () => { login.resolve({ success: true }); await pending; });
     expect(lifecycle.invoke).toHaveBeenCalledWith('ssh_disconnect', { connection_id: duplicateId });
     expect(lifecycle.invoke.mock.calls.some(([cmd, args]) => cmd === 'start_forward' && args.sessionId === duplicateId)).toBe(false);
@@ -415,7 +466,7 @@ describe('closing a pending tab while its connect is in flight', () => {
 
     // The in-flight backend connect was cancelled — the lingering attempt
     // (30 s against a down host) must not be left running.
-    expect(handle.cancels).toContainEqual({ connection_id: handle.sessionId });
+    expect(handle.cancels).toContainEqual({ connection_id: handle.sessionId, attempt_id: expect.any(String) });
 
     // The connect now settles as a failure (cancelled or timed out). With the
     // tab gone this must stay silent: no error toast, no reopened dialog.
@@ -426,19 +477,17 @@ describe('closing a pending tab while its connect is in flight', () => {
     expect(lifecycle.dialogOpenLog).not.toContain(true);
   });
 
-  it('still surfaces the failure (toast + dialog) when the tab remains open', async () => {
+  it('keeps a failed login on its pending tab without opening the settings dialog', async () => {
     const handle = await startSidebarConnect();
 
-    // No close — the failure arrives while the user is still looking at the
-    // pending tab, so the toast and the credentials dialog are wanted.
     await act(async () => {
       handle.settle.resolve({ success: false, error: 'Connection timed out after 3 seconds' });
     });
 
-    expect(lifecycle.toast.error).toHaveBeenCalledTimes(1);
-    expect(lifecycle.dialogOpenLog).toContain(true);
+    expect(lifecycle.toast.error).not.toHaveBeenCalled();
+    expect(lifecycle.dialogOpenLog).not.toContain(true);
     const lastState = lifecycle.stateHistory[lifecycle.stateHistory.length - 1];
-    expect(lastState.groups['group-1'].tabs[0]?.connectionStatus).toBe('disconnected');
+    expect(lastState.groups['group-1'].tabs[0]?.connectionStatus).toBe('pending');
   });
 
   it('tears down the orphaned backend session when a success races the close', async () => {
@@ -476,9 +525,8 @@ describe('closing a pending tab while its connect is in flight', () => {
     // Closing the tab used to remove only the PTY; the authenticated SSH
     // connection stayed in the backend until the app exited.
     expect(handle.disconnects).toContainEqual({ connection_id: handle.sessionId });
-    // The post-connect tab is 'connecting', not 'pending' — the close must
-    // still cancel any in-flight work on it.
-    expect(handle.cancels).toContainEqual({ connection_id: handle.sessionId });
+    // A published session has no live authentication attempt left to cancel.
+    expect(handle.cancels).toHaveLength(0);
   });
 
   it('disconnects an SFTP session when its file-browser tab is closed', async () => {

@@ -78,7 +78,8 @@ vi.mock('../lib/terminal-group-context', async () => {
   };
 });
 
-vi.mock('@tauri-apps/api/core', () => ({
+vi.mock('@tauri-apps/api/core', async () => ({
+  Channel: (await import('./helpers/tauri-channel-stub')).ChannelStub,
   invoke: (...args: unknown[]) => lifecycle.invoke(...args),
   isTauri: () => true,
 }));
@@ -260,7 +261,9 @@ describe('quick connect from Recent Connections', () => {
     await vi.waitFor(() => expect(requests.length).toBe(1));
     expect(requests[0].connection_id).toBe('conn-x');
 
-    // The connect succeeds — the tab is created.
+    const pending = Object.values(lifecycle.stateHistory.at(-1)!.groups).flatMap(g => g.tabs);
+    expect(pending).toEqual([expect.objectContaining({ id: 'conn-x', connectionStatus: 'pending' })]);
+    // Publication permits PTY attachment. Only the PTY can report ready.
     await act(async () => {
       settle.resolve({ success: true });
     });
@@ -268,7 +271,8 @@ describe('quick connect from Recent Connections', () => {
     const finalState = lifecycle.stateHistory[lifecycle.stateHistory.length - 1];
     const tabs = Object.values(finalState.groups).flatMap(g => g.tabs);
     expect(tabs.map(t => t.id)).toEqual(['conn-x']);
-    expect(lifecycle.toast.success).toHaveBeenCalledTimes(1);
+    expect(tabs[0].connectionStatus).toBe('connecting');
+    expect(lifecycle.toast.success).not.toHaveBeenCalled();
   });
 
   it('a later single click after the connect settles focuses the existing tab', async () => {
@@ -289,9 +293,9 @@ describe('quick connect from Recent Connections', () => {
     });
 
     // Not a double-click anymore: the connect settled, so the existing-tab
-    // branch takes over — toast + still one tab.
+    // branch takes over while the PTY is attaching.
     fireQuickConnect('conn-x');
-    await vi.waitFor(() => expect(lifecycle.toast.info).toHaveBeenCalledTimes(1));
+    expect(lifecycle.toast.info).not.toHaveBeenCalled();
 
     const finalState = lifecycle.stateHistory[lifecycle.stateHistory.length - 1];
     const tabs = Object.values(finalState.groups).flatMap(g => g.tabs);

@@ -81,7 +81,7 @@ function create() {
 }
 
 describe('connection dialog shared credentials', () => {
-  it('links independent login, sudo, proxy and jump credentials and opens only the ones needed at connect', async () => {
+  it('hands login, sudo, proxy and jump references to the tab without opening them', async () => {
     const onConnect = create();
     tab('Auth');
     choose('Password', /Production/);
@@ -102,11 +102,12 @@ describe('connection dialog shared credentials', () => {
     choose('Jump host 1', /Production/);
     click('Connect');
     await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
-    expect(invoke).toHaveBeenCalledWith('ssh_connect', { request: expect.objectContaining({
-      username: 'ops', password: 'opened-target', proxy_username: 'gateway', proxy_password: 'opened-proxy',
-      jump_hosts: [expect.objectContaining({ username: 'ops', password: 'opened-target' })],
-    }) });
-    expect(invoke).not.toHaveBeenCalledWith('credential_open', { sealed: 'v1:test:sudo' });
+    expect(onConnect.mock.calls[0][0]).toMatchObject({
+      username: 'ops', credentialId: 'account', proxyUsername: 'gateway', proxyCredentialId: 'network',
+      jumpHosts: [expect.objectContaining({ username: 'ops', credentialId: 'account' })],
+    });
+    expect(invoke).not.toHaveBeenCalledWith('credential_open', expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith('ssh_connect', expect.anything());
     const [saved] = store.getConnections();
     expect(saved).toMatchObject({
       credentialId: 'account', sudoCredentialId: 'secret', proxyCredentialId: 'network',
@@ -128,9 +129,8 @@ describe('connection dialog shared credentials', () => {
     click('Connect');
     await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
 
-    expect(invoke).toHaveBeenCalledWith('ssh_connect', { request: expect.objectContaining({
-      auth_method: 'keyboard-interactive', password: null,
-    }) });
+    expect(onConnect.mock.calls[0][0].authMethod).toBe('keyboard-interactive');
+    expect(onConnect.mock.calls[0][0].password).toBeFalsy();
     expect(invoke).not.toHaveBeenCalledWith('credential_seal', { secret: 'draft-password' });
     expect(invoke).not.toHaveBeenCalledWith('credential_open', { sealed: 'v1:test:target' });
     const [saved] = store.getConnections();
@@ -396,22 +396,19 @@ describe('connection dialog shared credentials', () => {
     expect(JSON.stringify(saved)).not.toContain('v1:test:legacy');
   });
 
-  it('keeps the editor open and makes no connection attempt when an account cannot be unsealed', async () => {
+  it('defers credential access until the tab owns the login', async () => {
     const onConnect = create();
     tab('Auth');
     choose('Password', /Production/);
-    vi.mocked(invoke).mockRejectedValueOnce(new Error('locked'));
     click('Connect');
-    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
+    expect(invoke).not.toHaveBeenCalledWith('credential_open', expect.anything());
     expect(invoke).not.toHaveBeenCalledWith('ssh_connect', expect.anything());
-    expect(onConnect).not.toHaveBeenCalled();
-    expect(store.getConnections()).toHaveLength(0);
+    expect(store.getConnections()[0].credentialId).toBe('account');
   });
 
   it('requests a transient password before continuing a pending login', async () => {
     const onSave = edit({ askForPassword: true }, true);
-    click('Connect');
-    expect(onSave).not.toHaveBeenCalled();
     type('Password', 'use-once');
     click('Connect');
     await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ password: 'use-once' })));

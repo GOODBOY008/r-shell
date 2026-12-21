@@ -80,15 +80,16 @@ describe('ConnectionDialog blank password (issue #122)', () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 
-  // New-connection mode: Connect persists and invokes ssh_connect directly.
+  // New-connection mode hands the original empty value to the tab.
   // The request must carry password: "" — the backend maps null to
   // "Password required" but "" to password auth.
   it('connects a new blank-password SSH connection via Connect', async () => {
+    const onConnect = vi.fn();
     render(
       <ConnectionDialog
         open
         onOpenChange={vi.fn()}
-        onConnect={vi.fn()}
+        onConnect={onConnect}
         editingConnection={undefined}
       />,
     );
@@ -104,15 +105,8 @@ describe('ConnectionDialog blank password (issue #122)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
 
     await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith(
-        'ssh_connect',
-        {
-          request: expect.objectContaining({
-            auth_method: 'password',
-            password: '',
-          }),
-        },
-      );
+      expect(onConnect.mock.calls[0][0]).toMatchObject({ authMethod: 'password', password: '' });
+      expect(invoke).not.toHaveBeenCalledWith('ssh_connect', expect.anything());
     });
     expect(toast.error).not.toHaveBeenCalled();
   });

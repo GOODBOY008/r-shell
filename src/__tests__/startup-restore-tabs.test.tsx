@@ -264,6 +264,28 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     expect(lifecycle.toast.info).not.toHaveBeenCalled();
   });
 
+  it('restores ordinary SSH but keeps manual jump hosts and menu gateways idle on activation', async () => {
+    seedLayout();
+    ConnectionStorageManager.updateConnection(TAB_IDS[0], { password: 'v1:test:sealed' });
+    ConnectionStorageManager.updateConnection(TAB_IDS[1], { loginPolicy: 'auto', jumpHosts: [
+      { host: 'gateway', port: 22, username: 'ops', authMethod: 'password', loginPolicy: 'manual' },
+    ] });
+    ConnectionStorageManager.updateConnection(TAB_IDS[2], { terminalOnly: true, password: 'v1:test:sealed' });
+    render(<App />);
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
+    expect(sshConnectCalls()[0][1].request).toMatchObject({ connection_id: TAB_IDS[0], login_origin: 'background' });
+    fireEvent.click(screen.getByText('Server 2'));
+    expect(await screen.findByText(/Sign in to gateway manually/)).toBeTruthy();
+    fireEvent.click(screen.getByText('Server 3'));
+    expect(sshConnectCalls()).toHaveLength(1);
+    expect(lifecycle.toast.error).not.toHaveBeenCalled();
+    expect(lifecycle.toast.info).toHaveBeenCalledWith('Workspace Restored',
+      expect.objectContaining({ description: expect.stringContaining('Manual login 2') }));
+    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(2));
+    expect(sshConnectCalls()[1][1].request).toMatchObject({ connection_id: TAB_IDS[2], login_origin: 'user' });
+  });
+
   it('offers a retry when restoring a busy Serial device, then opens it without SSH (#402)', async () => {
     const layout = makeSavedLayout();
     layout.groups['group-1'].tabs[0].protocol = 'Serial';

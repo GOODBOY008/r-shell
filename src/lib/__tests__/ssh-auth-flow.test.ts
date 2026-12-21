@@ -33,7 +33,7 @@ function onUnlock(fn: (request: KeyUnlockRequest) => void) {
   window.addEventListener(SSH_KEY_UNLOCK_EVENT, listener);
   removers.push(() => window.removeEventListener(SSH_KEY_UNLOCK_EVENT, listener));
 }
-describe('SSH unlock attempt lifecycle', () => {
+describe('SSH and standalone SFTP unlock attempts', () => {
   beforeEach(() => {
     invoke.mockReset();
   });
@@ -49,7 +49,7 @@ describe('SSH unlock attempt lifecycle', () => {
     expect(invoke.mock.calls[1][1].request.allow_interaction).toBe(true);
     expect(invoke).toHaveBeenCalledTimes(2);
   });
-  it('retries wrong passphrases without persisting them', async () => {
+  it('retries standalone SFTP wrong passphrases without persisting them', async () => {
     const seen: { attempt_id: string; auth_responses: { passphrase?: string }[] }[] = [];
     invoke.mockImplementation(async (_command, { request: req }) => {
       seen.push(structuredClone(req));
@@ -59,7 +59,7 @@ describe('SSH unlock attempt lifecycle', () => {
     });
     const answers = ['wrong', 'correct'];
     onUnlock((req) => req.resolve({ passphrase: answers.shift() }));
-    await expect(connectWithDecisions('ssh_connect', request())).resolves.toEqual({
+    await expect(connectWithDecisions('sftp_connect', request())).resolves.toEqual({
       success: true,
     });
     expect(seen.map((s) => s.auth_responses[0]?.passphrase)).toEqual([
@@ -74,7 +74,7 @@ describe('SSH unlock attempt lifecycle', () => {
     const dialog = vi.fn();
     onUnlock(dialog);
     invoke.mockImplementation(async (_command, { request: req }) => challenge(req));
-    const result = await connectWithDecisions('ssh_connect', request(), { interactive: false });
+    const result = await connectWithDecisions('sftp_connect', request(), { interactive: false });
     expect(result.auth_required).toBeDefined();
     expect(dialog).not.toHaveBeenCalled();
     expect(invoke).toHaveBeenCalledTimes(1);
@@ -90,7 +90,7 @@ describe('SSH unlock attempt lifecycle', () => {
         : { success: true };
     });
     onUnlock((req) => req.resolve({ passphrase: 'valid', remember: true }));
-    await connectWithDecisions('ssh_connect', request());
+    await connectWithDecisions('sftp_connect', request());
     expect(seen[0]).toMatchObject({ auth_responses: [] });
     expect(seen[1]).toMatchObject({
       auth_responses: [{
@@ -108,7 +108,7 @@ describe('SSH unlock attempt lifecycle', () => {
       return { success: false, auth_required: { attempt_id: req.attempt_id, endpoint: 'jump', key_path: id, key_digest: id, managed_key_id: id, reason: 'encrypted_key' } };
     });
     onUnlock(prompt => prompt.resolve({ passphrase: 'fixture' }));
-    await connectWithDecisions('ssh_connect', request());
+    await connectWithDecisions('sftp_connect', request());
     expect(seen[1].auth_responses).toEqual([{
       attempt_id: seen[0].attempt_id, endpoint: 'jump', key_path: id, key_digest: id, managed_key_id: id, passphrase: 'fixture',
     }]);
@@ -125,7 +125,7 @@ describe('SSH unlock attempt lifecycle', () => {
       return seen.length === 1 ? challenge(req) : { success: true };
     });
     onUnlock((req) => req.resolve({ skip: true }));
-    await connectWithDecisions('ssh_connect', request());
+    await connectWithDecisions('sftp_connect', request());
     expect(seen[1]).toMatchObject({
       auth_responses: [{ endpoint: 'target user@host:22', key_path: '/key', skip: true }],
     });
@@ -133,17 +133,17 @@ describe('SSH unlock attempt lifecycle', () => {
   it('cancels an open challenge and ignores its late answer', async () => {
     let pending!: KeyUnlockRequest;
     invoke.mockImplementation(async (command, args) =>
-      command === 'ssh_connect' ? challenge(args.request) : { success: true }
+      command === 'sftp_connect' ? challenge(args.request) : { success: true }
     );
     onUnlock((req) => {
       pending = req;
     });
-    const result = connectWithDecisions('ssh_connect', request());
+    const result = connectWithDecisions('sftp_connect', request());
     await vi.waitFor(() => expect(pending).toBeDefined());
     cancelSshConnect('a');
     expect(await result).toMatchObject({ success: false, cancelled: true });
     pending.resolve({ passphrase: 'too late' });
-    expect(invoke.mock.calls.filter(([cmd]) => cmd === 'ssh_connect')).toHaveLength(1);
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === 'sftp_connect')).toHaveLength(1);
   });
   it('isolates two simultaneous connection attempts', async () => {
     const seen: Record<string, unknown[]> = {};
@@ -154,7 +154,7 @@ describe('SSH unlock attempt lifecycle', () => {
     let number = 0;
     onUnlock((req) => req.resolve({ passphrase: `pass-${++number}` }));
     await Promise.all([
-      connectWithDecisions('ssh_connect', request('one')),
+      connectWithDecisions('sftp_connect', request('one')),
       connectWithDecisions('sftp_connect', request('two')),
     ]);
     expect(JSON.stringify(seen.one)).toContain('pass-1');
@@ -195,8 +195,6 @@ describe('SSH unlock attempt lifecycle', () => {
   });
 
   it.each([
-    ['ssh_connect', 'unlock'],
-    ['ssh_connect', 'host-key'],
     ['sftp_connect', 'unlock'],
     ['sftp_connect', 'host-key'],
   ] as const)('waits for delayed native cancellation of %s during %s decisions', async (command, decision) => {

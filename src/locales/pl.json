@@ -3033,6 +3033,23 @@
       "savedToken": "Zapisane dane zawierają token sesji. Wprowadzając nowy tajny klucz, podaj odpowiedni nowy token."
     }
   },
+  "sshLogin": {
+    "waiting": "Oczekiwanie na połączenie",
+    "input": "Logowanie SSH wymaga uwagi",
+    "retry": "Zweryfikuj ponownie",
+    "retryHint": "Ponowna próba może spowodować wysłanie nowego kodu weryfikacyjnego.",
+    "rejected": "Weryfikacja nie powiodła się",
+    "verifying": "Trwa weryfikacja…",
+    "backoff": "Oczekiwanie na ponowne połączenie…",
+    "repair": "Napraw dane logowania",
+    "hop": "Host pośredniczący {{number}}",
+    "target": "Cel · {{target}}",
+    "manualHop": "Aby połączyć się z hostem docelowym, zaloguj się ręcznie do {{host}}.",
+    "busy": "Trwa weryfikacja tego konta na karcie „{{owner}}”.",
+    "go": "Przejdź do weryfikacji",
+    "upstreamLost": "Sesja hosta pośredniczącego zakończyła się. Ponowne połączenie może spowodować wysłanie kolejnego kodu weryfikacyjnego.",
+    "summary": "Gotowe {{ready}} · Logowanie ręczne {{waiting}} · Dane do naprawy {{repair}} · Błędy {{failed}} · Na żądanie {{lazy}}"
+  },
   "sshAuthPrompt": {
     "title": "Uwierzytelnianie SSH",
     "description": "Użytkownik {{username}} loguje się do {{host}}.",
