@@ -2947,6 +2947,23 @@
       "savedToken": "The saved credentials include a session token. Supply its replacement when entering a new secret key."
     }
   },
+  "sshLogin": {
+    "waiting": "Waiting to connect",
+    "input": "SSH login needs your attention",
+    "retry": "Verify again",
+    "retryHint": "Trying again may send a new verification code.",
+    "rejected": "Verification was unsuccessful",
+    "verifying": "Verifying…",
+    "backoff": "Waiting to reconnect…",
+    "repair": "Repair credentials",
+    "hop": "Jump host {{number}}",
+    "target": "Target · {{target}}",
+    "manualHop": "Sign in to {{host}} manually to reach this target.",
+    "busy": "This account is being verified in “{{owner}}”.",
+    "go": "Go to verification",
+    "upstreamLost": "The jump host session ended. Reconnecting may send another verification code.",
+    "summary": "Ready {{ready}} · Manual login {{waiting}} · Credentials to repair {{repair}} · Failed {{failed}} · On demand {{lazy}}"
+  },
   "sshAuthPrompt": {
     "title": "SSH authentication",
     "description": "{{username}} is signing in to {{host}}.",

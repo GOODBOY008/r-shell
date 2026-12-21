@@ -2997,6 +2997,23 @@
       "savedToken": "As credenciais salvas incluem um token de sessão. Ao informar uma nova chave secreta, informe também o token correspondente."
     }
   },
+  "sshLogin": {
+    "waiting": "Aguardando conexão",
+    "input": "O login SSH precisa de atenção",
+    "retry": "Verificar novamente",
+    "retryHint": "Uma nova tentativa pode enviar outro código de verificação.",
+    "rejected": "A verificação falhou",
+    "verifying": "Verificando…",
+    "backoff": "Aguardando reconexão…",
+    "repair": "Corrigir credenciais",
+    "hop": "Servidor de salto {{number}}",
+    "target": "Destino · {{target}}",
+    "manualHop": "Faça login manualmente em {{host}} para acessar este destino.",
+    "busy": "Esta conta está em verificação em “{{owner}}”.",
+    "go": "Ir para a verificação",
+    "upstreamLost": "A sessão do servidor de salto foi encerrada. A reconexão pode enviar outro código de verificação.",
+    "summary": "Prontas {{ready}} · Login manual {{waiting}} · Credenciais a corrigir {{repair}} · Falhas {{failed}} · Sob demanda {{lazy}}"
+  },
   "sshAuthPrompt": {
     "title": "Autenticação SSH",
     "description": "{{username}} está se conectando a {{host}}.",

@@ -135,7 +135,7 @@ describe('ConnectionDialog proxy persistence', () => {
     expectSealed(stored?.password, 'secret');
   });
 
-  it('keeps proxy config when a new connection fails to connect', async () => {
+  it('persists proxy config before handing SSH login to the tab', async () => {
     mockInvoke.mockImplementation(async (command: string, args?: { secret?: string }) => {
       if (command === 'credential_seal') {
         return `v1:test:${btoa(encodeURIComponent(args?.secret ?? ''))}`;
@@ -146,7 +146,8 @@ describe('ConnectionDialog proxy persistence', () => {
       return {};
     });
 
-    renderDialog();
+    const onConnect = vi.fn();
+    renderDialog({ onConnect });
 
     // Connection tab: fill the required SSH fields
     fireEvent.change(screen.getByLabelText('Connection Name'), {
@@ -186,11 +187,12 @@ describe('ConnectionDialog proxy persistence', () => {
       target: { value: 'proxypass' },
     });
 
-    // Connect — invoke fails with "connection refused"
+    // Connect returns the login intent to the tab.
     fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
 
     await vi.waitFor(() => {
-      expect(mockInvoke).toHaveBeenCalledWith('ssh_connect', expect.anything());
+      expect(onConnect).toHaveBeenCalledOnce();
+      expect(mockInvoke).not.toHaveBeenCalledWith('ssh_connect', expect.anything());
     });
 
     const connections = ConnectionStorageManager.getConnections();

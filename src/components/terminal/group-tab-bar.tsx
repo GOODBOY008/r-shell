@@ -4,6 +4,7 @@ import { X, Plus, Copy, RefreshCw, ArrowLeft, ArrowRight, XCircle, ArrowUp, Arro
 import { isInteractiveTerminalTab, type TerminalTab, type SplitDirection } from '../../lib/terminal-group-types';
 import { isSshTerminalTab } from '../../lib/session-health';
 import { getTabDisplayName } from '../../lib/terminal-group-utils';
+import { useTerminalCallbacks } from '@/lib/terminal-callbacks-context';
 import { useTerminalGroups } from '../../lib/terminal-group-context';
 import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { useEditorTabs } from '../../lib/editor-tabs-context';
@@ -143,6 +144,7 @@ export function GroupTabBar({
     isMac,
   );
   const { dispatch } = useTerminalGroups();
+  const { sshLogin } = useTerminalCallbacks();
   const editorTabs = useEditorTabs();
   const [markerLeft, setMarkerLeft] = useState<number | null>(null);
   const [dragGhost, setDragGhost] = useState<{ tabId: string; x: number; y: number; name: string } | null>(null);
@@ -533,6 +535,10 @@ export function GroupTabBar({
                           className="h-1.5 w-1.5 rounded-full shrink-0 bg-amber-500"
                         />
                       )}
+                      {tab.id !== activeTabId && ['ask', 'password', 'repair'].includes(sshLogin?.displays.get(tab.id)?.phase ?? '') && (
+                        <span role="img" aria-label={t('sshLogin.input')} title={t('sshLogin.input')}
+                          className="size-2 shrink-0 rounded-full bg-amber-500" />
+                      )}
                       {tab.hasUnreadOutput && tab.id !== activeTabId &&
                         (isInteractiveTerminalTab(tab)) && (
                           <span
@@ -587,7 +593,7 @@ export function GroupTabBar({
                     </>
                   )}
                   {/* Detach into background (SSH terminal tabs only) */}
-                  {onDetachTab && isSshTerminalTab(tab) && (
+                  {onDetachTab && isSshTerminalTab(tab) && tab.connectionStatus !== 'pending' && (
                     <>
                       <ContextMenuItem onClick={() => onDetachTab(tab.id)}>
                         <MonitorOff className="mr-2 h-4 w-4" />

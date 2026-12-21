@@ -115,7 +115,8 @@ vi.mock('@/lib/connection-storage', async (importOriginal) => {
   };
 });
 
-vi.mock('@tauri-apps/api/core', () => ({
+vi.mock('@tauri-apps/api/core', async () => ({
+  Channel: (await import('./helpers/tauri-channel-stub')).ChannelStub,
   invoke: (...args: unknown[]) => {
     if (args[0] === 'ssh_cancel_connect') {
       const id = (args[1] as { connection_id: string }).connection_id;
