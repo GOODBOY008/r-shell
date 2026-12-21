@@ -150,6 +150,7 @@ function preserveHopSecrets(next: SshJumpHost[], previous: SshJumpHost[] = []): 
     );
     return {
       ...hop,
+      ...(old?.loginPolicy && { loginPolicy: old.loginPolicy }),
       ...(old?.credentialId && { credentialId: old.credentialId }),
       ...(old?.password !== undefined ? { password: old.password } : {}),
       ...(old?.passphrase !== undefined ? { passphrase: old.passphrase } : {}),
