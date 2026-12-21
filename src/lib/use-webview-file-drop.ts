@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type { DragDropEvent } from "@tauri-apps/api/webview";
 import type { UnlistenFn } from "@tauri-apps/api/event";
@@ -214,14 +214,9 @@ export function useWebviewFileDrop(
   const isDragOver = hoverCount !== null;
   const subIdRef = useRef<number>(0);
 
-  // Stable refs for the latest options (avoid re-subscribing on every render).
-  const optsRef = useRef(options);
-  optsRef.current = options;
-
-  const stableOnDrop = useCallback(
-    (paths: string[]) => optsRef.current.onDrop(paths),
-    [],
-  );
+  // Dispatch to the latest committed handler without restarting a native drag.
+  const { enabled, targetRef, priority } = options;
+  const onDrop = useEffectEvent((paths: string[]) => options.onDrop(paths));
 
   // Stable identity for `clearDragOver` — always clears this subscriber's own
   // overlay, regardless of which render cycle it's captured in.
@@ -243,10 +238,10 @@ export function useWebviewFileDrop(
     if (subIdRef.current === 0) subIdRef.current = nextId++;
     const sub: Subscriber = {
       id: subIdRef.current,
-      enabled: options.enabled,
-      targetRef: options.targetRef,
-      onDrop: stableOnDrop,
-      priority: options.priority ?? 0,
+      enabled,
+      targetRef,
+      onDrop: (paths) => onDrop(paths),
+      priority: priority ?? 0,
       setHoverCount,
     };
     subscribers.push(sub);
@@ -265,21 +260,7 @@ export function useWebviewFileDrop(
         void ensureUnsubscribed();
       }
     };
-    // We intentionally only re-run when `enabled` or `priority` change —
-    // other option fields are read through refs.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [options.enabled, options.priority, stableOnDrop]);
-
-  // Sync `enabled` / `priority` into the subscriber record on each render
-  // without triggering re-subscription.
-  useEffect(() => {
-    const sub = subscribers.find((s) => s.id === subIdRef.current);
-    if (sub) {
-      sub.enabled = options.enabled;
-      sub.targetRef = options.targetRef;
-      sub.priority = options.priority ?? 0;
-    }
-  });
+  }, [enabled, targetRef, priority]);
 
   return { isDragOver, clearDragOver, pathCount: hoverCount || null };
 }

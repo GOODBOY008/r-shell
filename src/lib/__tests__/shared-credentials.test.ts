@@ -158,6 +158,19 @@ describe('shared credential store', () => {
     expect(getCredentials()).toEqual([]);
   });
 
+  it('keeps a tmux grant on password rotation but retires it on a login identity change', async () => {
+    const account = await saveCredential(login);
+    store.saveConnectionWithId('saved', { ...ssh, credentialId: account.id });
+    store.setTmuxRestore('saved', true);
+    const session = store.getTmuxSession('saved');
+    expect(session).toBeDefined();
+    await saveCredential({ id: account.id, ...login, password: 'replacement' });
+    expect(store.getTmuxSession('saved')).toBe(session);
+    await saveCredential({ id: account.id, name: login.name, username: 'new-user' });
+    await saveCredential({ id: account.id, name: login.name, username: login.username });
+    expect(store.getTmuxSession('saved')).toBeUndefined();
+  });
+
   it('projects edited names in the tree, recent lists and bulk preview without rewriting the login snapshot', async () => {
     store.initialize();
     const item = await saveCredential(login);

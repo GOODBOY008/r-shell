@@ -1,29 +1,9 @@
-import React, { createContext, useContext, useReducer, useEffect, useRef, useMemo } from 'react';
-import type { TerminalGroupState, TerminalGroupAction, TerminalGroup, TerminalTab } from './terminal-group-types';
+import React, { useState, useReducer, useEffect, useRef, useMemo } from 'react';
+import type { TerminalGroupState, TerminalGroup, TerminalTab } from './terminal-group-types';
 import { terminalGroupReducer, createDefaultState } from './terminal-group-reducer';
 import { saveState, loadState, migrateFromLegacy, STORAGE_KEY } from './terminal-group-serializer';
 import { isRestoreSessionsOnStartupEnabled } from './startup-restore';
-
-interface TerminalGroupContextType {
-  state: TerminalGroupState;
-  dispatch: React.Dispatch<TerminalGroupAction>;
-  /** 当前活动组 */
-  activeGroup: TerminalGroup | null;
-  /** 当前活动标签页 */
-  activeTab: TerminalTab | null;
-  /** 当前活动连接信息（驱动面板联动） */
-  activeConnection: {
-    connectionId: string;
-    savedConnectionId?: string;
-    name: string;
-    protocol: string;
-    host?: string;
-    username?: string;
-    status: 'connected' | 'connecting' | 'disconnected' | 'pending';
-  } | null;
-}
-
-const TerminalGroupContext = createContext<TerminalGroupContextType | null>(null);
+import { TerminalGroupContext } from './use-terminal-groups';
 
 function initializeState(): TerminalGroupState {
   migrateFromLegacy();
@@ -73,19 +53,19 @@ export function TerminalGroupProvider({ children }: { children: React.ReactNode 
 
   const isInitialMount = useRef(true);
   const prevGroupCountRef = useRef(Object.keys(state.groups).length);
-  // An empty split inherits the panels of the tab the user just left.
-  const lastConnectionTabIdRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    const group = state.groups[state.activeGroupId];
-    const tab = group?.tabs.find((t) => t.id === group.activeTabId);
-    if (!tab) return;
-    // Legacy SSH tabs can lack a type or protocol. Clear the fallback when
-    // leaving a tab whose protocol cannot serve the SSH panels.
-    const supportsPanels = (tab.tabType === undefined || tab.tabType === 'terminal' || tab.tabType === 'editor')
-      && (!tab.protocol || tab.protocol === 'SSH');
-    lastConnectionTabIdRef.current = supportsPanels ? tab.id : null;
-  }, [state.activeGroupId, state.groups]);
+  // An empty split inherits the SSH panels of the tab the user just left.
+  // Track only its id so reconnects and removals are resolved from live state.
+  const activeGroup = state.groups[state.activeGroupId] ?? null;
+  const activeTab = activeGroup?.tabs.find(tab => tab.id === activeGroup.activeTabId) ?? null;
+  const [lastConnectionTabId, setLastConnectionTabId] = useState<string | null>(null);
+  if (activeTab) {
+    const supportsPanels = (activeTab.tabType === undefined || activeTab.tabType === 'terminal' || activeTab.tabType === 'editor')
+      && (!activeTab.protocol || activeTab.protocol === 'SSH');
+    const panelTabId = supportsPanels ? activeTab.id : null;
+    if (panelTabId !== lastConnectionTabId) setLastConnectionTabId(panelTabId);
+  } else if (lastConnectionTabId && !state.tabToGroupMap[lastConnectionTabId]) {
+    setLastConnectionTabId(null);
+  }
 
   // Save state on every change (skip the initial mount to avoid re-saving loaded state)
   useEffect(() => {
@@ -113,14 +93,7 @@ export function TerminalGroupProvider({ children }: { children: React.ReactNode 
   }, [state.groups]);
 
   const contextValue = useMemo(() => {
-    const activeGroup = state.groups[state.activeGroupId] ?? null;
-    const activeTab = activeGroup?.tabs.find((t) => t.id === activeGroup.activeTabId) ?? null;
-
-    // Keep the panels bound to the last real connection when the active group
-    // is empty (right after a split). Resolve the id against live state so the
-    // fallback reflects the tab's current status, not a stale snapshot.
     let fallbackTab: TerminalTab | null = null;
-    const lastConnectionTabId = lastConnectionTabIdRef.current;
     if (!activeTab && lastConnectionTabId) {
       const fallbackGroupId = state.tabToGroupMap[lastConnectionTabId];
       fallbackTab = state.groups[fallbackGroupId]?.tabs.find(
@@ -147,19 +120,11 @@ export function TerminalGroupProvider({ children }: { children: React.ReactNode 
       : null;
 
     return { state, dispatch, activeGroup, activeTab, activeConnection };
-  }, [state]);
+  }, [state, activeGroup, activeTab, lastConnectionTabId]);
 
   return (
     <TerminalGroupContext.Provider value={contextValue}>
       {children}
     </TerminalGroupContext.Provider>
   );
-}
-
-export function useTerminalGroups(): TerminalGroupContextType {
-  const context = useContext(TerminalGroupContext);
-  if (!context) {
-    throw new Error('useTerminalGroups must be used within a TerminalGroupProvider');
-  }
-  return context;
 }

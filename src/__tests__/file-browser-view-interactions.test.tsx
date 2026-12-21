@@ -205,6 +205,15 @@ describe('SFTP and FTP workspace interactions', () => {
     expect(mocks.invoke.mock.calls).toEqual([['list_local_files', { path: '/home/local' }]]);
   });
 
+  it('switches to the local pane before restoring a remote tab that went offline', async () => {
+    const view = render(<FileBrowserView {...props} isActive={false} />);
+    const local = screen.getByLabelText('Local');
+    expect(local).toHaveAttribute('data-active', 'false');
+    await act(async () => { view.rerender(<FileBrowserView {...props} isConnected={false} />); });
+    expect(local).toHaveAttribute('data-active', 'true');
+    expect(local).toHaveFocus();
+  });
+
   it('leaves AltGraph input alone in both the pane and enclosing browser', async () => {
     render(<FileBrowserView {...props} />);
     const local = screen.getByLabelText('Local');

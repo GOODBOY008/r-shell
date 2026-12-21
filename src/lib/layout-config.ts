@@ -39,8 +39,17 @@ export class LayoutManager {
     try {
       const stored = localStorage.getItem(LAYOUT_STORAGE_KEY);
       if (stored) {
-        const config = JSON.parse(stored);
-        return { ...DEFAULT_LAYOUT, ...config };
+        const config: unknown = JSON.parse(stored);
+        if (!config || typeof config !== 'object') return DEFAULT_LAYOUT;
+        const layout = { ...DEFAULT_LAYOUT };
+        for (const [key, value] of Object.entries(config)) {
+          if (key === 'leftSidebarSize' || key === 'rightSidebarSize' || key === 'bottomPanelSize') {
+            if (typeof value === 'number' && Number.isFinite(value)) layout[key] = value;
+          } else if (key === 'leftSidebarVisible' || key === 'rightSidebarVisible' || key === 'bottomPanelVisible' || key === 'zenMode') {
+            if (typeof value === 'boolean') layout[key] = value;
+          }
+        }
+        return layout;
       }
     } catch (error) {
       console.error('Failed to load layout config:', error);

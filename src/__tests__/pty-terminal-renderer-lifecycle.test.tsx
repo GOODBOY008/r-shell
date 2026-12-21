@@ -2,6 +2,7 @@ import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, render } from '@testing-library/react';
 import { PtyTerminal } from '../components/pty-terminal';
+import { loadAppearanceSettings } from '../lib/terminal-config';
 
 const mocks = vi.hoisted(() => {
   const terminals: Array<any> = [];
@@ -246,6 +247,20 @@ describe('PtyTerminal renderer lifecycle (issue #87)', () => {
     cleanup();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it('refreshes wallpaper settings in place without creating a WebGL context or reconnecting', async () => {
+    const props = { connectionId: 'wallpaper', connectionName: 'Wallpaper' };
+    const initial = { ...loadAppearanceSettings(), backgroundImage: 'data:image/png;base64,AAAA' };
+    const view = render(<PtyTerminal {...props} appearance={initial} />);
+    await flushFrames(2);
+    const changed = { ...initial, backgroundImage: 'data:image/png;base64,BBBB', allowTransparency: true, opacity: 75 };
+    view.rerender(<PtyTerminal {...props} appearance={changed} />);
+    await flushFrames(2);
+    expect(view.container.querySelector<HTMLElement>('.pty-terminal-container')?.style.opacity).toBe('0.75');
+    expect(mocks.terminals).toHaveLength(1);
+    expect(mocks.webSockets).toHaveLength(1);
+    expect(mocks.WebglAddon).not.toHaveBeenCalled();
   });
 
   it('does not create a WebGL context for a terminal that mounts inactive', async () => {

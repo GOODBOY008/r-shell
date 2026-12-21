@@ -168,7 +168,7 @@ export async function openConnectionSecrets(connection: Record<string, unknown>,
   };
   const opened = { ...connection };
   if (Array.isArray(connection.jumpHosts)) {
-    const hops = connection.jumpHosts.map(h => ({ ...h }));
+    const hops = connection.jumpHosts.map((hop: Record<string, unknown>) => ({ ...hop }));
     for (const [index, hop] of hops.entries()) await open(hop, index);
     opened.jumpHosts = hops;
   }

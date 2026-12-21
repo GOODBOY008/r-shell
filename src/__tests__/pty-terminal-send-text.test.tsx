@@ -2,6 +2,8 @@ import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, render } from '@testing-library/react';
 import { PtyTerminal } from '../components/pty-terminal';
+import { getBroadcastTargets, sendBroadcast } from '../lib/terminal-broadcast';
+import { forgetForwardSession, startSavedForwards } from '../lib/forwarding-storage';
 import { dispatchTerminalText } from '../lib/terminal-commands';
 
 const mocks = vi.hoisted(() => {
@@ -37,11 +39,15 @@ const mocks = vi.hoisted(() => {
     refresh = vi.fn();
     writeln = vi.fn();
     write = vi.fn((_data: string, callback?: () => void) => callback?.());
-    paste = vi.fn();
+    private data = (_data: string) => {};
+    paste = vi.fn((text: string) => this.data(text.replace(/\n/g, '\r')));
     onSelectionChange = vi.fn(() => ({ dispose: vi.fn() }));
     onLineFeed = vi.fn(() => ({ dispose: vi.fn() }));
     attachCustomKeyEventHandler = vi.fn();
-    onData = vi.fn(() => ({ dispose: vi.fn() }));
+    onData = vi.fn((listener: (data: string) => void) => {
+      this.data = listener;
+      return { dispose: vi.fn() };
+    });
     onResize = vi.fn(() => ({ dispose: vi.fn() }));
     hasSelection = vi.fn(() => false);
     getSelection = vi.fn(() => '');
@@ -250,8 +256,77 @@ describe('PtyTerminal send-text (Quick Commands)', () => {
 
   afterEach(() => {
     cleanup();
+    forgetForwardSession('connection-1');
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it('binds broadcast sends to the current writable PTY generation', async () => {
+    const ws = await mountTerminalWithPty();
+    const terminal = mocks.terminals[0];
+    const target = getBroadcastTargets().get('connection-1')!;
+    expect(target.ready()).toBe(false);
+    ws.onmessage({ data: JSON.stringify({ type: 'Success', message: 'PTY connection started' }) });
+    expect(sendBroadcast([target], 'pwd', true)).toEqual([]);
+    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith('pwd');
+    expect(binaryFrames(ws)).toHaveLength(1);
+
+    terminal.options.disableStdin = true;
+    expect(sendBroadcast([target], 'ignored', true)).toBeNull();
+    terminal.options.disableStdin = false;
+    ws.onmessage({ data: JSON.stringify({ type: 'PtyStarted', connection_id: target.id, generation: 2 }) });
+    expect(sendBroadcast([target], 'stale', true)).toBeNull();
+    expect(terminal.paste).toHaveBeenCalledOnce();
+    cleanup();
+    expect(getBroadcastTargets().has(target.id)).toBe(false);
+  });
+
+  it('captures the endpoint actually authenticated and submits bracketed input as one unit', async () => {
+    startSavedForwards('connection-1', { protocol: 'SSH', host: '2001:db8::3', port: 2222, username: 'admin' });
+    const ws = await mountTerminalWithPty();
+    ws.onmessage({ data: JSON.stringify({ type: 'Success', message: 'PTY connection started' }) });
+    const target = getBroadcastTargets().get('connection-1')!;
+    expect(target.endpoint).toBe('SSH admin@[2001:db8::3]:2222');
+    const terminal = mocks.terminals[0];
+    terminal.paste.mockImplementationOnce(() => terminal.onData.mock.calls[0][0]('\x1b[200~echo 测试\rpwd\x1b[201~'));
+    expect(sendBroadcast([target], 'echo 测试\npwd', true)).toEqual([]);
+    const frames = binaryFrames(ws);
+    expect(frames).toHaveLength(1);
+    expect(new TextDecoder().decode(frames[0].subarray(3 + frames[0][2])))
+      .toBe('\x1b[200~echo 测试\rpwd\x1b[201~\r');
+  });
+
+  it('invalidates a reviewed target when the tab logs in again before the old socket closes', async () => {
+    const login = { protocol: 'SSH', host: 'example.test', port: 22, username: 'ops' };
+    startSavedForwards('connection-1', login);
+    const ws = await mountTerminalWithPty();
+    ws.onmessage({ data: JSON.stringify({ type: 'Success', message: 'PTY connection started' }) });
+    const target = getBroadcastTargets().get('connection-1')!;
+    expect(target.ready()).toBe(true);
+    startSavedForwards('connection-1', login);
+    expect(sendBroadcast([target], 'pwd', true)).toBeNull();
+    expect(binaryFrames(ws)).toHaveLength(0);
+  });
+
+  it('uses the attached tmux session even after a parked terminal resumes', async () => {
+    const ws = await mountTerminalWithPty();
+    const id = 'connection-1';
+    expect(getBroadcastTargets().get(id)?.tmuxSession).toBeUndefined();
+    ws.onmessage({ data: JSON.stringify({
+      type: 'PtyStarted', connection_id: id, generation: 2, reattached: true, tmux_session: 'a'.repeat(32),
+    }) });
+    expect(getBroadcastTargets().get(id)?.tmuxSession).toBe('a'.repeat(32));
+  });
+
+  it('never sends a bare Enter if xterm emits no paste data', async () => {
+    const ws = await mountTerminalWithPty();
+    ws.onmessage({ data: JSON.stringify({ type: 'Success', message: 'PTY connection started' }) });
+    const target = getBroadcastTargets().get('connection-1')!;
+    mocks.terminals[0].paste.mockImplementationOnce(() => {});
+    expect(sendBroadcast([target], 'pwd', true)).toEqual([target]);
+    expect(binaryFrames(ws)).toHaveLength(0);
+    mocks.terminals[0].onData.mock.calls[0][0]('a');
+    expect(binaryFrames(ws)).toHaveLength(1);
   });
 
   it('pastes the text and sends Enter when executing', async () => {
@@ -268,13 +343,13 @@ describe('PtyTerminal send-text (Quick Commands)', () => {
     // normalization + bracketed paste), which fires onData in a real xterm.
     expect(terminal.paste).toHaveBeenCalledWith('sudo systemctl restart nginx');
 
-    // Execute mode appends a raw '\r' input frame for this connection.
+    // The terminal receives Enter and the complete paste in one input frame.
     const frames = binaryFrames(webSocket);
     expect(frames).toHaveLength(1);
     const frame = frames[0];
     const idLength = (frame[1] << 8) | frame[2];
     expect(new TextDecoder().decode(frame.subarray(3, 3 + idLength))).toBe('connection-1');
-    expect(new TextDecoder().decode(frame.subarray(3 + idLength))).toBe('\r');
+    expect(new TextDecoder().decode(frame.subarray(3 + idLength))).toBe('sudo systemctl restart nginx\r');
 
     expect(toast.error).not.toHaveBeenCalled();
   });
@@ -290,7 +365,8 @@ describe('PtyTerminal send-text (Quick Commands)', () => {
     });
 
     expect(terminal.paste).toHaveBeenCalledWith('echo review-me-first');
-    expect(binaryFrames(webSocket)).toHaveLength(0);
+    const [frame] = binaryFrames(webSocket);
+    expect(new TextDecoder().decode(frame.subarray(3 + frame[2]))).toBe('echo review-me-first');
   });
 
   it('ignores send-text targeted at another tab', async () => {

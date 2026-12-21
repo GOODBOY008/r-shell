@@ -170,6 +170,22 @@
     "tunnel": "{{name}} (tunel)",
     "hop": "{{name}} (host pośredniczący {{hop}})"
   },
+  "sessionLogs": {
+    "title": "Dzienniki sesji SSH",
+    "enable": "Zapisuj dane wyjściowe terminali SSH",
+    "privacy": "Dotyczy wszystkich terminali SSH na tym urządzeniu, także otwartych sesji. Dzienniki są zapisywane jawnym tekstem. Serwer może powtarzać polecenia lub dane poufne. R-Shell nie zapisuje naciśnięć klawiszy ani przebiegu uwierzytelniania SSH.",
+    "size": "Maksymalny rozmiar pliku ({{size}} MiB)",
+    "files": "Łączna liczba zachowywanych plików ({{files}})",
+    "retention": "Po osiągnięciu limitu rozmiaru tworzony jest nowy plik. Najpierw usuwane są najstarsze pliki spośród wszystkich sesji. Wyłączenie zapisu zachowuje istniejące pliki.",
+    "open": "Otwórz folder dzienników",
+    "openFailed": "Nie można otworzyć folderu dzienników SSH.",
+    "unavailable": "Ustawienia dzienników sesji SSH są niedostępne.",
+    "saveFailed": "Nie można zapisać ustawień dzienników sesji SSH.",
+    "load": "Nie można odczytać ustawień dzienników SSH. Zapis jest wyłączony.",
+    "storage": "Zapis SSH zatrzymany. Sprawdź uprawnienia do folderu i wolne miejsce, wyłącz i ponownie włącz zapis, a następnie zapisz ustawienia.",
+    "optOut": "Zapis SSH został tymczasowo zatrzymany. Zapisz ustawienia ponownie przed ponownym uruchomieniem R-Shell, aby zapis SSH nie został wznowiony.",
+    "overflow": "Z powodu przeciążenia nie zapisano części danych wyjściowych SSH."
+  },
   "localShell": {
     "open": "Otwórz terminal lokalny",
     "title": "Terminal lokalny",
@@ -424,6 +440,8 @@
     "advanced": {
       "terminalOnly": "Tylko terminal",
       "terminalOnlyDesc": "Dla bram z menu. Każda karta rozpoczyna nowe logowanie i otwiera tylko terminal.",
+      "tmuxRestore": "Automatycznie przywracaj sesję tmux",
+      "tmuxRestoreDesc": "Na tym urządzeniu karty zapisanego połączenia SSH współdzielą jedną sesję. Jeśli tmux jest niedostępny, otworzy się zwykła powłoka.",
       "enableCompression": "Włącz kompresję",
       "enableCompressionDesc": "Kompresuj dane, aby poprawić wydajność na wolnych łączach",
       "keepAlive": "Podtrzymywanie połączenia",
@@ -1715,6 +1733,28 @@
     "nextMatch": "Następne dopasowanie (F3)",
     "close": "Zamknij (Esc)"
   },
+  "terminalBroadcast": {
+    "sharedTmux": "Kilka kart prowadzi do tej samej sesji tmux. Zaznacz tylko jedną kartę na sesję.",
+    "duplicateTmux": "Wspólna sesja tmux",
+    "title": "Wyślij do wielu terminali",
+    "confirm": "Potwierdź terminale docelowe",
+    "hint": "Wybierz połączone terminale i przygotuj tekst do jednorazowego wklejenia. Wysyłka nastąpi po potwierdzeniu.",
+    "warning": "Sprawdź każdy terminal. Wybierz tylko jedną kartę na wspólną sesję tmux. Nowe wiersze (↵) mogą uruchomić polecenia nawet bez dodatkowego klawisza Enter.",
+    "targets": "Wybrane terminale · {{total}}",
+    "location": "Grupa {{group}} · Karta {{tab}}",
+    "clear": "Wyczyść wybór",
+    "changed": "Wybrany terminal zmienił się. Wybierz cele ponownie. Nic nie wysłano.",
+    "empty": "Otwórz terminal i poczekaj na połączenie.",
+    "input": "Tekst do wysłania",
+    "invalid": "Usuń tabulatory, znaki sterujące oraz znaczniki kierunku tekstu.",
+    "enter": "Dodaj Enter po wklejeniu",
+    "noEnter": "Wklej bez dodatkowego klawisza Enter",
+    "reselect": "Wybierz ponownie",
+    "send": "Potwierdź i wyślij",
+    "review": "Sprawdź cele",
+    "failed": "Tekst mógł dotrzeć tylko częściowo do {{names}}. Sprawdź przed ponowną próbą.",
+    "sent": "Wysłano tekst · {{total}}"
+  },
   "ptyTerminal": {
     "exitedWithSignal": "Powłoka została zakończona sygnałem {{signal}}.",
     "terminalNotConnected": "Terminal nie jest połączony",
@@ -2096,6 +2136,15 @@
       "copy": "Kopiuj do schowka",
       "edit": "Edytuj",
       "delete": "Usuń"
+    },
+    "parameters": {
+      "hint": "Wpisz {{parameter}}, aby podać wartość przy użyciu, {{example}}, aby zapisać wartość domyślną, lub {{literal}}, aby zachować nawiasy. Nie zapisuj sekretów w wartościach domyślnych.",
+      "target": "Terminal · {{name}}",
+      "help": "Uzupełnij wszystkie pola i sprawdź podgląd. Wartości ze spacjami są ujmowane w cudzysłowy. Szybkie polecenia nie zachowują wpisanych danych po zamknięciu okna.",
+      "invalid": "Wpisz pojedynczy argument, ścieżkę lub adres URL. Usuń podziały wierszy, cudzysłowy i operatory powłoki.",
+      "invalidTemplate": "Sprawdź nawiasy klamrowe parametrów. Usuń nawiasy z wartości domyślnych oraz tabulatory, znaki sterujące i znaczniki kierunku tekstu.",
+      "preview": "Podgląd polecenia",
+      "changed": "Terminal lub polecenie uległo zmianie. Otwórz polecenie ponownie."
     },
     "deleteConfirm": {
       "title": "Usuń fragment",
@@ -2503,6 +2552,32 @@
     "tableColumns": "Przewiń, aby zobaczyć więcej kolumn",
     "previousColumns": "Poprzednie kolumny",
     "nextColumns": "Następne kolumny"
+  },
+  "namedWorkspaces": {
+    "title": "Obszary robocze",
+    "create": "Zapisz bieżący obszar",
+    "name": "Nazwa obszaru",
+    "open": "Otwórz „{{name}}”",
+    "actions": "Opcje obszaru „{{name}}”",
+    "tabs_one": "{{count}} karta",
+    "tabs_few": "{{count}} karty",
+    "tabs_many": "{{count}} kart",
+    "tabs_other": "{{count}} karty",
+    "rename": "Zmień nazwę obszaru",
+    "delete": "Usuń obszar",
+    "update": "Zaktualizuj z bieżących kart",
+    "saveHint": "Zapisz układ paneli na tym urządzeniu ({{tabs}}). Pominięte karty edytora i niezapisanych połączeń — {{omitted}}.",
+    "replaceHint": "Zastąpić obszar „{{name}}” bieżącym układem?",
+    "deleteHint": "Usunąć obszar „{{name}}”? Otwarte karty i zapisane połączenia pozostaną bez zmian.",
+    "renameHint": "Wybierz unikatową nazwę obszaru roboczego.",
+    "openHint": "Kliknij obszar, aby otworzyć go obok bieżących kart.",
+    "emptyHint": "Otwórz zapisane połączenie, terminal lokalny lub pulpit, aby zapisać obszar roboczy.",
+    "skipped": "Liczba pominiętych kart wynosi {{skipped}}. Usunięto połączenie lub pulpit albo zmieniono protokół.",
+    "duplicate": "Ta nazwa jest już używana.",
+    "readError": "Nie można odczytać obszarów roboczych. Zapisane dane pozostały bez zmian.",
+    "saveError": "Nie udało się zapisać zmian. Sprawdź dostępne miejsce i spróbuj ponownie.",
+    "targetChanged": "Zmieniono cel połączenia „{{name}}”. Sprawdź go przed połączeniem.",
+    "changed": "Obszary zmieniono w innym oknie. Sprawdź listę i spróbuj ponownie."
   },
   "dashboard": {
     "title": "Pulpity",

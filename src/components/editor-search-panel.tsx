@@ -33,8 +33,9 @@ export function EditorSearchPanel({
 }) {
   const { t } = useTranslation();
   const inputRef = useRef<HTMLInputElement>(null);
-  const [showReplace, setShowReplace] = useState(false);
-  useEffect(() => { if (replaceRequest > 0) setShowReplace(true); }, [replaceRequest]);
+  // A manual collapse lasts until the next explicit Replace shortcut.
+  const [toggle, setToggle] = useState({ request: 0, open: false });
+  const showReplace = toggle.request === replaceRequest ? toggle.open : replaceRequest > 0;
   const query = getSearchQuery(state);
   const invalid = !!query.search && !query.valid;
   const results = useMemo(() => {
@@ -122,7 +123,7 @@ export function EditorSearchPanel({
             className="editor-tool"
             aria-label={t("codeEditor.search.toggleReplace")}
             aria-expanded={showReplace}
-            onClick={() => setShowReplace(!showReplace)}
+            onClick={() => setToggle({ request: replaceRequest, open: !showReplace })}
           >
             <ChevronRight className={showReplace ? "rotate-90" : ""} />
           </button>

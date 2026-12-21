@@ -33,7 +33,8 @@ import {
   AlertCircle,
   ArrowLeft,
 } from "lucide-react";
-import { Button, buttonVariants } from "./ui/button";
+import { Button } from "./ui/button";
+import { buttonVariants } from "./ui/button-variants";
 import { CodeEditor } from "./code-editor";
 import {
   AlertDialog,
@@ -104,9 +105,7 @@ export function FileEditorView({
   const shortcutBindings = useShortcutBindings();
   const [content, setContent] = useState("");
   const [savedContent, setSavedContent] = useState("");
-  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const fileIdentity = `${connectionId}\0${filePath}`;
   const [loadedFile, setLoadedFile] = useState<string | null>(null);
   const hasLoaded = loadedFile === fileIdentity;
@@ -114,7 +113,6 @@ export function FileEditorView({
   const [lastSavedAt, setLastSavedAt] = useState<Date | null>(null);
   const [reloadConfirmOpen, setReloadConfirmOpen] = useState(false);
   const saveInFlight = useRef(false);
-  const loadRequest = useRef(0);
   const identityRef = useRef(fileIdentity);
   const rootRef = useRef<HTMLDivElement>(null);
   const dirty = hasLoaded && content !== savedContent;
@@ -145,75 +143,62 @@ export function FileEditorView({
 
   // Image preview state
   const [imageDataUri, setImageDataUri] = useState<string | null>(null);
-  const [imageLoading, setImageLoading] = useState(false);
-  const [imageError, setImageError] = useState<string | null>(null);
 
   // Download-to-open state (for binary/image files)
   const [downloading, setDownloading] = useState(false);
 
-  const loadFile = useCallback(async () => {
-    const request = ++loadRequest.current;
-    if (fileKind === "text") {
-      setLoading(true);
-      setError(null);
-      try {
-        const text = await invoke<string>("read_file_content", {
-          connectionId,
-          path: filePath,
-        });
-        if (request !== loadRequest.current) return;
-        setContent(text);
-        setSavedContent(text);
-        setLastSavedAt(null);
-        setLoadedFile(fileIdentity);
-        setSaveError(null);
-      } catch (err) {
-        if (request !== loadRequest.current) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        setError(msg);
-        notify.error(t("fileEditorView.failedToLoad"), { description: msg });
-      } finally {
-        if (request === loadRequest.current) setLoading(false);
-      }
-    } else if (fileKind === "image") {
-      setImageLoading(true);
-      setImageError(null);
-      try {
-        const resp = await invoke<Base64FileResponse>(
-          "read_remote_file_base64",
-          {
-            connectionId,
-            path: filePath,
-          },
-        );
-        if (request !== loadRequest.current) return;
-        setImageDataUri(`data:${resp.mime_type};base64,${resp.data}`);
-      } catch (err) {
-        if (request !== loadRequest.current) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        setImageError(msg);
-      } finally {
-        if (request === loadRequest.current) setImageLoading(false);
-      }
-    }
-    // For "binary" kind, no remote loading needed
-  }, [connectionId, filePath, fileKind, fileIdentity, t]);
-
-  useEffect(
-    () => () => {
-      loadRequest.current += 1;
-    },
-    [fileIdentity],
-  );
+  const [read, setRead] = useState({
+    fileIdentity,
+    isConnected,
+    loading: isConnected && fileKind !== "binary",
+    error: null as string | null,
+  });
+  const { loading, error } = read;
+  if (read.fileIdentity !== fileIdentity || read.isConnected !== isConnected) {
+    // Reconnect can retry a failed read, but must preserve an offline buffer.
+    const needsRead = fileKind === "image" || (fileKind === "text" && !hasLoaded);
+    setRead({ fileIdentity, isConnected, loading: isConnected && needsRead, error: null });
+  }
 
   useEffect(() => {
-    // A reconnect must not overwrite the buffer the user was editing offline.
-    if (isConnected && (fileKind !== "text" || !hasLoaded)) void loadFile();
-  }, [isConnected, loadFile, hasLoaded, fileKind]);
+    if (!loading) return;
+    let cancelled = false;
+    async function readFile() {
+      try {
+        const args = { connectionId, path: filePath };
+        if (fileKind === "text") {
+          const text = await invoke<string>("read_file_content", args);
+          if (cancelled) return;
+          setContent(text);
+          setSavedContent(text);
+          setLastSavedAt(null);
+          setLoadedFile(fileIdentity);
+          setSaveError(null);
+        } else {
+          const resp = await invoke<Base64FileResponse>("read_remote_file_base64", args);
+          if (cancelled) return;
+          setImageDataUri(`data:${resp.mime_type};base64,${resp.data}`);
+        }
+        setRead(previous => ({ ...previous, loading: false }));
+      } catch (err) {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setRead(previous => ({ ...previous, loading: false, error: msg }));
+        if (fileKind === "text") {
+          notify.error(t("fileEditorView.failedToLoad"), { description: msg });
+        }
+      }
+    }
+    void readFile();
+    return () => { cancelled = true; };
+  }, [connectionId, filePath, fileKind, fileIdentity, loading, t]);
 
+  const reload = () => {
+    if (isConnected) setRead({ fileIdentity, isConnected, loading: true, error: null });
+  };
   const requestReload = () => {
     if (dirty) setReloadConfirmOpen(true);
-    else void loadFile();
+    else reload();
   };
 
   const handleSave = useCallback(async (): Promise<boolean> => {
@@ -614,16 +599,12 @@ export function FileEditorView({
             size="sm"
             className="h-7 w-7 p-0"
             onClick={requestReload}
-            disabled={
-              !isConnected ||
-              (showSaveButton ? loading : imageLoading) ||
-              saving
-            }
+            disabled={!isConnected || loading || saving}
             title={t("fileEditorView.reload")}
             aria-label={t("fileEditorView.reload")}
           >
             <RefreshCw
-              className={`h-3.5 w-3.5 ${(showSaveButton ? loading : imageLoading) ? "animate-spin" : ""}`}
+              className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
             />
           </Button>
         )}
@@ -670,24 +651,24 @@ export function FileEditorView({
       <div className="h-full flex flex-col bg-background">
         {renderToolbar(false)}
         <div className="flex-1 min-h-0 flex flex-col items-center justify-center overflow-auto p-4 gap-4">
-          {imageLoading && (
+          {loading && (
             <div className="flex items-center gap-2 text-muted-foreground">
               <RefreshCw className="h-5 w-5 animate-spin" />
               {t("fileEditorView.loading", { fileName })}
             </div>
           )}
-          {imageError && (
+          {error && (
             <div className="flex flex-col items-center gap-3 text-muted-foreground">
               <ImageIcon className="h-10 w-10 opacity-50" />
               <p className="text-sm">
                 {t("fileEditorView.imagePreviewFailed")}
               </p>
               <p className="text-xs text-muted-foreground/70 max-w-md text-center">
-                {imageError}
+                {error}
               </p>
             </div>
           )}
-          {!imageLoading && !imageError && imageDataUri && (
+          {!loading && !error && imageDataUri && (
             <img
               src={imageDataUri}
               alt={fileName}
@@ -813,7 +794,7 @@ export function FileEditorView({
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => void loadFile()}
+                  onClick={reload}
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
                   {t("fileEditorView.retry")}
@@ -837,7 +818,7 @@ export function FileEditorView({
             <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
             <AlertDialogAction
               className={buttonVariants({ variant: "destructive" })}
-              onClick={() => void loadFile()}
+              onClick={reload}
             >
               {t("fileEditorView.reloadDiscard")}
             </AlertDialogAction>

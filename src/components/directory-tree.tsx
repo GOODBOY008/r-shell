@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { notify } from '@/lib/notifications';
 import { ChevronRight, Folder, Loader2 } from "lucide-react";
@@ -78,6 +78,50 @@ function ancestorPaths(path: string): string[] {
   return result;
 }
 
+// Listings and their in-flight requests belong to one directory source.
+// Each refresh supersedes only requests for the same path.
+function directorySource(
+  load: DirectoryTreeProps["loadDirectory"],
+  initialNodes: DirectoryTreeProps["initialNodes"],
+) {
+  const listeners = new Set<() => void>();
+  let snapshot = { nodes: new Map(initialNodes), loading: new Map<string, symbol>() };
+  const publish = (next: typeof snapshot) => {
+    snapshot = next;
+    for (const listener of listeners) listener();
+  };
+
+  return {
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    getSnapshot: () => snapshot,
+    async load(path: string, refresh: boolean) {
+      if (!refresh && (snapshot.nodes.has(path) || snapshot.loading.has(path))) return;
+      const request = Symbol();
+      publish({ ...snapshot, loading: new Map(snapshot.loading).set(path, request) });
+      let children: TreeNode[] | undefined;
+      try {
+        const names = await load(path);
+        if (snapshot.loading.get(path) !== request) return;
+        children = names
+          .map(name => ({ path: childPath(path, name), name }))
+          .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+      } catch (err) {
+        if (listeners.size && snapshot.loading.get(path) === request) throw err;
+      } finally {
+        if (snapshot.loading.get(path) === request) {
+          const loading = new Map(snapshot.loading);
+          loading.delete(path);
+          const nodes = children ? new Map(snapshot.nodes).set(path, children) : snapshot.nodes;
+          publish({ nodes, loading });
+        }
+      }
+    },
+  };
+}
+
 export function DirectoryTree({
   loadDirectory,
   currentPath,
@@ -92,10 +136,24 @@ export function DirectoryTree({
   initialScrollTop,
 }: DirectoryTreeProps) {
   const { t } = useTranslation();
-  const [nodes, setNodes] = useState<Map<string, TreeNode[]>>(new Map());
-  const [expanded, setExpanded] = useState<Set<string>>(new Set(["/"]));
-  const [loading, setLoading] = useState<Set<string>>(new Set());
-  const [focusPath, setFocusPath] = useState<string>(normalizePath(currentPath));
+  const source = useMemo(() => directorySource(loadDirectory, initialNodes), [loadDirectory, initialNodes]);
+  const { nodes, loading } = useSyncExternalStore(source.subscribe, source.getSnapshot);
+  const [expanded, setExpanded] = useState(() => new Set(initialExpanded));
+  const [focusPath, setFocusPath] = useState(normalizePath(currentPath));
+  const [previous, setPrevious] = useState<{
+    source: typeof source;
+    initialExpanded: typeof initialExpanded;
+    currentPath: string;
+    disabled: boolean;
+  } | null>(null);
+  const reset = !previous || previous.source !== source || previous.initialExpanded !== initialExpanded;
+  if (reset || previous.currentPath !== currentPath || previous.disabled !== disabled) {
+    setPrevious({ source, initialExpanded, currentPath, disabled });
+    setFocusPath(normalizePath(currentPath));
+    const next = new Set(reset ? initialExpanded : expanded);
+    for (const path of ancestorPaths(currentPath)) next.add(path);
+    setExpanded(next);
+  }
   const rowRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   // Path the tree last auto-scrolled to. Expanding or collapsing a directory
@@ -103,124 +161,35 @@ export function DirectoryTree({
   // yanked the tree away from the folder the user had just expanded.
   const lastAutoScrolledPathRef = useRef<string | null>(null);
 
-  const nodesRef = useRef(nodes);
-  const requestsRef = useRef(new Map<string, symbol>());
-
-  useEffect(() => {
-    nodesRef.current = nodes;
-  }, [nodes]);
-
   const loadChildren = useCallback(
     async (path: string, refresh = false) => {
-      const normalizedPath = normalizePath(path);
       if (disabled) return;
-      if (!refresh && (nodesRef.current.has(normalizedPath) || requestsRef.current.has(normalizedPath))) return;
-
-      // A refresh replaces any earlier request for this path. Connection
-      // changes clear all requests so a response from the old host is ignored.
-      const request = Symbol();
-      requestsRef.current.set(normalizedPath, request);
-
-      setLoading((prev) => {
-        const next = new Set(prev);
-        next.add(normalizedPath);
-        return next;
-      });
-
+      const normalized = normalizePath(path);
       try {
-        const names = await loadDirectory(normalizedPath);
-        if (requestsRef.current.get(normalizedPath) !== request) return;
-
-        const childNodes = names
-          .map((name) => ({
-            path: childPath(normalizedPath, name),
-            name,
-          }))
-          .sort((a, b) =>
-            a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
-          );
-
-        setNodes((prev) => {
-          const next = new Map(prev);
-          next.set(normalizedPath, childNodes);
-          return next;
-        });
+        await source.load(normalized, refresh);
       } catch (err) {
-        if (requestsRef.current.get(normalizedPath) === request) {
-          notify.error(t('directoryTree.loadFailed'), {
-            description: `${normalizedPath}: ${err instanceof Error ? err.message : String(err)}`,
-          });
-        }
-      } finally {
-        if (requestsRef.current.get(normalizedPath) === request) {
-          requestsRef.current.delete(normalizedPath);
-          setLoading((prev) => {
-            const next = new Set(prev);
-            next.delete(normalizedPath);
-            return next;
-          });
-        }
+        notify.error(t('directoryTree.loadFailed'), {
+          description: `${normalized}: ${err instanceof Error ? err.message : String(err)}`,
+        });
       }
     },
-    [loadDirectory, disabled],
+    [source, disabled, t],
   );
 
-  // Reset or restore tree state when the data source changes (connection switch).
-  // If the parent supplies cached state (initialExpanded / initialNodes) we
-  // restore those — preserving which directories were expanded and already loaded.
-  // Without cached state (fresh connection), fall back to clean defaults.
-  //
-  // Reset the refs before the loading effects below run. Otherwise a cached
-  // listing or pending request from the old connection could skip a new load.
   useEffect(() => {
-    const newNodes = new Map<string, TreeNode[]>(initialNodes);
-    setNodes(newNodes);
-    nodesRef.current = newNodes;
-
-    setExpanded(initialExpanded ? new Set(initialExpanded) : new Set(["/"]));
-    setLoading(new Set());
-    requestsRef.current.clear();
-
-    // Restore cached scroll position after the reset render.
-    // The currentPath effect below will scroll to the active row afterwards,
-    // which is fine — the active-row scroll takes visual precedence.
     if (typeof initialScrollTop === "number" && scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop = initialScrollTop;
     }
-    // A connection switch resets the tree, so the active path may need to be
-    // brought into view again even if it did not change.
     lastAutoScrolledPathRef.current = null;
-  }, [loadDirectory, initialExpanded, initialNodes, initialScrollTop]);
+  }, [source, initialExpanded, initialScrollTop]);
 
   useEffect(() => {
-    for (const path of refreshPaths ?? []) {
-      void loadChildren(path, true);
-    }
+    for (const path of refreshPaths ?? []) void loadChildren(path, true);
   }, [refreshPaths, loadChildren]);
 
   useEffect(() => {
-    const normalized = normalizePath(currentPath);
-    setFocusPath(normalized);
-
-    const requiredExpanded = ancestorPaths(normalized);
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      for (const path of requiredExpanded) {
-        next.add(path);
-      }
-      return next;
-    });
-
-    for (const path of requiredExpanded) {
-      void loadChildren(path);
-    }
+    for (const path of ancestorPaths(currentPath)) void loadChildren(path);
   }, [currentPath, loadChildren]);
-
-  useEffect(() => {
-    if (!disabled) {
-      void loadChildren("/");
-    }
-  }, [disabled, loadChildren]);
 
   const visibleRows = useMemo<VisibleTreeRow[]>(() => {
     const rows: VisibleTreeRow[] = [];
@@ -284,22 +253,17 @@ export function DirectoryTree({
     };
   }, [onSaveScroll]);
 
-  const toggleNode = useCallback(
-    (path: string) => {
-      const normalized = normalizePath(path);
-      setExpanded((prev) => {
-        const next = new Set(prev);
-        if (next.has(normalized)) {
-          next.delete(normalized);
-        } else {
-          next.add(normalized);
-          void loadChildren(normalized);
-        }
-        return next;
-      });
-    },
-    [loadChildren],
-  );
+  const toggleNode = (path: string) => {
+    const normalized = normalizePath(path);
+    const next = new Set(expanded);
+    if (next.has(normalized)) {
+      next.delete(normalized);
+    } else {
+      next.add(normalized);
+      void loadChildren(normalized);
+    }
+    setExpanded(next);
+  };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.defaultPrevented || !e.currentTarget.contains(e.target as Node) || visibleRows.length === 0) return;

@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { X, Plus, Copy, RefreshCw, ArrowLeft, ArrowRight, XCircle, ArrowUp, ArrowDown, MoveRight, FolderSync, Terminal, Monitor, FileCode, MonitorOff, LayoutDashboard } from 'lucide-react';
 import { isInteractiveTerminalTab, type TerminalTab, type SplitDirection } from '../../lib/terminal-group-types';
 import { isSshTerminalTab } from '../../lib/session-health';
-import { getTabDisplayName } from '../../lib/terminal-group-utils';
+import { getTerminalTabLabel } from '../../lib/terminal-group-utils';
 import { useTerminalCallbacks } from '@/lib/terminal-callbacks-context';
 import { useTerminalGroups } from '../../lib/terminal-group-context';
 import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
@@ -78,12 +78,6 @@ function revealTabHeader(bar: HTMLElement, header: HTMLElement) {
   else if (end > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = end - bar.clientWidth;
 }
 
-const WINDOWS_SHELL_NAMES = new Map([
-  ['pwsh.exe', 'PowerShell'],
-  ['powershell.exe', 'Windows PowerShell'],
-  ['cmd.exe', 'CMD'],
-]);
-
 // ── Component ──
 
 interface GroupTabBarProps {
@@ -123,12 +117,7 @@ export function GroupTabBar({
   const shortcutBindings = useShortcutBindings();
   const isMac = currentPlatformIsMac();
   const duplicateTabShortcut = formatKeyboardShortcut(shortcutBindings.duplicateSession, isMac);
-  const tabLabels = React.useMemo(() => tabs.map(tab => {
-    if (tab.tabType !== 'local-terminal') return getTabDisplayName(tab, tabs);
-    const shell = WINDOWS_SHELL_NAMES.get(tab.name.toLowerCase()) ?? tab.name;
-    const label = shell ? t('localShell.tabTitle', { shell }) : t('localShell.title');
-    return getTabDisplayName(tab, tabs, label);
-  }), [tabs, t]);
+  const tabLabels = React.useMemo(() => tabs.map(tab => getTerminalTabLabel(tab, tabs, t)), [tabs, t]);
   const formattedCloseTabShortcut = (tab: TerminalTab) => formatKeyboardShortcut(
     isInteractiveTerminalTab(tab)
       ? terminalShortcutBinding('closeSession', { ...shortcutBindings, closeSession: closeTabShortcut ?? shortcutBindings.closeSession }, isMac)

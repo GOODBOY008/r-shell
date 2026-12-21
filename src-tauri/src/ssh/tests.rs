@@ -571,7 +571,7 @@ mod shell_integration_tests {
             .expect("connect to Docker SSH server");
 
         let pty = client
-            .create_pty_session(80, 24, "test-conn")
+            .create_pty_session(80, 24, "test-conn", None)
             .await
             .expect("create PTY");
         let _ = read_until(&pty, b"\x1b\\").await; // first prompt is up
@@ -620,7 +620,7 @@ mod shell_integration_tests {
             .expect("connect to Docker SSH server");
 
         let pty = client
-            .create_pty_session(80, 24, "test-conn")
+            .create_pty_session(80, 24, "test-conn", None)
             .await
             .expect("create PTY");
         let initial_output = read_until(&pty, b"\x1b\\").await;
@@ -699,7 +699,7 @@ mod shell_integration_tests {
 
         // The terminal session must work over the tunnel (OSC 7 cwd report).
         let pty = client
-            .create_pty_session(80, 24, "test-conn")
+            .create_pty_session(80, 24, "test-conn", None)
             .await
             .expect("create PTY");
         let initial_output = read_until(&pty, b"\x1b\\").await;
@@ -2179,7 +2179,7 @@ mod x11_e2e_tests {
         // request_x11, then request_shell. A server with X11Forwarding off
         // makes request_x11 return Err, failing here.
         let session = client
-            .create_pty_session(80, 24, "x11-e2e-1")
+            .create_pty_session(80, 24, "x11-e2e-1", None)
             .await
             .expect("PTY session (incl. request_x11) should succeed");
 
@@ -2226,7 +2226,7 @@ mod x11_e2e_tests {
             .expect("SSH connect should succeed");
 
         let session = client
-            .create_pty_session(80, 24, "x11-e2e-2")
+            .create_pty_session(80, 24, "x11-e2e-2", None)
             .await
             .expect("PTY session should succeed without X11");
 
@@ -2268,7 +2268,7 @@ mod x11_e2e_tests {
 
         client.connect(&config).await.expect("connect");
         let session = client
-            .create_pty_session(80, 24, "x11-e2e-3")
+            .create_pty_session(80, 24, "x11-e2e-3", None)
             .await
             .expect("PTY + request_x11");
 
@@ -3421,7 +3421,7 @@ mod pty_exit_tests {
                     .unwrap();
             assert!(handle.authenticate_none("test").await.unwrap().success());
             ssh.session = Some(Arc::new(handle));
-            let pty = ssh.create_pty_session(80, 24, "tab").await.unwrap();
+            let pty = ssh.create_pty_session(80, 24, "tab", None).await.unwrap();
 
             for output in [b"parent$ ".as_slice(), b"logout\r\n".as_slice()] {
                 pty.input_tx.send(vec![4]).await.unwrap();

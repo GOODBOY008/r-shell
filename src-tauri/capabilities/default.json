@@ -83,6 +83,8 @@
     "allow-managed-key-import",
     "allow-managed-key-update",
     "allow-managed-key-delete",
+    "allow-ssh-session-log-settings",
+    "allow-open-ssh-session-logs",
     "allow-list-ssh-key-passphrases",
     "allow-local-shell-close",
     "allow-local-shell-start",

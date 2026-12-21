@@ -147,7 +147,7 @@ export function migrateFromLegacy(): void {
   const raw = localStorage.getItem(STORAGE_KEY);
   if (raw !== null) {
     try {
-      const parsed = JSON.parse(raw);
+      const parsed: unknown = JSON.parse(raw);
       if (typeof parsed !== 'object' || parsed === null || !('version' in parsed)) {
         localStorage.removeItem(STORAGE_KEY);
         migrated = true;

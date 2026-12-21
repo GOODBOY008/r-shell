@@ -1,3 +1,5 @@
+import { forwardingRouteKey, savedForwardingRoute } from './ssh-route';
+import { pruneTmuxPreference, pruneTmuxPreferences, readTmuxPreference, TMUX_RESTORE_PREFIX } from './tmux-restore';
 import { allowsBackgroundLogin } from './login-policy';
 import { normalizeWebConnection, rejectWebData, webOrigin, type WebConfig } from './web-connection';
 import { requireImportConsent, type ConfirmLoginPolicy } from './login-policy-review';
@@ -383,32 +385,7 @@ function persistConnections(connections: ConnectionData[]): void {
   window.dispatchEvent(new Event('rshell-connections-changed'));
 }
 
-/** SSH endpoint and route only. Never retain secrets in session snapshots. */
-export type ForwardRoute = Pick<ConnectionData,
-  'protocol' | 'host' | 'port' | 'username' | 'jumpHosts' |
-  'tunnelEnabled' | 'tunnelHost' | 'tunnelPort' | 'tunnelUsername' |
-  'proxyType' | 'proxyHost' | 'proxyPort' | 'proxyUsername'>;
-
-export function forwardingRouteKey(source: ForwardRoute): string {
-  const hops = source.jumpHosts?.map(hop => [hop.host, hop.port, hop.username])
-    ?? (source.tunnelEnabled ? [[source.tunnelHost, source.tunnelPort ?? 22, source.tunnelUsername]] : []);
-  const proxy = source.proxyType && source.proxyType !== 'none'
-    ? [source.proxyType, source.proxyHost, source.proxyPort, source.proxyUsername || ''] : null;
-  return JSON.stringify([source.protocol, source.host, source.port || 22, source.username, hops, proxy]);
-}
-
-/** Resolve saved snapshots only. A live session must keep the identities
- * actually used for its handshake, even if a credential changes meanwhile. */
-export function savedForwardingRoute(row: ConnectionData): ConnectionData | undefined {
-  const ids = [row.credentialId, row.proxyCredentialId, row.tunnelCredentialId,
-    ...(row.jumpHosts ?? []).map(hop => hop.credentialId)].filter(id => id !== undefined);
-  if (!ids.length) return row;
-  const credentials = displayCredentials();
-  // A missing account (including a corrupt vault) must never fall back to
-  // the display name on the connection when authorizing a listener.
-  if (ids.some(id => !credentials.find(entry => entry.id === id)?.username)) return undefined;
-  return withCredentialNames(row, credentials);
-}
+export { forwardingRouteKey, savedForwardingRoute, type ForwardRoute } from './ssh-route';
 
 function sameForwardingRoute(previous: ConnectionData, next: ConnectionData): boolean {
   const before = savedForwardingRoute(previous);
@@ -493,6 +470,7 @@ export class ConnectionStorageManager {
       rows[index] = update;
     }
     persistConnections(rows);
+    updates.forEach(pruneTmuxPreference);
   }
 
   static importSshConfig(preview: SshImportPreview, selections: ImportSelection[], folder: string): number {
@@ -503,6 +481,7 @@ export class ConnectionStorageManager {
     if (folder !== 'All Connections' && !folders.some(f => f.path === folder)) throw new SshImportError('missingFolder');
     const merged = mergeSshImport(connections, preview, selections, folder);
     persistConnections(merged);
+    pruneTmuxPreferences(merged);
     window.dispatchEvent(new Event('storage'));
     return selections.length;
   }
@@ -605,6 +584,31 @@ export class ConnectionStorageManager {
     return connections.find(c => c.id === id);
   }
 
+  /** Local opt-in only. Never trust an imported profile to request a remote command. */
+  static getTmuxSession(id: string, authenticatedRoute?: string): string | undefined {
+    const preference = readTmuxPreference(id);
+    if (!preference?.enabled || (authenticatedRoute && preference.route !== authenticatedRoute)) return undefined;
+    const saved = this.getConnection(id);
+    if (saved?.protocol !== 'SSH' || saved.terminalOnly) return undefined;
+    const route = savedForwardingRoute(saved);
+    return route && preference.route === forwardingRouteKey(route) ? preference.session : undefined;
+  }
+
+  static setTmuxRestore(id: string, enabled: boolean, expectedRoute?: string): boolean {
+    const saved = this.getConnection(id);
+    if (saved?.protocol !== 'SSH' || saved.terminalOnly) return false;
+    const resolved = savedForwardingRoute(saved);
+    if (!resolved) return false;
+    const route = forwardingRouteKey(resolved);
+    // A credential can change while the dialog seals secrets asynchronously.
+    if (expectedRoute !== undefined && route !== expectedRoute) return false;
+    const old = readTmuxPreference(id);
+    // Toggling off must not orphan a session the user may later want to resume.
+    const session = old?.route === route ? old.session : crypto.randomUUID().replace(/-/g, '');
+    localStorage.setItem(TMUX_RESTORE_PREFIX + id, JSON.stringify({ route, session, enabled }));
+    return true;
+  }
+
   /**
    * Get connections by folder path
    */
@@ -683,6 +687,7 @@ export class ConnectionStorageManager {
     }
 
     persistConnections(connections);
+    pruneTmuxPreference(newConnection);
 
     return newConnection;
   }
@@ -711,6 +716,7 @@ export class ConnectionStorageManager {
     connections[index] = next;
 
     persistConnections(connections);
+    pruneTmuxPreference(next);
     return connections[index];
   }
 
@@ -746,6 +752,7 @@ export class ConnectionStorageManager {
     if (filtered.length === connections.length) return false;
 
     persistConnections(filtered);
+    localStorage.removeItem(TMUX_RESTORE_PREFIX + id);
     return true;
   }
 
@@ -964,6 +971,7 @@ export class ConnectionStorageManager {
     const keptIds = new Set(filteredFolders.map(f => f.id));
     removeFolderCredentials(folders.filter(f => !keptIds.has(f.id)).map(f => f.id));
     persistConnections(filteredConnections);
+    pruneTmuxPreferences(filteredConnections);
 
     return true;
   }
@@ -1170,6 +1178,7 @@ export class ConnectionStorageManager {
 
       persistConnections(connections);
       writeStoredArray(FOLDERS_STORAGE_KEY, folders);
+      if (!merge) pruneTmuxPreferences(connections);
 
       return imported.connections.length;
     } catch (error) {
@@ -1182,6 +1191,7 @@ export class ConnectionStorageManager {
    * Clear all connections and folders (use with caution!)
    */
   static clearAll(): void {
+    pruneTmuxPreferences([]);
     localStorage.removeItem(CONNECTIONS_STORAGE_KEY);
     localStorage.removeItem(FOLDERS_STORAGE_KEY);
     removeCorruptBackups(CONNECTIONS_STORAGE_KEY);
@@ -1233,6 +1243,20 @@ export interface ActiveConnectionState {
   protocol?: string; // Protocol used (SSH, SFTP, FTP)
 }
 
+function migrateActiveSession(session: unknown, index: number): ActiveConnectionState | null {
+  if (!session || typeof session !== 'object'
+    || !('tabId' in session) || typeof session.tabId !== 'string'
+    || !('sessionId' in session) || typeof session.sessionId !== 'string') return null;
+  const order = 'order' in session ? session.order : undefined;
+  const originalId = 'originalSessionId' in session ? session.originalSessionId : undefined;
+  return {
+    tabId: session.tabId,
+    connectionId: session.sessionId,
+    order: typeof order === 'number' && Number.isFinite(order) ? order : index,
+    originalConnectionId: typeof originalId === 'string' ? originalId : undefined,
+  };
+}
+
 export class ActiveConnectionsManager {
   /**
    * Migrate active sessions to active connections
@@ -1244,15 +1268,9 @@ export class ActiveConnectionsManager {
       
       if (!hasNewData && hasLegacyData) {
         console.log('[Migration] Migrating active sessions to active connections...');
-        const legacySessions = JSON.parse(hasLegacyData);
-        
-        // Convert old ActiveSessionState to new ActiveConnectionState
-        const activeConnections = legacySessions.map((session: any) => ({
-          tabId: session.tabId,
-          connectionId: session.sessionId,
-          order: session.order,
-          originalConnectionId: session.originalSessionId
-        }));
+        const legacySessions: unknown = JSON.parse(hasLegacyData);
+        if (!Array.isArray(legacySessions)) return;
+        const activeConnections = legacySessions.map(migrateActiveSession).filter(entry => entry !== null);
         
         localStorage.setItem(ACTIVE_CONNECTIONS_KEY, JSON.stringify(activeConnections));
         console.log(`[Migration] Migrated ${activeConnections.length} active sessions to active connections`);

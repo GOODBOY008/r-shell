@@ -151,6 +151,21 @@ describe("useWebviewFileDrop", () => {
     expect(view.getByTestId("zone").dataset.pathCount).toBeUndefined();
   });
 
+  it("uses the new drop callback without replacing the subscription during a drag", () => {
+    const original = vi.fn();
+    const replacement = vi.fn();
+    const rect = makeRect(0, 0, 100, 100);
+    const view = render(<DropZone enabled onDrop={original} rect={rect} />);
+    const payload = { position: { x: 10, y: 10 }, paths: ["/tmp/example"] };
+    act(() => fire({ type: "enter", ...payload }));
+    view.rerender(<DropZone enabled onDrop={replacement} rect={rect} />);
+    expect(view.getByTestId("zone").dataset.dragOver).toBe("1");
+    act(() => fire({ type: "drop", ...payload }));
+    expect(original).not.toHaveBeenCalled();
+    expect(replacement).toHaveBeenCalledExactlyOnceWith(payload.paths);
+    expect(listenCount).toBe(1);
+  });
+
   it("suppresses overlay and callback when enabled=false", async () => {
     const onDrop = vi.fn();
     const rect = makeRect(0, 0, 100, 100);

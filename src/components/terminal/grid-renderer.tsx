@@ -70,7 +70,7 @@ function GridRendererNode({ node, path }: GridRendererProps) {
     dispatch({
       type: 'UPDATE_GRID_SIZES',
       path,
-      sizes: Array(childCount).fill(equalSize),
+      sizes: node.children.map(() => equalSize),
     });
   };
 

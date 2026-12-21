@@ -116,7 +116,10 @@ fn only_explicit_terminal_only_sessions_refuse_leases_regardless_of_auth() {
 
 /// Expose the requests received on each session channel to the test. A menu
 /// gateway expects its first channel to start a terminal, even on password auth.
-struct MenuGateway(mpsc::UnboundedSender<Channel<server::Msg>>);
+struct MenuGateway(
+    mpsc::UnboundedSender<Channel<server::Msg>>,
+    Option<ChannelId>,
+);
 
 impl server::Handler for MenuGateway {
     type Error = russh::Error;
@@ -129,6 +132,49 @@ impl server::Handler for MenuGateway {
         Ok(server::Auth::Accept)
     }
 
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _: &str,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: &[(Pty, u32)],
+        session: &mut server::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        session.channel_success(channel)
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut server::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        let command = String::from_utf8_lossy(data);
+        if command.contains("rshell-eeee") {
+            self.1 = Some(channel);
+            session.channel_failure(channel)
+        } else if command.contains("rshell-ffff") || command == "refused" {
+            session.channel_failure(channel)
+        } else {
+            session.channel_success(channel)
+        }
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut server::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        if self.1 == Some(channel) {
+            session.channel_failure(channel)
+        } else {
+            session.channel_success(channel)
+        }
+    }
+
     async fn channel_open_session(
         &mut self,
         channel: Channel<server::Msg>,
@@ -139,6 +185,25 @@ impl server::Handler for MenuGateway {
         reply.accept().await;
         Ok(())
     }
+}
+
+async fn disconnect_gateway(client: &mut SshClient, server: tokio::task::JoinHandle<()>) {
+    // Seeing Close on the server means russh queued its reply, but the client
+    // may still have unread data. A round trip drains that reply before TCP
+    // teardown, which can otherwise reset the socket on macOS and Windows.
+    let reply = client
+        .session
+        .as_ref()
+        .unwrap()
+        .send_global_request("keepalive@openssh.com", &[], true)
+        .await;
+    // A rejected keepalive is also an SSH reply. A lost connection is not.
+    assert!(
+        matches!(reply, Ok(Some(_)) | Err(russh::Error::RequestDenied)),
+        "expected an SSH reply before disconnect, got {reply:?}"
+    );
+    client.disconnect().await.unwrap();
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -157,7 +222,7 @@ async fn terminal_only_gateway_receives_only_a_pty_and_shell() {
                 keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
                 ..Default::default()
             };
-            server::run_stream(Arc::new(config), stream, MenuGateway(channels))
+            server::run_stream(Arc::new(config), stream, MenuGateway(channels, None))
                 .await
                 .unwrap()
                 .await
@@ -171,7 +236,10 @@ async fn terminal_only_gateway_receives_only_a_pty_and_shell() {
         assert!(client.execute_command("pwd").await.is_err());
         assert!(client.open_sftp_session().await.is_err());
 
-        let pty = client.create_pty_session(80, 24, "gateway").await.unwrap();
+        let pty = client
+            .create_pty_session(80, 24, "gateway", Some("0123456789abcdef0123456789abcdef"))
+            .await
+            .unwrap();
         let mut channel = opened.recv().await.unwrap();
         assert!(matches!(
             channel.wait().await,
@@ -191,8 +259,8 @@ async fn terminal_only_gateway_receives_only_a_pty_and_shell() {
             "unexpected auxiliary SSH channel"
         );
         pty.cancel.cancel();
-        client.disconnect().await.unwrap();
-        server.await.unwrap();
+        assert!(matches!(channel.wait().await, Some(ChannelMsg::Close)));
+        disconnect_gateway(&mut client, server).await;
     })
     .await
     .expect("menu gateway login and PTY should complete");
@@ -213,7 +281,7 @@ async fn docker_dashboard_reuses_transport_without_sharing_owner_lifecycle() {
         .unwrap();
     let original = manager.get_connection("terminal").await.unwrap();
     let started = manager
-        .start_pty_connection("terminal", 80, 24)
+        .start_pty_connection("terminal", 80, 24, None)
         .await
         .unwrap();
     let terminal_cancel = started.session.cancel.clone();
@@ -313,4 +381,122 @@ async fn docker_dashboard_reuses_transport_without_sharing_owner_lifecycle() {
         "last owner must release the transport"
     );
     assert!(manager.list_connections().await.is_empty());
+}
+
+#[test]
+fn tmux_accepts_only_opaque_session_ids() {
+    for value in [
+        "",
+        "a; touch file",
+        "-x",
+        "a123456789abcdef0123456789abcde!",
+        "a123456789abcdef0123456789abcdef0",
+    ] {
+        assert!(tmux_command(value).is_none());
+    }
+}
+
+#[tokio::test]
+async fn tmux_starts_as_pty_program_or_falls_back_to_integrated_shell() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let mut profile = config();
+        profile.port = listener.local_addr().unwrap().port();
+        let (channels, mut opened) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let config = server::Config {
+                keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
+                ..Default::default()
+            };
+            server::run_stream(Arc::new(config), stream, MenuGateway(channels, None))
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+        });
+        let mut client = SshClient::new();
+        client.connect(&profile).await.unwrap();
+        // No EOF or exit status in either case. A refusal must finish promptly,
+        // and a stalled probe must still explicitly close its session channel.
+        for (command, budget) in [("refused", Duration::from_secs(30)), ("silent", Duration::from_millis(500))] {
+            let probe = client.pty_probe(command, tokio::time::Instant::now() + budget);
+            let answer = async {
+                let mut channel = opened.recv().await.unwrap();
+                assert!(matches!(channel.wait().await, Some(ChannelMsg::Exec { .. })));
+                assert!(matches!(channel.wait().await, Some(ChannelMsg::Close)));
+            };
+            let (result, ()) = tokio::join!(probe, answer);
+            assert!(result.is_none());
+        }
+        for (requested, available, token) in [
+            (true, true, "0123456789abcdef0123456789abcdef"),
+            (true, true, "ffffffffffffffffffffffffffffffff"), // exec refused
+            (true, true, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"), // both refused
+            (true, false, "0123456789abcdef0123456789abcdef"),
+            (false, true, "0123456789abcdef0123456789abcdef"),
+        ] {
+            let start = client.create_pty_session(80, 24, "tab", requested.then_some(token));
+            let answer = async {
+                if requested {
+                    let mut probe = opened.recv().await.unwrap();
+                    assert!(matches!(probe.wait().await, Some(ChannelMsg::Exec { command, .. })
+                        if command == TMUX_PROBE.as_bytes()));
+                    if available {
+                        probe.data_bytes(format!("{TMUX_MARKER}\n")).await.unwrap();
+                    }
+                    probe.exit_status(if available { 0 } else { 1 }).await.unwrap();
+                    probe.eof().await.unwrap();
+                }
+                if !requested || !available {
+                    let mut probe = opened.recv().await.unwrap();
+                    assert!(matches!(probe.wait().await, Some(ChannelMsg::Exec { command, .. })
+                        if command == SHELL_VERSION_PROBE.as_bytes()));
+                    probe.data_bytes(format!("{BASH_VERSION_MARKER}5.2.0")).await.unwrap();
+                    probe.exit_status(0).await.unwrap();
+                    probe.eof().await.unwrap();
+                }
+                opened.recv().await.unwrap()
+            };
+            let (pty, mut channel) = tokio::join!(start, answer);
+            let pty = pty.unwrap();
+            assert_eq!(pty.tmux_session.as_deref(), (requested && available).then_some(token));
+            assert!(matches!(channel.wait().await, Some(ChannelMsg::RequestPty { .. })));
+            if requested && available {
+                let Some(ChannelMsg::Exec { command, .. }) = channel.wait().await else {
+                    panic!("expected tmux instead of a shell");
+                };
+                assert!(String::from_utf8(command).unwrap().contains(&format!("tmux new-session -A -s rshell-{token}")));
+                if token.starts_with(['f', 'e']) {
+                    assert!(matches!(channel.wait().await, Some(ChannelMsg::RequestShell { .. })));
+                }
+                if token.starts_with('e') {
+                    assert_eq!(pty.read_output(None).await, PtyRead::Ended(PtyEnd::Exited { exit_code: None }));
+                    assert!(matches!(channel.wait().await, Some(ChannelMsg::Close)));
+                    continue;
+                }
+                // The first data must be the user's input, even on a Bash host.
+                pty.input_tx.send(b"hello".to_vec()).await.unwrap();
+                assert!(matches!(channel.wait().await, Some(ChannelMsg::Data { data }) if data.as_ref() == b"hello"));
+            } else {
+                assert!(matches!(channel.wait().await, Some(ChannelMsg::RequestShell { .. })));
+                assert!(matches!(channel.wait().await, Some(ChannelMsg::Data { data }) if data.starts_with(b" stty echo;")));
+            }
+            if requested && available {
+                // Slow or parked readers may leave the output queue full.
+                let capacity = pty.output_rx.lock().await.max_capacity();
+                for _ in 0..=capacity {
+                    channel.data_bytes("data").await.unwrap();
+                }
+                while pty.output_rx.lock().await.len() < capacity {
+                    tokio::task::yield_now().await;
+                }
+            }
+            pty.cancel.cancel();
+            assert!(matches!(channel.wait().await, Some(ChannelMsg::Close)));
+        }
+        disconnect_gateway(&mut client, server).await;
+    }).await.expect("tmux PTY setup should complete");
 }

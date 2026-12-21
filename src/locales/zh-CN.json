@@ -170,6 +170,22 @@
     "tunnel": "{{name}}（隧道）",
     "hop": "{{name}}（第 {{hop}} 跳）"
   },
+  "sessionLogs": {
+    "title": "SSH 会话日志",
+    "enable": "记录 SSH 终端输出",
+    "privacy": "对本机所有 SSH 终端生效，包括已打开的会话。日志以明文保存，可能包含服务器回显的命令或敏感信息。R-Shell 不记录按键或 SSH 身份验证过程。",
+    "size": "单个文件大小上限（{{size}} MiB）",
+    "files": "保留文件总数（{{files}}）",
+    "retention": "文件达到大小上限后自动新建。所有会话共用保留数量，超出时优先删除最早的日志。关闭记录会保留已有文件。",
+    "open": "打开日志目录",
+    "openFailed": "无法打开 SSH 日志目录。",
+    "unavailable": "SSH 会话日志设置不可用。",
+    "saveFailed": "无法保存 SSH 会话日志设置。",
+    "load": "无法读取 SSH 日志设置，记录功能已关闭。",
+    "storage": "SSH 日志记录已停止。请检查目录权限和剩余空间，将记录开关关闭后重新打开并保存。",
+    "optOut": "本次运行已停止记录 SSH 日志。请在重启 R-Shell 前重新保存设置，否则可能会恢复记录。",
+    "overflow": "日志写入繁忙，部分 SSH 输出未能记录。"
+  },
   "localShell": {
     "open": "打开本地终端",
     "title": "本地终端",
@@ -422,6 +438,8 @@
     "advanced": {
       "terminalOnly": "仅终端",
       "terminalOnlyDesc": "适用于菜单式堡垒机。每个标签页都会重新登录，并且只打开终端。",
+      "tmuxRestore": "自动恢复 tmux 会话",
+      "tmuxRestoreDesc": "在此设备上，此已保存 SSH 连接的所有标签页共用一个会话。远端没有 tmux 时将打开普通终端。",
       "enableCompression": "启用压缩",
       "enableCompressionDesc": "压缩数据以改善慢速连接的性能",
       "keepAlive": "保持连接",
@@ -1653,6 +1671,28 @@
     "nextMatch": "下一个匹配 (F3)",
     "close": "关闭 (Esc)"
   },
+  "terminalBroadcast": {
+    "sharedTmux": "多个标签指向同一 tmux 会话。每个会话请只保留一个标签。",
+    "duplicateTmux": "重复的 tmux 会话",
+    "title": "广播输入",
+    "confirm": "确认广播目标",
+    "hint": "选择已连接的终端并准备一次粘贴。确认前不会发送任何内容。",
+    "warning": "请检查各终端的提示符。同一 tmux 会话只选一个标签。即使不追加回车，换行符（↵）也可能执行命令。",
+    "targets": "已选终端 · {{total}}",
+    "location": "第 {{group}} 组 · 标签 {{tab}}",
+    "clear": "清空选择",
+    "changed": "所选终端已发生变化，请重新选择目标。未发送任何内容。",
+    "empty": "请先打开终端并等待连接成功。",
+    "input": "发送内容",
+    "invalid": "请移除制表符、控制字符和文字方向控制符。",
+    "enter": "粘贴后追加回车",
+    "noEnter": "仅粘贴，不追加回车",
+    "reselect": "重新选择",
+    "send": "确认并发送",
+    "review": "核对目标",
+    "failed": "以下终端可能未完整收到输入，请检查后再重试。{{names}}",
+    "sent": "已发送至 {{total}} 个终端"
+  },
   "ptyTerminal": {
     "exitedWithSignal": "Shell 已因信号 {{signal}} 终止。",
     "terminalNotConnected": "终端未连接",
@@ -2023,6 +2063,15 @@
       "copy": "复制到剪贴板",
       "edit": "编辑",
       "delete": "删除"
+    },
+    "parameters": {
+      "hint": "用 {{parameter}} 在使用时填写参数，{{example}} 保存默认值，{{literal}} 保留字面花括号。请勿把密钥或密码写入默认值。",
+      "target": "终端 · {{name}}",
+      "help": "请填写所有参数并核对命令预览。含空格的值会自动加引号。关闭对话框后，快捷命令不会保留本次输入。",
+      "invalid": "请输入单个参数、路径或网址，去除换行、引号和 Shell 运算符。",
+      "invalidTemplate": "请检查参数的花括号。默认值中不能使用花括号，命令中请移除制表符、控制字符及文本方向控制符。",
+      "preview": "命令预览",
+      "changed": "终端或命令已更改，请重新打开快捷命令。"
     },
     "deleteConfirm": {
       "title": "删除命令片段",
@@ -2424,6 +2473,29 @@
     "tableColumns": "横向滚动查看更多列",
     "previousColumns": "查看前面的列",
     "nextColumns": "查看后面的列"
+  },
+  "namedWorkspaces": {
+    "title": "工作区",
+    "create": "保存当前工作区",
+    "name": "工作区名称",
+    "open": "打开“{{name}}”",
+    "actions": "“{{name}}”的操作",
+    "tabs_other": "{{count}} 个标签页",
+    "rename": "重命名工作区",
+    "delete": "删除工作区",
+    "update": "用当前标签页更新",
+    "saveHint": "将在本机保存 {{tabs}} 及分屏布局，跳过编辑器和未保存的连接（共 {{omitted}} 个）。",
+    "replaceHint": "用当前布局覆盖“{{name}}”吗？",
+    "deleteHint": "删除“{{name}}”吗？已打开的标签页和已保存的连接都会保留。",
+    "renameHint": "请为工作区选择一个未使用的名称。",
+    "openHint": "单击工作区即可打开，现有标签页会保留。",
+    "emptyHint": "打开已保存的连接、本地终端或看板后，即可保存工作区。",
+    "skipped": "已跳过 {{skipped}} 个不可用的标签页。连接或看板已删除，或连接协议已更改。",
+    "duplicate": "该名称已被使用。",
+    "readError": "无法读取本机工作区。已保存的数据未更改。",
+    "saveError": "无法保存更改。请检查剩余存储空间后重试。",
+    "targetChanged": "“{{name}}”的连接目标已更改，请核对后再连接。",
+    "changed": "其他窗口已更改工作区，请检查列表后重试。"
   },
   "dashboard": {
     "title": "看板",

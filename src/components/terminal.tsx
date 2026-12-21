@@ -13,6 +13,12 @@ import { Input } from './ui/input';
 import { loadAppearanceSettings, getTerminalOptions } from '../lib/terminal-config';
 import 'xterm/css/xterm.css';
 
+interface CommandResponse {
+  success: boolean;
+  output: string | null;
+  error: string | null;
+}
+
 interface TerminalProps {
   connectionId: string;
   connectionName: string;
@@ -120,10 +126,8 @@ export function Terminal({ connectionId, connectionName, host = 'localhost', use
           historyIndexRef.current = -1;
           
           try {
-            const res = await invoke('ssh_execute_command', { connection_id: connectionId, command });
-            // @ts-expect-error untyped response
-            if (res && res.success && res.output) {
-              // @ts-expect-error untyped response
+            const res = await invoke<CommandResponse>('ssh_execute_command', { connection_id: connectionId, command });
+            if (res.success && res.output) {
               const output = res.output;
               // Write output directly - xterm handles ANSI codes and convertEol handles newlines
               term.write(output);
@@ -132,10 +136,9 @@ export function Terminal({ connectionId, connectionName, host = 'localhost', use
                 term.write('\r\n');
               }
             } else {
-              // @ts-expect-error untyped response
               term.writeln(res.error ? `Error: ${res.error}` : 'No output');
             }
-          } catch (e: any) {
+          } catch (e) {
             term.writeln(`Invoke error: ${String(e)}`);
           }
           term.write('$ ');

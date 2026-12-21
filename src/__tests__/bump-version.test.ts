@@ -152,6 +152,11 @@ describe('version file readers', () => {
     expect(() => parsePackageJsonVersion('{}')).toThrow('no valid "version"');
   });
 
+  it.each(['null', '[]', '"2.7.0"', '{"version": 7}'])('reports the source file for invalid JSON version data %s', (content) => {
+    expect(() => parsePackageJsonVersion(content)).toThrow('package.json has no valid "version" field');
+    expect(() => parseTauriConfVersion(content)).toThrow('tauri.conf.json has no valid "version" field');
+  });
+
   it('reads Cargo.toml', () => {
     expect(parseCargoTomlVersion('[package]\nversion = "2.8.0-beta.1"\n')).toBe('2.8.0-beta.1');
     expect(() => parseCargoTomlVersion('[package]\nname = "x"\n')).toThrow('no "version = ..."');

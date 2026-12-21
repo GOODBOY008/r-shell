@@ -72,6 +72,27 @@ describe('isEditableTarget', () => {
   });
 });
 
+it('builds shortcuts after refs attach and replaces the handler on the next commit', () => {
+  function BoundShortcut({ run }: { run: (label: string) => void }) {
+    const target = React.useRef<HTMLButtonElement>(null);
+    useKeyboardShortcuts(() => {
+      const label = target.current?.textContent ?? '';
+      return [{ key: 'b', ctrlKey: true, handler: () => run(label), description: label }];
+    });
+    return <button ref={target}>Run</button>;
+  }
+
+  const first = vi.fn();
+  const second = vi.fn();
+  const view = render(<BoundShortcut run={first} />);
+  dispatchCtrlB(screen.getByRole('button'));
+  expect(first).toHaveBeenCalledWith('Run');
+  view.rerender(<BoundShortcut run={second} />);
+  dispatchCtrlB(screen.getByRole('button'));
+  expect(first).toHaveBeenCalledOnce();
+  expect(second).toHaveBeenCalledWith('Run');
+});
+
 describe('useKeyboardShortcuts editable targets', () => {
   it.each(['input', 'textarea', 'editable'])(
     'does not intercept shortcuts dispatched from %s',

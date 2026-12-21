@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
@@ -68,34 +68,25 @@ interface UpdaterProgressPayload {
   fallbackSource?: 'GitHub' | 'Cloudflare';
 }
 
-/** Read the user's "auto check for updates" preference from localStorage. */
-const isAutoCheckEnabled = () => {
-  try {
-    // The settings modal persists the full settings object (including
-    // checkUpdates) under this single key; see SettingsModal.handleSave.
-    const raw = localStorage.getItem(APP_SETTINGS_STORAGE_KEY);
-    if (!raw) return true; // default: enabled
-    const parsed = JSON.parse(raw);
-    return parsed.checkUpdates !== false;
-  } catch {
-    return true;
-  }
-};
-
-const getUpdateProxy = () => {
-  let parsed: unknown;
+function readSettings() {
   try {
     const raw = localStorage.getItem(APP_SETTINGS_STORAGE_KEY);
-    parsed = raw ? JSON.parse(raw) : {};
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
-    return undefined;
+    return {};
   }
+}
 
-  const updateProxy = parsed && typeof parsed === 'object' && 'updateProxy' in parsed
-    ? (parsed as { updateProxy?: unknown }).updateProxy
-    : undefined;
-  return normalizeUpdateProxy(updateProxy);
-};
+function isAutoCheckEnabled() {
+  const settings = readSettings();
+  return !('checkUpdates' in settings) || settings.checkUpdates !== false;
+}
+
+function getUpdateProxy() {
+  const settings = readSettings();
+  return normalizeUpdateProxy('updateProxy' in settings ? settings.updateProxy : undefined);
+}
 
 export function UpdateChecker({ checkSignal, openDialogSignal, onAnnouncement }: UpdateCheckerProps) {
   const { t } = useTranslation();
@@ -121,7 +112,6 @@ export function UpdateChecker({ checkSignal, openDialogSignal, onAnnouncement }:
   const lastSignalRef = useRef<number | undefined>(checkSignal);
   const lastOpenSignalRef = useRef<number | undefined>(openDialogSignal);
   const lastToastOpenSignalRef = useRef(0);
-  const busyRef = useRef(false);
   // Running app version, used to include it in the "up to date" toast. Kept in
   // a ref so the checkForUpdates closure always reads the latest value and a
   // failed lookup just falls back to the generic message.
@@ -138,7 +128,6 @@ export function UpdateChecker({ checkSignal, openDialogSignal, onAnnouncement }:
   const contextRef = useRef<UpdateContext>(DEFAULT_UPDATE_CONTEXT);
 
   const busy = status === 'downloading' || status === 'installing' || status === 'checking';
-  busyRef.current = busy;
   const readyToInstall = status === 'ready' || status === 'installing';
 
   const resetState = useCallback(() => {
@@ -157,9 +146,9 @@ export function UpdateChecker({ checkSignal, openDialogSignal, onAnnouncement }:
       .catch(() => { currentVersionRef.current = null; });
   }, []);
 
-  const checkForUpdates = useCallback(async (manual: boolean) => {
+  const checkForUpdates = useEffectEvent(async (manual: boolean) => {
     // Guard against concurrent checks (rapid clicks, overlapping auto+manual)
-    if (busyRef.current) {
+    if (busy) {
       return;
     }
 
@@ -320,7 +309,7 @@ export function UpdateChecker({ checkSignal, openDialogSignal, onAnnouncement }:
         notify.error(t('updateChecker.checkFailed'), { description: message });
       }
     }
-  }, [t, applyAnnouncement]);
+  });
 
   const handleDownload = useCallback(async () => {
     setFallbackSource(undefined);
@@ -352,7 +341,7 @@ export function UpdateChecker({ checkSignal, openDialogSignal, onAnnouncement }:
       setError(message);
       notify.error(t('updateChecker.downloadFailed'), { description: message });
     }
-  }, [t]);
+  }, [t, applyAnnouncement]);
 
   const handleInstall = useCallback(async () => {
     setStatus('installing');
@@ -373,7 +362,7 @@ export function UpdateChecker({ checkSignal, openDialogSignal, onAnnouncement }:
       setError(message);
       notify.error(t('updateChecker.installFailed'), { description: message });
     }
-  }, [t, applyAnnouncement]);
+  }, [t]);
 
   // Download progress from the Rust updater command.
   useEffect(() => {
@@ -449,7 +438,7 @@ export function UpdateChecker({ checkSignal, openDialogSignal, onAnnouncement }:
       clearTimeout(firstCheckTimer);
       clearInterval(interval);
     };
-  }, [checkForUpdates]);
+  }, []);
 
   useEffect(() => {
     if (typeof checkSignal === 'number') {
@@ -458,7 +447,7 @@ export function UpdateChecker({ checkSignal, openDialogSignal, onAnnouncement }:
         void checkForUpdates(true);
       }
     }
-  }, [checkSignal, checkForUpdates]);
+  }, [checkSignal]);
 
   // Outside entry points (MenuBar pill click, auto toast action) → open the
   // update dialog. The dialog-close reset clears updateInfo, so restore it

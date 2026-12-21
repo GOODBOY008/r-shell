@@ -121,7 +121,7 @@ async fn bitwarden_desktop_live_agent() {
                 "target"
             );
             let pty = client
-                .create_pty_session(80, 24, "bitwarden-e2e")
+                .create_pty_session(80, 24, "bitwarden-e2e", None)
                 .await
                 .unwrap();
             pty.input_tx

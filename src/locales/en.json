@@ -170,6 +170,22 @@
     "tunnel": "{{name}} (tunnel)",
     "hop": "{{name}} (jump host {{hop}})"
   },
+  "sessionLogs": {
+    "title": "SSH session logs",
+    "enable": "Record SSH terminal output",
+    "privacy": "Applies to all SSH terminals on this device, including open sessions. Logs are plain text. The server may echo commands or secrets. R-Shell does not record keystrokes or SSH authentication.",
+    "size": "Maximum file size ({{size}} MiB)",
+    "files": "Total files to keep ({{files}})",
+    "retention": "A new file starts at the size limit. The oldest files across all sessions are deleted first. Turning recording off keeps existing files.",
+    "open": "Open log folder",
+    "openFailed": "Could not open the SSH log folder.",
+    "unavailable": "SSH session log settings are unavailable.",
+    "saveFailed": "Could not save SSH session log settings.",
+    "load": "Could not read SSH log settings. Recording is off.",
+    "storage": "SSH recording stopped. Check folder access and free space, then switch recording off and back on and save.",
+    "optOut": "SSH recording has stopped for now. Save again before restarting R-Shell or recording may resume.",
+    "overflow": "Some SSH output could not be recorded because the log writer was busy."
+  },
   "localShell": {
     "open": "Open local terminal",
     "title": "Local terminal",
@@ -422,6 +438,8 @@
     "advanced": {
       "terminalOnly": "Terminal only",
       "terminalOnlyDesc": "For menu gateways. Each tab starts a new login and opens only the terminal.",
+      "tmuxRestore": "Automatically restore tmux",
+      "tmuxRestoreDesc": "On this device, tabs for this saved SSH connection share one session. If tmux is unavailable, a regular shell opens.",
       "enableCompression": "Enable Compression",
       "enableCompressionDesc": "Compress data to improve performance over slow connections",
       "keepAlive": "Keep Alive",
@@ -1659,6 +1677,28 @@
     "nextMatch": "Next Match (F3)",
     "close": "Close (Esc)"
   },
+  "terminalBroadcast": {
+    "sharedTmux": "Multiple tabs target the same tmux session. Keep only one selected per session.",
+    "duplicateTmux": "Shared tmux session",
+    "title": "Broadcast input",
+    "confirm": "Confirm broadcast targets",
+    "hint": "Choose connected terminals and prepare a single paste. Nothing is sent until you confirm.",
+    "warning": "Check each prompt. Select only one tab per shared tmux session. Newlines (↵) can run commands even without an extra Enter.",
+    "targets": "Selected terminals · {{total}}",
+    "location": "Group {{group}} · Tab {{tab}}",
+    "clear": "Clear selection",
+    "changed": "A selected terminal changed. Choose the targets again. No input was sent.",
+    "empty": "Open a terminal and wait for it to connect.",
+    "input": "Text to send",
+    "invalid": "Remove tabs, control characters and text direction overrides.",
+    "enter": "Append Enter after pasting",
+    "noEnter": "Paste without an extra Enter",
+    "reselect": "Choose again",
+    "send": "Confirm and send",
+    "review": "Review targets",
+    "failed": "Input may be incomplete on {{names}}. Check before retrying.",
+    "sent": "Input sent · {{total}}"
+  },
   "ptyTerminal": {
     "exitedWithSignal": "Shell terminated by signal {{signal}}.",
     "terminalNotConnected": "Terminal not connected",
@@ -2032,6 +2072,15 @@
       "copy": "Copy to clipboard",
       "edit": "Edit",
       "delete": "Delete"
+    },
+    "parameters": {
+      "hint": "Use {{parameter}} to ask for a value, {{example}} for a saved default or {{literal}} for literal braces. Keep secrets out of defaults.",
+      "target": "Terminal · {{name}}",
+      "help": "Fill in every value and check the preview. Values with spaces are quoted. Quick Commands discards your entries when you close this dialog.",
+      "invalid": "Enter a single argument, path or URL. Remove line breaks, quotes and shell operators.",
+      "invalidTemplate": "Check the parameter braces. Keep braces out of defaults and remove tabs, control characters and text direction overrides.",
+      "preview": "Command preview",
+      "changed": "The terminal or snippet changed. Open the snippet again to continue."
     },
     "deleteConfirm": {
       "title": "Delete snippet",
@@ -2435,6 +2484,30 @@
     "tableColumns": "Scroll to view more columns",
     "previousColumns": "Previous columns",
     "nextColumns": "Next columns"
+  },
+  "namedWorkspaces": {
+    "title": "Workspaces",
+    "create": "Save current workspace",
+    "name": "Workspace name",
+    "open": "Open {{name}}",
+    "actions": "Actions for {{name}}",
+    "tabs_one": "{{count}} tab",
+    "tabs_other": "{{count}} tabs",
+    "rename": "Rename workspace",
+    "delete": "Delete workspace",
+    "update": "Update from current tabs",
+    "saveHint": "Save {{tabs}} and the split layout on this device. Editors and unsaved connections are excluded ({{omitted}} skipped).",
+    "replaceHint": "Replace “{{name}}” with the current layout?",
+    "deleteHint": "Delete “{{name}}”? Open tabs and saved connections will stay intact.",
+    "renameHint": "Choose a unique name for this workspace.",
+    "openHint": "Click a workspace to open it alongside your current tabs.",
+    "emptyHint": "Open a saved connection, local terminal or dashboard to save your first workspace.",
+    "skipped": "A connection or dashboard was removed, or its protocol changed. Tabs skipped · {{skipped}}",
+    "duplicate": "This name is already in use.",
+    "readError": "Could not read the workspaces on this device. The saved data is unchanged.",
+    "saveError": "Could not save changes. Check available storage and try again.",
+    "targetChanged": "The target for “{{name}}” changed. Review it before connecting.",
+    "changed": "Workspaces changed in another window. Review the list and try again."
   },
   "dashboard": {
     "title": "Dashboards",

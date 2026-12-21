@@ -143,6 +143,22 @@ describe('ConnectionDialog stored-secret handling', () => {
     expect(ConnectionStorageManager.getConnection('conn-1')?.password).toBe(sealedPassword);
   });
 
+  it('discards an unsaved secret when a new login snapshot replaces the same connection', async () => {
+    ConnectionStorageManager.saveConnectionWithId('conn-1', baseConnection);
+    const props = { open: true, onOpenChange: vi.fn(), onConnect: vi.fn(), onSave: vi.fn() };
+    const view = render(<ConnectionDialog {...props} editingConnection={baseConnection} />);
+    fireEvent.mouseDown(screen.getByRole('tab', { name: 'Auth' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Change Password' }));
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'unsaved' } });
+
+    const retry = { ...baseConnection, password: 'decrypted' };
+    view.rerender(<ConnectionDialog {...props} editingConnection={retry} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(props.onSave).toHaveBeenCalledWith(expect.objectContaining({ password: '' })));
+    expect(ConnectionStorageManager.getConnection('conn-1')?.password).toBe(sealedPassword);
+    expect(mockInvoke.mock.calls.some(([cmd]) => cmd === 'credential_seal')).toBe(false);
+  });
+
   it('seals the password as typed, without trimming', async () => {
     ConnectionStorageManager.saveConnectionWithId('conn-1', baseConnection);
     renderDialog({ editingConnection: baseConnection });

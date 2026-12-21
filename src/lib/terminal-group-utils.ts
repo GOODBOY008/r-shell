@@ -1,3 +1,4 @@
+import type { TFunction } from 'i18next';
 import type { TerminalTab } from './terminal-group-types';
 
 // New session ids sort in creation order, including the numeric counter for
@@ -17,4 +18,18 @@ export function getTabDisplayName(tab: TerminalTab, groupTabs: TerminalTab[], la
     return comparison < 0 || (comparison === 0 && id < tab.id);
   });
   return `${label} (${preceding.length + 1})`;
+}
+
+const WINDOWS_SHELL_NAMES = new Map([
+  ['pwsh.exe', 'PowerShell'],
+  ['powershell.exe', 'Windows PowerShell'],
+  ['cmd.exe', 'CMD'],
+]);
+
+/** Use the same group-local duplicate numbers in the tab strip and input prompts. */
+export function getTerminalTabLabel(tab: TerminalTab, tabs: TerminalTab[], t: TFunction): string {
+  if (tab.tabType !== 'local-terminal') return getTabDisplayName(tab, tabs);
+  const shell = WINDOWS_SHELL_NAMES.get(tab.name.toLowerCase()) ?? tab.name;
+  const label = shell ? t('localShell.tabTitle', { shell }) : t('localShell.title');
+  return getTabDisplayName(tab, tabs, label);
 }

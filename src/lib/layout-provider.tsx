@@ -1,20 +1,6 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { LayoutConfig, LayoutManager } from './layout-config';
-
-interface LayoutContextType {
-  layout: LayoutConfig;
-  toggleLeftSidebar: () => void;
-  toggleRightSidebar: () => void;
-  toggleBottomPanel: () => void;
-  toggleZenMode: () => void;
-  setLeftSidebarSize: (size: number) => void;
-  setRightSidebarSize: (size: number) => void;
-  setBottomPanelSize: (size: number) => void;
-  applyPreset: (presetName: string) => void;
-  resetLayout: () => void;
-}
-
-const LayoutContext = createContext<LayoutContextType | undefined>(undefined);
+import { LayoutContext } from './layout-context';
 
 export function LayoutProvider({ children }: { children: React.ReactNode }) {
   const [layout, setLayout] = useState<LayoutConfig>(() => LayoutManager.loadLayout());
@@ -98,12 +84,4 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
       {children}
     </LayoutContext.Provider>
   );
-}
-
-export function useLayout() {
-  const context = useContext(LayoutContext);
-  if (!context) {
-    throw new Error('useLayout must be used within a LayoutProvider');
-  }
-  return context;
 }

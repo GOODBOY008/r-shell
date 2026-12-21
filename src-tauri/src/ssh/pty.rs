@@ -62,6 +62,9 @@ impl PtyExitTracker {
 
 #[derive(Debug)]
 pub struct PtySession {
+    /// Identity actually requested on this PTY after a successful probe. A
+    /// subsequent shell fallback keeps it to avoid duplicate broadcasts.
+    pub tmux_session: Option<String>,
     pub input_tx: mpsc::Sender<Vec<u8>>,
     pub output_rx: Arc<Mutex<mpsc::Receiver<Vec<u8>>>>,
     pub resize_tx: mpsc::Sender<(u32, u32)>,

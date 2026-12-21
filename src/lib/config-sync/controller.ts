@@ -2,6 +2,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { reviewLoginPolicies, type LoginConsent, type LoginReview } from './login-policy';
 import { minimumConnectionVersion } from '../connection-format';
+import { pruneTmuxPreferences } from '../tmux-restore';
 import { isPasswordSavingAllowed } from '../credential-crypto';
 import { applyLanguageFromPreference } from '../i18n';
 import { applyTheme, getSavedTheme } from '../utils';
@@ -105,6 +106,7 @@ export async function recoverConfigSync(): Promise<boolean> {
   if (!recovery) return false;
   writeStorageImage(recovery.image);
   await invoke('config_sync_finish_apply', { id: recovery.id });
+  pruneTmuxPreferences(recovery.image['r-shell-connections']);
   return true;
 }
 
@@ -251,6 +253,7 @@ export async function commitSync(choices: SyncChoices, automatic = false, loginC
     writeStorageImage(after);
     await invoke('config_sync_ack', { id: batch.id });
     await invoke('config_sync_finish_apply', { id: batch.id }); journalId = null;
+    pruneTmuxPreferences(after['r-shell-connections']);
     const now = new Date().toISOString();
     try { localStorage.setItem(LAST_SUCCESS, now); } catch { /* Nonessential status metadata. */ }
     observedImage = readStorageImage(); observedRecords = stable(recordsNow());

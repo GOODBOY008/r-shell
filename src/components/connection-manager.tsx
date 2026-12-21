@@ -93,6 +93,30 @@ interface ConnectionManagerProps {
 type DropPosition = 'before' | 'after' | 'inside';
 const ROOT_DROP_ID = '__root__';
 
+// Keep relative times fresh without re-rendering the whole tree every minute.
+function LastConnected({ iso }: { iso: string }) {
+  const { t } = useTranslation();
+  const [now, setNow] = useState(Date.now);
+  const date = new Date(iso);
+  const elapsedMs = now - date.getTime();
+  const recent = elapsedMs < 24 * 60 * 60_000;
+
+  useEffect(() => {
+    if (!recent) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, [recent]);
+
+  if (Number.isNaN(elapsedMs)) return null;
+  if (elapsedMs < 60_000) return t('welcome.timeAgo.justNow');
+  const minutes = Math.floor(elapsedMs / 60_000);
+  if (minutes < 60) return t('welcome.timeAgo.minutes', { count: minutes });
+  if (recent) return t('welcome.timeAgo.hours', { count: Math.floor(minutes / 60) });
+  // A fixed YYYY-MM-DD HH:mm is unambiguous across locales.
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 export function ConnectionManager({
   onConnectionSelect,
   onConnectionConnect,
@@ -126,23 +150,6 @@ export function ConnectionManager({
     const tree = ConnectionStorageManager.buildConnectionTree(activeConnections);
     return tree.length > 0 ? applyCollapsedState(tree, loadCollapsedFolderIds()) : [];
   }, [activeConnections]);
-
-  // Relative "n min/hours ago" (shared with the welcome screen) for recent
-  // timestamps; a fixed YYYY-MM-DD HH:mm date beyond a day — locale-default
-  // formatting is ambiguous (08/05 vs 05/08) and verbose.
-  const formatLastConnected = (iso: string): string => {
-    const then = new Date(iso).getTime();
-    if (Number.isNaN(then)) return '';
-    const elapsedMs = Date.now() - then;
-    if (elapsedMs < 60_000) return t('welcome.timeAgo.justNow');
-    const minutes = Math.floor(elapsedMs / 60_000);
-    if (minutes < 60) return t('welcome.timeAgo.minutes', { count: minutes });
-    const hours = Math.floor(minutes / 60);
-    if (hours < 24) return t('welcome.timeAgo.hours', { count: hours });
-    const d = new Date(iso);
-    const pad = (n: number) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  };
 
   const [connections, setConnections] = useState<ConnectionNode[]>(loadConnections);
 
@@ -1137,7 +1144,7 @@ export function ConnectionManager({
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-medium">{t(selectedWeb ? 'webConnection.tree.lastOpened' : 'connectionDetails.lastConnected')}</span>
                     <span className="text-xs">
-                      {formatLastConnected(selectedConnection.lastConnected)}
+                      <LastConnected key={selectedConnection.lastConnected} iso={selectedConnection.lastConnected} />
                     </span>
                   </div>
                 )}

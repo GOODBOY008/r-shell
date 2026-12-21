@@ -218,7 +218,10 @@ describe('quick connect from Recent Connections', () => {
       expect.objectContaining({ id: 'conn-x', protocol }),
     ]);
     expect(screen.queryByRole('dialog')).toBeNull();
-    expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd.startsWith('ssh_'))).toHaveLength(0);
+    // The only SSH-related call is the app-wide, read-only startup check.
+    expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd.startsWith('ssh_'))).toEqual([
+      ['ssh_session_log_settings', { config: null }],
+    ]);
   });
 
   it('opens Serial from the File menu and cancels the pending device open on tab close', async () => {
@@ -235,7 +238,10 @@ describe('quick connect from Recent Connections', () => {
     await act(async () => { pending.resolve(); });
     expect(lifecycle.stateHistory.at(-1)?.groups['group-1'].tabs).toHaveLength(0);
     expect(lifecycle.toast.error).not.toHaveBeenCalled();
-    expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd.startsWith('ssh_'))).toHaveLength(0);
+    // The only SSH-related call is the app-wide, read-only startup check.
+    expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd.startsWith('ssh_'))).toEqual([
+      ['ssh_session_log_settings', { config: null }],
+    ]);
   });
 
   it('starts only one backend connect and ends with a single tab on double-click', async () => {

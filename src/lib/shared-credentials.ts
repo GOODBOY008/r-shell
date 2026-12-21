@@ -5,6 +5,7 @@ import { ConnectionStorageManager, getStorageCorruption, type ConnectionData } f
 import { CREDENTIALS_KEY, credentialError, getCredentials, parseCredentials, stripLinkedSecrets, validTargetCredentialLinks, withCredentialNames, type SharedCredential } from './credential-links';
 import { CREDENTIAL_LINKS, LINK_FIELDS } from './credential-transfer';
 import { isMacScreenSharing } from './vnc-auth';
+import { pruneTmuxPreferences } from './tmux-restore';
 
 export { CREDENTIALS_KEY, getCredentials, parseCredentials, stripLinkedSecrets, withCredentialNames, type SharedCredential };
 const CHANGED = 'rshell-shared-credentials-changed';
@@ -185,6 +186,8 @@ export async function saveCredential(input: CredentialInput): Promise<SharedCred
     password, updatedAt: new Date().toISOString(),
   };
   persist(old ? entries.map(c => c === old ? entry : c) : [...entries, entry]);
+  // The login account can change without writing any saved connection.
+  if (old && old.username !== entry.username) pruneTmuxPreferences(localStorage.getItem(CONNECTIONS));
   return entry;
 }
 

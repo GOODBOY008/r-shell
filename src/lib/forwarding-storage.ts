@@ -6,7 +6,18 @@ import { defaultForwardRuleName, startForward, type ForwardRule } from './port-f
 
 // A saved ID can be repointed while its original SSH tab stays connected.
 // The original session may still stop its own runs and use temporary rules.
-const sessionRoutes = new Map<string, string>();
+const sessionRoutes = new Map<string, { key: string; endpoint: string }>();
+
+/** Each successful login has a new identity, even when the address is unchanged. */
+export function sshSessionRoute(sessionId: string) {
+  return sessionRoutes.get(sessionId);
+}
+
+/** A pending handshake or open PTY may predate a saved host edit. */
+export function tmuxSessionForTab(sessionId: string, savedId: string): string | undefined {
+  const route = sessionRoutes.get(sessionId)?.key;
+  return route ? ConnectionStorageManager.getTmuxSession(savedId, route) : undefined;
+}
 
 export function forgetForwardSession(sessionId: string) {
   sessionRoutes.delete(sessionId);
@@ -25,7 +36,7 @@ function savedSshConnection(id?: string | null, sessionId?: string | null) {
   const saved = id ? ConnectionStorageManager.getConnection(id) : undefined;
   if (saved?.protocol !== 'SSH') return undefined;
   const connection = savedForwardingRoute(saved);
-  const route = sessionId && sessionRoutes.get(sessionId);
+  const route = sessionId && sessionRoutes.get(sessionId)?.key;
   return connection && (!route || forwardingRouteKey(connection) === route) ? connection : undefined;
 }
 
@@ -95,7 +106,9 @@ export function startSavedForwards(
 ): void {
   if (connection.protocol !== 'SSH') return;
   const route = forwardingRouteKey(connection);
-  sessionRoutes.set(sessionId, route);
+  const { host, username, port } = connection;
+  const address = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  sessionRoutes.set(sessionId, { key: route, endpoint: `SSH ${username}@${address}:${port || 22}` });
   // Re-read after the handshake so deleting the connection, changing hosts
   // or disabling a rule while login was pending takes effect immediately.
   const saved = savedSshConnection(connection.id);

@@ -1,5 +1,5 @@
 import { useCommandShortcuts } from '@/lib/keyboard-shortcuts';
-import { useState, useEffect, useLayoutEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useEffectEvent, useLayoutEffect, useCallback, useRef } from "react";
 import { useTranslation } from 'react-i18next';
 import { emit, listen } from "@tauri-apps/api/event";
 import { EDITOR_FILE_SAVED_EVENT, EDITOR_FILE_STATE_EVENT, EDITOR_FILE_STATE_REQUEST_EVENT, type EditorFileSavedEvent, type EditorFileStateEvent } from "@/lib/editor-windows-store";
@@ -85,7 +85,12 @@ function FileBrowserSession({
   const [remotePath, setRemotePath] = useState<string>();
   const localPanelRef = useRef<FilePanelRef>(null);
   const remotePanelRef = useRef<FilePanelRef>(null);
-  const wasActiveRef = useRef(false);
+  const [wasActive, setWasActive] = useState(isActive);
+  if (isActive !== wasActive) {
+    setWasActive(isActive);
+    // On narrow screens the other pane is hidden and cannot receive focus.
+    if (isActive && !isConnected) setActivePanel("local");
+  }
 
   const drag = useRef<FilePanelDrag | null>(null);
   const focusAfterSwitch = useRef(false);
@@ -108,17 +113,14 @@ function FileBrowserSession({
 
   // Tab contents stay mounted. Restore the chosen pane when its tab becomes
   // active, without moving focus away from an input the user just clicked.
-  useEffect(() => {
-    const activated = isActive && !wasActiveRef.current;
-    wasActiveRef.current = isActive;
-    if (!activated || rootRef.current?.contains(document.activeElement)) return;
-    if (!isConnected && activePanel === 'remote') {
-      focusAfterSwitch.current = true;
-      setActivePanel('local');
-    } else {
+  const focusActivePane = useEffectEvent(() => {
+    if (!rootRef.current?.contains(document.activeElement)) {
       (activePanel === 'local' ? localPanelRef : remotePanelRef).current?.focus();
     }
-  }, [isActive, activePanel, isConnected]);
+  });
+  useEffect(() => {
+    if (isActive) focusActivePane();
+  }, [isActive]);
 
   const [editorStates, setEditorStates] = useState<Record<string, EditorFileStateEvent['state']>>({});
 

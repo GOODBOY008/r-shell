@@ -111,6 +111,8 @@ fn main() {
             "managed_key_import",
             "managed_key_update",
             "managed_key_delete",
+            "ssh_session_log_settings",
+            "open_ssh_session_logs",
             "list_ssh_key_passphrases",
             "local_shell_start",
             "local_shell_close",
