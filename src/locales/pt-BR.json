@@ -1,4 +1,15 @@
 {
+  "loginPolicySync": {
+    "title": "Revisar alterações no login manual",
+    "description": "Estas alterações removem requisitos de login manual. O login em segundo plano pode acionar a verificação, inclusive com códigos de uso único. Confirmar não inicia um login.",
+    "auto": "Manual → automático",
+    "default": "Manual → padrão",
+    "removed": "Exigência de login manual removida",
+    "allowed": "Login em segundo plano permitido",
+    "restricted": "Login manual ainda obrigatório",
+    "confirm": "Permitir estas alterações",
+    "stale": "As conexões ou credenciais mudaram. Revise a importação novamente."
+  },
   "webConnection": {
     "form": {
       "new": "Nova conexão Web",

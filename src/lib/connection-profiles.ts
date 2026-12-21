@@ -1,5 +1,7 @@
 import { displayCredentials, stripLinkedSecrets, withCredentialNames } from './credential-links';
 import { transferLinks } from './credential-transfer';
+import { minimumConnectionVersion, validateArchivedPolicy } from './connection-format';
+import { requireImportConsent, type ConfirmLoginPolicy } from './login-policy-review';
 import type { SshExtendedOptions } from '@/lib/ssh-options';
 /**
  * Connection Profile Management
@@ -24,6 +26,24 @@ export interface ConnectionProfile extends SshExtendedOptions {
 }
 
 const STORAGE_KEY = 'r-shell-connection-profiles';
+
+// Older readers accept arrays only. Refuse unversioned policy fields so
+// ignoring a wrapper can never silently drop manual login requirements.
+export function serializeProfiles(profiles: ConnectionProfile[]): string {
+  for (const row of profiles) validateArchivedPolicy(row, 6);
+  return JSON.stringify(profiles.some(row => minimumConnectionVersion(row) === 6)
+    ? { kind: 'r-shell-profiles', version: 6, profiles } : profiles, null, 2);
+}
+
+function parseProfiles(json: string): ConnectionProfile[] {
+  const file = JSON.parse(json) as { kind?: unknown; version?: unknown; profiles?: unknown };
+  const wrapped = file?.kind === 'r-shell-profiles' && file.version === 6;
+  const profiles = wrapped ? file.profiles : file;
+  if (!Array.isArray(profiles)) throw new Error('Invalid profile archive');
+  const rows = profiles as ConnectionProfile[];
+  for (const row of rows) validateArchivedPolicy(row, wrapped ? 6 : 1);
+  return rows;
+}
 
 export class ConnectionProfileManager {
   /**
@@ -107,7 +127,7 @@ export class ConnectionProfileManager {
     const profiles = this.getProfiles().map(profile =>
       transferLinks(withoutSecrets(withCredentialNames(profile, credentials)))
     );
-    return JSON.stringify(profiles, null, 2);
+    return serializeProfiles(profiles);
   }
 
   /**
@@ -116,16 +136,14 @@ export class ConnectionProfileManager {
   static importProfiles(
     json: string, merge: boolean = false, importedIds?: ReadonlyMap<string, string>,
     importedCredentialIds?: ReadonlyMap<string, string>,
+    confirmLoginPolicy?: ConfirmLoginPolicy,
   ): number {
     try {
-      const imported = JSON.parse(json) as ConnectionProfile[];
-      
-      if (!Array.isArray(imported)) {
-        throw new Error('Invalid JSON format');
-      }
-      
-      const profiles = merge ? this.getProfiles() : [];
-      
+      const imported = parseProfiles(json);
+      const existing = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '[]') as ConnectionProfile[];
+      requireImportConsent(existing, imported, merge, confirmLoginPolicy);
+      const profiles = merge ? existing : [];
+
       // Add imported profiles with new IDs to avoid conflicts. Bundles may
       // predate export sanitization — never persist secrets coming from
       // outside (storage secrets are handled by the startup seal migration).

@@ -1,4 +1,15 @@
 {
+  "loginPolicySync": {
+    "title": "Sprawdź zmiany logowania ręcznego",
+    "description": "Te zmiany znoszą wymóg ręcznego logowania. Logowanie w tle może uruchomić weryfikację, także kodem jednorazowym. Samo potwierdzenie nie rozpoczyna logowania.",
+    "auto": "Ręczne → automatyczne",
+    "default": "Ręczne → domyślne",
+    "removed": "Usunięto wymóg ręcznego logowania",
+    "allowed": "Logowanie w tle dozwolone",
+    "restricted": "Nadal wymagane logowanie ręczne",
+    "confirm": "Zezwól na te zmiany",
+    "stale": "Połączenia lub dane logowania uległy zmianie. Sprawdź import ponownie."
+  },
   "webConnection": {
     "form": {
       "new": "Nowe połączenie WWW",

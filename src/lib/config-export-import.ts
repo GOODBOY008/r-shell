@@ -21,7 +21,8 @@ import {
   type ConnectionData,
   type ConnectionFolder,
 } from './connection-storage';
-import { minimumConnectionVersion, validateArchivedVnc } from './connection-format';
+import { importLoginPolicyChanges, LoginPolicyReviewError, type LoginPolicyChange } from './login-policy-review';
+import { minimumConnectionVersion, validateArchivedPolicy, validateArchivedVnc } from './connection-format';
 import { normalizeWebConnection, rejectWebData } from './web-connection';
 import {
   SECRET_FIELDS,
@@ -35,7 +36,7 @@ import {
   type ConnectionSecrets,
   type SecretValues,
 } from './credential-crypto';
-import { ConnectionProfileManager, type ConnectionProfile } from './connection-profiles';
+import { ConnectionProfileManager, serializeProfiles, type ConnectionProfile } from './connection-profiles';
 import {
   loadAppearanceSettings,
   saveAppearanceSettings,
@@ -174,16 +175,19 @@ function referencesManagedKey(value: unknown): boolean {
 // Keep the original public metadata intact until the archive is authenticated.
 function validateBundle(bundle: ConfigBundle): ConfigBundle {
   const { version, data } = bundle;
-  if (![1, 2, 3, 4, 5].includes(version)) throw new Error('Unsupported configuration backup.');
+  if (![1, 2, 3, 4, 5, 6].includes(version)) throw new Error('Unsupported configuration backup.');
   if (data.connections) {
     if (!Array.isArray(data.connections.connections)) throw new Error('Invalid connections list.');
     for (const row of data.connections.connections) {
+      validateArchivedPolicy(row, version);
       validateArchivedVnc(row, version);
       if (version >= 4 && row?.protocol === 'WEB') normalizeWebConnection(row);
       else rejectWebData(row);
     }
   }
+  if (data.profiles !== undefined && !Array.isArray(data.profiles)) throw new Error('Invalid profiles list.');
   for (const profile of data.profiles ?? []) {
+    validateArchivedPolicy(profile, version);
     validateArchivedVnc(profile, version);
     rejectWebData(profile);
   }
@@ -364,6 +368,8 @@ export class WrongPassphraseError extends Error {
 }
 
 export interface ImportOptions {
+  /** Omission always refuses a relaxation. Never reuse a prior answer. */
+  confirmLoginPolicy?: (changes: LoginPolicyChange[]) => Promise<boolean>;
   merge?: boolean;
   /** Passphrase for the bundle's credentials block; absent = skip the block. */
   credentialsPassphrase?: string;
@@ -514,7 +520,7 @@ export async function recoverManagedBackup(): Promise<boolean> {
  */
 export async function applyConfigBundle(
   bundle: ConfigBundle,
-  { merge = false, credentialsPassphrase, skipCredentials = false }: ImportOptions = {},
+  { merge = false, credentialsPassphrase, skipCredentials = false, confirmLoginPolicy }: ImportOptions = {},
 ): Promise<ImportResult> {
   let managedImportId: string | undefined;
   try {
@@ -529,6 +535,8 @@ export async function applyConfigBundle(
       language: false,
     };
 
+    // Keep the exact file and merge mode being reviewed across async prompts.
+    bundle = structuredClone(bundle);
     const { data } = validateBundle(bundle);
     // Manual imports allocate new profile IDs. Rebind the host reference so
     // this restored configuration can subsequently join a cloud space.
@@ -593,38 +601,14 @@ export async function applyConfigBundle(
       }
     }
 
-    if (bundle.version >= 2) {
-      const include = 'managedKeys' in data && !skipCredentials;
-      if (include && (!credentialsPassphrase || !isBackupSealed(data.managedKeys))) {
-        throw new WrongPassphraseError();
-      }
-      const id = crypto.randomUUID();
-      try {
-        await invoke('managed_backup_stage', {
-          id, before: backupBeforeImage(data), metadata: credentialMetadata(bundle),
-          sealed: include ? data.managedKeys : null, passphrase: include ? credentialsPassphrase : null,
-          remember: isPasswordSavingAllowed() && data.appSettings?.allowPasswordSaving !== false,
-        });
-      } catch (error) {
-        if (String(error).includes('BACKUP_AUTH')) throw new WrongPassphraseError();
-        throw error;
-      }
-      managedImportId = id;
-    }
-
     // 3a. Connections + folders -------------------------------------------------
+    const locallySealedCredentials = new Map<string, ConnectionSecrets>();
     if (data.connections) {
       // Re-seal restored secrets with this machine's master key separately
       // from the untrusted JSON, whose secret fields are stripped on import.
-      const payload = profileIds.size ? {
-        ...data.connections,
-        connections: data.connections.connections.map(connection => connection.profileId && profileIds.has(connection.profileId)
-          ? { ...connection, profileId: profileIds.get(connection.profileId) } : connection),
-      } : data.connections;
-      const locallySealedCredentials = new Map<string, ConnectionSecrets>();
-      if (Object.keys(restored).length > 0 && Array.isArray(payload.connections)) {
+      if (Object.keys(restored).length > 0 && Array.isArray(data.connections.connections)) {
         // Complete key initialization and every seal before writing anything.
-        for (const connection of payload.connections) {
+        for (const connection of data.connections.connections) {
           if (!Object.prototype.hasOwnProperty.call(restored, connection.id)) continue;
           const secrets = restored[connection.id];
           const localSecrets: ConnectionSecrets = await sealBackupSecrets(secrets);
@@ -644,27 +628,81 @@ export async function applyConfigBundle(
         }
       }
       if (importedIds) {
-        for (const c of payload.connections) {
+        for (const c of data.connections.connections) {
           const values = locallySealedCredentials.get(c.id);
           if (values && (hasSecret(values) || values.jumpHosts?.some(hasSecret))) continue;
           if (LINK_FIELDS.some(field => c[field]) || c.jumpHosts?.some(hop => hop.credentialId)) result.credentials += 1;
         }
       }
+    }
+
+    // Review both stores as one decision before opening a journal or writing
+    // any category. The two standalone importers repeat their own checks.
+    const before = backupBeforeImage(data);
+    const credentialState = localStorage.getItem(CREDENTIALS_KEY);
+    const stale = () => Object.entries(before).some(([key, value]) => localStorage.getItem(key) !== value)
+      || localStorage.getItem(CREDENTIALS_KEY) !== credentialState;
+    const connectionChanges = data.connections
+      ? importLoginPolicyChanges(ConnectionStorageManager.getConnections(), data.connections.connections, merge) : [];
+    const profileChanges = data.profiles
+      ? importLoginPolicyChanges(ConnectionProfileManager.getProfiles(), data.profiles, merge) : [];
+    const changes = [...connectionChanges, ...profileChanges];
+    if (changes.length) {
+      if (!confirmLoginPolicy) throw new LoginPolicyReviewError('required');
+      if (await confirmLoginPolicy(structuredClone(changes)) !== true) throw new LoginPolicyReviewError('cancelled');
+      if (stale()) throw new LoginPolicyReviewError('stale');
+    }
+    const reviewed = (expected: LoginPolicyChange[]) => (actual: LoginPolicyChange[]) =>
+      JSON.stringify(expected) === JSON.stringify(actual);
+
+    if (bundle.version >= 2) {
+      const include = 'managedKeys' in data && !skipCredentials;
+      if (include && (!credentialsPassphrase || !isBackupSealed(data.managedKeys))) {
+        throw new WrongPassphraseError();
+      }
+      const id = crypto.randomUUID();
+      try {
+        await invoke('managed_backup_stage', {
+          id, before, metadata: credentialMetadata(bundle),
+          sealed: include ? data.managedKeys : null, passphrase: include ? credentialsPassphrase : null,
+          remember: isPasswordSavingAllowed() && data.appSettings?.allowPasswordSaving !== false,
+        });
+      } catch (error) {
+        if (String(error).includes('BACKUP_AUTH')) throw new WrongPassphraseError();
+        throw error;
+      }
+      // No local write has happened yet. Discard a stale journal instead
+      // of recovering its before-image over a concurrent edit.
+      if (stale()) {
+        await invoke('managed_backup_finish', { id });
+        throw new LoginPolicyReviewError('stale');
+      }
+      managedImportId = id;
+    }
+
+    if (data.connections) {
+      const payload = profileIds.size ? {
+        ...data.connections,
+        connections: data.connections.connections.map(connection => connection.profileId && profileIds.has(connection.profileId)
+          ? { ...connection, profileId: profileIds.get(connection.profileId) } : connection),
+      } : data.connections;
       result.connections = ConnectionStorageManager.importConnections(
         serializeConnections(payload),
         merge,
         locallySealedCredentials,
         importedIds,
+        reviewed(connectionChanges),
       );
     }
 
     // 3b. Connection profiles ---------------------------------------------------
     if (data.profiles && Array.isArray(data.profiles)) {
       const importedCount = ConnectionProfileManager.importProfiles(
-        JSON.stringify(data.profiles),
+        serializeProfiles(data.profiles),
         merge,
         profileIds,
         importedIds,
+        reviewed(profileChanges),
       );
       result.profiles = importedCount;
     }
@@ -703,6 +741,11 @@ export async function applyConfigBundle(
       // user's custom bindings. Then drop keys whose controls were removed
       // (issue #163) so importing an older config cannot resurrect dead
       // settings that nothing consumes.
+      // Preserve this device's disabled background entry points.
+      const previousSettings = JSON.parse(before[APP_SETTINGS_STORAGE_KEY] ?? '{}') as Record<string, unknown>;
+      for (const key of ['restoreSessionsOnStartup', 'autoReconnect']) {
+        if (previousSettings?.[key] === false) data.appSettings[key] = false;
+      }
       migrateLegacyShortcutBindings(data.appSettings);
       stripRemovedSettingsKeys(data.appSettings);
       localStorage.setItem(
@@ -759,6 +802,7 @@ export async function applyConfigBundle(
     return result;
   } catch (error) {
     if (managedImportId) await recoverManagedBackup();
+    if (error instanceof LoginPolicyReviewError) throw error;
     console.error('[config-import] Failed:', error);
     throw error;
   }
