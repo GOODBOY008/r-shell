@@ -117,6 +117,7 @@ pub struct StandaloneSftpClient {
     /// Connection configuration, kept so bulk transfers can dial additional
     /// independent SSH connections (parallel segmented transfer).
     config: Option<SftpConfig>,
+    extra_connections: crate::ssh::login::Expansion,
 }
 
 /// Authenticate a freshly connected session per `config` — shared by
@@ -191,6 +192,7 @@ impl StandaloneSftpClient {
             session: None,
             sftp: None,
             config: None,
+            extra_connections: Default::default(),
         }
     }
 
@@ -216,6 +218,7 @@ impl StandaloneSftpClient {
         .await?;
 
         authenticate_sftp_session(&mut ssh_session, config).await?;
+        crate::ssh::login::authenticated(None)?;
 
         let session = Arc::new(ssh_session);
 
@@ -227,6 +230,7 @@ impl StandaloneSftpClient {
         Ok(Self {
             session: Some(session),
             sftp: Some(sftp),
+            extra_connections: crate::ssh::login::expansion(),
             config: Some(SftpConfig {
                 host_key_policy: config.host_key_policy.after_connect(),
                 ..config.clone()
@@ -316,10 +320,7 @@ impl StandaloneSftpClient {
                 Ok::<_, anyhow::Error>(Arc::new(session))
             }
         });
-        let raced = tokio::select! {
-            results = futures::future::join_all(dials) => results,
-            _ = cancel.cancelled() => return Vec::new(),
-        };
+        let raced = self.extra_connections.collect(cancel, dials).await;
         raced
             .into_iter()
             .filter_map(|r| match r {

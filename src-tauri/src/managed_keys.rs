@@ -748,6 +748,10 @@ impl ManagedAuth {
             passphrases,
         }
     }
+    pub(crate) fn set_reply(&mut self, reply: crate::ssh::auto_auth::AuthReply) {
+        self.reply = Some(reply);
+    }
+
     pub(crate) async fn unlock(&self, id: &str) -> anyhow::Result<(PrivateKey, Option<String>)> {
         let vault = self.vault.clone();
         let id = id.to_owned();

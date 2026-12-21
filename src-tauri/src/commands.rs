@@ -6,7 +6,8 @@ use crate::os_keypath::resolve_private_key_path;
 use crate::proxy::ProxyRequest;
 use crate::sftp_client::{FileEntry, FileEntryType, SftpConfig};
 use crate::sftp_transfer;
-use crate::ssh::auth_prompt::{self, PromptEvent, PromptSink};
+use crate::ssh::auth_prompt;
+use crate::ssh::login::{self, Origin, Policy};
 use crate::ssh::passphrase_store::{PassphraseAttempt, PassphraseStore, SavedKeyPassphrase};
 use crate::ssh::{
     AuthMethod, HostKeyChanged, HostKeyPolicy, SshConfig, TunnelConfig,
@@ -22,6 +23,22 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct IdentityRequest {
+    #[serde(default)]
+    login_origin: Origin,
+    #[serde(default)]
+    saved_connection_id: Option<String>,
+    #[serde(default)]
+    login_revision: Option<String>,
+    #[serde(default)]
+    reuse_only: bool,
+    #[serde(default)]
+    login_policy: Option<Policy>,
+    #[serde(default)]
+    tunnel_login_policy: Option<Policy>,
+    #[serde(default)]
+    sealed_secrets: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    resume_id: Option<String>,
     pub identity_files: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_key_id: Option<String>,
@@ -301,8 +318,21 @@ pub struct CommandResponse {
 
 /// `ssh_connect` result. Same shape as `CommandResponse` plus the details
 /// of a refused host key, so the UI can offer to trust the new key.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct SshConnectResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_connection_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_attempt_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_hop_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_id: Option<String>,
+    pub needs_reconnect: bool,
+    pub credential_error: bool,
+    pub authentication_started: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_field: Option<String>,
     pub success: bool,
     pub output: Option<String>,
     pub error: Option<String>,
@@ -358,34 +388,149 @@ pub async fn preview_ssh_config_import(
         })?
 }
 
-// Only the main window owns login decisions. Keep window handles out of
-// persistent SSH clients and the transport configuration used for leases.
-fn prompt_sink(app: tauri::AppHandle) -> PromptSink {
-    Arc::new(move |event| {
-        match event {
-            PromptEvent::Ask(prompt) => app.emit_to("main", "ssh-auth-prompt", prompt)?,
-            PromptEvent::Closed(id) => app.emit_to(
-                "main",
-                "ssh-auth-prompt-closed",
-                serde_json::json!({ "id": id }),
-            )?,
+fn manual_route(
+    identity: &IdentityRequest,
+    menu: bool,
+    hops: Option<&[crate::ssh_config::SshEndpoint]>,
+    tunnel: Option<bool>,
+) -> bool {
+    identity.login_policy.map_or(menu, |p| p == Policy::Manual)
+        || hops.map_or_else(
+            || tunnel == Some(true) && identity.tunnel_login_policy == Some(Policy::Manual),
+            |hops| hops.iter().any(|h| h.login_policy == Some(Policy::Manual)),
+        )
+}
+
+impl ConnectRequest {
+    /// Resolve storage values only after identifying the effective fields.
+    /// Never reinterpret a typed password based on its shape.
+    fn open_saved(&mut self, open: impl Fn(&str) -> Result<String, String>) -> Result<(), String> {
+        let mut stored = std::mem::take(&mut self.identity.sealed_secrets);
+        let mut read = |field: &str, value: &mut Option<String>| -> Result<(), String> {
+            if let Some(sealed) = stored.remove(field) {
+                if value.is_some() {
+                    return Err(field.into());
+                }
+                *value = Some(open(&sealed).map_err(|_| field.to_owned())?);
+            }
+            Ok(())
+        };
+        match self.auth_method.as_str() {
+            "password" => read("password", &mut self.password)?,
+            "publickey" if self.identity.managed_key_id.is_none() => {
+                read("passphrase", &mut self.passphrase)?
+            }
+            _ => {}
+        }
+        let tunneled = self
+            .jump_hosts
+            .as_ref()
+            .map_or(self.tunnel_enabled == Some(true), |h| !h.is_empty());
+        if !tunneled && matches!(self.proxy.proxy_type.as_deref(), Some("http" | "socks5")) {
+            read("proxyPassword", &mut self.proxy.proxy_password)?;
+        }
+        if let Some(hops) = &mut self.jump_hosts {
+            for (i, hop) in hops.iter_mut().enumerate() {
+                match hop.auth_method.as_str() {
+                    "password" => read(&format!("password.{i}"), &mut hop.password)?,
+                    "publickey" if hop.managed_key_id.is_none() => {
+                        read(&format!("passphrase.{i}"), &mut hop.passphrase)?
+                    }
+                    _ => {}
+                }
+            }
+        } else if tunneled {
+            match self.tunnel_auth_method.as_deref().unwrap_or("password") {
+                "password" => read("tunnelPassword", &mut self.tunnel_password)?,
+                "publickey" if self.identity.tunnel_managed_key_id.is_none() => {
+                    read("tunnelPassphrase", &mut self.tunnel_passphrase)?
+                }
+                _ => {}
+            }
+        }
+        if !stored.is_empty() {
+            return Err("unknown".into());
         }
         Ok(())
-    })
+    }
 }
 
 #[tauri::command]
 pub async fn ssh_connect(
     app: tauri::AppHandle,
     mut request: ConnectRequest,
+    webview: tauri::Webview,
+    on_progress: Option<tauri::ipc::JavaScriptChannelId>,
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<SshConnectResponse, String> {
     let passphrases = PassphraseAttempt::for_app(&app);
     request.identity.vault = Some(crate::managed_keys::Vault::for_app(&app));
     request.identity.passphrases = Some(passphrases.clone());
-    let prompt = request.allow_interaction.then(|| prompt_sink(app.clone()));
-    let proxy = request.proxy.to_config()?;
+    if webview.label() != "main" {
+        return Err("SSH login requires the main window".into());
+    }
+    let background = request.identity.login_origin != Origin::User
+        || !request.allow_interaction
+        || on_progress.is_none()
+        || request.reuse_existing;
+    let manual = request.identity.reuse_only
+        || manual_route(
+            &request.identity,
+            request.terminal_only,
+            request.jump_hosts.as_deref(),
+            request.tunnel_enabled,
+        );
+    let progress: Option<login::Progress> = on_progress.filter(|_| !background).map(|id| {
+        let channel: tauri::ipc::Channel<serde_json::Value> = id.channel_on(webview);
+        Arc::new(move |value| {
+            channel.send(value)?;
+            Ok(())
+        }) as login::Progress
+    });
+    let interactive = request.auth_method == "keyboard-interactive"
+        || request.jump_hosts.as_deref().map_or_else(
+            || {
+                request.tunnel_enabled == Some(true)
+                    && request.tunnel_auth_method.as_deref() == Some("keyboard-interactive")
+            },
+            |hops| {
+                hops.iter()
+                    .any(|hop| hop.auth_method == "keyboard-interactive")
+            },
+        );
+    if background && (manual || interactive) && !request.reuse_existing {
+        return Ok(SshConnectResponse {
+            needs_input: true,
+            ..Default::default()
+        });
+    }
+    let preflight = state
+        .logins
+        .prepare(&request.connection_id, &request.identity.attempt_id)
+        .map_err(|error| error.to_string())?;
+    if let Err(field) = request.open_saved(|sealed| {
+        let key = master_key(dev_master_key_path(&app)?.as_deref())?;
+        open_with_key(&key, sealed, b"")
+    }) {
+        return Ok(SshConnectResponse {
+            credential_error: true,
+            credential_field: Some(field),
+            ..Default::default()
+        });
+    }
+    // SSH approval and key unlock now belong to a live decision only.
+    request.identity.auth_responses.clear();
+    if request.host_key_policy.as_deref() == Some("accept-new") {
+        request.host_key_policy = None;
+    }
+    let attempt_id = request.identity.attempt_id.clone();
+    let resume_id = request.identity.resume_id.clone();
     let tunnel = build_tunnel(&request)?;
+    let proxy = if tunnel.is_some() {
+        None
+    } else {
+        request.proxy.to_config()?
+    };
 
     // Keepalive defaults match the connection dialog UI: enabled at 60 s / 3.
     let keepalive_enabled = request.keepalive_enabled.unwrap_or(true);
@@ -436,14 +581,44 @@ pub async fn ssh_connect(
         terminal_only: request.terminal_only,
     };
 
-    let connected = state
-        .create_ssh_connection(
-            request.connection_id.clone(),
-            config,
-            request.reuse_existing,
-            prompt,
+    let key = if progress.is_some() && config.tunnel.is_some() {
+        Some(config.reuse_key().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let login = state
+        .logins
+        .begin(
+            &request.connection_id,
+            &attempt_id,
+            login::Route::ssh(&config, manual).profile(
+                request.identity.saved_connection_id.as_deref(),
+                request.identity.login_revision.as_deref(),
+            ),
+            progress,
+            background,
+            key,
         )
-        .await;
+        .map_err(|e| e.to_string())?;
+    if preflight.cancelled() {
+        return Ok(SshConnectResponse {
+            cancelled: true,
+            ..Default::default()
+        });
+    }
+    let connected = match login.resume(resume_id.as_deref()) {
+        Err(e) => Err(e),
+        Ok(()) => {
+            login
+                .run(state.create_ssh_connection(
+                    request.connection_id.clone(),
+                    config,
+                    request.reuse_existing,
+                    login.sink(),
+                ))
+                .await
+        }
+    };
     match connected {
         Ok(_) => Ok(SshConnectResponse {
             success: true,
@@ -454,6 +629,7 @@ pub async fn ssh_connect(
             cancelled: false,
             needs_input: false,
             passphrase_save_failed: !save_connection_passphrases(&app, passphrases).await,
+            ..Default::default()
         }),
         Err(e) => Ok(SshConnectResponse {
             success: false,
@@ -463,25 +639,60 @@ pub async fn ssh_connect(
             auth_required: e
                 .downcast_ref::<crate::ssh::auto_auth::AuthRequired>()
                 .cloned(),
-            cancelled: e.is::<auth_prompt::Cancelled>(),
+            cancelled: login.cancelled() || e.is::<auth_prompt::Cancelled>(),
             needs_input: e.is::<auth_prompt::NeedsInput>(),
-            passphrase_save_failed: false,
+            busy_connection_id: e.downcast_ref::<login::Busy>().map(|b| b.0.clone()),
+            busy_attempt_id: e.downcast_ref::<login::Busy>().map(|b| b.1.clone()),
+            busy_hop_index: e.downcast_ref::<login::Busy>().map(|b| b.2),
+            authentication_started: login.authentication_started(),
+            needs_reconnect: e.is::<login::Expired>() || login.has_lost_upstream(),
+            resume_id: if e.is::<auth_prompt::Cancelled>()
+                || e.is::<login::Busy>()
+                || e.is::<login::Expired>()
+            {
+                None
+            } else {
+                login.park()
+            },
+            ..Default::default()
         }),
     }
 }
 
-/// Answer a parked keyboard-interactive login (`ssh-auth-prompt` event).
-///
-/// `cancelled` releases the waiting attempt with an error instead of answers,
-/// which is what the dialog's Cancel button sends. Returns `false` when the
-/// attempt already timed out or was cancelled, so the UI can drop the dialog.
+/// A webview can only answer a still-open decision from the same attempt.
 #[tauri::command]
-pub fn ssh_auth_respond(id: String, responses: Vec<String>, cancelled: bool) -> bool {
-    if cancelled {
-        crate::ssh::auth_prompt::respond(&id, None)
-    } else {
-        crate::ssh::auth_prompt::respond(&id, Some(responses))
-    }
+pub fn ssh_auth_respond(
+    state: State<'_, Arc<ConnectionManager>>,
+    id: String,
+    connection_id: String,
+    attempt_id: String,
+    responses: Vec<String>,
+    cancelled: bool,
+) -> bool {
+    state.logins.respond(
+        &connection_id,
+        &attempt_id,
+        &id,
+        (!cancelled).then_some(responses),
+    )
+}
+
+#[tauri::command]
+pub fn ssh_login_snapshot(
+    state: State<'_, Arc<ConnectionManager>>,
+    connection_id: String,
+    attempt_id: String,
+) -> Option<serde_json::Value> {
+    state.logins.snapshot(&connection_id, &attempt_id)
+}
+
+#[tauri::command]
+pub fn ssh_invalidate_login_policy(
+    state: State<'_, Arc<ConnectionManager>>,
+    saved_connection_id: String,
+    revision: String,
+) {
+    state.logins.invalidate(&saved_connection_id, &revision);
 }
 
 /// Map the tunnel request fields into a `TunnelConfig` (SSH jump host), or
@@ -575,9 +786,14 @@ fn build_tunnel_config(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn ssh_cancel_connect(
     connection_id: String,
+    attempt_id: Option<String>,
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<CommandResponse, String> {
-    if state.cancel_pending_connection(&connection_id).await {
+    let cancelled = match attempt_id {
+        Some(id) => state.logins.cancel(&connection_id, &id),
+        None => state.cancel_pending_connection(&connection_id).await,
+    };
+    if cancelled {
         Ok(CommandResponse {
             success: true,
             output: Some("Connection cancelled".to_string()),
@@ -3159,6 +3375,17 @@ pub async fn sftp_connect(
     mut request: SftpConnectRequest,
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<SshConnectResponse, String> {
+    let manual = manual_route(
+        &request.identity,
+        false,
+        request.jump_hosts.as_deref(),
+        request.tunnel_enabled,
+    );
+    let background = request.identity.login_origin != Origin::User;
+    let preflight = state
+        .logins
+        .prepare(&request.connection_id, &request.identity.attempt_id)
+        .map_err(|error| error.to_string())?;
     let passphrases = PassphraseAttempt::for_app(&app);
     request.identity.vault = Some(crate::managed_keys::Vault::for_app(&app));
     request.identity.passphrases = Some(passphrases.clone());
@@ -3217,10 +3444,35 @@ pub async fn sftp_connect(
         connect_timeout: request.connect_timeout.unwrap_or(10),
     };
 
-    match state
-        .create_sftp_connection(request.connection_id.clone(), config)
-        .await
-    {
+    let login = state
+        .logins
+        .begin(
+            &request.connection_id,
+            &request.identity.attempt_id,
+            login::Route::sftp(&config, manual).profile(
+                request.identity.saved_connection_id.as_deref(),
+                request.identity.login_revision.as_deref(),
+            ),
+            None,
+            background,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    if preflight.cancelled() {
+        return Ok(SshConnectResponse {
+            cancelled: true,
+            ..Default::default()
+        });
+    }
+    let result = match login.resume(None) {
+        Ok(()) => {
+            login
+                .run(state.create_sftp_connection(request.connection_id.clone(), config))
+                .await
+        }
+        Err(e) => Err(e),
+    };
+    match result {
         Ok(_) => Ok(SshConnectResponse {
             success: true,
             output: None,
@@ -3230,6 +3482,7 @@ pub async fn sftp_connect(
             cancelled: false,
             needs_input: false,
             passphrase_save_failed: !save_connection_passphrases(&app, passphrases).await,
+            ..Default::default()
         }),
         Err(e) => Ok(SshConnectResponse {
             success: false,
@@ -3239,9 +3492,10 @@ pub async fn sftp_connect(
             auth_required: e
                 .downcast_ref::<crate::ssh::auto_auth::AuthRequired>()
                 .cloned(),
-            cancelled: e.is::<auth_prompt::Cancelled>(),
-            needs_input: e.is::<auth_prompt::NeedsInput>(),
+            cancelled: login.cancelled() || e.is::<auth_prompt::Cancelled>(),
+            needs_input: e.is::<auth_prompt::NeedsInput>() || e.is::<login::Busy>(),
             passphrase_save_failed: false,
+            ..Default::default()
         }),
     }
 }

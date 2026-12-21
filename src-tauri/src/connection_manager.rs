@@ -167,6 +167,7 @@ pub struct SessionHealth {
 pub(crate) type DesktopClient = RwLock<Box<dyn DesktopProtocol>>;
 
 pub struct ConnectionManager {
+    pub(crate) logins: crate::ssh::login::Registry,
     pub(crate) monitor_jobs: Arc<crate::ssh::monitor::MonitorJobs>,
     connections: Arc<RwLock<HashMap<String, Arc<RwLock<SshClient>>>>>,
     pty_sessions: Arc<RwLock<HashMap<String, Arc<PtySession>>>>,
@@ -204,6 +205,7 @@ pub struct ConnectionManager {
 impl ConnectionManager {
     pub fn new() -> Self {
         Self {
+            logins: Default::default(),
             monitor_jobs: Arc::new(crate::ssh::monitor::MonitorJobs::default()),
             connections: Arc::new(RwLock::new(HashMap::new())),
             pty_sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -293,6 +295,10 @@ impl ConnectionManager {
                         return Ok((shared, connections, Some(owner)));
                     }
                 }
+                anyhow::ensure!(
+                    !crate::ssh::login::reuse_only(),
+                    crate::ssh::auth_prompt::NeedsInput("Manual login required")
+                );
                 let mut client = SshClient::new();
                 client.connect_with_prompt(&config, prompt).await?;
                 // A detached terminal can still own listeners under this ID.
@@ -351,7 +357,7 @@ impl ConnectionManager {
     /// register (the old overwrite also leaked the loser's token, making it
     /// uncancellable).
     async fn register_pending_connection(&self, connection_id: &str) -> Option<CancellationToken> {
-        let token = CancellationToken::new();
+        let token = crate::ssh::login::token();
         let mut pending = self.pending_connections.write().await;
         if pending.contains_key(connection_id) {
             return None;
@@ -998,6 +1004,10 @@ impl ConnectionManager {
             &connection_id,
             &cancel,
             async {
+                anyhow::ensure!(
+                    !crate::ssh::login::reuse_only(),
+                    crate::ssh::auth_prompt::NeedsInput("Manual login required")
+                );
                 let client = StandaloneSftpClient::connect(&config).await?;
                 let connections = self.sftp_connections.write().await;
                 let types = self.connection_types.write().await;

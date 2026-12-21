@@ -29,6 +29,7 @@ mod pty;
 pub use pty::{PtyEnd, PtyRead, PtySession};
 pub(crate) mod auth_prompt;
 mod auth_transport;
+pub(crate) mod login;
 pub(crate) mod remote_shell;
 
 /// Preferred host-key algorithms advertised to the server, ordered from most to
@@ -375,6 +376,7 @@ pub struct SshClient {
     /// can dial additional independent SSH connections (parallel segmented
     /// upload — bbcp/Globus style). `None` until `connect` succeeds.
     config: Option<SshConfig>,
+    extra_connections: login::Expansion,
     /// X11 dispatcher registry shared with the russh Handler. Populated in
     /// new(); read by create_pty_session to register per-session senders.
     x11_registry: Arc<crate::x11::X11DispatcherRegistry>,
@@ -426,6 +428,7 @@ pub struct HostKeyChanged {
     pub host: String,
     pub port: u16,
     pub fingerprint: String,
+    pub algorithm: String,
     pub line: usize,
     pub file: String,
 }
@@ -632,6 +635,7 @@ pub struct Client {
     known_hosts: Option<PathBuf>,
     policy: HostKeyPolicy,
     report: HostKeyReport,
+    host_key_check: Option<auth_transport::HostKeyCheck>,
     /// Registry this handler routes inbound X11 channels into. Exactly ONE
     /// handler per connection owns the live registry (the main connection's
     /// handler, which shares `SshClient`'s registry); every other handler
@@ -673,6 +677,7 @@ impl Client {
                 known_hosts,
                 policy,
                 report: report.clone(),
+                host_key_check: None,
                 x11_registry,
                 remote_forwards: RemoteForwards::default(),
             },
@@ -705,6 +710,7 @@ impl client::Handler for Client {
             russh::keys::PublicKeyOrCertificate::Certificate(_) => None,
         };
         async move {
+            let check = self.host_key_check.take();
             let Some(presented) = presented else {
                 tracing::error!(
                     "Server for {}:{} presented a certificate instead of a host key; refusing",
@@ -788,9 +794,27 @@ impl client::Handler for Client {
                         host: self.host.clone(),
                         port: self.port,
                         fingerprint,
+                        algorithm: presented.algorithm().to_string(),
                         line,
                         file: path.display().to_string(),
                     };
+                    if self.policy != HostKeyPolicy::KnownHostsOnly {
+                        if let Some(check) = check {
+                            let (approve, approved) = tokio::sync::oneshot::channel();
+                            if check.send((changed, approve)).is_err() || approved.await.is_err() {
+                                return Ok(false);
+                            }
+                            // This approval is bound to this exact key and handshake.
+                            // No accept-new policy is retained or forwarded to other hops.
+                            if let Err(error) =
+                                verify_host_key(&self.host, self.port, &presented, path, true)
+                            {
+                                self.report.set(HostKeyRejection::Other(error.to_string()));
+                                return Ok(false);
+                            }
+                            return Ok(true);
+                        }
+                    }
                     self.report
                         .set(if self.policy == HostKeyPolicy::KnownHostsOnly {
                             HostKeyRejection::Other(changed.to_string())
@@ -1029,6 +1053,7 @@ pub(crate) async fn authenticate_session(
     timeout: Duration,
     prompt: Option<&AuthPromptContext>,
 ) -> Result<()> {
+    login::starting_authentication()?;
     let authenticated = match method {
         AuthMethod::KeyboardInteractive => {
             return keyboard_interactive_login(session, username, timeout, prompt).await;
@@ -1062,27 +1087,40 @@ pub(crate) async fn authenticate_session(
             .await?
         }
         AuthMethod::ManagedKey { id, runtime, .. } => {
-            auth_exchange(timeout, async {
-                let runtime = runtime
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("MANAGED_KEY_STORAGE"))?;
-                let (key, remember) = runtime.unlock(id).await?;
-                let result = offer_key(session, username, key, id).await?;
-                anyhow::ensure!(
-                    factor_accepted(&result),
-                    "Public key authentication rejected for managed key {id}"
-                );
-                if let Some(passphrase) = remember {
-                    runtime.stage(id, passphrase);
+            let mut runtime = runtime
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("MANAGED_KEY_STORAGE"))?;
+            let mut round = None;
+            let (key, remember) = loop {
+                match auth_exchange(timeout, runtime.unlock(id)).await {
+                    Ok(unlocked) => break unlocked,
+                    Err(error) => {
+                        let required = error.downcast::<auto_auth::AuthRequired>()?;
+                        drop(round);
+                        let (reply, verifying) =
+                            auth_prompt::unlock(prompt, username, session, required).await?;
+                        runtime.set_reply(reply);
+                        round = Some(verifying);
+                    }
                 }
-                Ok::<_, anyhow::Error>(result)
-            })
-            .await?
+            };
+            let result = auth_exchange(timeout, offer_key(session, username, key, id)).await?;
+            anyhow::ensure!(
+                factor_accepted(&result),
+                "Public key authentication rejected for managed key {id}"
+            );
+            if let Some(passphrase) = remember {
+                runtime.stage(id, passphrase);
+            }
+            result
         }
         AuthMethod::AutoKey { options } => {
-            auth_exchange(
+            auto_auth::authenticate(
+                session,
+                username,
+                options,
                 auth_timeout_for_method(timeout, method),
-                auto_auth::authenticate(session, username, options),
+                prompt,
             )
             .await?
         }
@@ -1127,82 +1165,91 @@ async fn keyboard_interactive_login(
     let context = prompt.ok_or(auth_prompt::NeedsInput(
         "The server requires interactive authentication. Start this connection manually to answer its prompts.",
     ))?;
-    let mut reply = auth_exchange(
-        timeout,
-        session.authenticate_keyboard_interactive_start(username, None),
-    )
-    .await?;
+    const MAX_USER_RETRIES: usize = 2;
+    (context.sink)(auth_prompt::PromptEvent::Interactive)?;
+    let mut retries = 0;
     let mut rounds = 0;
-    let mut method_starts = 1;
+    let mut starts = 0;
     let limit = || {
         anyhow::anyhow!(
-        "Keyboard-interactive authentication did not finish after {MAX_KEYBOARD_INTERACTIVE_ROUNDS} rounds."
-    )
+            "Keyboard-interactive authentication did not finish after {MAX_KEYBOARD_INTERACTIVE_ROUNDS} rounds."
+        )
     };
+
+    let mut retry = None;
     loop {
-        match reply {
-            client::KeyboardInteractiveAuthResponse::Success => return Ok(()),
-            client::KeyboardInteractiveAuthResponse::Failure {
-                partial_success: true,
-                remaining_methods,
-            } => {
-                require_interactive_method(&remaining_methods)?;
-                // Some servers require a second keyboard-interactive method.
-                // Bound restarts as well as prompts, including prompt-free loops.
-                if method_starts >= MAX_KEYBOARD_INTERACTIVE_ROUNDS
-                    || rounds >= MAX_KEYBOARD_INTERACTIVE_ROUNDS
-                {
-                    return Err(limit());
-                }
-                method_starts += 1;
-                reply = auth_exchange(
-                    timeout,
-                    session.authenticate_keyboard_interactive_start(username, None),
-                )
-                .await?;
-            }
-            client::KeyboardInteractiveAuthResponse::Failure { .. } => {
-                anyhow::bail!("Keyboard-interactive authentication failed. Please check your credentials and try again.");
-            }
-            client::KeyboardInteractiveAuthResponse::InfoRequest {
-                name,
-                instructions,
-                prompts,
-            } => {
-                if rounds >= MAX_KEYBOARD_INTERACTIVE_ROUNDS {
-                    return Err(limit());
-                }
-                rounds += 1;
-                let answers = if prompts.is_empty() && name.is_empty() && instructions.is_empty() {
-                    Vec::new()
-                } else {
-                    let fields = prompts
-                        .into_iter()
-                        .map(|field| auth_prompt::AuthPromptField {
-                            prompt: field.prompt,
-                            echo: field.echo,
-                        })
-                        .collect();
-                    // Drop the request (and its dialog guard) if the server
-                    // closes the transport before the user answers.
-                    let closed = std::future::poll_fn(|cx| match &context.watch {
-                        Some(watch) => watch(cx),
-                        None => Poll::Pending,
-                    });
-                    tokio::select! {
-                        biased;
-                        result = closed => {
-                            result?;
-                            anyhow::bail!("SSH connection closed during keyboard-interactive authentication");
-                        }
-                        answers = auth_prompt::request(context, username, name, instructions, fields) => answers?,
+        starts += 1;
+        let mut reply = auth_exchange(
+            timeout,
+            session.authenticate_keyboard_interactive_start(username, None),
+        )
+        .await?;
+        drop(retry.take());
+        // A rejection before the first question of this method is terminal,
+        // even if a previous method received an answer.
+        let mut submitted = false;
+        loop {
+            match reply {
+                client::KeyboardInteractiveAuthResponse::Success => return Ok(()),
+                client::KeyboardInteractiveAuthResponse::Failure {
+                    partial_success,
+                    remaining_methods,
+                } => {
+                    if partial_success {
+                        require_interactive_method(&remaining_methods)?;
+                    } else if !submitted
+                        || retries >= MAX_USER_RETRIES
+                        || !remaining_methods.contains(&MethodKind::KeyboardInteractive)
+                    {
+                        anyhow::bail!("Keyboard-interactive authentication failed. Please check your credentials and try again.");
                     }
-                };
-                reply = auth_exchange(
-                    timeout,
-                    session.authenticate_keyboard_interactive_respond(answers),
-                )
-                .await?;
+                    // Bounds apply collectively across partial successes, explicit
+                    // retries and prompt-free exchanges. Never offer a dead button.
+                    if starts >= MAX_KEYBOARD_INTERACTIVE_ROUNDS
+                        || rounds >= MAX_KEYBOARD_INTERACTIVE_ROUNDS
+                    {
+                        return Err(limit());
+                    }
+                    if !partial_success {
+                        retry = Some(auth_prompt::retry(context, username, session).await?);
+                        retries += 1;
+                    }
+                    break;
+                }
+                client::KeyboardInteractiveAuthResponse::InfoRequest {
+                    name,
+                    instructions,
+                    prompts,
+                } => {
+                    if rounds >= MAX_KEYBOARD_INTERACTIVE_ROUNDS {
+                        return Err(limit());
+                    }
+                    rounds += 1;
+                    let (answers, _round) = if prompts.is_empty()
+                        && name.is_empty()
+                        && instructions.is_empty()
+                    {
+                        (Vec::new(), None)
+                    } else {
+                        submitted |= !prompts.is_empty();
+                        let fields = prompts
+                            .into_iter()
+                            .map(|field| auth_prompt::AuthPromptField {
+                                prompt: field.prompt,
+                                echo: field.echo,
+                            })
+                            .collect();
+                        let (answers, guard) =
+                            auth_prompt::challenge(context, username, name, instructions, fields)
+                                .await?;
+                        (answers, Some(guard))
+                    };
+                    reply = auth_exchange(
+                        timeout,
+                        session.authenticate_keyboard_interactive_respond(answers),
+                    )
+                    .await?;
+                }
             }
         }
     }
@@ -1215,7 +1262,7 @@ async fn keyboard_interactive_login(
 /// connection. Implements `AsyncRead`/`AsyncWrite` by delegating to the channel
 /// so russh's `connect_stream` can run the target SSH handshake over it.
 pub struct SshTunnelStream {
-    _session: client::Handle<Client>,
+    _session: Arc<client::Handle<Client>>,
     stream: ChannelStream<client::Msg>,
 }
 
@@ -1257,61 +1304,73 @@ async fn connect_via_ssh_tunnel(
     timeout: Duration,
     policy: HostKeyPolicy,
     prompt: Option<&AuthPromptContext>,
-) -> Result<SshTunnelStream> {
+) -> Result<(SshTunnelStream, String)> {
     let options = tunnel.options.clone().unwrap_or_default();
     let timeout = options
         .connect_timeout
         .map(Duration::from_secs)
         .unwrap_or(timeout);
-    let ssh_config = client::Config {
-        preferred: russh::Preferred {
-            key: std::borrow::Cow::Borrowed(PREFERRED_HOST_KEY_ALGOS),
-            compression: std::borrow::Cow::Borrowed(compression_preferences(options.compression)),
-            ..russh::Preferred::DEFAULT
-        },
-        keepalive_interval: options.keepalive_interval.map(Duration::from_secs),
-        keepalive_max: options.keepalive_max.unwrap_or(3) as usize,
-        window_size: CHANNEL_WINDOW_SIZE,
-        ..client::Config::default()
-    };
-    // A prompt from this hop is about the hop, not the target: label the
-    // dialog with the endpoint that is actually asking, while the answer
-    // stays addressed to the original connection attempt.
-    let mut hop_prompt = prompt.map(|prompt| AuthPromptContext {
-        watch: None,
-        host: tunnel.host.clone(),
-        port: tunnel.port,
-        sink: prompt.sink.clone(),
-    });
-    let (mut session, _) = Box::pin(dial_ssh(
-        ssh_config,
-        &tunnel.host,
-        tunnel.port,
-        policy,
-        options.require_known_host_key,
-        tunnel.via.as_deref(),
-        None,
-        fresh_x11_registry(),
-        timeout,
-        hop_prompt.as_mut(),
-    ))
-    .await?;
-
-    authenticate_session(
-        &mut session,
-        &tunnel.username,
-        &tunnel.auth_method,
-        auth_timeout_for(timeout.as_secs()),
-        hop_prompt.as_ref(),
-    )
-    .await
-    .map_err(|error| {
-        error.context(format!(
-            "Jump host {}@{}:{} authentication failed",
-            tunnel.username, tunnel.host, tunnel.port
+    let index = route_depth(tunnel.via.as_deref());
+    let session = if let Some(session) = login::retained(index)? {
+        session
+    } else {
+        let ssh_config = client::Config {
+            preferred: russh::Preferred {
+                key: std::borrow::Cow::Borrowed(PREFERRED_HOST_KEY_ALGOS),
+                compression: std::borrow::Cow::Borrowed(compression_preferences(
+                    options.compression,
+                )),
+                ..russh::Preferred::DEFAULT
+            },
+            keepalive_interval: options.keepalive_interval.map(Duration::from_secs),
+            keepalive_max: options.keepalive_max.unwrap_or(3) as usize,
+            window_size: CHANNEL_WINDOW_SIZE,
+            ..client::Config::default()
+        };
+        // A prompt from this hop is about the hop, not the target: label the
+        // dialog with the endpoint that is actually asking, while the answer
+        // stays addressed to the original connection attempt.
+        let mut hop_prompt = prompt.map(|prompt| AuthPromptContext {
+            watch: None,
+            host: tunnel.host.clone(),
+            port: tunnel.port,
+            sink: prompt.sink.clone(),
+        });
+        let (mut session, _) = Box::pin(dial_ssh(
+            ssh_config,
+            &tunnel.host,
+            tunnel.port,
+            policy,
+            options.require_known_host_key,
+            tunnel.via.as_deref(),
+            None,
+            fresh_x11_registry(),
+            timeout,
+            hop_prompt.as_mut(),
         ))
-    })?;
+        .await?;
 
+        authenticate_session(
+            &mut session,
+            &tunnel.username,
+            &tunnel.auth_method,
+            auth_timeout_for(timeout.as_secs()),
+            hop_prompt.as_ref(),
+        )
+        .await
+        .map_err(|error| {
+            error.context(format!(
+                "Jump host {}@{}:{} authentication failed",
+                tunnel.username, tunnel.host, tunnel.port
+            ))
+        })?;
+
+        let session = Arc::new(session);
+        login::authenticated(Some(session.clone()))?;
+        session
+    };
+
+    let username = login::enter(index + 1)?;
     // Open a direct-tcpip channel through the jump host to the final target.
     // The originator is our local end and only reported to the server; the
     // loopback address is the conventional placeholder (as OpenSSH does).
@@ -1338,10 +1397,22 @@ async fn connect_via_ssh_tunnel(
         )
     })?;
 
-    Ok(SshTunnelStream {
-        _session: session,
-        stream: channel.into_stream(),
-    })
+    Ok((
+        SshTunnelStream {
+            _session: session,
+            stream: channel.into_stream(),
+        },
+        username,
+    ))
+}
+
+fn route_depth(mut tunnel: Option<&TunnelConfig>) -> usize {
+    let mut depth = 0;
+    while let Some(hop) = tunnel {
+        depth += 1;
+        tunnel = hop.via.as_deref();
+    }
+    depth
 }
 
 /// Common transport for terminals, SFTP and additional transfer sessions.
@@ -1370,41 +1441,42 @@ pub(crate) async fn dial_ssh(
     let remote_forwards = handler.remote_forwards.clone();
     let config = Arc::new(config);
     let result = if let Some(tunnel) = tunnel {
-        let stream =
+        let (stream, username) =
             connect_via_ssh_tunnel(tunnel, host, port, timeout, policy, prompt.as_deref()).await?;
-        tokio::time::timeout(
-            timeout,
-            auth_transport::connect(config, stream, handler, prompt),
-        )
-        .await
+        auth_transport::connect(config, stream, handler, prompt, &username, timeout).await
     } else if let Some(proxy) = proxy {
+        let username = login::enter(0)?;
         let stream = crate::proxy::connect_via_proxy(proxy, host, port, timeout).await?;
-        tokio::time::timeout(
-            timeout,
-            auth_transport::connect(config, stream, handler, prompt),
-        )
-        .await
+        auth_transport::connect(config, stream, handler, prompt, &username, timeout).await
     } else {
-        tokio::time::timeout(timeout, async {
-            let stream = tokio::net::TcpStream::connect((host, port)).await?;
-            if config.nodelay {
-                if let Err(error) = stream.set_nodelay(true) {
-                    tracing::warn!("Failed to set TCP_NODELAY: {error}");
-                }
+        let username = login::enter(0)?;
+        let start = tokio::time::Instant::now();
+        let stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port)))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Connection to {host}:{port} timed out after {} seconds",
+                    timeout.as_secs()
+                )
+            })??;
+        if config.nodelay {
+            if let Err(error) = stream.set_nodelay(true) {
+                tracing::warn!("Failed to set TCP_NODELAY: {error}");
             }
-            auth_transport::connect(config, stream, handler, prompt).await
-        })
+        }
+        auth_transport::connect(
+            config,
+            stream,
+            handler,
+            prompt,
+            &username,
+            timeout.saturating_sub(start.elapsed()),
+        )
         .await
     };
     result
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "Connection to {host}:{port} timed out after {} seconds",
-                timeout.as_secs()
-            )
-        })?
         .map(|handle| (handle, remote_forwards))
-        .map_err(|e| report.explain_or(anyhow::anyhow!("Failed to connect to {host}:{port}: {e}")))
+        .map_err(|e| report.explain_or(e.context(format!("Failed to connect to {host}:{port}"))))
 }
 
 impl SshClient {
@@ -1413,6 +1485,7 @@ impl SshClient {
             session: None,
             remote_forwards: RemoteForwards::default(),
             config: None,
+            extra_connections: Default::default(),
             x11_registry: Arc::new(crate::x11::X11DispatcherRegistry::new()),
             x11_config: None,
         }
@@ -1490,14 +1563,24 @@ impl SshClient {
         )
         .await?;
 
-        authenticate_session(
+        if let Err(error) = authenticate_session(
             &mut ssh_session,
             &config.username,
             &config.auth_method,
             auth_timeout_for(config.connect_timeout),
             prompt.as_ref(),
         )
-        .await?;
+        .await
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                ssh_session.disconnect(Disconnect::ByApplication, "", "en"),
+            )
+            .await;
+            return Err(error);
+        }
+        login::authenticated(None)?;
+        self.extra_connections = login::expansion();
         self.session = Some(Arc::new(ssh_session));
         self.remote_forwards = remote_forwards;
         self.config = Some(SshConfig {
@@ -1570,10 +1653,7 @@ impl SshClient {
                 Ok::<_, anyhow::Error>(Arc::new(session))
             }
         });
-        let raced = tokio::select! {
-            results = futures::future::join_all(dials) => results,
-            _ = cancel.cancelled() => return Vec::new(),
-        };
+        let raced = self.extra_connections.collect(cancel, dials).await;
         let ok: Vec<_> = raced
             .into_iter()
             .filter_map(|r| match r {

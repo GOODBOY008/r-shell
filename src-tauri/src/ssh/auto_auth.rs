@@ -1,5 +1,8 @@
 use super::passphrase_store::PassphraseAttempt;
-use super::{client, factor_accepted, offer_key, public_key_hash_algorithms, Client};
+use super::{
+    auth_exchange, auth_prompt, client, factor_accepted, offer_key, public_key_hash_algorithms,
+    AuthPromptContext, Client,
+};
 use anyhow::{anyhow, Result};
 use russh::keys::agent::{
     client::{AgentClient, AgentStream},
@@ -415,22 +418,35 @@ pub(super) async fn authenticate(
     session: &mut client::Handle<Client>,
     username: &str,
     options: &AutoKeyOptions,
+    timeout: Duration,
+    prompt: Option<&AuthPromptContext>,
 ) -> Result<client::AuthResult> {
     authenticate_with_candidates(
         session,
         username,
         options,
         agent_candidates(options.identity_agent.as_deref()),
+        timeout,
+        prompt,
     )
     .await
 }
 
-async fn authenticate_with_candidates(
+enum Initial {
+    Authenticated(client::AuthResult),
+    Remaining {
+        files: Vec<FileIdentity>,
+        attempted: HashSet<String>,
+        errors: Vec<String>,
+    },
+}
+
+async fn try_available_identities(
     session: &mut client::Handle<Client>,
     username: &str,
     options: &AutoKeyOptions,
     candidates: Result<Vec<String>>,
-) -> Result<client::AuthResult> {
+) -> Result<Initial> {
     let paths = options.identity_files.clone().unwrap_or_else(|| {
         dirs::home_dir()
             .map(|home| {
@@ -469,7 +485,7 @@ async fn authenticate_with_candidates(
             for agent in &mut agents {
                 if agent.keys.iter().any(|key| fingerprint(key) == id) {
                     match offer_agent_key(session, username, public, &mut agent.client).await {
-                        Ok(Some(result)) => return Ok(result),
+                        Ok(Some(result)) => return Ok(Initial::Authenticated(result)),
                         Ok(None) => {
                             attempted.insert(id.clone());
                             // The server rejected this identity; another signer
@@ -493,7 +509,7 @@ async fn authenticate_with_candidates(
             if attempted.insert(fingerprint(key.public_key())) {
                 let result = offer_key(session, username, key, &file.path).await?;
                 if factor_accepted(&result) {
-                    return Ok(result);
+                    return Ok(Initial::Authenticated(result));
                 }
             }
         }
@@ -506,7 +522,7 @@ async fn authenticate_with_candidates(
                     continue;
                 }
                 match offer_agent_key(session, username, key, &mut agent.client).await {
-                    Ok(Some(result)) => return Ok(result),
+                    Ok(Some(result)) => return Ok(Initial::Authenticated(result)),
                     Ok(None) => {
                         attempted.insert(id);
                     }
@@ -517,27 +533,97 @@ async fn authenticate_with_candidates(
             }
         }
     }
-    for file in &files {
-        if file.locked
-            && !file.skipped
-            && !file
+    Ok(Initial::Remaining {
+        files,
+        attempted,
+        errors,
+    })
+}
+
+async fn authenticate_with_candidates(
+    session: &mut client::Handle<Client>,
+    username: &str,
+    options: &AutoKeyOptions,
+    candidates: Result<Vec<String>>,
+    timeout: Duration,
+    prompt: Option<&AuthPromptContext>,
+) -> Result<client::AuthResult> {
+    let (files, mut attempted, errors) = match auth_exchange(
+        timeout,
+        try_available_identities(session, username, options, candidates),
+    )
+    .await?
+    {
+        Initial::Authenticated(result) => return Ok(result),
+        Initial::Remaining {
+            files,
+            attempted,
+            errors,
+        } => (files, attempted, errors),
+    };
+
+    // Keep the live session and candidate cursor. Unlocking a local file
+    // must never contact an agent again or resend a previously rejected key.
+    let mut seen = HashSet::new();
+    for file in files {
+        if !file.locked
+            || file.skipped
+            || !seen.insert(file.digest.clone())
+            || file
                 .public
                 .as_ref()
                 .is_some_and(|k| attempted.contains(&fingerprint(k)))
         {
-            return Err(AuthRequired {
-                attempt_id: options.attempt_id.clone(),
-                endpoint: options.endpoint.clone(),
-                key_path: file.path.clone(),
-                managed_key_id: None,
-                key_digest: file.digest.clone(),
-                reason: if file.wrong_passphrase {
-                    "incorrect_passphrase"
-                } else {
-                    "encrypted_key"
-                },
+            continue;
+        }
+        let mut required = AuthRequired {
+            attempt_id: options.attempt_id.clone(),
+            endpoint: options.endpoint.clone(),
+            key_path: file.path.clone(),
+            managed_key_id: None,
+            key_digest: file.digest.clone(),
+            reason: if file.wrong_passphrase {
+                "incorrect_passphrase"
+            } else {
+                "encrypted_key"
+            },
+        };
+        loop {
+            let (reply, _round) =
+                auth_prompt::unlock(prompt, username, session, required.clone()).await?;
+            let Some(phrase) = reply.passphrase else {
+                if let Some(key) = &file.public {
+                    attempted.insert(fingerprint(key));
+                }
+                break;
+            };
+            let path = file.path.clone();
+            let digest = file.digest.clone();
+            let (unlocked, phrase) = tokio::task::spawn_blocking(move || {
+                let text = std::fs::read_to_string(path)?;
+                anyhow::ensure!(key_digest(&text) == digest, "SSH key changed during unlock");
+                let key = decode_identity(&text.replace("\r\n", "\n"), Some(&phrase), true);
+                Ok::<_, anyhow::Error>((key, phrase))
+            })
+            .await??;
+            let Ok(key) = unlocked else {
+                required.reason = "incorrect_passphrase";
+                continue;
+            };
+            if !attempted.insert(fingerprint(key.public_key())) {
+                break;
             }
-            .into());
+            let result =
+                auth_exchange(timeout, offer_key(session, username, key, &file.path)).await?;
+            if factor_accepted(&result) {
+                if reply.remember {
+                    if let Some(store) = &options.passphrases {
+                        store.stage(&file.digest, &file.path, &phrase);
+                    }
+                }
+                return Ok(result);
+            }
+            break;
         }
     }
     Err(anyhow!(
