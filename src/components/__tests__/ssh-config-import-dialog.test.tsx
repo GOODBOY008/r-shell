@@ -1,18 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import en from '@/locales/en.json';
 import zhCN from '@/locales/zh-CN.json';
 import pl from '@/locales/pl.json';
 import { SshConfigImportDialog } from '../ssh-config-import-dialog';
-import type { SshImportPreview } from '@/lib/ssh-config-import';
+import type { ConnectionData } from '@/lib/connection-storage';
+import { mergeSshImport, type SshImportPreview } from '@/lib/ssh-config-import';
 
-const invoke = vi.hoisted(() => vi.fn());
+const { invoke, getConnections, importSshConfig } = vi.hoisted(() => ({
+  invoke: vi.fn(), getConnections: vi.fn((): ConnectionData[] => []), importSshConfig: vi.fn(),
+}));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
+vi.mock('@/lib/notifications', () => ({ notify: { success: vi.fn() } }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
 vi.mock('@/lib/connection-storage', () => ({
-  ConnectionStorageManager: { getConnections: () => [], getValidFolders: () => [] },
+  ConnectionStorageManager: { getConnections, importSshConfig, getValidFolders: () => [] },
 }));
 
 async function show(locale: string) {
@@ -30,8 +34,47 @@ async function show(locale: string) {
 }
 
 describe('OpenSSH preview diagnostic translations', () => {
-  beforeEach(() => { invoke.mockReset(); });
+  beforeEach(() => { invoke.mockReset(); getConnections.mockReset(); importSshConfig.mockReset(); });
   afterEach(cleanup);
+
+  it.each(['account', 'source', 'unchanged'])('requires a separate review bound to the final import (%s)', async mode => {
+    const source: SshImportPreview = {
+      sourcePath: '/config', diagnostics: [], entries: [{
+        alias: 'app', importable: true, diagnostics: [],
+        config: { host: 'app', port: 22, username: 'ops', authMethod: 'auto', jumpHosts: [] },
+      }],
+    };
+    const saved = mergeSshImport([], source, [{ alias: 'app' }], 'All Connections');
+    saved[0].loginPolicy = 'manual';
+    source.entries[0].config.username = 'another';
+    invoke.mockResolvedValue(source);
+    getConnections.mockReturnValue(saved);
+    importSshConfig.mockImplementation((preview, choices, folder) => {
+      mergeSshImport(saved, preview, choices, folder);
+      return 1;
+    });
+    await show('en');
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Select app' }));
+    const submit = screen.getByRole('button', { name: 'Import (1)' });
+    fireEvent.click(submit);
+    const dialog = await screen.findByRole('dialog', { name: 'Review manual login changes' });
+    expect(dialog.textContent).toContain('ops@app:22');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(importSshConfig).toHaveBeenCalledOnce();
+    fireEvent.click(submit);
+    if (mode === 'account') getConnections.mockReturnValue([{ ...saved[0], username: 'stale' }]);
+    if (mode === 'source') invoke.mockResolvedValue({ ...source, entries: [] });
+    fireEvent.click(await screen.findByRole('button', { name: 'Allow these changes' }));
+    if (mode === 'unchanged') {
+      await waitFor(() => expect(importSshConfig).toHaveBeenCalledTimes(3));
+      expect(importSshConfig.mock.results[2].type).toBe('return');
+    } else {
+      const message = mode === 'account' ? en.openSsh.import.localChanged : en.loginPolicySync.stale;
+      expect(await screen.findByRole('alert')).toHaveProperty('textContent', message);
+      expect(importSshConfig).toHaveBeenCalledTimes(2);
+    }
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
 
   it.each([
     ['en', 'This option is not imported', 'Unsupported SSH path token: %Q', 'Match blocks cannot be converted reliably; this source cannot be imported'],
