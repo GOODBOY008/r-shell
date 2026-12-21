@@ -1,3 +1,5 @@
+import { loginProfile } from './login-revision';
+import { splitSaved } from './login-secrets';
 import { clearInteractiveCredentials } from './credential-links';
 import { assertLocalKeyBindings } from './config-sync/key-bindings';
 import { type SshExtendedOptions, type SshIdentityRequest, sshIdentityRequest } from './ssh-options';
@@ -99,6 +101,7 @@ export interface SshConnectRequest extends SshIdentityRequest, ProxyConnectField
   connection_id: string;
   /** Lease a matching authenticated SSH transport for dashboard channels. */
   reuse_existing?: boolean;
+  reuse_only?: boolean;
   terminal_only: boolean;
   host: string;
   port: number;
@@ -146,7 +149,7 @@ export function buildSshConnectRequest(
   if (input.protocol !== undefined && input.protocol !== 'SSH') {
     throw new Error(i18n.t('connectionDialog.sshProtocolMismatch', { protocol: input.protocol }));
   }
-  const source = { ...input };
+  const { source, sealed } = splitSaved(input);
   clearInteractiveCredentials(source);
   assertLocalKeyBindings(source);
   const keepAlive = source.keepAlive !== false;
@@ -154,7 +157,9 @@ export function buildSshConnectRequest(
 
   return {
     ...sshIdentityRequest(source),
+    ...loginProfile(input),
     connection_id: connectionId,
+    ...(sealed && { sealed_secrets: sealed }),
     terminal_only: source.terminalOnly === true,
     host: source.host,
     port: source.port || 22,
@@ -179,7 +184,7 @@ export function buildSshConnectRequest(
     tunnel_port: tunnelEnabled ? (source.tunnelPort ?? null) : null,
     tunnel_username: tunnelEnabled ? (source.tunnelUsername || null) : null,
     tunnel_auth_method: tunnelEnabled ? (source.tunnelAuthMethod || 'password') : null,
-    tunnel_password: tunnelEnabled ? (source.tunnelPassword || null) : null,
+    tunnel_password: tunnelEnabled ? (source.tunnelPassword ?? null) : null,
     ...(tunnelEnabled && source.tunnelManagedKeyId && { tunnel_managed_key_id: source.tunnelManagedKeyId }),
     tunnel_key_path: tunnelEnabled && !source.tunnelManagedKeyId ? (source.tunnelKeyPath || null) : null,
     tunnel_passphrase: tunnelEnabled && !source.tunnelManagedKeyId ? (source.tunnelPassphrase || null) : null,
@@ -256,7 +261,8 @@ export function buildSftpConnectRequest(
   const tunnelEnabled = source.tunnelEnabled === true;
 
   return {
-    ...sshIdentityRequest(source),
+    ...sshIdentityRequest({ ...source, loginPolicy: undefined }),
+    ...loginProfile(input),
     compression: source.compression,
     keepalive_enabled: source.keepAlive,
     keepalive_interval: source.keepAliveInterval,
@@ -278,7 +284,7 @@ export function buildSftpConnectRequest(
     tunnel_port: tunnelEnabled ? (source.tunnelPort ?? null) : null,
     tunnel_username: tunnelEnabled ? (source.tunnelUsername || null) : null,
     tunnel_auth_method: tunnelEnabled ? (source.tunnelAuthMethod || 'password') : null,
-    tunnel_password: tunnelEnabled ? (source.tunnelPassword || null) : null,
+    tunnel_password: tunnelEnabled ? (source.tunnelPassword ?? null) : null,
     ...(tunnelEnabled && source.tunnelManagedKeyId && { tunnel_managed_key_id: source.tunnelManagedKeyId }),
     tunnel_key_path: tunnelEnabled && !source.tunnelManagedKeyId ? (source.tunnelKeyPath || null) : null,
     tunnel_passphrase: tunnelEnabled && !source.tunnelManagedKeyId ? (source.tunnelPassphrase || null) : null,

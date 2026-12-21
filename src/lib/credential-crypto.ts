@@ -1,3 +1,6 @@
+import i18n from 'i18next';
+import { captureLoginRevision } from './login-revision';
+import { rememberSealed, type OpenSecretsOptions } from './login-secrets';
 import { clearInteractiveCredentials, credentialError, resolveSharedCredentials } from './credential-links';
 import type { SshJumpHost } from './ssh-options';
 import { APP_SETTINGS_STORAGE_KEY } from './keyboard-shortcut-model';
@@ -104,13 +107,84 @@ export async function sealLegacySecrets(
   return migrated;
 }
 
+export class UnreadableSecretError extends Error {
+  constructor(public readonly field: string, name: string) {
+    super(i18n.t('sshLoginPolicy.unreadable', { name }));
+    this.name = 'UnreadableSecretError';
+  }
+}
+
+/** Resolve only the active SSH route. Commit the copy after every hop has
+ * succeeded, so failure never exposes partially opened values to the editor. */
+export async function openConnectionSecrets(connection: Record<string, unknown>, options: OpenSecretsOptions = {}): Promise<void> {
+  if (connection.protocol !== 'SSH' && connection.protocol !== 'SFTP') return openOtherSecrets(connection);
+  captureLoginRevision(connection);
+  const sealed: Record<string, string> = {};
+  const native = options.native && typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  const name = typeof connection.name === 'string' ? connection.name : typeof connection.host === 'string' ? connection.host : '';
+  const open = async (row: Record<string,unknown>, index?: number) => {
+    clearInteractiveCredentials(row);
+    const target = index === undefined;
+    const used = new Set<SecretField>();
+    const method = row.authMethod ?? 'password';
+    if (method === 'password') used.add('password');
+    if (method === 'publickey' && !row.managedKeyId) used.add('passphrase');
+    if (target && row.protocol === 'SSH' && (row.proxyType === 'http' || row.proxyType === 'socks5') && !(Array.isArray(row.jumpHosts) ? row.jumpHosts.length : row.tunnelEnabled))
+      used.add('proxyPassword');
+    if (target && row.tunnelEnabled && row.jumpHosts == null) {
+      if ((row.tunnelAuthMethod ?? 'password') === 'password') used.add('tunnelPassword');
+      if (row.tunnelAuthMethod === 'publickey' && !row.tunnelManagedKeyId) used.add('tunnelPassphrase');
+    }
+    const links: Partial<Record<SecretField, string>> = {
+      password: 'credentialId', proxyPassword: 'proxyCredentialId', tunnelPassword: 'tunnelCredentialId',
+    };
+    for (const field of CONNECT_SECRET_FIELDS) {
+      if (used.has(field)) continue;
+      delete row[field];
+      if (links[field]) delete row[links[field]];
+    }
+    const read = async (value: string, field: string) => {
+      const key = target ? field : field + '.' + index;
+      if (native) {
+        sealed[key] = value;
+        return value;
+      }
+      try {
+        return await openSecret(value);
+      } catch {
+        throw new UnreadableSecretError(key, name);
+      }
+    };
+    for (const field of used) {
+      const link = links[field];
+      if (link && row[link] !== undefined) continue;
+      const typed = index === undefined
+        ? options.typed === true || (!!options.typed && options.typed.includes(field))
+        : (field === 'password' || field === 'passphrase') && options.typedHops?.[index]?.[field];
+      const value = row[field];
+      if (!typed && isSealed(value)) row[field] = await read(value, field);
+    }
+    await resolveSharedCredentials(row, read);
+  };
+  const opened = { ...connection };
+  if (Array.isArray(connection.jumpHosts)) {
+    const hops = connection.jumpHosts.map(h => ({ ...h }));
+    for (const [index, hop] of hops.entries()) await open(hop, index);
+    opened.jumpHosts = hops;
+  }
+  await open(opened);
+  for (const key of Object.keys(connection)) if (!(key in opened)) delete connection[key];
+  Object.assign(connection, opened);
+  rememberSealed(connection, sealed);
+}
+
 /**
  * Decrypt the connect-time secret fields on a connection object in place, so
  * the values can be used to build a connect request. Sealed fields that fail
  * to decrypt normally stay sealed. A Mac login fails closed before sending
  * an unreadable password to the Mac or its proxy.
  */
-export async function openConnectionSecrets(connection: Record<string, unknown>): Promise<void> {
+async function openOtherSecrets(connection: Record<string, unknown>): Promise<void> {
   clearInteractiveCredentials(connection);
   if (Array.isArray(connection.jumpHosts)) {
     const hops = (connection.jumpHosts as Record<string, unknown>[]).map((h) => ({ ...h }));

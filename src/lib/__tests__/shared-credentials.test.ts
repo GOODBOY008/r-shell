@@ -147,7 +147,7 @@ describe('shared credential store', () => {
       sudoCredentialId: entry.id, jumpHosts: [{ credentialId: entry.id }] });
     expect(saved.jumpHosts![0]).not.toHaveProperty('password');
     const request = buildSshConnectRequest('session', await open('box'));
-    expect(request).toMatchObject({ password: login.password, proxy_password: login.password, jump_hosts: [{ password: login.password }] });
+    expect(request).toMatchObject({ password: login.password, proxy_password: null, jump_hosts: [{ password: login.password }] });
     expect(getCredentialUsages().filter(u => u.credentialId === entry.id)).toHaveLength(4);
     profiles.saveProfile({ ...ssh, jumpHosts: [{ ...hop, credentialId: entry.id }] });
     store.deleteConnection('box');
@@ -179,7 +179,8 @@ describe('shared credential store', () => {
     const loginEntry = await saveCredential(login);
     vi.mocked(invoke).mockRejectedValueOnce(new Error('locked'));
     await expect(openConnectionSecrets({ ...ssh, credentialId: loginEntry.id })).rejects.toThrow();
-    await expect(openConnectionSecrets({ ...ssh, proxyCredentialId: '?' })).rejects.toThrow();
+    await expect(openConnectionSecrets({ ...ssh, proxyCredentialId: '?' })).resolves.toBeUndefined();
+    await expect(openConnectionSecrets({ ...ssh, proxyType: 'socks5', proxyCredentialId: '?' })).rejects.toThrow();
   });
 
   it('fails an entire batch on stale targets and disables auto-forwarding after an account switch', async () => {

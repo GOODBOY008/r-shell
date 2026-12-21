@@ -1,4 +1,12 @@
 {
+  "sshLoginPolicy": {
+    "label": "Login automático",
+    "default": "Padrão ({{policy}})",
+    "auto": "Automático",
+    "manual": "Somente manual",
+    "hint": "Se uma etapa exigir login manual, as tarefas em segundo plano só poderão reutilizar uma conexão existente. A autenticação interativa exige sua participação.",
+    "unreadable": "Não foi possível abrir uma credencial salva para {{name}}. Atualize a credencial para se conectar."
+  },
   "loginPolicySync": {
     "title": "Revisar alterações no login manual",
     "description": "Estas alterações removem requisitos de login manual. O login em segundo plano pode acionar a verificação, inclusive com códigos de uso único. Confirmar não inicia um login.",

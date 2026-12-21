@@ -94,6 +94,13 @@ export interface SshAuthReply {
 }
 
 export interface SshIdentityRequest {
+  login_policy?: LoginPolicy;
+  tunnel_login_policy?: LoginPolicy;
+  sealed_secrets?: Record<string, string>;
+  resume_id?: string;
+  saved_connection_id?: string;
+  login_revision?: string;
+  login_origin?: 'user' | 'background';
   managed_key_id?: string;
   tunnel_managed_key_id?: string;
   identity_files?: string[];
@@ -106,6 +113,8 @@ export interface SshIdentityRequest {
 
 export function sshIdentityRequest(source: SshExtendedOptions): SshIdentityRequest {
   return {
+    ...(source.loginPolicy && { login_policy: source.loginPolicy }),
+    ...(source.tunnelLoginPolicy && { tunnel_login_policy: source.tunnelLoginPolicy }),
     identity_files: source.managedKeyId ? undefined : source.identityFiles,
     identity_agent: source.identityAgent,
     identities_only: source.identitiesOnly,
