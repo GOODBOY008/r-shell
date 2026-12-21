@@ -1,3 +1,4 @@
+import { SSH_READY_EVENT } from './login-revision';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTerminalGroups } from './terminal-group-context';
 import { isTerminalTabVisible } from './terminal-group-reducer';
@@ -28,18 +29,23 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const changed = () => setStored(readBoards());
     const profiles = () => setConnections(ConnectionStorageManager.getConnections());
+    const ready = (event: Event) => runtime.borrow((event as CustomEvent<string>).detail);
+    window.addEventListener(SSH_READY_EVENT, ready);
+    window.addEventListener('rshell-shared-credentials-changed', profiles);
     const storage = (event: StorageEvent) => { if (!event.key || event.key === DASHBOARD_STORAGE_KEY) changed(); profiles(); };
     window.addEventListener(DASHBOARD_CHANGED_EVENT, changed);
     window.addEventListener('rshell-connections-changed', profiles);
     window.addEventListener(APP_SETTINGS_CHANGED_EVENT, profiles);
     window.addEventListener('storage', storage);
     return () => {
+      window.removeEventListener(SSH_READY_EVENT, ready);
+      window.removeEventListener('rshell-shared-credentials-changed', profiles);
       window.removeEventListener(DASHBOARD_CHANGED_EVENT, changed);
       window.removeEventListener('rshell-connections-changed', profiles);
       window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, profiles);
       window.removeEventListener('storage', storage);
     };
-  }, []);
+  }, [runtime]);
   // Terminal output/layout changes must not reconcile every dashboard source.
   const workspace = JSON.stringify(Object.values(state.groups).flatMap(group => group.tabs)
     .filter(tab => tab.tabType === 'dashboard' && tab.dashboardId)

@@ -1,3 +1,4 @@
+import { QUICK_CONNECT_EVENT } from '../app-events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { dashboardTransport } from '../dashboard-transport';
 import { openConnectionSecrets } from '../credential-crypto';
@@ -34,15 +35,33 @@ describe('dashboard SSH transport', () => {
     expect(sshConnect).not.toHaveBeenCalled();
   });
   it.each<Partial<ConnectionData>>([
+    { loginPolicy: 'manual' },
     { authMethod: 'keyboard-interactive' },
     { jumpHosts: [{ host: 'jump', port: 22, username: 'test', authMethod: 'keyboard-interactive' }] },
     { tunnelEnabled: true, tunnelHost: 'jump', tunnelUsername: 'test', tunnelAuthMethod: 'keyboard-interactive' },
   ])('waits for manual retry on a keyboard-interactive route', async route => {
     const saved = { ...profile, ...route };
+    const requested = vi.fn();
+    window.addEventListener(QUICK_CONNECT_EVENT, requested);
+    vi.mocked(sshConnect).mockResolvedValue({ success: false, needs_input: true });
     expect(await dashboardTransport.connect(saved, 'auto', false)).toMatchObject({ success: false, needsInput: true });
-    expect(sshConnect).not.toHaveBeenCalled();
-    expect(await dashboardTransport.connect(saved, 'manual', true)).toMatchObject({ success: true });
-    expect(sshConnect).toHaveBeenCalledWith(expect.anything(), { interactive: true });
+    expect(requested).not.toHaveBeenCalled();
+    expect(await dashboardTransport.connect(saved, 'manual', true)).toMatchObject({ needsInput: true });
+    expect(requested).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ detail: { connectionId: 'saved' } }));
+    vi.mocked(sshConnect).mockResolvedValueOnce({ success: true });
+    expect(await dashboardTransport.connect(saved, 'after-login', false, true)).toEqual({ success: true });
+    expect(requested).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(sshConnect).mock.calls).toHaveLength(3);
+    for (const [request, options] of vi.mocked(sshConnect).mock.calls) {
+      expect(request).toMatchObject({ reuse_existing: true, reuse_only: true });
+      expect(options).toEqual({ interactive: false });
+    }
+    window.removeEventListener(QUICK_CONNECT_EVENT, requested);
+  });
+  it('does not retry network loss after the server may have sent a code', async () => {
+    vi.mocked(sshConnect).mockResolvedValueOnce({ success: false, authentication_started: true, error: 'Connection reset' });
+    expect(await dashboardTransport.connect(profile, 'lost', false)).toMatchObject({ needsInput: true });
+    expect(sshConnect).toHaveBeenCalledTimes(1);
   });
   it('pauses after a native MFA challenge regardless of the server error text', async () => {
     vi.mocked(sshConnect).mockResolvedValueOnce({ success: false, needs_input: true, error: '继续验证' });
@@ -77,13 +96,13 @@ describe('dashboard SSH transport', () => {
   it('keeps a cancelled explicit auth decision pending user action instead of retrying automatically', async () => {
     vi.mocked(sshConnect).mockResolvedValue({ success: false, cancelled: true, error: 'cancelled' });
     expect(await dashboardTransport.connect(profile, 'manual', true)).toMatchObject({ success: false, needsInput: true });
-    expect(sshConnect).toHaveBeenCalledWith(expect.anything(), { interactive: true });
+    expect(sshConnect).toHaveBeenCalledWith(expect.objectContaining({ reuse_only: true }), { interactive: false });
   });
-  it('allows time for a manual key decision while retaining explicit cancellation', async () => {
+  it('cancels the manual lease lookup before a late result can open a terminal', async () => {
     let finish!: (result: { success: boolean; cancelled: boolean }) => void;
     vi.mocked(sshConnect).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     const attempt = dashboardTransport.connect(profile, 'unlock', true);
-    await vi.advanceTimersByTimeAsync(120_000);
+    await vi.advanceTimersByTimeAsync(1000);
     expect(cancelSshConnect).not.toHaveBeenCalled();
     dashboardTransport.cancelConnect('unlock');
     finish({ success: false, cancelled: true });

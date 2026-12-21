@@ -30,6 +30,23 @@ beforeEach(() => {
 afterEach(() => { runtime.stop(); vi.useRealTimers(); });
 
 describe('dashboard collection ownership', () => {
+  it('borrows a published terminal with the repaired credentials and no new login', async () => {
+    const board = fixture();
+    deps.fingerprint = connection => connection.id;
+    deps.connect.mockResolvedValue({ success: false, needsInput: true });
+    runtime.configure([board], profiles, [board.id], [board.id]);
+    await tick();
+    const repaired = profiles.map(row => ({ ...row, password: 'repaired' }));
+    runtime.configure([board], repaired, [board.id], [board.id]);
+    await tick(120000);
+    expect(deps.connect).toHaveBeenCalledTimes(2);
+    deps.connect.mockResolvedValue({ success: true });
+    runtime.borrow('one');
+    await tick();
+    expect(deps.connect).toHaveBeenLastCalledWith(repaired[0], expect.any(String), false, true);
+    expect(runtime.connectionState('one').status).toBe('connected');
+    expect(runtime.connectionState('two').status).toBe('needsAuth');
+  });
   it('shows static content without opening a connection, including while paused or edited', async () => {
     const note = { ...newDashboardNote(), name: 'Notes', content: '# Offline' };
     const board = { ...newDashboard('Notes'), widgets: [note] };

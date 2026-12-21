@@ -21,7 +21,7 @@ export interface DashboardWidgetReading {
   gap: boolean;
 }
 export interface DashboardRuntimeDependencies {
-  connect: (connection: ConnectionData, runtimeId: string, interactive: boolean) => Promise<{ success: boolean; error?: string; needsInput?: boolean }>;
+  connect: (connection: ConnectionData, runtimeId: string, interactive: boolean, reuseOnly?: boolean) => Promise<{ success: boolean; error?: string; needsInput?: boolean }>;
   disconnect: (runtimeId: string) => Promise<unknown>;
   cancelConnect: (runtimeId: string) => void;
   execute: (runtimeId: string, runId: string, source: CommandDataSource) => Promise<MonitorCommandResult>;
@@ -221,6 +221,9 @@ export class DashboardRuntime {
       const connection = this.connections.get(id);
       if (!connection || this.deps.fingerprint(connection) !== session.fingerprint) {
         this.retire(session); this.sessions.delete(id);
+      } else {
+        // New attempts must observe repairs even if the existing lease is valid.
+        session.connection = connection;
       }
     }
     const desired = new Map<string, { board: Dashboard; source: CommandDataSource; connectionId: string }>();
@@ -274,6 +277,10 @@ export class DashboardRuntime {
   }
   sourceReading(boardId: string, sourceId: string, connectionId: string) { return this.raw.get(rawKey(boardId, sourceId, connectionId)); }
   widgetReading(boardId: string, id: string, connectionId: string) { return this.readings.get(widgetKey(boardId, id, connectionId)); }
+  borrow(connectionId: string) {
+    const session = this.sessions.get(connectionId);
+    if (session?.status === 'needsAuth' && !session.pending) void this.connect(session, false, true);
+  }
   retry(connectionId: string) {
     const session = this.sessions.get(connectionId);
     if (!session || session.retired || session.pending) return;
@@ -310,7 +317,7 @@ export class DashboardRuntime {
     this.deps.cancelConnect(session.runtimeId);
     void this.deps.disconnect(session.runtimeId).catch(() => {});
   }
-  private connect(session: Session, interactive = false): Promise<void> {
+  private connect(session: Session, interactive = false, borrow = false): Promise<void> {
     if (session.pending) return session.pending;
     if (session.retired || !session.refs.size) return Promise.resolve();
     const pending = this.logins.run(session.savedId, async () => {
@@ -318,7 +325,9 @@ export class DashboardRuntime {
       const runtimeId = `dashboard-${crypto.randomUUID()}`;
       session.runtimeId = runtimeId;
       session.status = 'connecting'; session.error = undefined; this.emitConnection(session.savedId);
-      const result = await this.deps.connect(session.connection, runtimeId, interactive);
+      const result = borrow
+        ? await this.deps.connect(session.connection, runtimeId, false, true)
+        : await this.deps.connect(session.connection, runtimeId, interactive);
       if (session.retired || session.runtimeId !== runtimeId) {
         if (result.success) await this.deps.disconnect(runtimeId).catch(() => {});
         return;

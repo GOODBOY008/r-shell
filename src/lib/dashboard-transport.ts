@@ -1,64 +1,80 @@
 import { invoke } from '@tauri-apps/api/core';
-import { connectionHasCredentials, connectionRestoresUnattended } from './connection-storage';
+import { quickConnectConnection } from './app-events';
+import { loginRevision } from './login-revision';
+import { ConnectionStorageManager, connectionHasCredentials } from './connection-storage';
 import { isDashboardConnection } from './dashboard-config';
 import { openConnectionSecrets } from './credential-crypto';
+import { displayCredentials, withCredentialNames } from './credential-links';
+import { allowsBackgroundLogin } from './login-policy';
 import { buildSshConnectRequest } from './ssh-connect-request';
-import { sshConnect } from './ssh-connect';
+import { sshConnect, type SshConnectResult } from './ssh-connect';
 import { cancelSshConnect, sshRouteTimeoutMs } from './ssh-auth-flow';
 import type { DashboardRuntimeDependencies } from './dashboard-runtime';
 import type { MonitorCommandResult } from './use-monitor-command';
 import i18n from './i18n';
 
-// Credential decryption precedes the shared SSH attempt registry. Remember
-// cancellation during that phase so closing a board cannot start a late login.
 const pending = new Map<string, AbortController>();
 
 export const dashboardTransport: DashboardRuntimeDependencies = {
-  // Reassigning an account invalidates a cached login. Rotating its
-  // password alone leaves an authenticated transport undisturbed.
-  fingerprint: connection => JSON.stringify([
-    buildSshConnectRequest('', connection), connection.credentialId, connection.askForPassword,
-    connection.proxyCredentialId, connection.tunnelCredentialId,
-  ]),
-  async connect(saved, runtimeId, interactive) {
+  // Keep a healthy lease across credential rotation. The next request is
+  // built from the latest row, while Rust compares the full key for reuse.
+  fingerprint: connection => JSON.stringify(withCredentialNames(connection, displayCredentials()),
+    (key, value: unknown) => /password$|passphrase$|loginPolicy$|lastConnected|^name$/i.test(key) && key !== 'askForPassword'
+      ? undefined : value),
+  async connect(saved, runtimeId, interactive, borrow = false) {
+    if (loginRevision(saved.id)) {
+      const current = ConnectionStorageManager.getConnection(saved.id);
+      if (!current) return { success: false, needsInput: true };
+      saved = current;
+    }
     if (!isDashboardConnection(saved)) {
       return { success: false, error: i18n.t('dashboard.missingConnection', { name: saved.name }) };
     }
     const controller = new AbortController();
     pending.set(runtimeId, controller);
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const wait = (error?: string) => {
+      // Manual retry opens the owning terminal on a lease miss. The board
+      // can only borrow its published session, never ask or send an OTP.
+      if (interactive && !controller.signal.aborted) quickConnectConnection(saved.id);
+      return { success: false, needsInput: true, error };
+    };
     try {
       const connection = structuredClone(saved);
-      try {
-        if (!connection.askForPassword || connection.authMethod === 'keyboard-interactive') {
-          await openConnectionSecrets(connection as unknown as Record<string, unknown>);
-        }
-      } catch {
-        return { success: false, needsInput: true, error: i18n.t('dashboard.credentialsRequired') };
+      if (connection.askForPassword && connection.authMethod !== 'keyboard-interactive') {
+        return wait(i18n.t('dashboard.credentialsRequired'));
       }
-      if (controller.signal.aborted) return { success: false, needsInput: true, error: i18n.t('connectionDialog.toast.connectionCancelled') };
-      if (!connectionHasCredentials(connection)) return { success: false, needsInput: true, error: i18n.t('dashboard.credentialsRequired') };
-      if (!interactive && !connectionRestoresUnattended(connection)) return { success: false, needsInput: true };
+      try {
+        await openConnectionSecrets(connection as unknown as Record<string, unknown>, { native: true });
+      } catch {
+        return wait(i18n.t('dashboard.credentialsRequired'));
+      }
+      if (controller.signal.aborted) return wait();
+      if (!connectionHasCredentials(connection)) return wait(i18n.t('dashboard.credentialsRequired'));
       const request = buildSshConnectRequest(runtimeId, connection);
       request.reuse_existing = true;
-      const connecting = sshConnect(request, { interactive });
-      // Manual host-key/key-unlock decisions follow the existing untimed UI;
-      // the backend still bounds network operations, and closing cancels them.
-      const result = await (interactive ? connecting : Promise.race([
-        connecting,
-        new Promise<{ success: false; error: string }>(resolve => {
+      request.reuse_only = borrow || interactive || !allowsBackgroundLogin(connection);
+      const result = await Promise.race<SshConnectResult>([
+        sshConnect(request, { interactive: false }),
+        new Promise(resolve => {
           timer = setTimeout(() => {
             cancelSshConnect(runtimeId);
             resolve({ success: false, error: i18n.t('dashboard.connectTimeout') });
           }, sshRouteTimeoutMs(connection, 30_000, request.connect_timeout));
         }),
-      ]));
-      return { success: result.success, error: result.error,
-        needsInput: ('needs_input' in result && result.needs_input === true)
-          || ('auth_required' in result && !!result.auth_required)
-          || ('host_key_changed' in result && !!result.host_key_changed)
-          || ('cancelled' in result && !!result.cancelled)
-          || /auth|password|passphrase|private.key|host.key|credential/i.test(result.error ?? '') };
+      ]);
+      if (result.success) return { success: true };
+      if (controller.signal.aborted || result.cancelled || result.busy_connection_id) {
+        return { success: false, needsInput: true, error: result.error };
+      }
+      if (request.reuse_only || result.authentication_started || result.needs_input || result.auth_required || result.host_key_changed ||
+          result.missing_managed_key_id || result.credential_error ||
+          /auth|password|passphrase|private.key|host.key|credential/i.test(result.error ?? '')) {
+        return wait(result.credential_error ? i18n.t('dashboard.credentialsRequired') : result.error);
+      }
+      return { success: false, error: result.error };
+    } catch {
+      return wait(i18n.t('dashboard.credentialsRequired'));
     } finally {
       clearTimeout(timer);
       if (pending.get(runtimeId) === controller) pending.delete(runtimeId);
