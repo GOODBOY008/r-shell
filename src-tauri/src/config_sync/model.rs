@@ -160,7 +160,9 @@ fn needs_v4(records: &Records) -> bool {
 // The same record set must select the same format during capture, review
 // and publication. The cloud's existing version is a floor when merging.
 pub(super) fn record_version(records: &Records) -> u32 {
-    if connection_rows(records).any(|row| row.get("vncAuth").is_some()) {
+    if connection_rows(records).any(super::login_policy::has_policy) {
+        6
+    } else if connection_rows(records).any(|row| row.get("vncAuth").is_some()) {
         5
     } else if needs_v4(records) {
         4
@@ -185,10 +187,11 @@ pub fn validate(snapshot: &Snapshot) -> Result<(), String> {
 // merged candidate must pass validate() before publication. All other
 // features, including Mac authentication, require their declared versions.
 pub(super) fn validate_remote(snapshot: &Snapshot) -> Result<(), String> {
-    if !matches!(snapshot.version, 1..=5) {
+    if !matches!(snapshot.version, 1..=6) {
         return Err("SYNC_VERSION".into());
     }
     for row in connection_rows(&snapshot.records) {
+        super::login_policy::validate(row, snapshot.version)?;
         if let Some(auth) = row.get("vncAuth") {
             if snapshot.version < 5 {
                 return Err("SYNC_VERSION".into());
@@ -611,6 +614,32 @@ mod tests {
     }
 
     #[test]
+    fn login_policy_requires_v6_on_each_owner_and_hop() {
+        for owner in ["connections/a", "profiles/a"] {
+            for (field, valid) in [
+                (json!({"loginPolicy":"manual"}), true),
+                (json!({"tunnelLoginPolicy":"auto"}), true),
+                (json!({"jumpHosts":[{"loginPolicy":"manual"}]}), true),
+                (json!({"jumpHosts":[{"loginPolicy":"default"}]}), false),
+                (json!({"loginPolicy":null}), false),
+                (json!({"tunnelLoginPolicy":true}), false),
+            ] {
+                let mut snapshot = fixture();
+                let mut row = json!({"name":"A","host":"a","folderId":"$root"});
+                row.as_object_mut()
+                    .unwrap()
+                    .extend(field.as_object().unwrap().clone());
+                snapshot.records.insert(owner.into(), row);
+                assert_eq!(record_version(&snapshot.records), 6);
+                snapshot.version = 5;
+                assert_eq!(validate_remote(&snapshot), Err("SYNC_VERSION".into()));
+                snapshot.version = 6;
+                assert_eq!(validate(&snapshot).is_ok(), valid);
+            }
+        }
+    }
+
+    #[test]
     fn ordinary_connections_do_not_force_a_format_upgrade() {
         let mut records = fixture().records;
         records.insert("snippets/test".into(), json!({"name":"rdpAudio"}));
@@ -691,7 +720,7 @@ mod tests {
         let mut snapshot = fixture();
         let key = "connections/site";
         snapshot.records.insert(key.into(), web_record());
-        for version in [1, 2, 3, 6] {
+        for version in [1, 2, 3, 7] {
             snapshot.version = version;
             assert_eq!(validate(&snapshot).unwrap_err(), "SYNC_VERSION");
             assert_eq!(validate_remote(&snapshot).unwrap_err(), "SYNC_VERSION");
@@ -789,9 +818,10 @@ mod tests {
     }
 
     #[test]
-    fn selecting_a_conflicting_web_or_mac_record_upgrades_once_even_after_deletion() {
+    fn selecting_a_versioned_conflict_upgrades_once_even_after_deletion() {
         assert_conflict_upgrade(web_record(), 4);
         assert_conflict_upgrade(json!({"protocol":"VNC","vncAuth":"macos"}), 5);
+        assert_conflict_upgrade(json!({"protocol":"SSH","loginPolicy":"manual"}), 6);
     }
 
     fn assert_conflict_upgrade(row: Value, version: u32) {

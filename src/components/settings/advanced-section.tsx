@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
+import { LoginPolicyReviewError, type LoginPolicyChange } from '@/lib/login-policy-review';
+import { LoginPolicyWarning } from '../login-policy-warning';
 import { notify } from '@/lib/notifications';
 import { writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-manager';
 import { Button } from '../ui/button';
@@ -89,6 +91,22 @@ export function AdvancedSection({
   const [passphrasePrompt, setPassphrasePrompt] = useState({ open: false, wrong: false });
   const passphraseResolver = useRef<((answer: string | null | undefined) => void) | null>(null);
 
+  const [policyChanges, setPolicyChanges] = useState<LoginPolicyChange[]>([]);
+  const policyAnswer = useRef<((answer: boolean) => void) | null>(null);
+  const confirmLoginPolicy = (changes: LoginPolicyChange[]) => new Promise<boolean>(resolve => {
+    policyAnswer.current = resolve;
+    setPolicyChanges(changes);
+  });
+  const answerPolicy = (allow: boolean) => {
+    setPolicyChanges([]);
+    policyAnswer.current?.(allow);
+    policyAnswer.current = null;
+  };
+  useEffect(() => () => {
+    policyAnswer.current?.(false);
+    passphraseResolver.current?.(undefined);
+  }, []);
+
   const encryptedExport = includeCredentials || includeKeys;
   const passphraseMismatch = encryptedExport && exportPassphrase !== exportPassphraseRepeat;
   const exportBlocked =
@@ -158,11 +176,12 @@ export function AdvancedSection({
     if (passphrase === undefined) return null;
     try {
       return await applyConfigBundle(bundle, {
-        merge: importMerge,
+        merge: importMerge, confirmLoginPolicy,
         credentialsPassphrase: passphrase ?? undefined,
         skipCredentials: passphrase === null,
       });
     } catch (error) {
+      if (error instanceof LoginPolicyReviewError && error.reason === 'cancelled') return null;
       if (error instanceof WrongPassphraseError) {
         return applyBundle(bundle, await askPassphrase(true));
       }
@@ -205,7 +224,8 @@ export function AdvancedSection({
     } catch (error) {
       console.error('[import-config]', error);
       notify.error(t('settings.advanced.importFailed'), {
-        description: error instanceof Error ? error.message : String(error),
+        description: error instanceof LoginPolicyReviewError ? t('loginPolicySync.stale')
+          : error instanceof Error ? error.message : String(error),
       });
     } finally {
       setIsImporting(false);
@@ -496,6 +516,20 @@ export function AdvancedSection({
         )}
       </CardContent>
     </Card>
+
+    <Dialog open={policyChanges.length > 0} onOpenChange={open => { if (!open) answerPolicy(false); }}>
+      <DialogContent className="inset-0! m-auto! translate-x-0! translate-y-0! max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>{t('loginPolicySync.title')}</DialogTitle>
+          <DialogDescription>{t('settings.advanced.importConfig')}</DialogDescription>
+        </DialogHeader>
+        <LoginPolicyWarning changes={policyChanges} />
+        <DialogFooter>
+          <Button variant="outline" autoFocus onClick={() => answerPolicy(false)}>{t('common.cancel')}</Button>
+          <Button onClick={() => answerPolicy(true)}>{t('loginPolicySync.confirm')}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
 
     <Dialog open={passphrasePrompt.open} onOpenChange={(open) => { if (!open) answerPassphrase(undefined); }}>
       <DialogContent className="inset-0! m-auto! translate-x-0! translate-y-0! h-fit max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-md">

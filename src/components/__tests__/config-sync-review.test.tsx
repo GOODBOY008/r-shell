@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ConfigSyncRuntime } from '../config-sync-review';
 
@@ -8,6 +8,11 @@ vi.mock('@/lib/config-sync/controller', () => {
     reviewOpen: true,
     preview: {
       planId: 'plan', changes: [], upgradeRequired: true,
+      reviewLogin: (choices: Record<string, string>) => ({
+        consent: { planId: 'plan', choices, affected: ['connections/b'] },
+        changes: choices['@relationships'] === 'remote'
+          ? [{ owner: 'Production', endpoint: 'user@gate:22', effect: 'removed' }] : [],
+      }),
       conflicts: [
         { key: 'connections/a', local: connection('https://example.org/hosts?team=private#sensitive'),
           remote: connection('https://example.org/alerts?team=other') },
@@ -33,4 +38,24 @@ it('shows paths but hides private URL details in individual and grouped sync con
   expect(text).toContain('https://example.org/alerts?…');
   expect(text).toContain('https://example.org/ops#…');
   expect(text).not.toMatch(/team=|private|sensitive|secret|user:pw/);
+});
+
+it('requires a fresh decision after changing either conflict choice', () => {
+  render(<ConfigSyncRuntime />);
+  const apply = screen.getByRole('button', { name: 'Apply and sync' });
+  const local = screen.getAllByRole('radio', { name: 'This device' });
+  const remote = screen.getAllByRole('radio', { name: 'Cloud' });
+  fireEvent.click(local[0]);
+  fireEvent.click(remote[1]);
+  expect(screen.getByText(/user@gate:22/)).toBeTruthy();
+  expect(apply).toHaveProperty('disabled', true);
+  const checkbox = screen.getByRole('checkbox', { name: 'Allow these changes' });
+  fireEvent.click(checkbox);
+  expect(apply).toHaveProperty('disabled', false);
+  fireEvent.click(remote[0]);
+  expect(checkbox).toHaveProperty('checked', false);
+  expect(apply).toHaveProperty('disabled', true);
+  fireEvent.click(local[1]);
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  expect(apply).toHaveProperty('disabled', false);
 });

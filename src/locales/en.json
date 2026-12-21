@@ -1,4 +1,15 @@
 {
+  "loginPolicySync": {
+    "title": "Review manual login changes",
+    "description": "These changes remove manual login requirements. Background logins may trigger verification, including one-time codes. Confirming does not start a login.",
+    "auto": "Manual → automatic",
+    "default": "Manual → default",
+    "removed": "Manual requirement removed",
+    "allowed": "Background login allowed",
+    "restricted": "Manual login still required",
+    "confirm": "Allow these changes",
+    "stale": "Your connections or credentials changed. Review the import again."
+  },
   "webConnection": {
     "form": {
       "new": "New Web Connection",

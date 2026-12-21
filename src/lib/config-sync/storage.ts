@@ -3,7 +3,7 @@ import { CREDENTIAL_LINKS, LINK_FIELDS, transferLinks } from '../credential-tran
 import { CREDENTIALS_KEY, parseCredentials, withCredentialNames, stripLinkedSecrets, type SharedCredential } from '../credential-links';
 import { defaultAppearanceSettings, normalizeAppearanceSettings } from '../terminal-config';
 import { MAX_BAUD_RATE } from '../protocol-config';
-import { minimumConnectionVersion, validVncFields } from '../connection-format';
+import { minimumConnectionVersion, validLoginPolicies, validVncFields } from '../connection-format';
 import { DEFAULT_EDITOR_CONFIG, normalizeEditorConfig } from '../editor-config';
 import { DEFAULT_SETTINGS, normalizeSettings } from '@/components/settings/shared';
 import { SHORTCUT_DEFINITIONS, findConflicts, migrateLegacyShortcutBindings } from '../shortcut-registry';
@@ -24,13 +24,13 @@ const APP_FIELDS = ['defaultProtocol', 'connectionTimeout', 'keepAliveInterval',
   'theme', 'connectionListFontSize', 'showConnectionHost'] as const;
 const WEB_FIELDS = ['name', 'protocol', 'web', 'host', 'port', 'username', 'favorite', 'color', 'tags',
   'description', 'notes', 'sortOrder'] as const;
-const CONNECTION_FIELDS = ['askForPassword', 'proxyCredentialId', 'tunnelCredentialId', 'name', 'host', 'port', 'username', 'protocol',
+const CONNECTION_FIELDS = ['loginPolicy', 'tunnelLoginPolicy', 'askForPassword', 'proxyCredentialId', 'tunnelCredentialId', 'name', 'host', 'port', 'username', 'protocol',
   'serialDevice', 'baudRate', 'authMethod', 'favorite', 'color',
   'managedKeyId', 'tunnelManagedKeyId', 'tags', 'description', 'notes', 'profileId', 'terminalOnly', 'compression', 'keepAlive', 'keepAliveInterval',
   'serverAliveCountMax', 'ftpsEnabled', 'ftpsVerifyCert', 'proxyType', 'proxyHost', 'proxyPort',
   'proxyUsername', 'tunnelEnabled', 'tunnelHost', 'tunnelPort', 'tunnelUsername', 'tunnelAuthMethod',
   'domain', 'rdpResolution', 'rdpScalingMode', 'rdpAudio', 'vncAuth', 'vncColorDepth', 'sortOrder', 'identitiesOnly', 'connectTimeout', 'requireKnownHostKey'] as const;
-const HOP_FIELDS = ['credentialId', 'host', 'port', 'username', 'authMethod', 'managedKeyId', 'identitiesOnly', 'connectTimeout',
+const HOP_FIELDS = ['loginPolicy', 'credentialId', 'host', 'port', 'username', 'authMethod', 'managedKeyId', 'identitiesOnly', 'connectTimeout',
   'requireKnownHostKey', 'compression', 'keepAlive', 'keepAliveInterval', 'serverAliveCountMax'] as const;
 const DEVICE_FIELDS = ['privateKey', 'privateKeyPath', 'identityFiles', 'identityAgent', 'tunnelKeyPath', 'sshConfigSource', 'x11', 'rdpClipboard'] as const;
 const BOOL_FIELDS = new Set(['terminalOnly', 'askForPassword', 'favorite', 'compression', 'keepAlive', 'ftpsEnabled', 'ftpsVerifyCert',
@@ -102,7 +102,7 @@ function webConnection(row: Row, incoming: boolean): Row {
 }
 
 function connection(row: Row, hop = false): Row {
-  if (row.protocol === 'WEB' || row.web !== undefined || !validVncFields(row)) throw new Error('SYNC_INVALID_DATA');
+  if (row.protocol === 'WEB' || row.web !== undefined || !validVncFields(row) || !validLoginPolicies(row)) throw new Error('SYNC_INVALID_DATA');
   // Never publish a usable vault ID outside its bound, opted-in credentials
   // record. A receiving device without that record must ask or require repair.
   const result = pick(transferLinks(row, undefined, hop), hop ? HOP_FIELDS : CONNECTION_FIELDS);
@@ -357,7 +357,7 @@ export function validateShortcutRecords(records: SyncRecords): Record<string, st
 
 /** Build the entire write set first; no partial applies or default-on remote commands. */
 export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, includeCredentials: boolean): StorageImage {
-  if (![1, 2, 3, 4, 5].includes(snapshot.version)) throw new Error('SYNC_VERSION');
+  if (![1, 2, 3, 4, 5, 6].includes(snapshot.version)) throw new Error('SYNC_VERSION');
   const records = object(snapshot.records);
   if (stable(records).length > 16 * 1024 * 1024) throw new Error('SYNC_TOO_LARGE');
   for (const key of Object.keys(records)) {
@@ -473,11 +473,14 @@ export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, 
       createdAt: old?.createdAt ?? new Date().toISOString(), updatedAt: old?.updatedAt ?? new Date().toISOString() };
   });
   const app = object(json(before, CONFIG_KEYS[4], {}));
+  // A cloud preference must never turn a local opt-out back on.
+  const reconnectDisabled = app.autoReconnect === false;
   for (const key of APP_FIELDS) delete app[key];
   const sharedApp = Object.fromEntries(entries('settings').map(([key, value]) => [key.slice(9), value])); allowed(sharedApp, APP_FIELDS);
   const normalized = normalizeSettings(preferences(sharedApp, DEFAULT_SETTINGS));
   for (const [key, value] of Object.entries(sharedApp)) if (value !== (normalized as unknown as Row)[key]) throw new Error('SYNC_INVALID_DATA');
   Object.assign(app, pick(normalized as unknown as Row, APP_FIELDS));
+  if (reconnectDisabled) app.autoReconnect = false;
   app.shortcutBindings = validateShortcutRecords(records); app.shortcutBindingsVersion = SHORTCUT_BINDINGS_VERSION;
   const appearance = Object.fromEntries(entries('terminal').map(([key, value]) => [key.slice(9), value])); allowed(appearance, Object.keys(defaultAppearanceSettings));
   const editor = Object.fromEntries(entries('editor').map(([key, value]) => [key.slice(7), value])); allowed(editor, Object.keys(DEFAULT_EDITOR_CONFIG));

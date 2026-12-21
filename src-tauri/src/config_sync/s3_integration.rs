@@ -99,6 +99,16 @@ impl Device {
         preview: &Preview,
         choices: &BTreeMap<String, Choice>,
     ) -> Result<(), String> {
+        self.apply_reviewed(store, preview, choices, None).await
+    }
+
+    async fn apply_reviewed(
+        &mut self,
+        store: &dyn ObjectStore,
+        preview: &Preview,
+        choices: &BTreeMap<String, Choice>,
+        consent: Option<&login_policy::LoginConsent>,
+    ) -> Result<(), String> {
         let previous = self.runtime.stored.base.clone();
         let batch = commit(
             &mut self.runtime,
@@ -109,6 +119,7 @@ impl Device {
             self.records.clone(),
             choices,
             preview.upgrade_required,
+            consent,
         )
         .await?;
         assert_eq!(read_state(&self.path, &self.key)?.base, previous);
@@ -118,6 +129,77 @@ impl Device {
 }
 
 const PHRASE: &str = "fixture vault passphrase";
+
+pub(super) async fn exercise_login_policy(store: &dyn ObjectStore) -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let device = |name: &str, byte| Device {
+        runtime: runtime(Stored {
+            passphrase: Some(PHRASE.into()),
+            ..Default::default()
+        }),
+        key: [byte; 32],
+        path: dir.path().join(name).join("state.enc"),
+        records: root(),
+    };
+    let mut desktop = device("desktop", 11);
+    let mut laptop = device("laptop", 22);
+    let owners = ["connections/a", "connections/b"];
+    for name in owners {
+        desktop.records.insert(name.into(), json!({
+            "name":name,"protocol":"SSH","host":"target","port":22,"username":"app","folderId":"$root",
+            "jumpHosts":[{"host":"gw","port":22,"username":"ops","loginPolicy":"manual"}]
+        }));
+    }
+    let choices = BTreeMap::new();
+    let publish = desktop.preview(store).await?;
+    assert!(publish.upgrade_required);
+    desktop.apply(store, &publish, &choices).await?;
+    let receive = laptop.preview(store).await?;
+    assert_eq!(receive.snapshot.version, 6);
+    laptop.apply(store, &receive, &choices).await?;
+    for owner in owners {
+        assert_eq!(
+            laptop.records[owner]["jumpHosts"][0]["loginPolicy"],
+            "manual"
+        );
+        desktop.records.get_mut(owner).unwrap()["jumpHosts"] = json!([]);
+    }
+    let update = desktop.preview(store).await?;
+    assert_eq!(update.snapshot.version, 6);
+    desktop.apply(store, &update, &choices).await?;
+    let cloud = store.read(FILE).await?.unwrap();
+    let before = laptop.records.clone();
+    let pending = laptop.preview(store).await?;
+    assert!(!pending.upgrade_required && pending.conflicts.is_empty());
+    assert_eq!(
+        laptop.apply(store, &pending, &choices).await.unwrap_err(),
+        "SYNC_LOGIN_POLICY"
+    );
+    assert_eq!(store.read(FILE).await?.unwrap().body, cloud.body);
+
+    let approve = |plan: &Preview| {
+        serde_json::from_value::<login_policy::LoginConsent>(json!({
+            "planId": plan.plan_id, "choices": choices, "affected": owners
+        }))
+        .unwrap()
+    };
+    // A concurrent provider write invalidates even a download-only review.
+    store.write(FILE, cloud.body, Some(&cloud.etag)).await?;
+    assert_eq!(
+        laptop
+            .apply_reviewed(store, &pending, &choices, Some(&approve(&pending)))
+            .await
+            .unwrap_err(),
+        "SYNC_STALE"
+    );
+    assert_eq!(laptop.records, before);
+    let fresh = laptop.preview(store).await?;
+    laptop
+        .apply_reviewed(store, &fresh, &choices, Some(&approve(&fresh)))
+        .await?;
+    assert_eq!(laptop.records, desktop.records);
+    Ok(())
+}
 
 // A development build already published these fields under v1. Even the
 // original writer, whose baseline matches byte-for-byte, must review v4.
@@ -544,7 +626,8 @@ async fn managed_roundtrip(store: &dyn ObjectStore) -> Result<(), String> {
             &first.plan_id,
             desktop.records.clone(),
             &choices,
-            false
+            false,
+            None,
         )
         .await
         .err()
@@ -591,6 +674,7 @@ async fn managed_roundtrip(store: &dyn ObjectStore) -> Result<(), String> {
         laptop.records.clone(),
         &choices,
         false,
+        None,
     )
     .await?;
     let pending = laptop.runtime.stored.pending.as_ref().unwrap();

@@ -1,4 +1,15 @@
 {
+  "loginPolicySync": {
+    "title": "确认手动登录限制变更",
+    "description": "以下变更会取消手动登录限制。后台登录可能触发验证，包括一次性验证码。确认本身不会发起登录。",
+    "auto": "手动 → 自动",
+    "default": "手动 → 跟随默认",
+    "removed": "移除手动登录限制",
+    "allowed": "允许后台登录",
+    "restricted": "仍需手动登录",
+    "confirm": "允许这些变更",
+    "stale": "连接或凭据已更改，请重新检查导入内容。"
+  },
   "webConnection": {
     "form": {
       "new": "新建 Web 连接",

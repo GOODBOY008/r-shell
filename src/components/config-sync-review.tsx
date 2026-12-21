@@ -1,6 +1,8 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from './ui/dialog';
+import { LoginPolicyWarning } from './login-policy-warning';
+import type { LoginConsent } from '@/lib/config-sync/login-policy';
 import { Button } from './ui/button';
 import { closeSyncReview, commitSync, discardSyncPreview, getSyncView, openSyncReview, prepareSync, startConfigSync, subscribeSync } from '@/lib/config-sync/controller';
 import { notify } from '@/lib/notifications';
@@ -52,10 +54,11 @@ export function ConfigSyncRuntime() {
   const { t, i18n } = useTranslation();
   const state = useSyncExternalStore(subscribeSync, getSyncView, getSyncView);
   const [selected, setSelected] = useState<{ planId: string; choices: SyncChoices }>({ planId: '', choices: {} });
+  const [consent, setConsent] = useState<LoginConsent>();
   useEffect(startConfigSync, []);
   const announced = useRef('');
   useEffect(() => {
-    const attention = state.preview && (state.preview.firstSync || state.preview.upgradeRequired || state.preview.conflicts.length > 0);
+    const attention = state.preview && (state.preview.firstSync || state.preview.upgradeRequired || state.preview.conflicts.length > 0 || state.preview.reviewLogin?.({}).changes.length);
     const marker = attention ? state.preview!.planId : state.error ?? '';
     if (!marker || marker === announced.current || state.reviewOpen) return;
     announced.current = marker;
@@ -67,9 +70,12 @@ export function ConfigSyncRuntime() {
   }, [state.preview, state.error, state.reviewOpen, t]);
   const preview = state.preview;
   const choices = selected.planId === preview?.planId ? selected.choices : {};
+  const unresolved = !!preview?.conflicts.some(c => !choices[c.key]);
+  const review = !unresolved ? preview?.reviewLogin?.(choices) : undefined;
+  const confirmed = consent && consent.planId === preview?.planId ? consent : undefined;
   const translate = t as unknown as (key: string) => string;
   const errorKey = `cloudSync.errors.${state.error?.split(':')[0]}`;
-  return <Dialog open={state.reviewOpen && !!preview} onOpenChange={open => { if (!open && !state.busy) closeSyncReview(); }}>
+  return <Dialog open={state.reviewOpen && !!preview} onOpenChange={open => { if (!open && !state.busy) { setConsent(undefined); closeSyncReview(); } }}>
     <DialogContent data-config-sync-review className="inset-0! m-auto! translate-x-0! translate-y-0! w-[min(880px,calc(100vw-2rem))] max-w-none h-[min(780px,calc(100dvh-2rem))] flex flex-col overflow-hidden">
       <DialogHeader><DialogTitle>{preview?.firstSync ? t('cloudSync.firstSync') : t('cloudSync.reviewTitle')}</DialogTitle>
         <DialogDescription>{t('cloudSync.reviewHint')}</DialogDescription></DialogHeader>
@@ -90,7 +96,18 @@ export function ConfigSyncRuntime() {
             })}
           </ul>}
           {preview.conflicts.map(conflict => <ConflictRow key={`${preview.planId}:${conflict.key}`} conflict={conflict} choice={choices[conflict.key]} disabled={state.busy}
-            onChange={choice => setSelected({ planId: preview.planId, choices: { ...choices, [conflict.key]: choice } })} />)}
+            onChange={choice => {
+              setConsent(undefined);
+              setSelected({ planId: preview.planId, choices: { ...choices, [conflict.key]: choice } });
+            }} />)}
+          {review && review.changes.length > 0 && <>
+            <LoginPolicyWarning changes={review.changes} />
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" disabled={state.busy} checked={!!confirmed}
+                onChange={event => setConsent(event.target.checked ? review.consent : undefined)} />
+              {t('loginPolicySync.confirm')}
+            </label>
+          </>}
         </>}
         {state.error && <p role="alert" className="text-sm text-destructive">{translate(i18n.exists(errorKey) ? errorKey : 'cloudSync.errors.SYNC_UNKNOWN')}</p>}
         {state.busy && <p role="status" className="text-sm">{t('cloudSync.busy')}</p>}
@@ -98,7 +115,7 @@ export function ConfigSyncRuntime() {
       <DialogFooter className="flex-wrap gap-2">
         <Button variant="ghost" disabled={state.busy} onClick={discardSyncPreview}>{t('cloudSync.later')}</Button>
         <Button variant="outline" disabled={state.busy} onClick={() => { void prepareSync(true); }}>{t('cloudSync.refresh')}</Button>
-        <Button disabled={state.busy || !!preview?.conflicts.some(c => !choices[c.key])} onClick={() => { void commitSync(choices); }}>{t('cloudSync.confirm')}</Button>
+        <Button disabled={state.busy || unresolved || (!!review?.changes.length && !confirmed)} onClick={() => { void commitSync(choices, false, confirmed); }}>{t('cloudSync.confirm')}</Button>
       </DialogFooter>
     </DialogContent>
   </Dialog>;

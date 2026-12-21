@@ -300,6 +300,102 @@ describe('versioned connection backups', () => {
   const serial = { protocol: 'Serial', host: 'COM4', port: 0, username: '' };
   const rdp = { protocol: 'RDP', host: 'desktop.test', port: 3389, username: 'ops' };
 
+  const gate = { host: 'gate', port: 22, username: 'ops', authMethod: 'password', loginPolicy: 'manual' } as const;
+  const route = { name: 'App', host: 'app', port: 22, username: 'ops', protocol: 'SSH' };
+  it('uses v6 envelopes for explicit login settings only, including standalone templates', async () => {
+    const { exportAllConfig, importAllConfig } = await import('../lib/config-export-import');
+    const saved = { ...route, loginPolicy: 'auto', tunnelLoginPolicy: 'manual', jumpHosts: [gate] } as const;
+    expect(Array.isArray(JSON.parse(ConnectionProfileManager.exportProfiles()))).toBe(true);
+    ConnectionProfileManager.saveProfile({ ...route, authMethod: 'password', jumpHosts: [{ ...gate, password: 'hidden' }] });
+    const profiles = ConnectionProfileManager.exportProfiles();
+    expect(JSON.parse(profiles)).toMatchObject({ kind: 'r-shell-profiles', version: 6 });
+    expect(profiles).not.toContain('hidden');
+    await exportAllConfig();
+    expect(JSON.parse(mockWriteTextFile.mock.calls[0][1]).version).toBe(6);
+    mockWriteTextFile.mockClear();
+    ConnectionStorageManager.saveConnection({ ...saved, jumpHosts: [gate] });
+    await exportAllConfig();
+    const raw = mockWriteTextFile.mock.calls[0][1];
+    const full = JSON.parse(raw);
+    expect(full).toMatchObject({ version: 6, kind: 'r-shell-config' });
+    expect(full).not.toHaveProperty('data');
+    const standalone = ConnectionStorageManager.exportConnections();
+    expect(JSON.parse(standalone)).toEqual({ version: 6, kind: 'r-shell-connections', configuration: full.configuration.connections });
+    localStorage.clear();
+    ConnectionStorageManager.importConnections(standalone);
+    ConnectionProfileManager.importProfiles(profiles);
+    expect(ConnectionStorageManager.getConnections().at(-1)).toMatchObject(saved);
+    expect(ConnectionProfileManager.getProfiles().at(-1)).toMatchObject({ jumpHosts: [gate] });
+    localStorage.clear();
+    mockReadTextFile.mockResolvedValue(raw);
+    await importAllConfig();
+    expect(ConnectionStorageManager.getConnections().at(-1)).toMatchObject(saved);
+    expect(ConnectionProfileManager.getProfiles().at(-1)).toMatchObject({ jumpHosts: [gate] });
+  });
+
+  it.each([{ loginPolicy: 'manual' }, { tunnelLoginPolicy: 'auto' }, { jumpHosts: [gate] }])(
+    'rejects policy fields in old envelopes before any writes (%#)', async fields => {
+      const { applyConfigBundle } = await import('../lib/config-export-import');
+      const row = { ...route, id: 'old', createdAt: '2020', ...fields } as ConnectionData;
+      const connections = { connections: [row], folders: [] };
+      const before = { ...localStorage };
+      expect(() => ConnectionStorageManager.importConnections(JSON.stringify(connections))).toThrow();
+      expect(() => ConnectionProfileManager.importProfiles(JSON.stringify([row]))).toThrow();
+      await expect(applyConfigBundle({ version: 5, exportedAt: '', appVersion: '', data: { connections } })).rejects.toThrow();
+      expect({ ...localStorage }).toEqual(before);
+      expect(mockInvoke).not.toHaveBeenCalledWith('managed_backup_stage', expect.anything());
+    });
+
+  it('guards standalone replacements and prevents a backup from silently dropping a manual hop or profile', async () => {
+    const { applyConfigBundle } = await import('../lib/config-export-import');
+    const row = ConnectionStorageManager.saveConnection({ ...route, jumpHosts: [gate] });
+    const profile = ConnectionProfileManager.saveProfile({ ...route, authMethod: 'password', loginPolicy: 'manual' });
+    const incoming = { ...row, jumpHosts: [] };
+    const settings = { autoReconnect: false, restoreSessionsOnStartup: false };
+    localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    const before = { ...localStorage };
+    expect(() => ConnectionStorageManager.importConnections(JSON.stringify({ connections: [incoming] }))).toThrow(/review required/);
+    expect(() => ConnectionProfileManager.importProfiles('[]')).toThrow(/review required/);
+    const bundle: ConfigBundle = { version: 6, exportedAt: '', appVersion: '', data: {
+      connections: { connections: [incoming], folders: [] }, profiles: [{ ...profile, loginPolicy: 'auto' }],
+      appSettings: { autoReconnect: true, restoreSessionsOnStartup: true },
+    } };
+    const confirmLoginPolicy = vi.fn(async () => false);
+    await expect(applyConfigBundle(bundle)).rejects.toThrow(/review required/);
+    await expect(applyConfigBundle(bundle, { confirmLoginPolicy })).rejects.toThrow(/cancelled/);
+    expect(confirmLoginPolicy).toHaveBeenCalledWith([
+      expect.objectContaining({ endpoint: 'ops@gate:22', effect: 'removed' }),
+      expect.objectContaining({ endpoint: 'ops@app:22', effect: 'auto' }),
+    ]);
+    expect({ ...localStorage }).toEqual(before);
+    expect(mockInvoke).not.toHaveBeenCalledWith('managed_backup_stage', expect.anything());
+    await applyConfigBundle(bundle, { confirmLoginPolicy: async () => true });
+    expect(ConnectionStorageManager.getConnections()).toMatchObject([{ jumpHosts: [] }]);
+    expect(ConnectionProfileManager.getProfiles()).toMatchObject([{ loginPolicy: 'auto' }]);
+    expect(JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY)!)).toMatchObject(settings);
+    expect(mockInvoke).not.toHaveBeenCalledWith('ssh_connect', expect.anything());
+  });
+
+  it('retains a concurrent account edit when consent or backup staging becomes stale', async () => {
+    const { applyConfigBundle } = await import('../lib/config-export-import');
+    const saved = ConnectionStorageManager.saveConnection({ ...route, jumpHosts: [gate] });
+    const bundle: ConfigBundle = { version: 6, appVersion: '', exportedAt: '', data: {
+      connections: { connections: [{ ...saved, jumpHosts: [] }], folders: [] },
+    } };
+    const edit = (username: string) => {
+      localStorage.setItem('r-shell-connections', JSON.stringify([{ ...saved, username }]));
+    };
+    await expect(applyConfigBundle(bundle, { confirmLoginPolicy: async () => {
+      edit('first'); return true;
+    } })).rejects.toThrow(/stale/);
+    expect(mockInvoke).not.toHaveBeenCalledWith('managed_backup_stage', expect.anything());
+    mockInvoke.mockImplementation(async (command: unknown) => { if (command === 'managed_backup_stage') edit('second'); });
+    await expect(applyConfigBundle(bundle, { confirmLoginPolicy: async () => true })).rejects.toThrow(/stale/);
+    expect(mockInvoke).toHaveBeenCalledWith('managed_backup_finish', expect.anything());
+    expect(mockInvoke).not.toHaveBeenCalledWith('managed_backup_commit', expect.anything());
+    expect(ConnectionStorageManager.getConnections()).toMatchObject([{ username: 'second', jumpHosts: [gate] }]);
+  });
+
   it('keeps RDP without audio in the original formats and omits clipboard consent', async () => {
     const { exportAllConfig } = await import('../lib/config-export-import');
     ConnectionStorageManager.saveConnection({ name: 'Target', ...rdp, rdpClipboard: true });
@@ -425,7 +521,7 @@ describe('versioned connection backups', () => {
     expect(mockInvoke).toHaveBeenCalledWith('managed_backup_commit', expect.anything());
   });
 
-  it.each([1, 2, 3, 6])('rejects Web connections in a v%i file before writing anything', async (version) => {
+  it.each([1, 2, 3, 7])('rejects Web connections in a v%i file before writing anything', async (version) => {
     const { pickConfigBundle, applyConfigBundle } = await import('../lib/config-export-import');
     const data = { connections: { connections: [{ ...web, id: 'w', createdAt: '2026-01-02' }], folders: [] } };
     const header = { version, appVersion: 'fixture', exportedAt: '2026-01-02' };
@@ -929,6 +1025,24 @@ describe('credentials block', () => {
       expect(JSON.parse(plain).version).toBe(1);
       expect(plain).not.toContain(entry.id);
       expect(plain).not.toContain(entry.name);
+    });
+
+    it('binds the policy to encrypted credentials even if a modified file keeps its v6 envelope', async () => {
+      const { importAllConfig, WrongPassphraseError } = await import('../lib/config-export-import');
+      const rows = ConnectionStorageManager.getConnections();
+      rows[0].jumpHosts![0].loginPolicy = 'manual';
+      localStorage.setItem('r-shell-connections', JSON.stringify(rows));
+      const raw = await exportWithPassphrase('test');
+      const disk = JSON.parse(raw);
+      expect(disk.version).toBe(6);
+      disk.configuration.connections.connections[0].jumpHosts[0].loginPolicy = 'auto';
+      mockReadTextFile.mockResolvedValue(JSON.stringify(disk));
+      await expect(importAllConfig(false, 'test')).rejects.toThrow(WrongPassphraseError);
+      expect(mockInvoke).not.toHaveBeenCalledWith('managed_backup_stage', expect.anything());
+      localStorage.clear();
+      mockReadTextFile.mockResolvedValue(raw);
+      await importAllConfig(false, 'test');
+      expect(ConnectionStorageManager.getConnections()[0].jumpHosts![0].loginPolicy).toBe('manual');
     });
 
     it('authenticates the VNC mode and remaps a protected Mac account in v5', async () => {

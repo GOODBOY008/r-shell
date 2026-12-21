@@ -1,4 +1,5 @@
 mod crypto;
+mod login_policy;
 mod managed;
 mod managed_spaces;
 use crate::managed_keys::{Vault, VaultPatch, VaultSnapshot, MUTATION_GATE};
@@ -943,6 +944,7 @@ pub async fn config_sync_commit(
     records: Records,
     choices: BTreeMap<String, Choice>,
     allow_upgrade: Option<bool>,
+    login_consent: Option<login_policy::LoginConsent>,
 ) -> Result<ApplyBatch, String> {
     let mut lock = service.inner.lock().await;
     let runtime = load(&mut lock, &app)?;
@@ -958,6 +960,7 @@ pub async fn config_sync_commit(
         records,
         &choices,
         allow_upgrade.unwrap_or(false),
+        login_consent.as_ref(),
     )
     .await
 }
@@ -974,6 +977,7 @@ async fn commit(
     records: Records,
     choices: &BTreeMap<String, Choice>,
     allow_upgrade: bool,
+    login_consent: Option<&login_policy::LoginConsent>,
 ) -> Result<ApplyBatch, String> {
     if path
         .with_file_name("apply.enc")
@@ -1005,6 +1009,13 @@ async fn commit(
         return Err("SYNC_CONFLICT".into());
     }
     model::validate(&candidate)?;
+    login_policy::require_consent(
+        plan_id,
+        choices,
+        &plan.local,
+        &candidate.records,
+        login_consent,
+    )?;
     let managed = if let Some(before) = &plan.vault {
         let mut patch = managed::patch(&candidate, before, runtime.stored.options.credentials)?;
         patch.acknowledge = plan.finished_withdrawals.clone();

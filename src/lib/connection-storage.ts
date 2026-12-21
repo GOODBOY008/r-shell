@@ -1,6 +1,7 @@
 import { allowsBackgroundLogin } from './login-policy';
 import { normalizeWebConnection, rejectWebData, webOrigin, type WebConfig } from './web-connection';
-import { minimumConnectionVersion, validateArchivedVnc } from './connection-format';
+import { requireImportConsent, type ConfirmLoginPolicy } from './login-policy-review';
+import { minimumConnectionVersion, validateArchivedPolicy, validateArchivedVnc } from './connection-format';
 import { credentialError, displayCredentials, stripLinkedSecrets, withCredentialNames } from './credential-links';
 import { removeFolderCredentials } from './folder-credentials';
 import { transferLinks } from './credential-transfer';
@@ -442,7 +443,8 @@ function readForwardRules(value: unknown): ForwardRule[] {
 
 type ConnectionArchive = { connections: ConnectionData[]; folders?: ConnectionFolder[] };
 
-function checkedConnection(row: ConnectionData, version = 5): ConnectionData {
+function checkedConnection(row: ConnectionData, version = 6): ConnectionData {
+  validateArchivedPolicy(row, version);
   validateArchivedVnc(row, version);
   if (row.protocol === 'WEB') return normalizeWebConnection(row);
   rejectWebData(row);
@@ -467,7 +469,7 @@ function parseConnections(json: string): ConnectionArchive {
   const bundle = JSON.parse(json) as Partial<ConnectionArchive> & {
     kind?: string; version?: number; configuration?: ConnectionArchive;
   };
-  const current = bundle?.kind === 'r-shell-connections' && (bundle.version === 4 || bundle.version === 5)
+  const current = bundle?.kind === 'r-shell-connections' && (bundle.version === 4 || bundle.version === 5 || bundle.version === 6)
     && !('connections' in bundle);
   const payload = current ? bundle.configuration : bundle;
   if (!Array.isArray(payload?.connections) || (!current && (
@@ -1099,6 +1101,7 @@ export class ConnectionStorageManager {
     merge: boolean = false,
     locallySealedCredentials?: ReadonlyMap<string, ConnectionSecrets>,
     importedCredentialIds?: ReadonlyMap<string, string>,
+    confirmLoginPolicy?: ConfirmLoginPolicy,
   ): number {
     try {
       // Read before writing: this detects a corrupt store and gives merge its
@@ -1113,6 +1116,7 @@ export class ConnectionStorageManager {
       }
 
       const imported = parseConnections(json);
+      requireImportConsent(existingConnections, imported.connections, merge, confirmLoginPolicy);
 
       const connections = merge ? [...existingConnections] : [];
       const folders = merge ? [...existingFolders] : [];
