@@ -96,6 +96,19 @@ applies even with **Ask every time** or credential sync off. The Mac username
 travels with the connection. Only **Include saved connection credentials**
 syncs a saved password. Standard VNC connections do not require v5.
 
+An explicit [SSH automatic login setting](ssh-authentication.md#automatic-login)
+on a connection, a jump host or a profile requires format v6. This includes
+the single jump host in older tunnel configurations. Profiles exported on
+their own use a versioned file when they include these settings. Earlier
+profiles without an explicit choice keep their existing defaults.
+
+Review any change that removes a local manual-login requirement separately
+from the format upgrade. This includes removing a manual jump host or
+changing an authentication method that previously required interaction.
+The pending changes stay unapplied until you confirm. Review again if the
+local account, import source or remote snapshot changes. Confirmation alone
+does not open an SSH connection.
+
 Update every device before choosing **Apply and sync**. Until you approve
 the upgrade, the entire batch stays pending, including ordinary SSH edits.
 Choose **Review later** to leave the cloud snapshot unchanged. After approval,
