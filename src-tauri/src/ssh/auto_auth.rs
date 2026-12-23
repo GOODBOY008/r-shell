@@ -421,15 +421,13 @@ pub(super) async fn authenticate(
     timeout: Duration,
     prompt: Option<&AuthPromptContext>,
 ) -> Result<client::AuthResult> {
-    authenticate_with_candidates(
-        session,
-        username,
-        options,
-        agent_candidates(options.identity_agent.as_deref()),
-        timeout,
-        prompt,
-    )
-    .await
+    // `identityAgent none` is an explicit choice, not an unavailable agent.
+    let candidates = if options.identity_agent.as_deref() == Some("none") {
+        Ok(Vec::new())
+    } else {
+        agent_candidates(options.identity_agent.as_deref())
+    };
+    authenticate_with_candidates(session, username, options, candidates, timeout, prompt).await
 }
 
 enum Initial {
@@ -511,6 +509,10 @@ async fn try_available_identities(
                 if factor_accepted(&result) {
                     return Ok(Initial::Authenticated(result));
                 }
+                errors.push(format!(
+                    "{}: public key not accepted by the server",
+                    file.path
+                ));
             }
         }
     }

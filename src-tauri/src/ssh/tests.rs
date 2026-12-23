@@ -2988,6 +2988,35 @@ mod keyboard_interactive_tests {
     }
 
     #[tokio::test]
+    async fn disabled_agent_is_not_reported_when_every_identity_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity");
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        std::fs::write(
+            &path,
+            key.to_openssh(Default::default()).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let key_path = path.to_string_lossy().into_owned();
+        let method = AuthMethod::AutoKey {
+            options: AutoKeyOptions {
+                identity_files: Some(vec![key_path.clone()]),
+                identity_agent: Some("none".into()),
+                identities_only: true,
+                ..Default::default()
+            },
+        };
+        let error = login(Flow::Rounds(0), method, 0).await.unwrap_err();
+        let text = error.to_string();
+        assert!(!text.contains("Agent unavailable"), "{text}");
+        assert!(text.contains(&key_path), "{text}");
+        assert!(
+            text.contains("public key not accepted by the server"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
     async fn encrypted_file_and_managed_keys_unlock_in_place_before_the_second_factor() {
         use crate::managed_keys::{ManagedAuth, Vault};
         use crate::ssh::passphrase_store::PassphraseAttempt;
