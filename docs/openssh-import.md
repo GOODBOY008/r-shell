@@ -51,6 +51,7 @@ merged into it.
 | `IdentitiesOnly` | Restricts agent offers to configured/default identities. The agent may still sign for a configured public identity. |
 | `StrictHostKeyChecking yes` | Each target or jump host with this setting requires a matching key in the user's `~/.ssh/known_hosts`. Entries marked `@revoked` for that endpoint are rejected. Connections cannot add or replace the key. Other explicit values remain unsupported. |
 | `ProxyJump` | Supports aliases, explicit users and ports, SSH URIs with percent-encoded usernames, bracketed IPv6, comma-separated chains, and a first hop's own route. Every hop resolves its own user and identity settings. |
+| `ProxyCommand` | A literal `ssh [options] <alias> -W %h:%p` becomes one jump host. The gateway resolves its own host, port, user, identities and upstream route. See [Gateway address selection](#gateway-address-selection). |
 | Connection options | Maps `ConnectTimeout`, `Compression`, `ServerAliveInterval`, and `ServerAliveCountMax`. An omitted timeout uses the application setting. |
 
 Paths support `~`, named Unix users, `${VARIABLE}`, and the applicable OpenSSH
@@ -61,9 +62,10 @@ only host-dependent Includes and no discoverable explicit aliases cannot supply
 a host inventory.
 
 `Match` prevents importing the source because its complete effect cannot be
-determined. Effective `ProxyCommand`, custom host-key verification, unsupported
-authentication providers, and other connection semantics that cannot be
-preserved block affected hosts. Commands, agent forwarding, port forwarding,
+determined. `ProxyCommand` values other than the `ssh ... -W %h:%p` forwarding
+form, custom host-key verification, unsupported authentication providers, and
+other connection semantics that cannot be preserved block affected hosts.
+Commands, agent forwarding, port forwarding,
 connection multiplexing, and other ignored options produce notices and prevent
 automatic selection. Endpoints without an explicit host-key requirement follow
 the application setting and use the shared OpenSSH `known_hosts` file.
@@ -77,6 +79,47 @@ with a localized source-location error; it never imports partial results.
 Unsupported or invalid values are
 diagnosed rather than silently converted. The reference semantics are documented
 in the [OpenSSH configuration manual](https://man.openbsd.org/ssh_config).
+
+## Gateway address selection
+
+```sshconfig
+Host gateway
+    HostName bastion.example.org
+    User ops
+
+Host production
+    HostName app.internal
+    ProxyCommand ssh -6 gateway -W %h:%p
+```
+
+Here **IPv6 only** applies to the TCP connection from R-Shell to
+`bastion.example.org`. The gateway still resolves `app.internal` on its network.
+The [OpenSSH flags](https://man.openbsd.org/ssh.1#DESCRIPTION) map to the
+first jump host's **IP version** in the connection editor.
+
+| SSH option | IP version | Connection behavior |
+| --- | --- | --- |
+| Omitted | Automatic | Keep the system resolver's address order. |
+| `-4` | IPv4 only | Try only IPv4 addresses for the gateway. |
+| `-6` | IPv6 only | Try only IPv6 addresses for the gateway. |
+
+Preview shows the selected restriction without querying DNS. At connection
+time, DNS lookup and all matching TCP attempts share the original timeout.
+If no matching address works, the connection fails. Host-key verification
+continues to use the gateway hostname and port.
+
+Preview blocks conflicting IP literals and restrictions on a gateway reached
+through another hop. SSH [direct-tcpip](https://datatracker.ietf.org/doc/html/rfc4254#section-7.2)
+has no address family field for the upstream server. If you move a restricted
+gateway later in the chain, move it back or select **Automatic** before saving.
+Backups and cloud sync preserve explicit choices using [format v7](cloud-sync.md).
+
+The importer accepts `-W %h:%p` before or after a literal gateway, with
+optional `-p`, `-l`, `-q`, `-T`, `-v` and one address family. The first
+specified port and login name win, including a login in `user@gateway`.
+Duplicate `-W`, conflicting families, shell substitutions, extra commands and
+unrecognized options block import. Only `ProxyCommand none` disables the
+command. In `ssh none -W %h:%p`, `none` is a gateway alias.
 
 ## Authentication and connection lifecycle
 
@@ -99,6 +142,11 @@ including legacy `ssh-rsa` servers. Encrypted OpenSSH and PEM keys return a stru
 and reason.
 The UI offers unlock, skip, and cancel. Wrong passphrases can be retried; skipping
 applies only to the requested endpoint and identity.
+
+`IdentityAgent none` turns off agent discovery. If the server rejects all
+offered keys, the error lists the paths of rejected file identities, including
+keys unlocked during login. Setting both `IdentityAgent none` and
+`IdentityFile none` leaves no SSH identities available for automatic login.
 
 By default, unlock replies stay in the current attempt, session, and its
 transfers. Select **Remember passphrase on this device** to reuse a passphrase

@@ -2326,7 +2326,14 @@
       "keepAlive": "Manter conexão ativa",
       "keepAliveInterval": "Intervalo de keep-alive",
       "serverAliveCountMax": "Limite de mensagens sem resposta",
+      "addressFamily": "Versão do IP",
       "jumpHosts": "Sequência de servidores de salto"
+    },
+    "addressFamily": {
+      "auto": "Automática",
+      "inet": "Apenas IPv4",
+      "inet6": "Apenas IPv6",
+      "firstHopOnly": "Só é possível definir a versão do IP para o primeiro servidor de salto. Mova este servidor para o início ou selecione Automática."
     },
     "editor": {
       "auto": "Agente SSH e arquivos de identidade",
@@ -2400,7 +2407,9 @@
       "expectedSingleValue": "Informe apenas um valor para a opção",
       "unsupportedOption": "Não é possível converter esta opção de conexão ou autenticação",
       "ignoredOption": "Esta opção não será importada",
-      "proxyCommandUnsupported": "ProxyCommand não é compatível",
+      "proxyCommandUnsupported": "Não é possível importar este ProxyCommand",
+      "proxyCommandOptionUnsupported": "A opção {{flag}} exige uma conexão direta com o servidor de salto",
+      "proxyCommandAddressMismatch": "O endereço IP do servidor de salto é incompatível com a opção {{flag}}",
       "tooManyAliases": "A configuração SSH excede {{limit}} aliases",
       "currentDirectoryUnavailable": "Não foi possível determinar o diretório atual: {{detail}}"
     }

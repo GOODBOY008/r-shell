@@ -94,10 +94,16 @@ function endpointSnapshot(value: Partial<SshJumpHost>): Partial<SshJumpHost> {
       .map((k) => [k, value[k]])
   );
 }
+function hopSnapshot(hop: SshJumpHost): SshJumpHost {
+  return {
+    ...endpointSnapshot(hop),
+    ...(hop.addressFamily !== undefined && { addressFamily: hop.addressFamily }),
+  } as SshJumpHost;
+}
 export function importSnapshot(config: OpenSshSnapshot): OpenSshSnapshot {
   return {
     ...endpointSnapshot(config),
-    jumpHosts: (config.jumpHosts ?? []).map((h) => endpointSnapshot(h) as SshJumpHost),
+    jumpHosts: (config.jumpHosts ?? []).map(hopSnapshot),
   } as OpenSshSnapshot;
 }
 function canonical(value: unknown): unknown {
@@ -114,7 +120,7 @@ function canonical(value: unknown): unknown {
 const equal = (a: unknown, b: unknown) =>
   JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
 function currentField(connection: ConnectionData, field: SshImportField): unknown {
-  if (field === 'jumpHosts') return connection.jumpHosts?.map(endpointSnapshot) ?? [];
+  if (field === 'jumpHosts') return connection.jumpHosts?.map(hopSnapshot) ?? [];
   return connection[field];
 }
 
@@ -150,10 +156,12 @@ export function compareSshImport(
   };
 }
 
-type Endpoint = Pick<ConnectionData, 'host' | 'port' | 'username' | 'authMethod' | 'loginPolicy'>;
+type Endpoint = Pick<ConnectionData, 'host' | 'port' | 'username' | 'authMethod' | 'loginPolicy'>
+  & Pick<SshJumpHost, 'addressFamily'>;
 const sameAccount = (left: Endpoint | undefined, right: Endpoint) =>
   !!left && left.host === right.host && left.port === right.port &&
-  left.username === right.username && left.authMethod === right.authMethod;
+  left.username === right.username && left.authMethod === right.authMethod &&
+  left.addressFamily === right.addressFamily;
 
 function activeHops(row: ConnectionData): SshJumpHost[] {
   if (row.jumpHosts !== undefined) return row.jumpHosts;
@@ -190,7 +198,7 @@ function preserveHopSettings(next: SshJumpHost[], previous: SshJumpHost[]): SshJ
 // Only public routing fields enter the review token. Include both sides
 // so an approval cannot move to a new account, path or conflict choice.
 function policyRoute(connection: ConnectionData) {
-  const endpoint = (node: Endpoint) => [node.host, node.port, node.username, node.authMethod, node.loginPolicy];
+  const endpoint = (node: Endpoint) => [node.host, node.port, node.username, node.authMethod, node.loginPolicy, node.addressFamily];
   return [connection.id, endpoint(connection), connection.terminalOnly,
     connection.jumpHosts?.map(endpoint), connection.tunnelEnabled, connection.tunnelHost,
     connection.tunnelPort, connection.tunnelUsername, connection.tunnelAuthMethod, connection.tunnelLoginPolicy];

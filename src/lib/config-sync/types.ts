@@ -1,6 +1,8 @@
+import type { ConnectionVersion } from '../connection-format';
+
 export type SyncRecords = Record<string, unknown>;
 export interface SyncSnapshot {
-  version: 1 | 2 | 3 | 4 | 5 | 6;
+  version: ConnectionVersion;
   vaultId: string;
   revision: number;
   records: SyncRecords;

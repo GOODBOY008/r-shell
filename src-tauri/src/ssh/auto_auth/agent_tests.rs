@@ -223,6 +223,40 @@ async fn accepted_local_and_agent_keys_preserve_the_remaining_auth_methods() {
 }
 
 #[tokio::test]
+async fn rejected_agent_keys_are_distinct_from_missing_identities() {
+    let dir = directory();
+    let rejected = key();
+    let agent = TestAgent::start(
+        &dir.path().join("agent.sock"),
+        &[&rejected],
+        AgentPolicy::default(),
+    )
+    .await;
+    let public_path = dir.path().join("identity.pub");
+    std::fs::write(&public_path, rejected.public_key().to_openssh().unwrap()).unwrap();
+    let path = public_path.display().to_string();
+    for (files, label) in [(vec![path.clone()], &path), (vec![], &agent.path)] {
+        let (mut session, _server) = session(&key()).await;
+        let options = AutoKeyOptions {
+            identity_files: Some(files),
+            identity_agent: Some(agent.path.clone()),
+            ..options()
+        };
+        let error = authenticate(&mut session, "user", &options, AGENT_APPROVAL_TIMEOUT, None)
+            .await
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains(label), "{text}");
+        assert_eq!(
+            text.matches("not accepted by the server").count(),
+            1,
+            "{text}"
+        );
+        assert!(!text.contains("No SSH identities"), "{text}");
+    }
+}
+
+#[tokio::test]
 async fn stalled_identity_lookup_still_authenticates_with_a_local_key() {
     let dir = directory();
     let key = key();

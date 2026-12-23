@@ -333,6 +333,55 @@ describe('versioned connection backups', () => {
     expect(ConnectionProfileManager.getProfiles().at(-1)).toMatchObject({ jumpHosts: [gate] });
   });
 
+  it('preserves a constrained first hop in standalone and full v7 backups', async () => {
+    const { exportAllConfig, importAllConfig } = await import('../lib/config-export-import');
+    const hop = { ...gate, addressFamily: 'inet6' } as const;
+    ConnectionProfileManager.saveProfile({ ...route, authMethod: 'password', jumpHosts: [hop] });
+    const profiles = ConnectionProfileManager.exportProfiles();
+    expect(JSON.parse(profiles)).toMatchObject({ kind: 'r-shell-profiles', version: 7 });
+    await exportAllConfig();
+    expect(JSON.parse(mockWriteTextFile.mock.calls[0][1]).version).toBe(7);
+    mockWriteTextFile.mockClear();
+    ConnectionStorageManager.saveConnection({ ...route, jumpHosts: [hop] });
+    const connections = ConnectionStorageManager.exportConnections();
+    expect(JSON.parse(connections)).toMatchObject({ kind: 'r-shell-connections', version: 7 });
+    await exportAllConfig();
+    const check = () => {
+      expect(ConnectionStorageManager.getConnections().at(-1)?.jumpHosts).toEqual([hop]);
+      expect(ConnectionProfileManager.getProfiles().at(-1)?.jumpHosts).toEqual([hop]);
+    };
+    localStorage.clear();
+    ConnectionStorageManager.importConnections(connections);
+    ConnectionProfileManager.importProfiles(profiles);
+    check();
+    localStorage.clear();
+    mockReadTextFile.mockResolvedValue(mockWriteTextFile.mock.calls[0][1]);
+    await importAllConfig();
+    check();
+  });
+
+  it.each([
+    [6, { jumpHosts: [{ ...gate, addressFamily: 'inet' }] }],
+    [7, { addressFamily: 'inet' }],
+    [7, { jumpHosts: [{ ...gate, addressFamily: 'any' }] }],
+    [7, { jumpHosts: [gate, { ...gate, addressFamily: 'inet6' }] }],
+    [8, { jumpHosts: [gate] }],
+  ] as const)('rejects unsupported jump settings or archive versions before writes (%#)', async (version, fields) => {
+    const { applyConfigBundle } = await import('../lib/config-export-import');
+    const row = { ...route, id: 'test', createdAt: '2020', ...fields } as ConnectionData;
+    const connections = { connections: [row], folders: [] };
+    const before = { ...localStorage };
+    expect(() => ConnectionStorageManager.importConnections(JSON.stringify({
+      kind: 'r-shell-connections', version, configuration: connections,
+    }))).toThrow();
+    expect(() => ConnectionProfileManager.importProfiles(JSON.stringify({
+      kind: 'r-shell-profiles', version, profiles: [row],
+    }))).toThrow();
+    await expect(applyConfigBundle({ version, exportedAt: '', appVersion: '', data: { connections } })).rejects.toThrow();
+    expect({ ...localStorage }).toEqual(before);
+    expect(mockInvoke).not.toHaveBeenCalled();
+  });
+
   it.each([{ loginPolicy: 'manual' }, { tunnelLoginPolicy: 'auto' }, { jumpHosts: [gate] }])(
     'rejects policy fields in old envelopes before any writes (%#)', async fields => {
       const { applyConfigBundle } = await import('../lib/config-export-import');
@@ -521,7 +570,7 @@ describe('versioned connection backups', () => {
     expect(mockInvoke).toHaveBeenCalledWith('managed_backup_commit', expect.anything());
   });
 
-  it.each([1, 2, 3, 7])('rejects Web connections in a v%i file before writing anything', async (version) => {
+  it.each([1, 2, 3, 8])('rejects Web connections in a v%i file before writing anything', async (version) => {
     const { pickConfigBundle, applyConfigBundle } = await import('../lib/config-export-import');
     const data = { connections: { connections: [{ ...web, id: 'w', createdAt: '2026-01-02' }], folders: [] } };
     const header = { version, appVersion: 'fixture', exportedAt: '2026-01-02' };
@@ -1027,22 +1076,25 @@ describe('credentials block', () => {
       expect(plain).not.toContain(entry.name);
     });
 
-    it('binds the policy to encrypted credentials even if a modified file keeps its v6 envelope', async () => {
+    it.each([
+      ['loginPolicy', 'manual', 'auto', 6],
+      ['addressFamily', 'inet', 'inet6', 7],
+    ] as const)('binds the jump host %s to encrypted credentials even within one version', async (field, original, changed, version) => {
       const { importAllConfig, WrongPassphraseError } = await import('../lib/config-export-import');
       const rows = ConnectionStorageManager.getConnections();
-      rows[0].jumpHosts![0].loginPolicy = 'manual';
+      Object.assign(rows[0].jumpHosts![0], { [field]: original });
       localStorage.setItem('r-shell-connections', JSON.stringify(rows));
       const raw = await exportWithPassphrase('test');
       const disk = JSON.parse(raw);
-      expect(disk.version).toBe(6);
-      disk.configuration.connections.connections[0].jumpHosts[0].loginPolicy = 'auto';
+      expect(disk.version).toBe(version);
+      disk.configuration.connections.connections[0].jumpHosts[0][field] = changed;
       mockReadTextFile.mockResolvedValue(JSON.stringify(disk));
       await expect(importAllConfig(false, 'test')).rejects.toThrow(WrongPassphraseError);
       expect(mockInvoke).not.toHaveBeenCalledWith('managed_backup_stage', expect.anything());
       localStorage.clear();
       mockReadTextFile.mockResolvedValue(raw);
       await importAllConfig(false, 'test');
-      expect(ConnectionStorageManager.getConnections()[0].jumpHosts![0].loginPolicy).toBe('manual');
+      expect(ConnectionStorageManager.getConnections()[0].jumpHosts![0][field]).toBe(original);
     });
 
     it('authenticates the VNC mode and remaps a protected Mac account in v5', async () => {

@@ -8,7 +8,8 @@ export type ForwardRoute = Pick<ConnectionData,
   'proxyType' | 'proxyHost' | 'proxyPort' | 'proxyUsername'>;
 
 export function forwardingRouteKey(source: ForwardRoute): string {
-  const hops = source.jumpHosts?.map(hop => [hop.host, hop.port, hop.username])
+  const hops = source.jumpHosts?.map(hop => [hop.host, hop.port, hop.username,
+    ...(hop.addressFamily ? [hop.addressFamily] : [])])
     ?? (source.tunnelEnabled ? [[source.tunnelHost, source.tunnelPort ?? 22, source.tunnelUsername]] : []);
   const proxy = source.proxyType && source.proxyType !== 'none'
     ? [source.proxyType, source.proxyHost, source.proxyPort, source.proxyUsername || ''] : null;

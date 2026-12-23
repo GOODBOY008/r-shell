@@ -1,9 +1,18 @@
-/** Mirror config_sync::model::record_version. v4 first carried Web, Serial
- * and explicit RDP audio. A Mac login must never reach an older client that
- * could use its system password for classic VNC authentication. */
-export function minimumConnectionVersion(value: unknown): 1 | 4 | 5 | 6 {
+export const CURRENT_CONNECTION_VERSION = 7;
+const CONNECTION_VERSIONS = [1, 2, 3, 4, 5, 6, CURRENT_CONNECTION_VERSION] as const;
+export type ConnectionVersion = typeof CONNECTION_VERSIONS[number];
+type JumpAddressFields = { addressFamily?: unknown; jumpHosts?: unknown };
+
+export function isConnectionVersion(version: unknown): version is ConnectionVersion {
+  return CONNECTION_VERSIONS.some(v => version === v);
+}
+
+/** Mirror config_sync::model::record_version. A reader must understand
+ * the destination and authentication requirements before using a backup. */
+export function minimumConnectionVersion(value: unknown): ConnectionVersion {
   if (!value || typeof value !== 'object') return 1;
   const row = value as Record<string, unknown>;
+  if (Array.isArray(row.jumpHosts) && row.jumpHosts.some((hop: JumpAddressFields) => hop?.addressFamily !== undefined)) return 7;
   if (row.loginPolicy !== undefined || row.tunnelLoginPolicy !== undefined ||
       (Array.isArray(row.jumpHosts) && row.jumpHosts.some((hop: PolicyFields) => hop?.loginPolicy !== undefined))) return 6;
   if (row.vncAuth !== undefined) return 5;
@@ -38,6 +47,14 @@ export function validateArchivedVnc(row: VncFields, version: number): void {
 
 type PolicyFields = { loginPolicy?: unknown; tunnelLoginPolicy?: unknown; jumpHosts?: unknown };
 
+/** Only the first jump opens a local TCP socket. Later hops use direct-tcpip. */
+export function validJumpAddressFamilies(row: JumpAddressFields): boolean {
+  if (row.addressFamily !== undefined) return false;
+  if (row.jumpHosts === undefined) return true;
+  return Array.isArray(row.jumpHosts) && row.jumpHosts.every((hop: JumpAddressFields, index) =>
+    hop?.addressFamily === undefined || (index === 0 && (hop.addressFamily === 'inet' || hop.addressFamily === 'inet6')));
+}
+
 export function validLoginPolicies(row: PolicyFields): boolean {
   const valid = (value: unknown) => value === undefined || value === 'manual' || value === 'auto';
   return !!row && typeof row === 'object' && !Array.isArray(row) && valid(row.loginPolicy) && valid(row.tunnelLoginPolicy) &&
@@ -47,7 +64,11 @@ export function validLoginPolicies(row: PolicyFields): boolean {
 }
 
 export function validateArchivedPolicy(row: PolicyFields, version: number): void {
-  if (!validLoginPolicies(row) || (version < 6 && minimumConnectionVersion(row) === 6)) {
+  const required = minimumConnectionVersion(row);
+  if (!validLoginPolicies(row) || (version < 6 && required === 6)) {
     throw new Error('Invalid SSH login policy or unsupported archive version');
+  }
+  if (!validJumpAddressFamilies(row) || (version < 7 && required === 7)) {
+    throw new Error('Invalid SSH jump host address family or unsupported archive version');
   }
 }

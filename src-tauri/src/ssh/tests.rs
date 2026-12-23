@@ -42,6 +42,44 @@ mod tests {
         assert!(config.tunnel.is_none());
     }
 
+    #[tokio::test]
+    async fn jump_tcp_only_dials_addresses_in_the_requested_family() {
+        use crate::ssh::{connect_ssh_tcp, AddressFamily};
+        use tokio::net::TcpListener;
+
+        let v4 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let v6 = TcpListener::bind(("::1", 0)).await.unwrap();
+        let a = v4.local_addr().unwrap();
+        let b = v6.local_addr().unwrap();
+        for (addresses, family, expected) in [
+            ([a, b], None, a),
+            ([a, b], Some(AddressFamily::Inet6), b),
+            ([b, a], Some(AddressFamily::Inet), a),
+        ] {
+            let stream = connect_ssh_tcp(addresses.as_slice(), family).await.unwrap();
+            assert_eq!(stream.peer_addr().unwrap(), expected);
+        }
+        let mapped = std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+        for (address, family) in [
+            (a, AddressFamily::Inet6),
+            (b, AddressFamily::Inet),
+            ((mapped, a.port()).into(), AddressFamily::Inet6),
+        ] {
+            let err = connect_ssh_tcp(address, Some(family)).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AddrNotAvailable);
+        }
+        // Even if every matching address fails, the reachable IPv4 address
+        // must not be used as an IPv6 fallback.
+        let mut unreachable = b;
+        unreachable.set_port(0);
+        let addresses = [unreachable, a];
+        assert!(
+            connect_ssh_tcp(addresses.as_slice(), Some(AddressFamily::Inet6))
+                .await
+                .is_err()
+        );
+    }
+
     // Unit test - tunnel config carries the jump host credentials
     #[test]
     fn test_tunnel_config_creation() {
@@ -2638,6 +2676,7 @@ mod keyboard_interactive_tests {
             russh::client::Config::default(),
             "127.0.0.1",
             port,
+            None,
             HostKeyPolicy::Off,
             false,
             None,
@@ -2997,6 +3036,84 @@ mod keyboard_interactive_tests {
             login(Flow::FirstFactor(MethodKind::PublicKey), method, 1)
                 .await
                 .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_agent_and_empty_identity_list_report_no_available_identities() {
+        let method = AuthMethod::AutoKey {
+            options: AutoKeyOptions {
+                endpoint: "target".into(),
+                identity_files: Some(vec![]),
+                identity_agent: Some("none".into()),
+                ..Default::default()
+            },
+        };
+        let error = login(Flow::Rounds(0), method, 0).await.unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("No SSH identities available"), "{text}");
+        assert!(!text.contains("Agent unavailable"), "{text}");
+        assert!(!text.contains("not accepted"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn rejected_identities_include_both_ready_and_interactively_unlocked_keys() {
+        use openssl::{rsa::Rsa, symm::Cipher};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity");
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        std::fs::write(
+            &path,
+            key.to_openssh(Default::default()).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let phrase = "fixture passphrase";
+        let locked = dir.path().join("locked");
+        let pem = Rsa::generate(2048)
+            .unwrap()
+            .private_key_to_pem_passphrase(Cipher::aes_256_cbc(), phrase.as_bytes())
+            .unwrap();
+        std::fs::write(&locked, pem).unwrap();
+        let paths = [path.display().to_string(), locked.display().to_string()];
+        let method = AuthMethod::AutoKey {
+            options: AutoKeyOptions {
+                endpoint: "target".into(),
+                identity_files: Some(paths.to_vec()),
+                identity_agent: Some("none".into()),
+                identities_only: true,
+                ..Default::default()
+            },
+        };
+        let port = spawn_server(Flow::Rounds(0)).await;
+        let (mut prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+        let mut session = connect(port, Some(&mut prompt)).await;
+        let login = authenticate_session(
+            &mut session,
+            "user",
+            &method,
+            Duration::from_secs(5),
+            Some(&prompt),
+        );
+        let unlock = async {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.unlock.unwrap().key_path, paths[1]);
+            assert!(auth_prompt::respond(
+                &request.id,
+                Some(vec![phrase.into(), "once".into()])
+            ));
+        };
+        let (result, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(login, unlock)
+        })
+        .await
+        .expect("the server should reject both identities");
+        let text = result.unwrap_err().to_string();
+        assert!(!text.contains("Agent unavailable"), "{text}");
+        assert!(!text.contains(phrase), "{text}");
+        for path in paths {
+            let rejection = format!("{path}: public key not accepted by the server");
+            assert_eq!(text.matches(&rejection).count(), 1, "{text}");
         }
     }
 
