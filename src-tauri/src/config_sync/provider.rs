@@ -345,6 +345,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_devices_keep_ssh_identity_restrictions_across_a_webdav_route_change() {
+        let (dav, server) = fixture(false).await;
+        super::super::s3_integration::exercise_identity_restrictions(&dav).await;
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn two_devices_review_manual_hop_removal_through_webdav() {
         let (dav, server) = fixture(false).await;
         super::super::s3_integration::exercise_login_policy(&dav)
