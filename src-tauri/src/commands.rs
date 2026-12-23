@@ -165,7 +165,7 @@ fn build_auth(
     }
 }
 
-fn build_jump_chain(
+pub(crate) fn build_jump_chain(
     hops: &[crate::ssh_config::SshEndpoint],
     identity: &IdentityRequest,
 ) -> Result<Option<TunnelConfig>, String> {
