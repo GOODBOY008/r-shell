@@ -72,6 +72,8 @@ pub struct SshEndpoint {
     pub identity_files: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_agent_rsa_sha512: bool,
     #[serde(default)]
     pub identities_only: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -656,6 +658,7 @@ impl Parser {
             passphrase: None,
             identity_files: None,
             identity_agent: None,
+            prefer_agent_rsa_sha512: false,
             identities_only: false,
             require_known_host_key: false,
             connect_timeout: None,
@@ -717,6 +720,7 @@ impl Parser {
             passphrase: None,
             identity_files: None,
             identity_agent: value("identityagent"),
+            prefer_agent_rsa_sha512: false,
             identities_only: false,
             require_known_host_key: false,
             connect_timeout: None,

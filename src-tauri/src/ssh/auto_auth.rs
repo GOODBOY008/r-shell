@@ -34,6 +34,8 @@ pub struct AuthReply {
 pub struct AutoKeyOptions {
     pub identity_files: Option<Vec<String>>,
     pub identity_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_agent_rsa_sha512: bool,
     #[serde(default)]
     pub identities_only: bool,
     #[serde(default)]
@@ -527,7 +529,11 @@ impl Identities {
     ) -> Result<Option<client::AuthResult>> {
         while let Some(&index) = identity.agents.front() {
             let agent = &mut self.agents[index];
-            let signer = Signer::Agent(&identity.key, &mut agent.client);
+            let signer = Signer::Agent {
+                key: &identity.key,
+                client: &mut agent.client,
+                prefer_sha512: options.prefer_agent_rsa_sha512,
+            };
             match self
                 .signatures
                 .offer(session, username, signer, &mut identity.offered)

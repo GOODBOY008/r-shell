@@ -7,6 +7,8 @@ export interface SshIdentityOptions {
   managedKeyId?: string;
   identityFiles?: string[];
   identityAgent?: string;
+  /** Device-local preference for an RSA agent supporting only SHA-512. */
+  preferAgentRsaSha512?: boolean;
   identitiesOnly?: boolean;
   connectTimeout?: number;
 }
@@ -67,6 +69,7 @@ export function sshExtendedOptions(source: SshExtendedOptions): SshExtendedOptio
     syncKeyRequirements: source.syncKeyRequirements,
     identityFiles: source.identityFiles,
     identityAgent: source.identityAgent,
+    preferAgentRsaSha512: source.preferAgentRsaSha512,
     identitiesOnly: source.identitiesOnly,
     connectTimeout: source.connectTimeout,
     requireKnownHostKey: source.requireKnownHostKey,
@@ -107,6 +110,7 @@ export interface SshIdentityRequest {
   tunnel_managed_key_id?: string;
   identity_files?: string[];
   identity_agent?: string;
+  prefer_agent_rsa_sha512?: boolean;
   identities_only?: boolean;
   jump_hosts?: SshJumpHost[];
   attempt_id?: string;
@@ -119,6 +123,7 @@ export function sshIdentityRequest(source: SshExtendedOptions): SshIdentityReque
     ...(source.tunnelLoginPolicy && { tunnel_login_policy: source.tunnelLoginPolicy }),
     identity_files: source.managedKeyId ? undefined : source.identityFiles,
     identity_agent: source.identityAgent,
+    ...(source.preferAgentRsaSha512 && { prefer_agent_rsa_sha512: true }),
     identities_only: source.identitiesOnly,
     jump_hosts: source.jumpHosts?.map(hop => {
       if (hop.authMethod === 'keyboard-interactive') {

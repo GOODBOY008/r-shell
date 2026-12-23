@@ -401,7 +401,12 @@ async fn unlock_precedes_fallback_and_skip_only_resumes_an_unchanged_key() {
 }
 
 #[tokio::test]
-async fn sha256_only_rsa_agent_needs_one_approval_even_when_the_server_accepts_both() {
+async fn limited_rsa_agents_need_only_one_approval_when_the_server_accepts_both() {
+    check_agent_hash(false, 2).await; // SSH_AGENT_RSA_SHA2_256
+    check_agent_hash(true, 4).await; // SSH_AGENT_RSA_SHA2_512
+}
+
+async fn check_agent_hash(prefer_sha512: bool, allowed_flag: u32) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = directory();
     let pem = openssl::rsa::Rsa::generate(2048)
@@ -415,11 +420,10 @@ async fn sha256_only_rsa_agent_needs_one_approval_even_when_the_server_accepts_b
         AgentPolicy::default(),
     )
     .await;
-    let socket = dir.path().join("sha256");
+    let socket = dir.path().join("restricted");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let mut backend = tokio::net::UnixStream::connect(&signer.path).await.unwrap();
-    // Model an older agent. Forward valid frames to the real test signer,
-    // rejecting every RSA flag except SSH_AGENT_RSA_SHA2_256.
+    // Forward to the real test signer only for the agent's supported flag.
     let flags = Arc::new(Mutex::new(Vec::new()));
     let observed = flags.clone();
     let _agent = Task(tokio::spawn(async move {
@@ -430,7 +434,7 @@ async fn sha256_only_rsa_agent_needs_one_approval_even_when_the_server_accepts_b
             if packet[0] == 13 {
                 let flag = u32::from_be_bytes(packet[packet.len() - 4..].try_into().unwrap());
                 observed.lock().unwrap().push(flag);
-                if flag != 2 {
+                if flag != allowed_flag {
                     stream.write_all(&[0, 0, 0, 1, 5]).await.unwrap();
                     continue;
                 }
@@ -447,10 +451,11 @@ async fn sha256_only_rsa_agent_needs_one_approval_even_when_the_server_accepts_b
     let (mut session, _server) = session(&accepted).await;
     let options = AutoKeyOptions {
         identity_agent: Some(socket.display().to_string()),
+        prefer_agent_rsa_sha512: prefer_sha512,
         ..options()
     };
     let result = authenticate(&mut session, "user", &options, Duration::from_secs(5), None).await;
-    assert_eq!(*flags.lock().unwrap(), [2]);
+    assert_eq!(*flags.lock().unwrap(), [allowed_flag]);
     assert_eq!(result.unwrap(), client::AuthResult::Success);
     assert_eq!(signer.signatures(), 1);
 }

@@ -41,6 +41,10 @@ describe('SSH Agent language switching', () => {
     render(<I18nextProvider i18n={i18n}><Editor /></I18nextProvider>);
     const path = '/tmp/Bitwarden 测试/agent.sock';
     fireEvent.change(screen.getByRole('textbox', { name: 'SSH Agent' }), { target: { value: path } });
+    const preference = () => screen.getByRole('switch', { name: i18n.t('openSsh.editor.preferAgentRsaSha512') });
+    expect(preference().getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(preference());
+    expect(changed).toHaveBeenLastCalledWith({ preferAgentRsaSha512: true });
 
     for (const locale of ['en', 'zh-CN', 'pl', 'pt-BR', 'ar-EG', 'en']) {
       await act(() => changeLanguage(locale));
@@ -53,12 +57,16 @@ describe('SSH Agent language switching', () => {
       expect(description?.textContent).toContain('Bitwarden');
       expect(screen.getByRole('combobox', { name: i18n.t('openSsh.fields.identityFiles') }).textContent)
         .toBe(i18n.t('openSsh.editor.defaultKeys'));
-      expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('true');
-      expect(changed).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole('switch', { name: i18n.t('openSsh.fields.identitiesOnly') }).getAttribute('aria-checked')).toBe('true');
+      expect(preference().getAttribute('aria-checked')).toBe('true');
+      expect(document.getElementById(preference().getAttribute('aria-describedby')!)?.textContent)
+        .toBe(i18n.t('openSsh.editor.agentRsaHint'));
+      expect(changed).toHaveBeenCalledTimes(2);
     }
 
     fireEvent.change(screen.getByRole('textbox', { name: i18n.t('openSsh.fields.identityAgent') }), { target: { value: 'none' } });
     expect(changed).toHaveBeenLastCalledWith({ identityAgent: 'none' });
+    expect(screen.queryByRole('switch', { name: i18n.t('openSsh.editor.preferAgentRsaSha512') })).toBeNull();
   });
 
   it('updates an active unlock dialog while preserving its passphrase and remember choice', async () => {

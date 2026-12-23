@@ -6,14 +6,18 @@ use std::sync::Arc;
 
 pub(super) enum Signer<'a> {
     File(&'a Arc<PrivateKey>, &'a str),
-    Agent(&'a PublicKey, &'a mut DynamicAgent),
+    Agent {
+        key: &'a PublicKey,
+        client: &'a mut DynamicAgent,
+        prefer_sha512: bool,
+    },
 }
 
 impl Signer<'_> {
     fn public(&self) -> &PublicKey {
         match self {
             Self::File(key, _) => key.public_key(),
-            Self::Agent(key, _) => key,
+            Self::Agent { key, .. } => key,
         }
     }
 
@@ -28,8 +32,8 @@ impl Signer<'_> {
                 .authenticate_publickey(username, PrivateKeyWithHashAlg::new(Arc::clone(key), hash))
                 .await
                 .map_err(|e| anyhow!("Public key authentication failed with key {path}: {e}.")),
-            Self::Agent(key, agent) => Ok(session
-                .authenticate_publickey_with(username, (*key).clone(), hash, *agent)
+            Self::Agent { key, client, .. } => Ok(session
+                .authenticate_publickey_with(username, (*key).clone(), hash, *client)
                 .await?),
         }
     }
@@ -74,8 +78,14 @@ impl SignaturePreferences {
                 None => Self::Account(None),
             };
         }
-        let agent = matches!(signer, Signer::Agent(..));
-        let Some(hash) = next_rsa_signature(self.advertised(), agent, offered) else {
+        let prefer_sha256 = matches!(
+            signer,
+            Signer::Agent {
+                prefer_sha512: false,
+                ..
+            }
+        );
+        let Some(hash) = next_rsa_signature(self.advertised(), prefer_sha256, offered) else {
             return Ok(None);
         };
         let result = signer.authenticate(session, username, hash).await?;
@@ -89,7 +99,9 @@ impl SignaturePreferences {
                 .is_some_and(|list| !list.contains(&Algorithm::Rsa { hash }));
             *self = Self::Account(current);
             if excluded {
-                if let Some(corrected) = next_rsa_signature(self.advertised(), agent, offered) {
+                if let Some(corrected) =
+                    next_rsa_signature(self.advertised(), prefer_sha256, offered)
+                {
                     let result = signer.authenticate(session, username, corrected).await?;
                     offered.push(corrected);
                     return Ok(Some(result));
@@ -110,11 +122,11 @@ impl SignaturePreferences {
 // while Some(None) is russh's representation of the legacy RSA signature.
 fn next_rsa_signature(
     advertised: Option<&[Algorithm]>,
-    agent: bool,
+    prefer_sha256: bool,
     offered: &[Option<HashAlg>],
 ) -> Option<Option<HashAlg>> {
     use HashAlg::{Sha256, Sha512};
-    let order = if agent {
+    let order = if prefer_sha256 {
         [Some(Sha256), Some(Sha512), None]
     } else {
         [Some(Sha512), Some(Sha256), None]

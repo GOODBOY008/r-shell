@@ -186,6 +186,7 @@ function preserveHopSettings(next: SshJumpHost[], previous: SshJumpHost[]): SshJ
     return {
       ...hop,
       ...(samePath && prior.loginPolicy && { loginPolicy: prior.loginPolicy }),
+      ...(old?.preferAgentRsaSha512 && old.identityAgent === hop.identityAgent && { preferAgentRsaSha512: true }),
       ...(old?.credentialId && { credentialId: old.credentialId }),
       ...(old?.password !== undefined ? { password: old.password } : {}),
       ...(old?.passphrase !== undefined ? { passphrase: old.passphrase } : {}),

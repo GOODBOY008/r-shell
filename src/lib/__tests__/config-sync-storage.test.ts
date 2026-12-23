@@ -107,6 +107,17 @@ describe('portable configuration projection', () => {
   });
 
   const gateway = { host: 'gw', port: 22, username: 'ops' };
+  it('keeps agent RSA preferences device-local on the same route', () => {
+    const agent = { authMethod: 'auto', preferAgentRsaSha512: true };
+    const before = { 'r-shell-connections': JSON.stringify([{ ...conn(), ...agent, jumpHosts: [{ ...gateway, ...agent }] }]) };
+    const records = captureConfig(before);
+    expect(JSON.stringify(records)).not.toContain('preferAgentRsaSha512');
+    const apply = () => JSON.parse(buildStorageImage(snapshot(records), before, false)['r-shell-connections']!)[0];
+    expect(apply()).toMatchObject({ ...agent, jumpHosts: [agent] });
+    Object.assign(records['connections/a'] as object, { host: 'different' });
+    expect(JSON.stringify(apply())).not.toContain('preferAgentRsaSha512');
+  });
+
   it.each([false, true])('keeps local identity restrictions across a v7 family change (credentials %s)', credentials => {
     const policy = { authMethod: 'auto', identityAgent: 'none', identityFiles: [], identitiesOnly: true };
     const previous = { ...conn(), ...policy, passphrase: 'v1:n:old',

@@ -32,7 +32,7 @@ const CONNECTION_FIELDS = ['loginPolicy', 'tunnelLoginPolicy', 'askForPassword',
   'domain', 'rdpResolution', 'rdpScalingMode', 'rdpAudio', 'vncAuth', 'vncColorDepth', 'sortOrder', 'identitiesOnly', 'connectTimeout', 'requireKnownHostKey'] as const;
 const HOP_FIELDS = ['loginPolicy', 'credentialId', 'host', 'port', 'addressFamily', 'username', 'authMethod', 'managedKeyId', 'identitiesOnly', 'connectTimeout',
   'requireKnownHostKey', 'compression', 'keepAlive', 'keepAliveInterval', 'serverAliveCountMax'] as const;
-const DEVICE_FIELDS = ['privateKey', 'privateKeyPath', 'identityFiles', 'identityAgent', 'tunnelKeyPath', 'sshConfigSource', 'x11', 'rdpClipboard'] as const;
+const DEVICE_FIELDS = ['privateKey', 'privateKeyPath', 'identityFiles', 'identityAgent', 'preferAgentRsaSha512', 'tunnelKeyPath', 'sshConfigSource', 'x11', 'rdpClipboard'] as const;
 const IDENTITY_FIELDS = ['identityAgent', 'identityFiles'] as const;
 const BOOL_FIELDS = new Set(['terminalOnly', 'askForPassword', 'favorite', 'compression', 'keepAlive', 'ftpsEnabled', 'ftpsVerifyCert',
   'tunnelEnabled', 'identitiesOnly', 'requireKnownHostKey', 'rdpAudio']);

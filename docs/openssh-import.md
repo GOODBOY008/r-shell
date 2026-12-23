@@ -142,16 +142,29 @@ transfer sessions use the same transport and authentication routines. Each
 checks its own host key. A changed-key confirmation applies only to the named
 endpoint and is cleared after the attempt.
 
-Authentication deduplicates public identities, tries the appropriate agent
-signer, and falls back to permitted local keys if the agent is unavailable or
-refuses signing. For RSA user authentication, R-Shell checks the server's
-signature advertisement once per login. It prefers `rsa-sha2-512` when
-available and starts with `rsa-sha2-256` when that is the highest advertised
-RSA SHA-2 option. Without an advertisement it tries both, starting with
-SHA-512. A server can apply a different policy to each account. When trying
-multiple available identities, R-Shell defers legacy `ssh-rsa` fallback
-until after the SHA-2 attempts so other keys get a chance within the
-server's login limit. An accepted first factor ends the search immediately.
+R-Shell groups files and agent keys by public identity. Ready identities
+get a turn before local unlock prompts. Additional RSA signature attempts
+wait until after those prompts. An accepted first factor ends the search,
+including when a server requests a second factor. To restrict a large agent
+to the right key, specify its public file and set `IdentitiesOnly yes`.
+
+Each hop uses its own server's signature list. With the
+[OpenSSH per-user extension](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL),
+the first authentication response can narrow that list. If it excludes the
+first choice, R-Shell can immediately offer the same key with a compatible
+signature. A server without an advertisement retains the existing SHA-2
+and legacy compatibility options. R-Shell never redials to reset an
+authentication limit.
+
+When both RSA SHA-2 signatures are available, files and managed keys prefer
+`rsa-sha2-512`. Agents default to `rsa-sha2-256`, following
+[AsyncSSH](https://github.com/ronf/asyncssh/blob/develop/asyncssh/agent.py)
+and [Go SSH](https://github.com/golang/crypto/blob/master/ssh/common.go).
+For an agent that requires SHA-512, turn on **Prefer SHA-512 for RSA agent
+signatures** in the target or jump host's automatic authentication settings.
+This preference stays on the device during cloud sync. A refusal retires
+that signer for this key. Other allowed agents or a local file can still
+sign, without asking the same agent for a second approval.
 
 Encrypted OpenSSH and PEM keys return a structured
 `auth_required` result identifying the attempt, endpoint, key path, key digest,
@@ -204,7 +217,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 bash scripts/test-ssh-import.sh
 
 # Actual Linux backend and native Linux agent inside Docker
-# Builds the frontend first if dist/ is absent: pnpm build
+# Run pnpm build first if dist/ is absent.
 bash scripts/test-ssh-import.sh --linux
 ```
 
@@ -214,9 +227,12 @@ connections; terminal input and commands; SFTP; remote editing; parallel upload
 and download; per-hop host-key refusal; encrypted keys and skipped identities;
 agent identity restrictions, unavailable agents, refused signatures, and legacy
 RSA algorithm fallback with private-key and public-key-only identities.
-SHA-512-only and SHA-256-only accounts also exercise a valid third RSA
-identity under a six-attempt limit. Tests
-use temporary known-hosts files, not personal credentials or host-key records.
+The suite rotates the correct identity through all three positions for
+SHA-512-only, SHA-256-only and legacy accounts under OpenSSH's default
+six-attempt limit. It also checks interactive unlock after two rejected
+RSA keys and a two-hop route with different signing policies. An isolated
+home and agent contain working fixture keys so the opt-out tests can
+detect unexpected logins. Trust checks use temporary known-hosts files.
 Containers, networks, and fixture keys are removed on exit. The Linux runner
 keeps reusable Cargo cache volumes named `rshell-import-linux-target` and
 `rshell-import-linux-cargo`.
