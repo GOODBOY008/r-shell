@@ -5,6 +5,52 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.7.0] - 2026-12-23
+
+### 🔖 R-Shell 3.7 — SSH Login Controls and Named Workspaces
+
+If signing in to a gateway sends a code or a phone approval request, set **Automatic login → Manual only** on that jump host. Restored tabs wait for **Connect**. Answer prompts in the tab that started the [SSH login](https://github.com/GOODBOY008/r-shell/blob/v3.7.0/docs/ssh-authentication.md). If the server rejects a code and allows a retry, choose **Verify again** when you are ready to request another challenge.
+
+Choose **Workspaces → Save current workspace** to keep a set of tabs and splits on this device. Reopen it alongside your existing sessions. To resume a remote shell, enable **Automatically restore tmux** on a saved SSH connection.
+
+**Cloud sync users** should update every device before approving the [format v6 upgrade](https://github.com/GOODBOY008/r-shell/blob/v3.7.0/docs/cloud-sync.md#included-configuration). An explicit login policy on a connection, jump host or template requires v6. Removing a local manual login requirement needs separate approval.
+
+### New Features 🎉
+
+- feat(ssh): control background login separately for each destination and jump host by @GOODBOY008 and @sunxiaobin89 in #437
+- feat(ssh): keep MFA, retries and credential repair in the original tab and prevent duplicate challenges for a busy gateway account by @GOODBOY008 and @sunxiaobin89 in #437
+- feat(ssh): reuse a live jump connection for up to three minutes when reconnecting to a failed target in the same tab by @GOODBOY008 and @sunxiaobin89 in #437
+- feat(ssh): distinguish typed and saved credentials and stop before connecting if a required saved credential cannot be read by @GOODBOY008 and @sunxiaobin89 in #437
+- feat(sync): preserve login policies across devices and request approval before relaxing manual login requirements by @GOODBOY008 in #437
+- feat(workspaces): save and reopen [named workspaces](https://github.com/GOODBOY008/r-shell/blob/v3.7.0/docs/named-workspaces.md) with tab order, split sizes and selected tabs by @GOODBOY008 in #432
+- feat(terminal): review the exact text and selected terminals before [broadcasting input](https://github.com/GOODBOY008/r-shell/blob/v3.7.0/docs/terminal-broadcast.md) by @GOODBOY008 in #432
+- feat(quick-commands): fill in [snippet parameters](https://github.com/GOODBOY008/r-shell/blob/v3.7.0/docs/quick-command-parameters.md) such as `{{path}}` and `{{lines=50}}` and preview the result before running, inserting or copying it by @GOODBOY008 in #432
+- feat(ssh): reconnect to a [tmux session](https://github.com/GOODBOY008/r-shell/blob/v3.7.0/docs/tmux-restore.md) automatically when enabled for a saved connection by @GOODBOY008 in #432
+- feat(ssh): add optional [local SSH logs](https://github.com/GOODBOY008/r-shell/blob/v3.7.0/docs/ssh-session-logs.md) with limits on file size and count by @GOODBOY008 in #432
+
+**SSH logging is off by default.** Log files are unencrypted and can contain commands echoed by the server and sensitive output. Turn recording off before working with secrets.
+
+### Bug Fixes 🐛
+
+- fix(dashboard): pause refresh when a manual route has no matching authenticated session by @GOODBOY008 and @sunxiaobin89 in #437
+- fix(ssh): retain login permissions on OpenSSH reimport only when the account and route still match by @GOODBOY008 in #437
+- fix(frontend): resolve ESLint warnings in React and storage code without relaxing the rules by @GOODBOY008 in #432
+- fix(ssh): correct the TypeScript type for jump hosts when copying login credentials by @GOODBOY008 in #432
+
+### Documentation 📚
+
+- docs(ssh): explain manual login, recovery after a disconnect and policy changes across devices by @GOODBOY008 and @sunxiaobin89 in #437
+
+### Other Changes
+
+- test(ssh): verify gateway reuse, credential checks and cancellation of outdated login permissions with local SSH servers by @GOODBOY008 and @sunxiaobin89 in #437
+
+### Contributors
+
+Thanks to [@sunxiaobin89](https://github.com/sunxiaobin89) for identifying and testing gateway login issues and co-authoring the SSH changes, and to [@GOODBOY008](https://github.com/GOODBOY008) for the SSH, sync and terminal workspace improvements.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.6.1...v3.7.0
+
 ## [3.6.1] - 2026-12-19
 
 ### 🔖 R-Shell 3.6.1 — Directory Sync and Terminal Input
