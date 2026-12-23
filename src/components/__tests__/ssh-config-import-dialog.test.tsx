@@ -5,6 +5,8 @@ import { I18nextProvider, initReactI18next } from 'react-i18next';
 import en from '@/locales/en.json';
 import zhCN from '@/locales/zh-CN.json';
 import pl from '@/locales/pl.json';
+import ptBR from '@/locales/pt-BR.json';
+import arEG from '@/locales/ar-EG.json';
 import { SshConfigImportDialog } from '../ssh-config-import-dialog';
 import type { ConnectionData } from '@/lib/connection-storage';
 import { mergeSshImport, type SshImportPreview } from '@/lib/ssh-config-import';
@@ -19,12 +21,17 @@ vi.mock('@/lib/connection-storage', () => ({
   ConnectionStorageManager: { getConnections, importSshConfig, getValidFolders: () => [] },
 }));
 
+const resources = {
+  en: { translation: en }, 'zh-CN': { translation: zhCN }, pl: { translation: pl },
+  'pt-BR': { translation: ptBR }, 'ar-EG': { translation: arEG },
+};
+
 async function show(locale: string) {
   const i18n = createInstance();
   await i18n.use(initReactI18next).init({
     lng: locale,
     fallbackLng: false,
-    resources: { en: { translation: en }, 'zh-CN': { translation: zhCN }, pl: { translation: pl } },
+    resources,
     interpolation: { escapeValue: false },
   });
   render(<I18nextProvider i18n={i18n}>
@@ -101,6 +108,40 @@ describe('OpenSSH preview diagnostic translations', () => {
     expect(screen.getByText(`/config:2 · localcommand: ${warning}`).textContent).toContain(warning);
     expect(screen.getByText(`/included:3 · identityfile: ${token}`).textContent).toContain('%Q');
     expect(invoke).toHaveBeenCalledWith('preview_ssh_config_import', { path: undefined });
+  });
+
+  it.each(Object.entries(resources))('shows the IP version on the correct hop and explains rejected flags in %s', async (locale, { translation }) => {
+    const target = { host: 'target', port: 22, username: 'user', authMethod: 'auto' as const };
+    const preview: SshImportPreview = {
+      sourcePath: '/config', diagnostics: [],
+      entries: [
+        ...(['inet', 'inet6'] as const).map(addressFamily => ({
+          alias: addressFamily, importable: true, diagnostics: [],
+          config: {
+            ...target, jumpHosts: [{ ...target, host: addressFamily === 'inet6' ? '2001:db8::1' : 'gateway', addressFamily }],
+          },
+        })),
+        {
+          alias: 'blocked', importable: false, config: { ...target, jumpHosts: [] },
+          diagnostics: [
+            { file: '/config', line: 4, option: 'proxycommand', severity: 'error', code: 'proxyCommandOptionUnsupported', params: { flag: '-4' } },
+            { file: '/config', line: 6, option: 'proxycommand', severity: 'error', code: 'proxyCommandAddressMismatch', params: { flag: '-6' } },
+          ],
+        },
+      ],
+    };
+    invoke.mockResolvedValue(preview);
+    await show(locale);
+    for (const family of ['inet', 'inet6'] as const) {
+      const address = family === 'inet6' ? '[2001:db8::1]' : 'gateway';
+      const hop = `user@${address}:22 (${translation.openSsh.addressFamily[family]})`;
+      fireEvent.click(await screen.findByText(`${hop} → user@target:22`));
+      expect(screen.getByText(hop)).toBeTruthy();
+    }
+    expect(screen.getByRole('checkbox', { name: /blocked/ })).toHaveProperty('disabled', true);
+    fireEvent.click(screen.getByText('blocked'));
+    expect(screen.getByText(/^\/config:4 · proxycommand: /).textContent).toContain('-4');
+    expect(screen.getByText(/^\/config:6 · proxycommand: /).textContent).toContain('-6');
   });
 
   it.each([

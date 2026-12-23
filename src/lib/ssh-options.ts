@@ -12,6 +12,8 @@ export interface SshIdentityOptions {
 }
 
 export interface SshJumpHost extends SshIdentityOptions {
+  /** OpenSSH -4/-6 on the locally dialed gateway. Omitted allows either family. */
+  addressFamily?: 'inet' | 'inet6';
   credentialId?: string;
   host: string;
   port: number;

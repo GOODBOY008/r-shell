@@ -89,8 +89,12 @@ pub enum DiagnosticReason {
     UnsupportedOption,
     #[error("This option is not imported")]
     IgnoredOption,
-    #[error("ProxyCommand is not supported")]
+    #[error("This ProxyCommand is not supported")]
     ProxyCommandUnsupported,
+    #[error("ProxyCommand {flag} requires a directly connected jump host")]
+    ProxyCommandOptionUnsupported { flag: &'static str },
+    #[error("The jump host IP address conflicts with ProxyCommand {flag}")]
+    ProxyCommandAddressMismatch { flag: &'static str },
     #[error("SSH configuration exceeds {limit} aliases")]
     TooManyAliases { limit: usize },
     #[error("Cannot determine the current directory: {detail}")]

@@ -71,6 +71,16 @@ fn reuse_requires_matching_route_credentials_and_transport_options() {
         changed.reuse_key().unwrap(),
         other_route.reuse_key().unwrap()
     );
+    // Both dashboard leases and retained upstream sessions use this key.
+    let mut route = changed;
+    for family in [None, Some(AddressFamily::Inet), Some(AddressFamily::Inet6)] {
+        let previous = route.reuse_key().unwrap();
+        route.tunnel.as_mut().unwrap().options = Some(JumpConnectionOptions {
+            address_family: family,
+            ..Default::default()
+        });
+        assert_ne!(route.reuse_key().unwrap(), previous);
+    }
     // A remembered configuration alone never makes a dead transport reusable.
     let mut dead = SshClient::new();
     dead.config = Some(original);

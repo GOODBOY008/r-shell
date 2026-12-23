@@ -72,6 +72,7 @@ describe('key requirements after an edit in the connection editor', () => {
   it('does not read a removed or moved hop as a removed key', () => {
     // Flags follow the index: the hop that takes the place of a removed one did not lose a key.
     expect(editedKeyRequirements({ ...opened, jumpHosts: [opened.jumpHosts[1]] }, opened)).toBe(required);
+    expect(editedKeyRequirements({ ...opened, jumpHosts: [{ ...hop, addressFamily: 'inet6' }] }, opened)).toBe(required);
     expect(editedKeyRequirements({ ...opened, jumpHosts: [] }, opened)).toBe(required);
   });
 

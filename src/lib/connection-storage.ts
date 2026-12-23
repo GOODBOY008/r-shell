@@ -3,7 +3,7 @@ import { pruneTmuxPreference, pruneTmuxPreferences, readTmuxPreference, TMUX_RES
 import { allowsBackgroundLogin } from './login-policy';
 import { normalizeWebConnection, rejectWebData, webOrigin, type WebConfig } from './web-connection';
 import { requireImportConsent, type ConfirmLoginPolicy } from './login-policy-review';
-import { minimumConnectionVersion, validateArchivedPolicy, validateArchivedVnc } from './connection-format';
+import { CURRENT_CONNECTION_VERSION, isConnectionVersion, minimumConnectionVersion, validateArchivedPolicy, validateArchivedVnc } from './connection-format';
 import { credentialError, displayCredentials, stripLinkedSecrets, withCredentialNames } from './credential-links';
 import { removeFolderCredentials } from './folder-credentials';
 import { transferLinks } from './credential-transfer';
@@ -420,7 +420,7 @@ function readForwardRules(value: unknown): ForwardRule[] {
 
 type ConnectionArchive = { connections: ConnectionData[]; folders?: ConnectionFolder[] };
 
-function checkedConnection(row: ConnectionData, version = 6): ConnectionData {
+function checkedConnection(row: ConnectionData, version = CURRENT_CONNECTION_VERSION): ConnectionData {
   validateArchivedPolicy(row, version);
   validateArchivedVnc(row, version);
   if (row.protocol === 'WEB') return normalizeWebConnection(row);
@@ -446,7 +446,7 @@ function parseConnections(json: string): ConnectionArchive {
   const bundle = JSON.parse(json) as Partial<ConnectionArchive> & {
     kind?: string; version?: number; configuration?: ConnectionArchive;
   };
-  const current = bundle?.kind === 'r-shell-connections' && (bundle.version === 4 || bundle.version === 5 || bundle.version === 6)
+  const current = bundle?.kind === 'r-shell-connections' && isConnectionVersion(bundle.version) && bundle.version >= 4
     && !('connections' in bundle);
   const payload = current ? bundle.configuration : bundle;
   if (!Array.isArray(payload?.connections) || (!current && (

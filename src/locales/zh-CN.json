@@ -2277,7 +2277,14 @@
       "keepAlive": "保活",
       "keepAliveInterval": "保活间隔",
       "serverAliveCountMax": "保活重试次数",
+      "addressFamily": "IP 版本",
       "jumpHosts": "跳板链"
+    },
+    "addressFamily": {
+      "auto": "自动",
+      "inet": "仅 IPv4",
+      "inet6": "仅 IPv6",
+      "firstHopOnly": "只有第一跳可以指定 IP 版本。请把此跳板机移到首位或选择“自动”。"
     },
     "editor": {
       "auto": "SSH Agent 与身份文件",
@@ -2351,7 +2358,9 @@
       "expectedSingleValue": "此选项需要且只能指定一个值",
       "unsupportedOption": "无法转换此连接或认证选项",
       "ignoredOption": "此选项不会被导入",
-      "proxyCommandUnsupported": "不支持 ProxyCommand",
+      "proxyCommandUnsupported": "无法导入此 ProxyCommand 配置",
+      "proxyCommandOptionUnsupported": "{{flag}} 选项要求直接连接跳板机",
+      "proxyCommandAddressMismatch": "跳板机的 IP 地址与 {{flag}} 选项冲突",
       "tooManyAliases": "SSH 配置超过 {{limit}} 个别名",
       "currentDirectoryUnavailable": "无法确定当前目录：{{detail}}"
     }

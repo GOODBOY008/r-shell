@@ -174,6 +174,11 @@ fn build_jump_chain(
     }
     let mut chain = None;
     for (index, hop) in hops.iter().enumerate() {
+        // The gateway resolves later hops. SSH direct-tcpip carries no family
+        // selector, so reject a reordered or hand-edited route before dialing.
+        if index > 0 && hop.address_family.is_some() {
+            return Err("Only the first SSH jump host can specify an address family".into());
+        }
         if hop.host.trim().is_empty() || hop.username.trim().is_empty() || hop.port == 0 {
             return Err(format!(
                 "Jump host {} requires a host, username and valid port",
@@ -208,6 +213,7 @@ fn build_jump_chain(
             auth_method,
             via: chain.map(Box::new),
             options: Some(crate::ssh::JumpConnectionOptions {
+                address_family: hop.address_family,
                 require_known_host_key: hop.require_known_host_key,
                 connect_timeout: hop.connect_timeout,
                 compression: hop.compression,
@@ -3429,6 +3435,7 @@ pub async fn sftp_connect(
         username: request.username,
         auth_method: auth,
         options: Some(crate::ssh::JumpConnectionOptions {
+            address_family: None,
             require_known_host_key: false,
             connect_timeout: request.connect_timeout,
             compression: request.compression.unwrap_or(false),
@@ -6724,6 +6731,29 @@ mod tunnel_config_tests {
         let mut req = proxy_config_tests::request(None);
         req.tunnel_enabled = Some(false);
         assert!(build_tunnel(&req).unwrap().is_none());
+    }
+
+    #[test]
+    fn jump_address_family_is_preserved_only_on_the_locally_dialed_hop() {
+        use crate::ssh_config::AddressFamily;
+        let mut req = request();
+        req.jump_hosts = Some(serde_json::from_value(serde_json::json!([
+            {"host": "first", "port": 22, "username": "a", "authMethod": "auto", "addressFamily": "inet6"},
+            {"host": "second", "port": 22, "username": "b", "authMethod": "auto"}
+        ])).unwrap());
+        let last = build_tunnel(&req).unwrap().unwrap();
+        assert_eq!(last.options.unwrap().address_family, None);
+        let first = last.via.unwrap();
+        assert_eq!(first.host, "first");
+        assert_eq!(
+            first.options.unwrap().address_family,
+            Some(AddressFamily::Inet6)
+        );
+
+        req.jump_hosts.as_mut().unwrap().reverse();
+        assert!(build_tunnel(&req)
+            .unwrap_err()
+            .contains("first SSH jump host"));
     }
 
     #[test]

@@ -79,6 +79,46 @@ describe('portable configuration projection', () => {
     expect(() => buildStorageImage(snapshot(records, 6), readStorageImage(), false)).toThrow('SYNC_INVALID_DATA');
   });
 
+  it.each(['connections/a', 'profiles/p'])('preserves the v7 first hop and rechecks credentials on address family changes in %s', owner => {
+    const hop = { host: 'jump', port: 22, username: 'user', addressFamily: 'inet6' };
+    const target = { ...conn(), password: 'v1:n:target' };
+    if (owner === 'profiles/p') {
+      localStorage.setItem('r-shell-connections', JSON.stringify([{ ...target, profileId: 'p' }]));
+      localStorage.setItem('r-shell-connection-profiles', JSON.stringify([{ ...conn('p'), jumpHosts: [hop] }]));
+    } else {
+      localStorage.setItem('r-shell-connections', JSON.stringify([{ ...target, jumpHosts: [hop] }]));
+    }
+    const before = readStorageImage();
+    const records = captureConfig();
+    expect(records[owner]).toMatchObject({ jumpHosts: [hop] });
+    expect(() => buildStorageImage(snapshot(records, 6), before, false)).toThrow('SYNC_VERSION');
+    const future = snapshot(records);
+    Object.assign(future, { version: 8 });
+    expect(() => buildStorageImage(future, before, false)).toThrow('SYNC_VERSION');
+    const apply = () => buildStorageImage(snapshot(records, 7), before, false);
+    expect(JSON.parse(apply()['r-shell-connections']!)[0].password).toBe(target.password);
+    (records[owner] as { jumpHosts: typeof hop[] }).jumpHosts[0].addressFamily = 'inet';
+    const after = apply();
+    expect(JSON.parse(after['r-shell-connections']!)[0].password).toBeUndefined();
+    const key = owner === 'profiles/p' ? 'r-shell-connection-profiles' : 'r-shell-connections';
+    expect(JSON.parse(after[key]!)[0].jumpHosts).toEqual([{ ...hop, addressFamily: 'inet' }]);
+  });
+
+  const gateway = { host: 'gw', port: 22, username: 'ops' };
+  it.each([
+    { addressFamily: 'inet' },
+    { jumpHosts: [{ ...gateway, addressFamily: 'any' }] },
+    { jumpHosts: [{ ...gateway, addressFamily: null }] },
+    { jumpHosts: [gateway, { ...gateway, addressFamily: 'inet6' }] },
+  ])('rejects unsupported address family settings during capture and apply (%#)', fields => {
+    localStorage.setItem('r-shell-connections', JSON.stringify([{ ...conn(), ...fields }]));
+    expect(() => captureConfig()).toThrow('SYNC_INVALID_DATA');
+    localStorage.setItem('r-shell-connections', JSON.stringify([conn()]));
+    const records = captureConfig();
+    Object.assign(records['connections/a'] as object, fields);
+    expect(() => buildStorageImage(snapshot(records, 7), readStorageImage(), false)).toThrow();
+  });
+
   it('preserves terminal-only mode when a gateway is synced to another device', () => {
     localStorage.setItem('r-shell-connections', JSON.stringify([{ ...conn(), terminalOnly: true }]));
     const records = captureConfig();

@@ -3,7 +3,7 @@ import { CREDENTIAL_LINKS, LINK_FIELDS, transferLinks } from '../credential-tran
 import { CREDENTIALS_KEY, parseCredentials, withCredentialNames, stripLinkedSecrets, type SharedCredential } from '../credential-links';
 import { defaultAppearanceSettings, normalizeAppearanceSettings } from '../terminal-config';
 import { MAX_BAUD_RATE } from '../protocol-config';
-import { minimumConnectionVersion, validLoginPolicies, validVncFields } from '../connection-format';
+import { isConnectionVersion, minimumConnectionVersion, validJumpAddressFamilies, validLoginPolicies, validVncFields } from '../connection-format';
 import { DEFAULT_EDITOR_CONFIG, normalizeEditorConfig } from '../editor-config';
 import { DEFAULT_SETTINGS, normalizeSettings } from '@/components/settings/shared';
 import { SHORTCUT_DEFINITIONS, findConflicts, migrateLegacyShortcutBindings } from '../shortcut-registry';
@@ -30,7 +30,7 @@ const CONNECTION_FIELDS = ['loginPolicy', 'tunnelLoginPolicy', 'askForPassword',
   'serverAliveCountMax', 'ftpsEnabled', 'ftpsVerifyCert', 'proxyType', 'proxyHost', 'proxyPort',
   'proxyUsername', 'tunnelEnabled', 'tunnelHost', 'tunnelPort', 'tunnelUsername', 'tunnelAuthMethod',
   'domain', 'rdpResolution', 'rdpScalingMode', 'rdpAudio', 'vncAuth', 'vncColorDepth', 'sortOrder', 'identitiesOnly', 'connectTimeout', 'requireKnownHostKey'] as const;
-const HOP_FIELDS = ['loginPolicy', 'credentialId', 'host', 'port', 'username', 'authMethod', 'managedKeyId', 'identitiesOnly', 'connectTimeout',
+const HOP_FIELDS = ['loginPolicy', 'credentialId', 'host', 'port', 'addressFamily', 'username', 'authMethod', 'managedKeyId', 'identitiesOnly', 'connectTimeout',
   'requireKnownHostKey', 'compression', 'keepAlive', 'keepAliveInterval', 'serverAliveCountMax'] as const;
 const DEVICE_FIELDS = ['privateKey', 'privateKeyPath', 'identityFiles', 'identityAgent', 'tunnelKeyPath', 'sshConfigSource', 'x11', 'rdpClipboard'] as const;
 const BOOL_FIELDS = new Set(['terminalOnly', 'askForPassword', 'favorite', 'compression', 'keepAlive', 'ftpsEnabled', 'ftpsVerifyCert',
@@ -103,6 +103,7 @@ function webConnection(row: Row, incoming: boolean): Row {
 
 function connection(row: Row, hop = false): Row {
   if (row.protocol === 'WEB' || row.web !== undefined || !validVncFields(row) || !validLoginPolicies(row)) throw new Error('SYNC_INVALID_DATA');
+  if (!hop && !validJumpAddressFamilies(row)) throw new Error('SYNC_INVALID_DATA');
   // Never publish a usable vault ID outside its bound, opted-in credentials
   // record. A receiving device without that record must ask or require repair.
   const result = pick(transferLinks(row, undefined, hop), hop ? HOP_FIELDS : CONNECTION_FIELDS);
@@ -336,7 +337,7 @@ export function authBinding(row: Row, profiles: Row[] = []): string {
     'tunnelEnabled', 'tunnelHost', 'tunnelPort', 'tunnelUsername', 'tunnelAuthMethod', 'jumpHosts', 'profileId', 'ftpsEnabled', 'managedKeyId', 'tunnelManagedKeyId'];
   const route = (value: Row): Row => {
     const result = pick(connection(value), fields);
-    if (result.jumpHosts !== undefined) result.jumpHosts = array(result.jumpHosts).map(hop => pick(hop, ['host', 'port', 'username', 'authMethod', 'managedKeyId', 'credentialId']));
+    if (result.jumpHosts !== undefined) result.jumpHosts = array(result.jumpHosts).map(hop => pick(hop, ['host', 'port', 'addressFamily', 'username', 'authMethod', 'managedKeyId', 'credentialId']));
     return result;
   };
   const profile = profiles.find(p => p.id === row.profileId);
@@ -357,7 +358,7 @@ export function validateShortcutRecords(records: SyncRecords): Record<string, st
 
 /** Build the entire write set first; no partial applies or default-on remote commands. */
 export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, includeCredentials: boolean): StorageImage {
-  if (![1, 2, 3, 4, 5, 6].includes(snapshot.version)) throw new Error('SYNC_VERSION');
+  if (!isConnectionVersion(snapshot.version)) throw new Error('SYNC_VERSION');
   const records = object(snapshot.records);
   if (stable(records).length > 16 * 1024 * 1024) throw new Error('SYNC_TOO_LARGE');
   for (const key of Object.keys(records)) {

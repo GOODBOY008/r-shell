@@ -42,6 +42,44 @@ mod tests {
         assert!(config.tunnel.is_none());
     }
 
+    #[tokio::test]
+    async fn jump_tcp_only_dials_addresses_in_the_requested_family() {
+        use crate::ssh::{connect_ssh_tcp, AddressFamily};
+        use tokio::net::TcpListener;
+
+        let v4 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let v6 = TcpListener::bind(("::1", 0)).await.unwrap();
+        let a = v4.local_addr().unwrap();
+        let b = v6.local_addr().unwrap();
+        for (addresses, family, expected) in [
+            ([a, b], None, a),
+            ([a, b], Some(AddressFamily::Inet6), b),
+            ([b, a], Some(AddressFamily::Inet), a),
+        ] {
+            let stream = connect_ssh_tcp(addresses.as_slice(), family).await.unwrap();
+            assert_eq!(stream.peer_addr().unwrap(), expected);
+        }
+        let mapped = std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+        for (address, family) in [
+            (a, AddressFamily::Inet6),
+            (b, AddressFamily::Inet),
+            ((mapped, a.port()).into(), AddressFamily::Inet6),
+        ] {
+            let err = connect_ssh_tcp(address, Some(family)).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AddrNotAvailable);
+        }
+        // Even if every matching address fails, the reachable IPv4 address
+        // must not be used as an IPv6 fallback.
+        let mut unreachable = b;
+        unreachable.set_port(0);
+        let addresses = [unreachable, a];
+        assert!(
+            connect_ssh_tcp(addresses.as_slice(), Some(AddressFamily::Inet6))
+                .await
+                .is_err()
+        );
+    }
+
     // Unit test - tunnel config carries the jump host credentials
     #[test]
     fn test_tunnel_config_creation() {
@@ -2625,6 +2663,7 @@ mod keyboard_interactive_tests {
             russh::client::Config::default(),
             "127.0.0.1",
             port,
+            None,
             HostKeyPolicy::Off,
             false,
             None,

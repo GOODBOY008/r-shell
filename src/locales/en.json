@@ -2288,7 +2288,14 @@
       "keepAlive": "Keep alive",
       "keepAliveInterval": "Keep-alive interval",
       "serverAliveCountMax": "Keep-alive retries",
+      "addressFamily": "IP version",
       "jumpHosts": "Jump host chain"
+    },
+    "addressFamily": {
+      "auto": "Automatic",
+      "inet": "IPv4 only",
+      "inet6": "IPv6 only",
+      "firstHopOnly": "Only the first jump host can specify an IP version. Move this host to the first position or choose Automatic."
     },
     "editor": {
       "auto": "SSH Agent and identity files",
@@ -2362,7 +2369,9 @@
       "expectedSingleValue": "Expected one option value",
       "unsupportedOption": "This connection or authentication option cannot be converted",
       "ignoredOption": "This option is not imported",
-      "proxyCommandUnsupported": "ProxyCommand is not supported",
+      "proxyCommandUnsupported": "This ProxyCommand cannot be imported",
+      "proxyCommandOptionUnsupported": "The {{flag}} option requires a direct connection to the jump host",
+      "proxyCommandAddressMismatch": "The jump host’s IP address conflicts with the {{flag}} option",
       "tooManyAliases": "SSH configuration exceeds {{limit}} aliases",
       "currentDirectoryUnavailable": "Cannot determine the current directory: {{detail}}"
     }

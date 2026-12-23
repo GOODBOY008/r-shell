@@ -2431,7 +2431,14 @@
       "keepAlive": "إبقاء الاتصال",
       "keepAliveInterval": "فاصل إبقاء الاتصال",
       "serverAliveCountMax": "مرات إعادة محاولة إبقاء الاتصال",
+      "addressFamily": "إصدار IP",
       "jumpHosts": "سلسلة المضيفين الوسيطين"
+    },
+    "addressFamily": {
+      "auto": "تلقائي",
+      "inet": "IPv4 فقط",
+      "inet6": "IPv6 فقط",
+      "firstHopOnly": "يمكن تحديد إصدار IP للمضيف الوسيط الأول فقط. انقل هذا المضيف إلى بداية السلسلة أو اختر «تلقائي»."
     },
     "editor": {
       "auto": "وكيل SSH وملفات الهوية",
@@ -2505,7 +2512,9 @@
       "expectedSingleValue": "متوقع قيمة خيار واحدة",
       "unsupportedOption": "يتعذر تحويل خيار الاتصال أو المصادقة هذا",
       "ignoredOption": "لا يُستورد هذا الخيار",
-      "proxyCommandUnsupported": "ProxyCommand غير مدعوم",
+      "proxyCommandUnsupported": "يتعذّر استيراد أمر ProxyCommand هذا",
+      "proxyCommandOptionUnsupported": "يتطلب الخيار \u2066{{flag}}\u2069 اتصالًا مباشرًا بالمضيف الوسيط",
+      "proxyCommandAddressMismatch": "يتعارض عنوان IP للمضيف الوسيط مع الخيار \u2066{{flag}}\u2069",
       "tooManyAliases": "تتجاوز تهيئة SSH {{limit}} من الأسماء المستعارة",
       "currentDirectoryUnavailable": "تعذّر تحديد المجلد الحالي: {{detail}}"
     }

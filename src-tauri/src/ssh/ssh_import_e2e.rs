@@ -83,6 +83,7 @@ fn sftp_config(config: &SshConfig) -> SftpConfig {
         auth_method: config.auth_method.clone(),
         tunnel: config.tunnel.clone(),
         options: Some(JumpConnectionOptions {
+            address_family: None,
             require_known_host_key: false,
             connect_timeout: Some(config.connect_timeout),
             compression: config.compression,

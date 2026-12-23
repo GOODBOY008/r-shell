@@ -1,6 +1,6 @@
 import { displayCredentials, stripLinkedSecrets, withCredentialNames } from './credential-links';
 import { transferLinks } from './credential-transfer';
-import { minimumConnectionVersion, validateArchivedPolicy } from './connection-format';
+import { CURRENT_CONNECTION_VERSION, isConnectionVersion, minimumConnectionVersion, validateArchivedPolicy } from './connection-format';
 import { requireImportConsent, type ConfirmLoginPolicy } from './login-policy-review';
 import type { SshExtendedOptions } from '@/lib/ssh-options';
 /**
@@ -27,21 +27,24 @@ export interface ConnectionProfile extends SshExtendedOptions {
 
 const STORAGE_KEY = 'r-shell-connection-profiles';
 
-// Older readers accept arrays only. Refuse unversioned policy fields so
-// ignoring a wrapper can never silently drop manual login requirements.
+// Older readers accept arrays only. Wrap profiles with login or routing
+// requirements that a legacy reader could silently drop.
 export function serializeProfiles(profiles: ConnectionProfile[]): string {
-  for (const row of profiles) validateArchivedPolicy(row, 6);
-  return JSON.stringify(profiles.some(row => minimumConnectionVersion(row) === 6)
-    ? { kind: 'r-shell-profiles', version: 6, profiles } : profiles, null, 2);
+  let version = 1;
+  for (const row of profiles) {
+    validateArchivedPolicy(row, CURRENT_CONNECTION_VERSION);
+    version = Math.max(version, minimumConnectionVersion(row));
+  }
+  return JSON.stringify(version >= 6 ? { kind: 'r-shell-profiles', version, profiles } : profiles, null, 2);
 }
 
 function parseProfiles(json: string): ConnectionProfile[] {
   const file = JSON.parse(json) as { kind?: unknown; version?: unknown; profiles?: unknown };
-  const wrapped = file?.kind === 'r-shell-profiles' && file.version === 6;
-  const profiles = wrapped ? file.profiles : file;
+  const version = file?.kind === 'r-shell-profiles' && isConnectionVersion(file.version) && file.version >= 6 ? file.version : 1;
+  const profiles = version >= 6 ? file.profiles : file;
   if (!Array.isArray(profiles)) throw new Error('Invalid profile archive');
   const rows = profiles as ConnectionProfile[];
-  for (const row of rows) validateArchivedPolicy(row, wrapped ? 6 : 1);
+  for (const row of rows) validateArchivedPolicy(row, version);
   return rows;
 }
 

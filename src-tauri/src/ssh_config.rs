@@ -15,10 +15,38 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PREVIEW_WORK: usize = 64 * 1024 * 1024;
 pub const MAX_JUMPS: usize = 8;
 
+/// Only the locally dialed jump host can constrain address selection.
+/// Absence means the system resolver may use either family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AddressFamily {
+    Inet,
+    Inet6,
+}
+
+impl AddressFamily {
+    pub(crate) fn matches(self, ip: std::net::IpAddr) -> bool {
+        match (self, ip) {
+            (Self::Inet, std::net::IpAddr::V4(_)) => true,
+            (Self::Inet6, std::net::IpAddr::V6(v6)) => v6.to_ipv4_mapped().is_none(),
+            _ => false,
+        }
+    }
+
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Inet => "-4",
+            Self::Inet6 => "-6",
+        }
+    }
+}
+
 /// Shared by imported targets and jump hosts. Secrets are absent in imports.
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SshEndpoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_family: Option<AddressFamily>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) login_policy: Option<crate::ssh::login::Policy>,
     pub host: String,
@@ -594,6 +622,7 @@ impl Parser {
     ) -> SshEndpoint {
         let value = |key: &str| values.get(key).and_then(|n| n.args.first()).cloned();
         let mut endpoint = SshEndpoint {
+            address_family: None,
             login_policy: None,
             host: alias.into(),
             port: port
@@ -656,6 +685,7 @@ impl Parser {
         )?;
         let value = |key: &str| values.get(key).and_then(|n| n.args.first()).cloned();
         let mut endpoint = SshEndpoint {
+            address_family: None,
             login_policy: None,
             host: value("hostname").unwrap_or_else(|| alias.into()),
             port: 22,
@@ -797,10 +827,11 @@ impl Parser {
                 }
             }
         }
+        // Evaluate the winning transport once, after all Includes. Keep the
+        // original directive so errors identify the user's option and line.
         let jump = values
-            .get("proxyjump")
-            .cloned()
-            .or_else(|| values.get("proxycommand").and_then(proxy_command_jump));
+            .remove("proxyjump")
+            .or_else(|| values.remove("proxycommand"));
         Ok((endpoint, jump, diagnostics, explicit))
     }
 
@@ -812,21 +843,54 @@ impl Parser {
         alias: &str,
         stack: &mut Vec<String>,
     ) -> Result<(Vec<SshEndpoint>, Vec<Diagnostic>), Reason> {
-        let raw = jump.args.first().map(String::as_str).unwrap_or("");
-        if raw == "none" {
+        if jump.args == ["none"] {
             return Ok((vec![], vec![]));
         }
+        let gateways = if jump.option == "proxycommand" {
+            let Some(gateway) = proxy_command_jump(jump) else {
+                // Report the actual command, including when an outer ProxyJump
+                // refers to a gateway whose command cannot be imported.
+                return Ok((
+                    vec![],
+                    vec![jump.diagnostic("error", Reason::ProxyCommandUnsupported)],
+                ));
+            };
+            vec![gateway]
+        } else {
+            let [raw] = jump.args.as_slice() else {
+                return Err(Reason::ExpectedSingleValue);
+            };
+            let mut gateways = Vec::new();
+            for spec in raw.split(',') {
+                if gateways.len() == MAX_JUMPS {
+                    return Err(Reason::TooManyJumps { limit: MAX_JUMPS });
+                }
+                // Preserve URI usernames until parse_jump decodes them exactly once.
+                let expanded = match spec.strip_prefix("ssh://").and_then(|s| s.rsplit_once('@')) {
+                    Some((user, host)) => {
+                        format!("ssh://{user}@{}", self.tokens(host, alias, target)?)
+                    }
+                    None => self.tokens(spec, alias, target)?,
+                };
+                let (name, user, port) = parse_jump(&expanded)?;
+                gateways.push(Gateway {
+                    name,
+                    user,
+                    port,
+                    address_family: None,
+                });
+            }
+            gateways
+        };
         let mut hops = Vec::new();
         let mut diagnostics = Vec::new();
-        for (index, spec) in raw.split(',').enumerate() {
-            // URI usernames use percent-encoding, not SSH percent tokens.
-            // Keep them intact until parse_jump decodes them, exactly once;
-            // in particular %40 is '@', not an unsupported %4 token.
-            let expanded = match spec.strip_prefix("ssh://").and_then(|s| s.rsplit_once('@')) {
-                Some((user, host)) => format!("ssh://{user}@{}", self.tokens(host, alias, target)?),
-                None => self.tokens(spec, alias, target)?,
-            };
-            let (name, user, port) = parse_jump(&expanded)?;
+        for (index, gateway) in gateways.into_iter().enumerate() {
+            let Gateway {
+                name,
+                user,
+                port,
+                address_family,
+            } = gateway;
             if stack.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
                 return Err(Reason::JumpCycle { host: name });
             }
@@ -834,7 +898,7 @@ impl Parser {
             if stack.len() > MAX_JUMPS + 1 {
                 return Err(Reason::TooManyJumps { limit: MAX_JUMPS });
             }
-            let (endpoint, via, mut notes, _) =
+            let (mut endpoint, via, mut notes, _) =
                 self.resolve(nodes, &name, user.as_deref(), port)?;
             diagnostics.append(&mut notes);
             // Explicit predecessors in a comma-separated chain override the
@@ -848,6 +912,21 @@ impl Parser {
                 }
             }
             stack.pop();
+            if let Some(family) = address_family {
+                // A direct-tcpip request lets the upstream server resolve the name.
+                // Local resolution here would change DNS scope and routing.
+                let flag = family.flag();
+                if !hops.is_empty() {
+                    diagnostics.push(
+                        jump.diagnostic("error", Reason::ProxyCommandOptionUnsupported { flag }),
+                    );
+                } else if endpoint.host.parse().is_ok_and(|ip| !family.matches(ip)) {
+                    diagnostics.push(
+                        jump.diagnostic("error", Reason::ProxyCommandAddressMismatch { flag }),
+                    );
+                }
+                endpoint.address_family = Some(family);
+            }
             if endpoint.host.eq_ignore_ascii_case(&target.host)
                 && endpoint.port == target.port
                 && endpoint.username == target.username
@@ -1133,76 +1212,106 @@ fn evaluate(
             _ => diagnostics.push(n.diagnostic("warning", Reason::IgnoredOption)),
         }
     }
-    // Diagnose the effective transport, not a shadowed ProxyCommand.
-    if let Some(n) = values.get("proxycommand") {
-        if n.args.first().is_some_and(|s| s != "none")
-            && proxy_command_jump(n).is_none()
-            && !diagnostics.iter().any(|d| d.option == "proxycommand")
-        {
-            diagnostics.push(n.diagnostic("error", Reason::ProxyCommandUnsupported));
-        }
-    }
     Ok(())
 }
 
-/// The standard OpenSSH jump-host form `ProxyCommand ssh <alias> -W %h:%p`
-/// (and its option variants) is equivalent to a ProxyJump hop. Other commands
-/// genuinely cannot be represented, so they must stay unsupported rather than
-/// silently becoming a direct connection.
-fn proxy_command_jump(command: &Directive) -> Option<Directive> {
-    let mut args = command.args.iter();
+struct Gateway {
+    name: String,
+    user: Option<String>,
+    port: Option<u16>,
+    address_family: Option<AddressFamily>,
+}
+
+/// Recognize a literal SSH forwarding invocation without evaluating a shell.
+/// An SSH destination is one host, not a ProxyJump list (even for "none" or
+/// a username containing commas). Reject syntax that would require expansion.
+fn proxy_command_jump(command: &Directive) -> Option<Gateway> {
+    let mut args = command.args.iter().map(String::as_str);
     let program = args.next()?;
-    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
-    if !name.eq_ignore_ascii_case("ssh") && !name.eq_ignore_ascii_case("ssh.exe") {
+    if !matches!(program, "ssh" | "/usr/bin/ssh" | "/bin/ssh")
+        && !program.eq_ignore_ascii_case("ssh.exe")
+        && !program.eq_ignore_ascii_case(r"C:\Windows\System32\OpenSSH\ssh.exe")
+    {
         return None;
     }
-    let mut forward_target = None;
-    let mut destination = None;
+
+    let mut forward = false;
+    let mut name = None;
     let mut user = None;
     let mut port = None;
+    let mut address_family = None;
     while let Some(arg) = args.next() {
-        if let Some(rest) = arg.strip_prefix("-W") {
-            forward_target = Some(if rest.is_empty() {
-                args.next()?.clone()
-            } else {
-                rest.to_string()
-            });
-            continue;
-        }
-        match arg.as_str() {
-            "-p" => port = Some(args.next()?.clone()),
-            "-l" => user = Some(args.next()?.clone()),
-            "-q" | "-T" | "-v" | "-4" | "-6" => {}
-            _ if arg.starts_with('-') => return None,
-            _ if destination.is_none() => destination = Some(arg.clone()),
-            _ => return None,
+        match arg {
+            "-q" | "-T" | "-v" => {}
+            "-4" | "-6" => {
+                let family = if arg == "-4" {
+                    AddressFamily::Inet
+                } else {
+                    AddressFamily::Inet6
+                };
+                if address_family.is_some_and(|prior| prior != family) {
+                    return None;
+                }
+                address_family = Some(family);
+            }
+            arg if arg.starts_with("-W") => {
+                let value = if arg == "-W" { args.next()? } else { &arg[2..] };
+                if forward || value != "%h:%p" {
+                    return None;
+                }
+                forward = true;
+            }
+            arg if arg.starts_with("-p") => {
+                let value = if arg == "-p" { args.next()? } else { &arg[2..] };
+                if !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                port.get_or_insert(value.parse::<u16>().ok().filter(|p| *p != 0)?);
+            }
+            arg if arg.starts_with("-l") => {
+                let value = if arg == "-l" { args.next()? } else { &arg[2..] };
+                user.get_or_insert(literal_ssh_user(value)?);
+            }
+            _ if arg.starts_with('-') || name.is_some() => return None,
+            _ => {
+                // OpenSSH takes the first user/port, including a user supplied
+                // before the destination with -l or on the destination itself.
+                let host = if let Some((login, host)) = arg.rsplit_once('@') {
+                    user.get_or_insert(literal_ssh_user(login)?);
+                    host
+                } else {
+                    arg
+                };
+                if host.is_empty()
+                    || host.starts_with('-')
+                    || !host
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
+                {
+                    return None;
+                }
+                name = Some(host);
+            }
         }
     }
-    if forward_target.as_deref() != Some("%h:%p") {
+    if !forward {
         return None;
     }
-    let destination = destination?;
-    let (dest_user, host) = match destination.rsplit_once('@') {
-        Some((u, h)) if !u.is_empty() => (Some(u), h),
-        _ => (None, destination.as_str()),
-    };
-    let mut spec = String::new();
-    if let Some(user) = dest_user.or(user.as_deref()) {
-        spec.push_str(user);
-        spec.push('@');
-    }
-    spec.push_str(host);
-    if let Some(port) = port {
-        if host.contains(':') {
-            return None;
-        }
-        spec.push(':');
-        spec.push_str(&port);
-    }
-    let mut jump = command.clone();
-    jump.option = "proxyjump".into();
-    jump.args = vec![spec];
-    Some(jump)
+    Some(Gateway {
+        name: name?.into(),
+        user: user.map(String::from),
+        port,
+        address_family,
+    })
+}
+
+fn literal_ssh_user(user: &str) -> Option<&str> {
+    (!user.is_empty()
+        && !user.starts_with('-')
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.@,+".contains(&b)))
+    .then_some(user)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1666,6 +1775,11 @@ mod tests {
         let target = p.entries.iter().find(|e| e.alias == "target").unwrap();
         assert!(target.importable, "{:?}", target.diagnostics);
         let hop = &target.config.jump_hosts[0];
+        assert_eq!(hop.address_family, None);
+        assert!(serde_json::to_value(hop)
+            .unwrap()
+            .get("addressFamily")
+            .is_none());
         assert_eq!(hop.host, "192.0.2.2");
         assert_eq!(hop.port, 60022);
         assert_eq!(hop.username, "ops");
@@ -1688,9 +1802,151 @@ mod tests {
     }
 
     #[test]
+    fn proxy_command_ipv4_only_applies_to_the_gateway() {
+        let (_, preview) = fixture("Host target\n ProxyCommand ssh -4 gateway -W %h:%p\n");
+        let target = &preview.entries[0];
+        assert!(target.importable, "{:?}", target.diagnostics);
+        assert_eq!(target.config.endpoint.address_family, None);
+        let hops = &target.config.jump_hosts;
+        assert_eq!(hops.len(), 1);
+        assert_eq!(hops[0].host, "gateway");
+        assert_eq!(hops[0].address_family, Some(AddressFamily::Inet));
+        assert_eq!(
+            serde_json::to_value(&hops[0]).unwrap()["addressFamily"],
+            "inet"
+        );
+    }
+
+    #[test]
+    fn proxy_command_ipv6_only_applies_to_the_gateway() {
+        let (_, preview) = fixture(
+            "Host target\n HostName 192.0.2.1\n ProxyCommand ssh -6 gateway -W %h:%p\nHost gateway\n HostName 2001:db8::1\n",
+        );
+        let target = preview
+            .entries
+            .iter()
+            .find(|h| h.alias == "target")
+            .unwrap();
+        assert!(target.importable, "{:?}", target.diagnostics);
+        assert_eq!(target.config.endpoint.address_family, None);
+        let hops = &target.config.jump_hosts;
+        assert_eq!(hops.len(), 1);
+        assert_eq!(hops[0].host, "2001:db8::1");
+        assert_eq!(hops[0].address_family, Some(AddressFamily::Inet6));
+        assert_eq!(
+            serde_json::to_value(&hops[0]).unwrap()["addressFamily"],
+            "inet6"
+        );
+        assert_eq!(preview.entries[0].config.endpoint.address_family, None);
+    }
+
+    #[test]
+    fn proxy_command_rejects_conflicting_ips_and_remote_family_selection() {
+        for (flag, ip) in [
+            ("-4", "2001:db8::1"),
+            ("-6", "192.0.2.1"),
+            ("-6", "::ffff:192.0.2.1"),
+        ] {
+            let (_, preview) = fixture(&format!(
+                "Host target\n ProxyCommand ssh {flag} gateway -W %h:%p\nHost gateway\n HostName {ip}\n",
+            ));
+            let target = preview
+                .entries
+                .iter()
+                .find(|h| h.alias == "target")
+                .unwrap();
+            assert!(!target.importable);
+            assert!(matches!(target.diagnostics.as_slice(),
+                [Diagnostic { option, line: 2, reason: Reason::ProxyCommandAddressMismatch { flag: value }, .. }]
+                if option == "proxycommand" && *value == flag
+            ));
+        }
+        let (_, preview) = fixture(
+            "Host target\n ProxyCommand ssh -6 gateway -W %h:%p\nHost gateway\n ProxyJump outer\n",
+        );
+        let target = preview
+            .entries
+            .iter()
+            .find(|h| h.alias == "target")
+            .unwrap();
+        assert!(!target.importable);
+        assert!(matches!(target.diagnostics.as_slice(),
+            [Diagnostic { option, line: 2, reason: Reason::ProxyCommandOptionUnsupported { flag: "-6" }, .. }]
+            if option == "proxycommand"
+        ));
+    }
+
+    #[test]
+    fn proxy_command_keeps_literal_destinations_and_the_first_login_and_port() {
+        let (_, preview) = fixture(
+            "Host none\n HostName 192.0.2.5\n User ops\n\
+             Host first\n ProxyCommand ssh none -W %h:%p\n\
+             Host second\n ProxyCommand ssh -l db,ops -p 2222 -p 3333 other@none -W %h:%p\n\
+             Host third\n ProxyCommand /usr/bin/ssh -W%h:%p first@none -l second -p2200\n",
+        );
+        for (alias, user, port) in [
+            ("first", "ops", 22),
+            ("second", "db,ops", 2222),
+            ("third", "first", 2200),
+        ] {
+            let entry = preview.entries.iter().find(|h| h.alias == alias).unwrap();
+            assert!(entry.importable, "{alias}: {:?}", entry.diagnostics);
+            assert_eq!(entry.config.jump_hosts.len(), 1);
+            let hop = &entry.config.jump_hosts[0];
+            assert_eq!(hop.host, "192.0.2.5");
+            assert_eq!(hop.username, user);
+            assert_eq!(hop.port, port);
+        }
+    }
+
+    #[test]
+    fn proxy_command_rejects_shell_expressions_and_ambiguous_forwarding() {
+        for command in [
+            r#"ssh -l "$USER" gateway -W %h:%p"#,
+            "ssh ${GATEWAY} -W %h:%p",
+            "ssh $(hostname) -W %h:%p",
+            "ssh gateway;other -W %h:%p",
+            "$HOME/bin/ssh gateway -W %h:%p",
+            "ssh -W elsewhere:22 -W %h:%p gateway",
+            "ssh -4 -6 gateway -W %h:%p",
+            "ssh gateway -W %h:%p trailing",
+            "ssh -p 0 gateway -W %h:%p",
+            "none ignored",
+        ] {
+            let (_, preview) = fixture(&format!("Host target\n ProxyCommand {command}\n"));
+            let target = &preview.entries[0];
+            assert!(!target.importable, "{command}");
+            assert!(
+                matches!(target.diagnostics.as_slice(),
+                    [Diagnostic { option, line: 2, reason: Reason::ProxyCommandUnsupported, .. }] if option == "proxycommand"
+                ),
+                "{command}: {:?}",
+                target.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_command_only_constrains_the_effective_local_hop() {
+        let (_, preview) = fixture(
+            "Host first\n ProxyCommand ssh -4 gateway -W %h:%p\n ProxyJump ignored\n\
+             Host second\n ProxyJump first\n ProxyCommand ssh $IGNORED -W %h:%p\n\
+             Host third\n ProxyCommand none\n ProxyJump ignored\n",
+        );
+        assert!(preview.entries.iter().all(|e| e.importable));
+        let hops = &preview.entries[1].config.jump_hosts;
+        assert_eq!(hops.len(), 2);
+        assert_eq!(hops[0].host, "gateway");
+        assert_eq!(hops[0].address_family, Some(AddressFamily::Inet));
+        assert_eq!(hops[1].host, "first");
+        assert_eq!(hops[1].address_family, None);
+        assert!(preview.entries[2].config.jump_hosts.is_empty());
+    }
+
+    #[test]
     fn other_proxy_commands_stay_unsupported() {
         let (_, p) = fixture(
-            "Host nc-target\n ProxyCommand nc %h %p\nHost plain\n ProxyCommand ssh gateway -L 8080:localhost:80\n",
+            "Host nc-target\n ProxyCommand nc %h %p\nHost plain\n ProxyCommand ssh gateway -L 8080:localhost:80\nHost nested\n ProxyJump nc-target\n",
         );
         for entry in &p.entries {
             assert!(!entry.importable, "{}", entry.alias);
@@ -1702,6 +1958,9 @@ mod tests {
                 "{:?}",
                 entry.diagnostics
             );
+            if entry.alias == "nested" {
+                assert_eq!(entry.diagnostics[0].line, 2);
+            }
         }
     }
 

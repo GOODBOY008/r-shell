@@ -2356,7 +2356,14 @@
       "keepAlive": "Podtrzymywanie połączenia",
       "keepAliveInterval": "Odstęp podtrzymywania",
       "serverAliveCountMax": "Liczba prób podtrzymywania",
+      "addressFamily": "Wersja IP",
       "jumpHosts": "Łańcuch hostów pośredniczących"
+    },
+    "addressFamily": {
+      "auto": "Automatycznie",
+      "inet": "Tylko IPv4",
+      "inet6": "Tylko IPv6",
+      "firstHopOnly": "Wersję IP można wybrać tylko dla pierwszego hosta pośredniczącego. Przenieś ten host na początek lub wybierz „Automatycznie”."
     },
     "editor": {
       "auto": "Agent SSH i pliki tożsamości",
@@ -2430,7 +2437,9 @@
       "expectedSingleValue": "Oczekiwano jednej wartości opcji",
       "unsupportedOption": "Nie można przekonwertować tej opcji połączenia lub uwierzytelniania",
       "ignoredOption": "Ta opcja nie zostanie zaimportowana",
-      "proxyCommandUnsupported": "ProxyCommand nie jest obsługiwane",
+      "proxyCommandUnsupported": "Nie można zaimportować tego polecenia ProxyCommand",
+      "proxyCommandOptionUnsupported": "Opcja {{flag}} wymaga bezpośredniego połączenia z hostem pośredniczącym",
+      "proxyCommandAddressMismatch": "Adres IP hosta pośredniczącego jest niezgodny z opcją {{flag}}",
       "tooManyAliases": "Konfiguracja SSH przekracza limit {{limit}} aliasów",
       "currentDirectoryUnavailable": "Nie można ustalić bieżącego katalogu: {{detail}}"
     }

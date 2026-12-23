@@ -21,6 +21,7 @@ import { Badge } from './ui/badge';
 import { LoginPolicyWarning } from './login-policy-warning';
 import { displayCredentials } from '@/lib/credential-links';
 import { ConnectionStorageManager } from '@/lib/connection-storage';
+import type { SshJumpHost } from '@/lib/ssh-options';
 import {
   compareSshImport,
   isSshImportDiagnosticReason,
@@ -66,6 +67,11 @@ export function SshConfigImportDialog({
   onImported: () => void;
 }) {
   const { t } = useTranslation();
+  const endpointLabel = ({ username, host, port, addressFamily }: SshJumpHost) => {
+    const address = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+    const endpoint = `${username}@${address}:${port}`;
+    return addressFamily ? `${endpoint} (${t(`openSsh.addressFamily.${addressFamily}`)})` : endpoint;
+  };
   const [path, setPath] = useState('');
   const [folder, setFolder] = useState(initialFolder || 'All Connections');
   const [folders] = useState(() => ConnectionStorageManager.getValidFolders());
@@ -226,7 +232,7 @@ export function SshConfigImportDialog({
     >
       <DialogContent className="!inset-0 !m-auto !translate-x-0 !translate-y-0 !max-w-[1100px] w-[calc(100vw-2rem)] !h-[85vh] flex flex-col overflow-hidden">
         <DialogHeader>
-          <DialogTitle>{t('openSsh.import.title')}</DialogTitle>
+          <DialogTitle className="pr-6 max-sm:text-base">{t('openSsh.import.title')}</DialogTitle>
           <DialogDescription>{t('openSsh.import.description')}</DialogDescription>
         </DialogHeader>
         <div className="grid sm:grid-cols-[1fr_220px] gap-4 shrink-0">
@@ -286,8 +292,9 @@ export function SshConfigImportDialog({
             <div className="shrink-0 space-y-2">
               <p className="text-xs text-muted-foreground break-all">{preview.sourcePath}</p>
               <Diagnostics items={preview.diagnostics} />
-              <div className="flex items-center gap-3">
+              <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:gap-3">
                 <Input
+                  className="max-sm:px-1.5 max-sm:text-sm"
                   aria-label={t('openSsh.import.search')}
                   placeholder={t('openSsh.import.search')}
                   value={search}
@@ -295,6 +302,7 @@ export function SshConfigImportDialog({
                 />
                 <Button
                   variant="outline"
+                  className="max-sm:h-auto max-sm:whitespace-normal max-sm:py-1"
                   disabled={blocked || !selectable.length}
                   onClick={() =>
                     setSelected((prev) => {
@@ -320,11 +328,11 @@ export function SshConfigImportDialog({
                 const comparison = compareSshImport(preview.sourcePath, entry, connections);
                 const isOpen = expanded.has(entry.alias);
                 const route = [...entry.config.jumpHosts, entry.config]
-                  .map((h) => `${h.username}@${h.host}:${h.port}`)
+                  .map(endpointLabel)
                   .join(' → ');
                 return (
                   <div key={entry.alias} className="border-b last:border-b-0">
-                    <div className="flex items-center gap-3 px-3 py-3">
+                    <div className="flex flex-wrap items-center gap-3 px-3 py-3">
                       <Checkbox
                         aria-label={t('openSsh.import.selectHost', { alias: entry.alias })}
                         checked={selected.has(entry.alias)}
@@ -332,7 +340,7 @@ export function SshConfigImportDialog({
                         onCheckedChange={(checked) => toggle(entry.alias, checked === true)}
                       />
                       <button
-                        className="flex items-center gap-2 min-w-0 flex-1 text-left"
+                        className="flex items-center gap-2 min-w-0 grow basis-40 text-left"
                         aria-expanded={isOpen}
                         onClick={() =>
                           setExpanded((prev) => {
@@ -350,35 +358,35 @@ export function SshConfigImportDialog({
                         )}
                         <span className="min-w-0">
                           <span className="block font-medium [overflow-wrap:anywhere]">{entry.alias}</span>
-                          <span className="block text-xs text-muted-foreground break-all">
+                          <span className="block text-xs text-muted-foreground [overflow-wrap:anywhere]">
                             {route}
                           </span>
                         </span>
                       </button>
-                      {!!entry.diagnostics.length && (
-                        <Badge variant="outline">
-                          {t('openSsh.import.diagnostics', { count: entry.diagnostics.length })}
+                      <div className="ms-auto flex flex-wrap gap-2">
+                        {!!entry.diagnostics.length && (
+                          <Badge variant="outline">
+                            {t('openSsh.import.diagnostics', { count: entry.diagnostics.length })}
+                          </Badge>
+                        )}
+                        <Badge variant={entry.importable ? 'secondary' : 'destructive'}>
+                          {entry.importable
+                            ? t(`openSsh.status.${comparison.status}`)
+                            : t('openSsh.status.blocked')}
                         </Badge>
-                      )}
-                      <Badge variant={entry.importable ? 'secondary' : 'destructive'}>
-                        {entry.importable
-                          ? t(`openSsh.status.${comparison.status}`)
-                          : t('openSsh.status.blocked')}
-                      </Badge>
+                      </div>
                     </div>
                     {isOpen && (
                       <div className="px-10 pb-4 space-y-3 text-sm">
                         <div className="grid sm:grid-cols-2 gap-3">
                           {[...entry.config.jumpHosts, entry.config].map((endpoint, i) => (
-                            <div key={i} className="bg-muted/40 rounded p-3 space-y-1 break-all">
+                            <div key={i} className="bg-muted/40 rounded p-3 space-y-1 [overflow-wrap:anywhere]">
                               <p className="font-medium">
                                 {i === entry.config.jumpHosts.length
                                   ? t('openSsh.import.target')
                                   : t('openSsh.editor.hop', { number: i + 1 })}
                               </p>
-                              <p>
-                                {endpoint.username}@{endpoint.host}:{endpoint.port}
-                              </p>
+                              <p>{endpointLabel(endpoint)}</p>
                               <p>
                                 {t('openSsh.fields.identityFiles')}:{' '}
                                 {endpoint.identityFiles === undefined
