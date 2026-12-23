@@ -792,6 +792,22 @@ impl<H: Handler> Handle<H> {
         Ok(())
     }
 
+    /// R-Shell: return the latest server-sig-algs, including the OpenSSH
+    /// per-user update. A signer may not support the server's best hash.
+    pub async fn server_signature_algorithms(&self) -> Result<Option<Vec<Algorithm>>, Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.await_extension_info("server-sig-algs".into()).await?;
+
+        let (sender, receiver) = oneshot::channel();
+        self.sender
+            .send(Msg::GetServerSigAlgs {
+                reply_channel: sender,
+            })
+            .await
+            .map_err(|_| crate::Error::SendError)?;
+        receiver.await.map_err(|_| Error::Inconsistent)
+    }
+
     /// Returns the best RSA hash algorithm supported by the server,
     /// as indicated by the `server-sig-algs` extension.
     /// If the server does not support the extension,
@@ -808,20 +824,7 @@ impl<H: Handler> Handle<H> {
     /// If this method returns `None` once, then for most SSH servers
     /// you can assume that it will return `None` every time.
     pub async fn best_supported_rsa_hash(&self) -> Result<Option<Option<HashAlg>>, Error> {
-        // Wait for the extension info from the server
-        #[cfg(not(target_arch = "wasm32"))]
-        self.await_extension_info("server-sig-algs".into()).await?;
-
-        let (sender, receiver) = oneshot::channel();
-
-        self.sender
-            .send(Msg::GetServerSigAlgs {
-                reply_channel: sender,
-            })
-            .await
-            .map_err(|_| crate::Error::SendError)?;
-
-        if let Some(ssa) = receiver.await.map_err(|_| Error::Inconsistent)? {
+        if let Some(ssa) = self.server_signature_algorithms().await? {
             let possible_algs = [
                 Some(ssh_key::HashAlg::Sha512),
                 Some(ssh_key::HashAlg::Sha256),
@@ -2080,9 +2083,26 @@ async fn reply<H: Handler>(
                             .kex_done(newkeys.kex.shared_secret_bytes(), &newkeys.names, session)
                             .await?;
 
+                        let send_ext_info = newkeys.names.server_accepts_ext_info;
                         session
                             .common
                             .encrypted(initial_encrypted_state(session), newkeys);
+
+                        // R-Shell: OpenSSH PROTOCOL §1.10. Request per-user
+                        // server-sig-algs immediately after initial NEWKEYS.
+                        if send_ext_info {
+                            let enc = session
+                                .common
+                                .encrypted
+                                .as_mut()
+                                .ok_or(Error::Inconsistent)?;
+                            push_packet!(enc.write, {
+                                map_err!(msg::EXT_INFO.encode(&mut enc.write))?;
+                                map_err!(1u32.encode(&mut enc.write))?;
+                                map_err!("ext-info-in-auth@openssh.com".encode(&mut enc.write))?;
+                                map_err!("0".encode(&mut enc.write))?;
+                            });
+                        }
 
                         if let Some(sender) = kex_done_signal.take() {
                             sender.send(agent_session_binding).unwrap_or(());
