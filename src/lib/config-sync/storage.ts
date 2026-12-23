@@ -33,6 +33,7 @@ const CONNECTION_FIELDS = ['loginPolicy', 'tunnelLoginPolicy', 'askForPassword',
 const HOP_FIELDS = ['loginPolicy', 'credentialId', 'host', 'port', 'addressFamily', 'username', 'authMethod', 'managedKeyId', 'identitiesOnly', 'connectTimeout',
   'requireKnownHostKey', 'compression', 'keepAlive', 'keepAliveInterval', 'serverAliveCountMax'] as const;
 const DEVICE_FIELDS = ['privateKey', 'privateKeyPath', 'identityFiles', 'identityAgent', 'tunnelKeyPath', 'sshConfigSource', 'x11', 'rdpClipboard'] as const;
+const IDENTITY_FIELDS = ['identityAgent', 'identityFiles'] as const;
 const BOOL_FIELDS = new Set(['terminalOnly', 'askForPassword', 'favorite', 'compression', 'keepAlive', 'ftpsEnabled', 'ftpsVerifyCert',
   'tunnelEnabled', 'identitiesOnly', 'requireKnownHostKey', 'rdpAudio']);
 const NUM_FIELDS = new Set(['port', 'baudRate', 'keepAliveInterval', 'serverAliveCountMax', 'proxyPort', 'tunnelPort', 'sortOrder', 'connectTimeout']);
@@ -82,6 +83,30 @@ type KeyFlags = { target: boolean; tunnel: boolean; hops: boolean[] };
 const keyAuth = (v: Row) => ['publickey', 'key', 'auto'].includes(v.authMethod as string);
 /** Blank entries and an empty list ("no identity files") are settings, not keys. */
 const keyFiles = (v: unknown) => Array.isArray(v) && v.some(Boolean);
+// The two explicit opt-outs are policy. Absence would instead enable
+// discovery of the receiving device's agent and ~/.ssh/id_* files.
+function identityRestrictions(row: Row): Row {
+  return {
+    ...(row.identityAgent === 'none' && { identityAgent: 'none' }),
+    ...(Array.isArray(row.identityFiles) && row.identityFiles.length === 0 && { identityFiles: [] }),
+  };
+}
+
+/** Sync only. Older clients cannot preserve discovery restrictions. */
+export function minimumSyncVersion(value: unknown): SyncSnapshot['version'] {
+  const row = object(value);
+  const endpoints = [row, ...array(row.jumpHosts ?? [])];
+  if (endpoints.some(entry => IDENTITY_FIELDS.some(name => entry[name] !== undefined))) return 8;
+  return minimumConnectionVersion(row);
+}
+
+function validateIdentityRestrictions(row: Row): void {
+  if ((row.identityAgent !== undefined && row.identityAgent !== 'none') ||
+    (row.identityFiles !== undefined && (!Array.isArray(row.identityFiles) || row.identityFiles.length !== 0))) {
+    throw new Error('SYNC_INVALID_DATA');
+  }
+}
+
 function keyFlags(value: unknown): KeyFlags {
   const flags = object(value ?? { target: false, tunnel: false, hops: [] });
   if (typeof flags.target !== 'boolean' || typeof flags.tunnel !== 'boolean' || !Array.isArray(flags.hops) || !flags.hops.every(v => typeof v === 'boolean')) throw new Error('SYNC_INVALID_DATA');
@@ -122,6 +147,7 @@ function connection(row: Row, hop = false): Row {
       if (!Array.isArray(value) || !value.every(v => typeof v === 'string')) throw new Error('SYNC_INVALID_DATA');
     } else text(value);
   }
+  Object.assign(result, identityRestrictions(row));
   text(result.host); text(result.username);
   if (result.protocol === 'Serial' && !text(result.serialDevice ?? result.host).trim()) throw new Error('SYNC_INVALID_DATA');
   if (typeof result.port !== 'number') throw new Error('SYNC_INVALID_DATA');
@@ -358,7 +384,7 @@ export function validateShortcutRecords(records: SyncRecords): Record<string, st
 
 /** Build the entire write set first; no partial applies or default-on remote commands. */
 export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, includeCredentials: boolean): StorageImage {
-  if (!isConnectionVersion(snapshot.version)) throw new Error('SYNC_VERSION');
+  if (snapshot.version !== 8 && !isConnectionVersion(snapshot.version)) throw new Error('SYNC_VERSION');
   const records = object(snapshot.records);
   if (stable(records).length > 16 * 1024 * 1024) throw new Error('SYNC_TOO_LARGE');
   for (const key of Object.keys(records)) {
@@ -398,7 +424,7 @@ export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, 
   const newProfiles = entries('profiles').map(([key, value]) => ({ ...object(value), id: key.slice(9) }));
   const applyConnection = (prefix: string, key: string, value: unknown, old: Row[]): Row => {
     const row = object(value);
-    if (snapshot.version < minimumConnectionVersion(row)) throw new Error('SYNC_VERSION');
+    if (snapshot.version < minimumSyncVersion(row)) throw new Error('SYNC_VERSION');
     const identity = key.slice(prefix.length + 1);
     const previous = old.find(c => c.id === identity && (c.protocol === 'WEB') === (row.protocol === 'WEB'));
     const metadata = { id: identity, createdAt: previous?.createdAt ?? new Date().toISOString(),
@@ -409,23 +435,34 @@ export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, 
       const sameUrl = previous && stable(previous.web) === stable(shared.web);
       return { ...shared, ...metadata, ...(sameUrl ? pick(previous, ['lastConnected']) : {}) };
     }
-    allowed(row, [...CONNECTION_FIELDS, 'jumpHosts', 'localKeyRequirements', ...(prefix === 'connections' ? ['folderId'] : [])]);
+    allowed(row, [...CONNECTION_FIELDS, ...IDENTITY_FIELDS, 'jumpHosts', 'localKeyRequirements', ...(prefix === 'connections' ? ['folderId'] : [])]);
+    validateIdentityRestrictions(row);
     const shared = connection(row);
+    for (const hop of array(row.jumpHosts ?? [])) {
+      allowed(hop, [...HOP_FIELDS, ...IDENTITY_FIELDS]);
+      validateIdentityRestrictions(hop);
+    }
     if ((row.proxyCredentialId !== undefined && row.proxyCredentialId !== '?') ||
         (row.tunnelCredentialId !== undefined && row.tunnelCredentialId !== '?') ||
         array(row.jumpHosts ?? []).some(hop => hop.credentialId !== undefined && hop.credentialId !== '?')) throw new Error('SYNC_INVALID_DATA');
     const keyRequirements = shared.localKeyRequirements;
     delete shared.localKeyRequirements;
-    if (row.jumpHosts !== undefined) for (const hop of array(row.jumpHosts)) allowed(hop, HOP_FIELDS);
     // The last edit decides for every device: a key that an editor removed takes
     // this device's key file with it. Kept, the file would raise the requirement
     // again at the next capture. A record that merely lacks the flag removes nothing.
     const ended = keyFlags(object(keyRequirements ?? {}).ended);
-    const device = (source: Row, withoutKey: boolean): Row => Object.fromEntries(Object.entries(pick(source, DEVICE_FIELDS)).filter(([field, v]) =>
-      !withoutKey || !(field === 'privateKey' || field === 'privateKeyPath' || (field === 'identityFiles' && keyFiles(v)))));
     const same = previous && authBinding(previous, oldProfiles) === authBinding(row, newProfiles);
-    const merged: Row = { ...shared, ...(keyRequirements ? { syncKeyRequirements: keyRequirements } : {}), ...metadata,
-      ...(previous ? pick(previous, ['lastConnected', 'rdpLastScalingMode']) : {}), ...(same ? device(previous, ended.target) : {}) };
+    // A route change revokes local credentials and paths. Keep explicit
+    // denials even for v1–v7 snapshots, which cannot carry them. Incoming
+    // denials also take precedence over a previously configured path.
+    const device = (source: Row | undefined, withoutKey: boolean): Row => {
+      if (!source) return {};
+      if (!same) return identityRestrictions(source);
+      return Object.fromEntries(Object.entries(pick(source, DEVICE_FIELDS)).filter(([field, v]) =>
+        !withoutKey || !(field === 'privateKey' || field === 'privateKeyPath' || (field === 'identityFiles' && keyFiles(v)))));
+    };
+    const merged: Row = { ...device(previous, ended.target), ...shared, ...(keyRequirements ? { syncKeyRequirements: keyRequirements } : {}), ...metadata,
+      ...(previous ? pick(previous, ['lastConnected', 'rdpLastScalingMode']) : {}) };
     // A synchronized server change must not give the new server access to
     // local services. Retain this device's definitions for manual review.
     if (prefix === 'connections' && previous?.forwardRules !== undefined) {
@@ -433,8 +470,9 @@ export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, 
         : array(previous.forwardRules).map(rule => ({ ...rule, startOnConnect: false }));
     }
     if (ended.tunnel) delete merged.tunnelKeyPath;
-    if (row.jumpHosts !== undefined) merged.jumpHosts = array(row.jumpHosts).map((hop, index) => ({ ...hop,
-      ...(same ? device(array(previous.jumpHosts ?? [])[index] ?? {}, ended.hops[index] === true) : {}) }));
+    const oldHops = array(previous?.jumpHosts ?? []);
+    if (shared.jumpHosts !== undefined) merged.jumpHosts = array(shared.jumpHosts).map((hop, index) => ({
+      ...device(oldHops[index], ended.hops[index] === true), ...hop }));
     if (!includeCredentials && same) {
       Object.assign(merged, pick(previous, ROLE_FIELDS));
       if (merged.jumpHosts) merged.jumpHosts = array(merged.jumpHosts).map((hop, index) => ({ ...hop,

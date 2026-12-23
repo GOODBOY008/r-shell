@@ -6,6 +6,8 @@ import { defaultMonitorConfig, newCommandMonitor } from '../monitor-config';
 import { assertLocalKeyBindings, editedKeyRequirements } from '../config-sync/key-bindings';
 import type { LocalKeyRequirements } from '../config-sync/key-bindings';
 import { ConnectionStorageManager } from '../connection-storage';
+import { toConnectionConfig } from '../connection-config';
+import { buildSftpConnectRequest, buildSshConnectRequest } from '../ssh-connect-request';
 
 const conn = (id = 'a') => ({ id, name: 'Server', host: 'server', port: 22, username: 'user', protocol: 'SSH', authMethod: 'password', folder: 'All Connections', createdAt: '2020-01-01' });
 const serial = { protocol: 'Serial', host: '/dev/ttyUSB0', port: 0, username: '', serialDevice: '/dev/ttyUSB0', baudRate: 115200 };
@@ -93,7 +95,7 @@ describe('portable configuration projection', () => {
     expect(records[owner]).toMatchObject({ jumpHosts: [hop] });
     expect(() => buildStorageImage(snapshot(records, 6), before, false)).toThrow('SYNC_VERSION');
     const future = snapshot(records);
-    Object.assign(future, { version: 8 });
+    Object.assign(future, { version: 9 });
     expect(() => buildStorageImage(future, before, false)).toThrow('SYNC_VERSION');
     const apply = () => buildStorageImage(snapshot(records, 7), before, false);
     expect(JSON.parse(apply()['r-shell-connections']!)[0].password).toBe(target.password);
@@ -105,6 +107,62 @@ describe('portable configuration projection', () => {
   });
 
   const gateway = { host: 'gw', port: 22, username: 'ops' };
+  it.each([false, true])('keeps local identity restrictions across a v7 family change (credentials %s)', credentials => {
+    const policy = { authMethod: 'auto', identityAgent: 'none', identityFiles: [], identitiesOnly: true };
+    const previous = { ...conn(), ...policy, passphrase: 'v1:n:old',
+      jumpHosts: [{ ...gateway, ...policy }, { ...gateway, host: 'inner', authMethod: 'auto',
+        identityFiles: ['/local/key'], identityAgent: '/local/socket', passphrase: 'v1:n:hop' }] };
+    const before = { 'r-shell-connections': JSON.stringify([previous]) };
+    // v7 had no way to express the two opt-outs. The route edit still
+    // invalidates both credentials and positive device-specific selectors.
+    const remote = { ...conn(), authMethod: 'auto', identitiesOnly: true,
+      jumpHosts: [{ ...gateway, addressFamily: 'inet', authMethod: 'auto', identitiesOnly: true },
+        { ...gateway, host: 'inner', authMethod: 'auto' }] };
+    const records = captureConfig({ 'r-shell-connections': JSON.stringify([remote]) }, credentials);
+    const after = buildStorageImage(snapshot(records, 7), before, credentials);
+    const saved = JSON.parse(after['r-shell-connections']!)[0];
+    expect(saved.passphrase).toBeUndefined();
+    expect(saved.jumpHosts[1]).toEqual(remote.jumpHosts[1]);
+    const config = toConnectionConfig(saved);
+    for (const build of [buildSshConnectRequest, buildSftpConnectRequest]) {
+      const request = build('a', config);
+      expect(request).toMatchObject({ identity_agent: 'none', identity_files: [], identities_only: true });
+      expect(request.jump_hosts?.[0]).toMatchObject({ ...policy, addressFamily: 'inet' });
+    }
+  });
+
+  it.each(['connections/a', 'profiles/a'])('syncs only explicit discovery opt-outs in %s, including on a new device', owner => {
+    const storage = owner.startsWith('profiles/') ? 'r-shell-connection-profiles' : 'r-shell-connections';
+    const restricted = { identityFiles: [], identityAgent: 'none' };
+    const saved = { ...conn(), authMethod: 'auto', ...restricted,
+      jumpHosts: [{ ...gateway, authMethod: 'auto', identityAgent: '/local/socket', identityFiles: ['/local/key'] },
+        { ...gateway, host: 'inner', authMethod: 'auto', ...restricted }] };
+    const records = captureConfig({ [storage]: JSON.stringify([saved]) });
+    expect(JSON.stringify(records)).not.toContain('/local/');
+    expect(() => buildStorageImage(snapshot(records, 7), {}, false)).toThrow('SYNC_VERSION');
+    const existing = { ...saved, identityFiles: ['/other/key'], identityAgent: '/other/socket',
+      jumpHosts: [{ ...gateway, authMethod: 'auto' }, { ...gateway, host: 'inner', authMethod: 'auto', identityAgent: '/other/socket' }] };
+    for (const before of [{}, { [storage]: JSON.stringify([existing]) }]) {
+      const after = buildStorageImage(snapshot(records, 8), before, false);
+      const restored = JSON.parse(after[storage]!)[0];
+      expect(restored).toMatchObject(restricted);
+      expect(restored.jumpHosts[1]).toMatchObject(restricted);
+      expect(() => assertLocalKeyBindings(restored)).toThrow();
+      expect(captureConfig(after)[owner]).toEqual(records[owner]);
+    }
+  });
+
+  it.each([{ identityAgent: '/tmp/socket' }, { identityAgent: null }, { identityFiles: ['key'] },
+    { identityFiles: [''] }, { identityFiles: false }])('rejects non-policy identity selectors on the wire (%#)', invalid => {
+    const records = captureConfig({ 'r-shell-connections': JSON.stringify([{ ...conn(), jumpHosts: [gateway] }]) });
+    const row = records['connections/a'] as { jumpHosts: object[] };
+    for (const entry of [row, row.jumpHosts[0]]) {
+      Object.assign(entry, invalid);
+      expect(() => buildStorageImage(snapshot(records, 8), {}, false)).toThrow('SYNC_INVALID_DATA');
+      for (const k of Object.keys(invalid)) Reflect.deleteProperty(entry, k);
+    }
+  });
+
   it.each([
     { addressFamily: 'inet' },
     { jumpHosts: [{ ...gateway, addressFamily: 'any' }] },
@@ -335,7 +393,7 @@ describe('portable configuration projection', () => {
     const records = captureConfig();
     const record = records['connections/a'] as { localKeyRequirements?: LocalKeyRequirements };
     expect(record.localKeyRequirements).toEqual({ target: true, tunnel: true, hops: [true, true, true] });
-    const apply = () => JSON.parse(buildStorageImage(snapshot(records), readStorageImage(), false)['r-shell-connections']!)[0] as typeof local;
+    const apply = () => JSON.parse(buildStorageImage(snapshot(records, 8), readStorageImage(), false)['r-shell-connections']!)[0] as typeof local;
     // A record that merely lacks the flags, such as a stale one that won a conflict, removes nothing.
     delete record.localKeyRequirements;
     expect(apply()).toMatchObject({ privateKeyPath: '/local/key', identityFiles: [], tunnelKeyPath: '/local/tunnel',
