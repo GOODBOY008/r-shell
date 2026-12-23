@@ -1,7 +1,7 @@
 use super::passphrase_store::PassphraseAttempt;
 use super::{
-    auth_exchange, auth_prompt, client, factor_accepted, offer_key, public_key_hash_algorithms,
-    AuthPromptContext, Client,
+    auth_exchange, auth_prompt, client, factor_accepted, offer_file, AuthPromptContext, Client,
+    SignaturePreferences,
 };
 use anyhow::{anyhow, Result};
 use russh::keys::agent::{
@@ -253,7 +253,7 @@ fn key_digest(text: &str) -> String {
 struct FileIdentity {
     path: String,
     public: Option<PublicKey>,
-    private: Option<PrivateKey>,
+    private: Option<std::sync::Arc<PrivateKey>>,
     locked: bool,
     wrong_passphrase: bool,
     skipped: bool,
@@ -343,7 +343,7 @@ fn read_identity(path: &str, options: &AutoKeyOptions, errors: &mut Vec<String>)
                         }
                     }
                     identity.public = Some(key.public_key().clone());
-                    identity.private = Some(key);
+                    identity.private = Some(key.into());
                     identity.locked = false;
                 }
                 Err(e) => {
@@ -388,7 +388,7 @@ impl FileIdentity {
         if let Ok(Some(key)) = unlocked {
             self.locked = false;
             self.public = Some(key.public_key().clone());
-            self.private = Some(key);
+            self.private = Some(key.into());
         }
     }
 }
@@ -398,8 +398,9 @@ async fn offer_agent_key(
     username: &str,
     key: &PublicKey,
     agent: &mut DynamicAgent,
+    hashes: &[Option<HashAlg>],
 ) -> Result<Option<client::AuthResult>> {
-    for hash in public_key_hash_algorithms(key.algorithm()) {
+    for hash in hashes {
         let result = session
             .authenticate_publickey_with(username, key.clone(), *hash, agent)
             .await?;
@@ -439,6 +440,7 @@ async fn try_available_identities(
     username: &str,
     options: &AutoKeyOptions,
     candidates: Result<Vec<String>>,
+    signatures: &mut SignaturePreferences,
 ) -> Result<Initial> {
     let paths = options.identity_files.clone().unwrap_or_else(|| {
         dirs::home_dir()
@@ -464,26 +466,43 @@ async fn try_available_identities(
         .filter_map(|f| f.public.as_ref().map(fingerprint))
         .collect();
     let mut agents = open_agents(session, candidates, &mut errors).await;
-    // Explicit/default identities go first, using their agent signer when
-    // available. Unrelated agent identities never bypass IdentitiesOnly.
-    for file in &mut files {
-        if file.skipped {
-            continue;
+    // Keep discovery, signer fallback and IdentitiesOnly identical across both
+    // passes. Only an RSA identity rejected by the server may enter pass two.
+    let mut deferred = HashSet::new();
+    for legacy in [false, true] {
+        if legacy {
+            if deferred.is_empty() {
+                break;
+            }
+            attempted.retain(|id| !deferred.contains(id));
         }
-        if let Some(public) = &file.public {
-            let id = fingerprint(public);
-            if attempted.contains(&id) {
+        for file in &mut files {
+            if file.skipped {
                 continue;
             }
-            for agent in &mut agents {
-                if agent.keys.iter().any(|key| fingerprint(key) == id) {
-                    match offer_agent_key(session, username, public, &mut agent.client).await {
+            if let Some(public) = &file.public {
+                let id = fingerprint(public);
+                if attempted.contains(&id) || (legacy && !deferred.contains(&id)) {
+                    continue;
+                }
+                for agent in &mut agents {
+                    if !agent.keys.iter().any(|key| fingerprint(key) == id) {
+                        continue;
+                    }
+                    let (hashes, retry) = signatures
+                        .for_pass(session, public.algorithm(), legacy)
+                        .await?;
+                    match offer_agent_key(session, username, public, &mut agent.client, hashes)
+                        .await
+                    {
                         Ok(Some(result)) => return Ok(Initial::Authenticated(result)),
                         Ok(None) => {
                             attempted.insert(id.clone());
-                            errors.push(rejected_key_error(&file.path));
-                            // The server rejected this identity; another signer
-                            // for the same key cannot change that decision.
+                            if retry {
+                                deferred.insert(id.clone());
+                            } else {
+                                errors.push(rejected_key_error(&file.path));
+                            }
                             break;
                         }
                         Err(e) => errors.push(format!(
@@ -492,49 +511,71 @@ async fn try_available_identities(
                         )),
                     }
                 }
-            }
-            if attempted.contains(&id) {
-                continue;
-            }
-        }
-        file.try_saved_passphrase(options.passphrases.as_ref())
-            .await;
-        if let Some(key) = file.private.take() {
-            if attempted.insert(fingerprint(key.public_key())) {
-                let result = offer_key(session, username, key, &file.path).await?;
-                if factor_accepted(&result) {
-                    return Ok(Initial::Authenticated(result));
-                }
-                errors.push(rejected_key_error(&file.path));
-            }
-        }
-    }
-    if !options.identities_only {
-        for agent in &mut agents {
-            let mut rejected = false;
-            for key in &agent.keys {
-                let id = fingerprint(key);
                 if attempted.contains(&id) {
                     continue;
                 }
-                match offer_agent_key(session, username, key, &mut agent.client).await {
-                    Ok(Some(result)) => return Ok(Initial::Authenticated(result)),
-                    Ok(None) => {
-                        attempted.insert(id);
-                        rejected = true;
-                    }
-                    // A signer-specific refusal must not suppress the same
-                    // identity held by a later agent.
-                    Err(e) => errors.push(format!("Agent {} signing failed: {e}", agent.path)),
+            }
+            if !legacy {
+                file.try_saved_passphrase(options.passphrases.as_ref())
+                    .await;
+            }
+            if let Some(key) = &file.private {
+                let id = fingerprint(key.public_key());
+                if (legacy && !deferred.contains(&id)) || !attempted.insert(id.clone()) {
+                    continue;
+                }
+                let (hashes, retry) = signatures
+                    .for_pass(session, key.algorithm(), legacy)
+                    .await?;
+                let result = offer_file(session, username, key, &file.path, hashes).await?;
+                if factor_accepted(&result) {
+                    return Ok(Initial::Authenticated(result));
+                }
+                if retry {
+                    deferred.insert(id);
+                } else {
+                    errors.push(rejected_key_error(&file.path));
                 }
             }
-            if rejected {
-                errors.push(format!(
-                    "Agent {}: public keys not accepted by the server",
-                    agent.path
-                ));
+        }
+        if !options.identities_only {
+            for agent in &mut agents {
+                let mut rejected = false;
+                for key in &agent.keys {
+                    let id = fingerprint(key);
+                    if attempted.contains(&id) || (legacy && !deferred.contains(&id)) {
+                        continue;
+                    }
+                    let (hashes, retry) = signatures
+                        .for_pass(session, key.algorithm(), legacy)
+                        .await?;
+                    match offer_agent_key(session, username, key, &mut agent.client, hashes).await {
+                        Ok(Some(result)) => return Ok(Initial::Authenticated(result)),
+                        Ok(None) => {
+                            if retry {
+                                deferred.insert(id.clone());
+                            } else {
+                                rejected = true;
+                            }
+                            attempted.insert(id);
+                        }
+                        // A signer-specific refusal must not suppress the same
+                        // identity held by a later agent.
+                        Err(e) => errors.push(format!("Agent {} signing failed: {e}", agent.path)),
+                    }
+                }
+                if rejected {
+                    errors.push(format!(
+                        "Agent {}: public keys not accepted by the server",
+                        agent.path
+                    ));
+                }
             }
         }
+    }
+    // Do not retain decrypted keys while waiting for another file to unlock.
+    for file in &mut files {
+        file.private = None;
     }
     Ok(Initial::Remaining {
         files,
@@ -551,9 +592,10 @@ async fn authenticate_with_candidates(
     timeout: Duration,
     prompt: Option<&AuthPromptContext>,
 ) -> Result<client::AuthResult> {
+    let mut signatures = SignaturePreferences::default();
     let (files, mut attempted, mut errors) = match auth_exchange(
         timeout,
-        try_available_identities(session, username, options, candidates),
+        try_available_identities(session, username, options, candidates, &mut signatures),
     )
     .await?
     {
@@ -616,8 +658,18 @@ async fn authenticate_with_candidates(
             if !attempted.insert(fingerprint(key.public_key())) {
                 break;
             }
-            let result =
-                auth_exchange(timeout, offer_key(session, username, key, &file.path)).await?;
+            let result = auth_exchange(timeout, async {
+                let hashes = signatures.for_key(session, key.algorithm()).await?;
+                offer_file(
+                    session,
+                    username,
+                    &std::sync::Arc::new(key),
+                    &file.path,
+                    hashes,
+                )
+                .await
+            })
+            .await?;
             if factor_accepted(&result) {
                 if reply.remember {
                     if let Some(store) = &options.passphrases {

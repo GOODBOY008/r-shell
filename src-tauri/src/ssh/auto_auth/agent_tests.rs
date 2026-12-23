@@ -7,7 +7,7 @@ use russh::server::{self, Auth, PublicKeyOffer, VerifiedPublicKey};
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use tokio::task::JoinHandle;
 
@@ -74,9 +74,16 @@ impl TestAgent {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum KeyEvent {
+    Offered(Algorithm),
+    Verified(Algorithm),
+}
+
 struct AcceptKey {
     key: PublicKey,
     require_second_factor: bool,
+    events: Arc<Mutex<Vec<KeyEvent>>>,
 }
 impl server::Handler for AcceptKey {
     type Error = russh::Error;
@@ -86,6 +93,10 @@ impl server::Handler for AcceptKey {
         _user: &str,
         key: PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(KeyEvent::Offered(key.algorithm.clone()));
         Ok(if key.public_key == &self.key {
             Auth::Accept
         } else {
@@ -98,6 +109,10 @@ impl server::Handler for AcceptKey {
         _user: &str,
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(KeyEvent::Verified(key.algorithm.clone()));
         if key.public_key != &self.key {
             return Ok(Auth::reject());
         }
@@ -123,17 +138,26 @@ async fn session_with_auth(
     accepted: &PrivateKey,
     require_second_factor: bool,
 ) -> (client::Handle<Client>, Task) {
+    let handler = AcceptKey {
+        key: accepted.public_key().clone(),
+        require_second_factor,
+        events: Default::default(),
+    };
+    session_with_server(handler, russh::Preferred::DEFAULT).await
+}
+
+async fn session_with_server(
+    handler: AcceptKey,
+    preferred: russh::Preferred,
+) -> (client::Handle<Client>, Task) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let config = Arc::new(server::Config {
         keys: vec![key()],
+        preferred,
         auth_rejection_time: Duration::ZERO,
         ..Default::default()
     });
-    let handler = AcceptKey {
-        key: accepted.public_key().clone(),
-        require_second_factor,
-    };
     let task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let connection = server::run_stream(config, stream, handler).await.unwrap();
@@ -173,6 +197,62 @@ fn options() -> AutoKeyOptions {
         identity_files: Some(vec![]),
         endpoint: "test target".into(),
         ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn rsa_file_uses_the_best_advertised_signature_and_stops_after_partial_success() {
+    let dir = directory();
+    let path = dir.path().join("identity");
+    let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+    std::fs::write(&path, rsa.private_key_to_pem().unwrap()).unwrap();
+    let accepted = russh::keys::load_secret_key(&path, None).unwrap();
+    let options = AutoKeyOptions {
+        identity_files: Some(vec![path.display().to_string()]),
+        identity_agent: Some("none".into()),
+        ..options()
+    };
+
+    let sha256 = Algorithm::Rsa {
+        hash: Some(HashAlg::Sha256),
+    };
+    let sha512 = Algorithm::Rsa {
+        hash: Some(HashAlg::Sha512),
+    };
+    // russh advertises preferred.key as server-sig-algs. Keep Ed25519 for
+    // the host key and advertise SHA-256 first even when both are available.
+    for (advertised, expected) in [
+        (vec![Algorithm::Ed25519, sha256.clone()], sha256.clone()),
+        (vec![Algorithm::Ed25519, sha256, sha512.clone()], sha512),
+    ] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let handler = AcceptKey {
+            key: accepted.public_key().clone(),
+            require_second_factor: true,
+            events: events.clone(),
+        };
+        let preferred = russh::Preferred {
+            key: advertised.into(),
+            ..russh::Preferred::DEFAULT
+        };
+        let (mut session, _server) = session_with_server(handler, preferred).await;
+        let result = authenticate(&mut session, "user", &options, Duration::from_secs(5), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            client::AuthResult::Failure {
+                remaining_methods: keyboard_interactive_methods(),
+                partial_success: true,
+            }
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                KeyEvent::Offered(expected.clone()),
+                KeyEvent::Verified(expected)
+            ]
+        );
     }
 }
 
