@@ -542,7 +542,9 @@ function SessionConnectionDialog({
     authMethod: 'password',
     notes: config.notes,
   } : null;
-  const canSubmit = protocolSupported && (!stream || !!streamProfile?.name);
+  const invalidHopFamily = (config.protocol === 'SSH' || config.protocol === 'SFTP') &&
+    config.jumpHosts?.some((hop, index) => index > 0 && hop.addressFamily !== undefined);
+  const canSubmit = protocolSupported && !invalidHopFamily && (!stream || !!streamProfile?.name);
   const clearsCredentials = stream && editingConnection && (
     !isStreamProtocol(editingConnection.protocol) || SECRET_FIELDS.some(field => !!previousSecrets[field])
     || LINK_FIELDS.some(field => !!editingConnection[field]) || !!editingConnection.jumpHosts?.length
@@ -572,6 +574,10 @@ function SessionConnectionDialog({
   );
 
   const _handleSaveProfile = async () => {
+    if (invalidHopFamily) {
+      notify.error(t('openSsh.addressFamily.firstHopOnly'));
+      return;
+    }
     try {
       const secrets = await resolveSecretsForSave();
       const profile = ConnectionProfileManager.saveProfile({
@@ -2393,9 +2399,9 @@ function SessionConnectionDialog({
                 {t('terminalStream.clearsCredentials')}
               </p>
             )}
-            {endpointError && (
+            {(endpointError || invalidHopFamily) && (
               <p role="status" className="text-sm text-muted-foreground">
-                {endpointError}
+                {endpointError || t('openSsh.addressFamily.firstHopOnly')}
               </p>
             )}
 

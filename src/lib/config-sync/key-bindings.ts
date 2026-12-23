@@ -4,7 +4,7 @@ interface KeyFlags { target: boolean; tunnel: boolean; hops: boolean[] }
 /** Logical requirements travel; actual paths never do. `ended` marks the keys an editor removed. */
 export interface LocalKeyRequirements extends KeyFlags { ended?: KeyFlags }
 interface Keys { managedKeyId?: string; privateKeyPath?: string; identityFiles?: string[] }
-interface Hop extends Keys { authMethod?: string; host?: string; port?: number; username?: string }
+interface Hop extends Keys { authMethod?: string; host?: string; port?: number; username?: string; addressFamily?: string }
 interface KeySource extends Keys {
   authMethod?: string; tunnelEnabled?: boolean; tunnelAuthMethod?: string; tunnelManagedKeyId?: string; tunnelKeyPath?: string;
   syncKeyRequirements?: LocalKeyRequirements;
@@ -32,7 +32,8 @@ export function editedKeyRequirements(edited: KeySource, opened?: KeySource | nu
   if (!required || !opened) return required;
   const removed = (before?: Keys, after?: Keys) => !!before && hasKey(before) && !hasKey(after ?? {});
   // Flags follow the hop index, so only a hop that kept its place can have lost its key.
-  const sameHop = (a?: Hop, b?: Hop) => !!a && !!b && a.host === b.host && a.port === b.port && a.username === b.username;
+  const sameHop = (a?: Hop, b?: Hop) => !!a && !!b && a.host === b.host && a.port === b.port &&
+    a.username === b.username && a.addressFamily === b.addressFamily;
   const ends: KeyFlags = {
     target: required.target && removed(opened, edited),
     tunnel: required.tunnel && !!opened.tunnelKeyPath && !edited.tunnelKeyPath,

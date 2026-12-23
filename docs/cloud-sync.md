@@ -109,6 +109,11 @@ The pending changes stay unapplied until you confirm. Review again if the
 local account, import source or remote snapshot changes. Confirmation alone
 does not open an SSH connection.
 
+Setting the first SSH jump host to **IPv4 only** or **IPv6 only** requires
+format v7 for sync, backups and connection or profile exports. This prevents
+older clients from silently using a different network path. **Automatic**
+keeps the existing format requirements. See [Gateway address selection](openssh-import.md#gateway-address-selection).
+
 Update every device before choosing **Apply and sync**. Until you approve
 the upgrade, the entire batch stays pending, including ordinary SSH edits.
 Choose **Review later** to leave the cloud snapshot unchanged. After approval,

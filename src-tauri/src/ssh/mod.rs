@@ -8,6 +8,7 @@ pub(crate) mod passphrase_store;
 mod ssh_import_e2e;
 
 use crate::proxy::ProxyConfig;
+use crate::ssh_config::AddressFamily;
 use anyhow::Result;
 use forwarding::RemoteForwards;
 use russh::client::{ChannelOpenHandle, Msg, Session};
@@ -320,6 +321,8 @@ pub struct TunnelConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct JumpConnectionOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_family: Option<AddressFamily>,
     #[serde(default)]
     pub require_known_host_key: bool,
     pub connect_timeout: Option<u64>,
@@ -1359,6 +1362,7 @@ async fn connect_via_ssh_tunnel(
             ssh_config,
             &tunnel.host,
             tunnel.port,
+            options.address_family,
             policy,
             options.require_known_host_key,
             tunnel.via.as_deref(),
@@ -1434,6 +1438,34 @@ fn route_depth(mut tunnel: Option<&TunnelConfig>) -> usize {
     depth
 }
 
+/// Resolve once within the dial deadline and pass only matching addresses to
+/// TCP. The SSH handler keeps the original hostname for host-key checks.
+async fn connect_ssh_tcp(
+    endpoint: impl tokio::net::ToSocketAddrs,
+    family: Option<AddressFamily>,
+) -> std::io::Result<tokio::net::TcpStream> {
+    use tokio::net::{lookup_host, TcpStream};
+
+    let Some(family) = family else {
+        return TcpStream::connect(endpoint).await;
+    };
+    let addresses: Vec<_> = lookup_host(endpoint)
+        .await?
+        .filter(|addr| family.matches(addr.ip()))
+        .collect();
+    if addresses.is_empty() {
+        let version = match family {
+            AddressFamily::Inet => "IPv4",
+            AddressFamily::Inet6 => "IPv6",
+        };
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("No {version} address available for the SSH jump host"),
+        ));
+    }
+    TcpStream::connect(addresses.as_slice()).await
+}
+
 /// Common transport for terminals, SFTP and additional transfer sessions.
 /// Each handler owns a fresh reverse-forward registry. Only the main SSH
 /// connection retains it, so a jump or transfer session cannot reach a rule
@@ -1443,6 +1475,7 @@ pub(crate) async fn dial_ssh(
     config: client::Config,
     host: &str,
     port: u16,
+    address_family: Option<AddressFamily>,
     policy: HostKeyPolicy,
     require_known_host_key: bool,
     tunnel: Option<&TunnelConfig>,
@@ -1451,6 +1484,10 @@ pub(crate) async fn dial_ssh(
     timeout: Duration,
     prompt: Option<&mut AuthPromptContext>,
 ) -> Result<(client::Handle<Client>, RemoteForwards)> {
+    anyhow::ensure!(
+        address_family.is_none() || (tunnel.is_none() && proxy.is_none()),
+        "An SSH address family requires a direct TCP connection"
+    );
     let endpoint_policy = if require_known_host_key {
         HostKeyPolicy::KnownHostsOnly
     } else {
@@ -1470,7 +1507,7 @@ pub(crate) async fn dial_ssh(
     } else {
         let username = login::enter(0)?;
         let start = tokio::time::Instant::now();
-        let stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port)))
+        let stream = tokio::time::timeout(timeout, connect_ssh_tcp((host, port), address_family))
             .await
             .map_err(|_| {
                 anyhow::anyhow!(
@@ -1572,6 +1609,7 @@ impl SshClient {
             ssh_config,
             &config.host,
             config.port,
+            None,
             config.host_key_policy.clone(),
             config.require_known_host_key,
             config.tunnel.as_ref(),
@@ -1652,6 +1690,7 @@ impl SshClient {
                     ssh_config,
                     &config.host,
                     config.port,
+                    None,
                     config.host_key_policy.clone(),
                     config.require_known_host_key,
                     config.tunnel.as_ref(),

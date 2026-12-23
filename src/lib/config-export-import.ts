@@ -22,7 +22,7 @@ import {
   type ConnectionFolder,
 } from './connection-storage';
 import { importLoginPolicyChanges, LoginPolicyReviewError, type LoginPolicyChange } from './login-policy-review';
-import { minimumConnectionVersion, validateArchivedPolicy, validateArchivedVnc } from './connection-format';
+import { isConnectionVersion, minimumConnectionVersion, validateArchivedPolicy, validateArchivedVnc } from './connection-format';
 import { normalizeWebConnection, rejectWebData } from './web-connection';
 import {
   SECRET_FIELDS,
@@ -175,7 +175,7 @@ function referencesManagedKey(value: unknown): boolean {
 // Keep the original public metadata intact until the archive is authenticated.
 function validateBundle(bundle: ConfigBundle): ConfigBundle {
   const { version, data } = bundle;
-  if (![1, 2, 3, 4, 5, 6].includes(version)) throw new Error('Unsupported configuration backup.');
+  if (!isConnectionVersion(version)) throw new Error('Unsupported configuration backup.');
   if (data.connections) {
     if (!Array.isArray(data.connections.connections)) throw new Error('Invalid connections list.');
     for (const row of data.connections.connections) {

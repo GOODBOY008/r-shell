@@ -10,6 +10,7 @@ import {
 import { ConnectionStorageManager } from '../connection-storage';
 import { withoutSecrets } from '../credential-crypto';
 import { toConnectionConfig } from '../connection-config';
+import { forwardingRouteKey } from '../ssh-route';
 import { buildSftpConnectRequest, buildSshConnectRequest } from '../ssh-connect-request';
 
 const entry = (alias = 'prod'): SshImportEntry => ({
@@ -50,6 +51,47 @@ const initial = () =>
 
 describe('OpenSSH import merge', () => {
   beforeEach(() => localStorage.clear());
+  it('keeps a family constraint on the gateway through save, SSH/SFTP, reimport and removal', () => {
+    const incoming = entry();
+    const apply = () => ConnectionStorageManager.importSshConfig(
+      preview(incoming), [{ alias: 'prod' }], 'All Connections'
+    );
+    const routes = new Set<string>();
+    for (const family of ['inet', 'inet6', undefined] as const) {
+      incoming.config.jumpHosts[0].addressFamily = family;
+      apply();
+      const saved = ConnectionStorageManager.getConnections()[0];
+      routes.add(forwardingRouteKey(saved));
+      expect(saved.sshConfigSource?.snapshot.jumpHosts[0].addressFamily).toBe(family);
+      expect(compareSshImport(preview().sourcePath, incoming, [saved]).status).toBe('unchanged');
+      const config = toConnectionConfig(saved);
+      for (const request of [buildSshConnectRequest('ssh', config), buildSftpConnectRequest('sftp', config)]) {
+        expect(request.jump_hosts?.[0].addressFamily).toBe(family);
+        expect(request).not.toHaveProperty('addressFamily');
+      }
+    }
+    expect(routes.size).toBe(3);
+  });
+
+  it('retains a local IP version when a reimport conflicts with the edited jump chain', () => {
+    const [saved] = initial();
+    saved.jumpHosts![0].addressFamily = 'inet6';
+    saved.jumpHosts![0].credentialId = 'v6-gateway';
+    saved.loginPolicy = 'auto';
+    const incoming = entry();
+    incoming.config.jumpHosts[0].addressFamily = 'inet';
+    const source = preview(incoming);
+    expect(compareSshImport(source.sourcePath, incoming, [saved]).status).toBe('conflict');
+    const [kept] = mergeSshImport([saved], source, [{ alias: 'prod' }], 'All Connections');
+    expect(kept.jumpHosts![0].addressFamily).toBe('inet6');
+    expect(kept.jumpHosts![0].credentialId).toBe('v6-gateway');
+    expect(kept.loginPolicy).toBe('auto');
+    const [changed] = mergeSshImport([saved], source, [{ alias: 'prod', useSource: ['jumpHosts'] }], 'All Connections');
+    expect(changed.jumpHosts![0].addressFamily).toBe('inet');
+    expect(changed.jumpHosts![0].credentialId).toBeUndefined();
+    expect(changed.loginPolicy).toBeUndefined();
+  });
+
   it('requires a new forwarding opt-in when an imported alias changes destination', () => {
     const rules = [{ ruleId: 'proxy', name: 'Proxy', kind: 'dynamic' as const, bindAddress: '127.0.0.1', bindPort: 1080, startOnConnect: true }];
     const saved = [{ ...initial()[0], forwardRules: rules }];

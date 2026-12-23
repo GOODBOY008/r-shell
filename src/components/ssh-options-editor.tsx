@@ -162,6 +162,35 @@ export function SshJumpHostsEditor({
               />
             </div>
           </div>
+          {(index === 0 || hop.addressFamily) && (
+            <div className="space-y-1">
+              <Label htmlFor={`hop-family-${index}`}>{t('openSsh.fields.addressFamily')}</Label>
+              <Select
+                value={hop.addressFamily ?? 'auto'}
+                onValueChange={(family) =>
+                  update(index, { addressFamily: family === 'inet' || family === 'inet6' ? family : undefined })
+                }
+              >
+                <SelectTrigger
+                  id={`hop-family-${index}`}
+                  aria-invalid={index > 0}
+                  aria-describedby={index > 0 ? `hop-family-error-${index}` : undefined}
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="auto">{t('openSsh.addressFamily.auto')}</SelectItem>
+                  <SelectItem value="inet" disabled={index > 0}>{t('openSsh.addressFamily.inet')}</SelectItem>
+                  <SelectItem value="inet6" disabled={index > 0}>{t('openSsh.addressFamily.inet6')}</SelectItem>
+                </SelectContent>
+              </Select>
+              {index > 0 && (
+                <p role="alert" id={`hop-family-error-${index}`} className="text-xs text-destructive">
+                  {t('openSsh.addressFamily.firstHopOnly')}
+                </p>
+              )}
+            </div>
+          )}
           <div>
             <Label>{t('openSsh.fields.username')}</Label>
             <Input
