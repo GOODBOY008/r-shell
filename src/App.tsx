@@ -303,7 +303,7 @@ function AppContent() {
   // must still notice if the profile changes before the next manual Connect.
   const workspaceTargetsRef = useRef(new Map<string, string>());
   const { login, displays, cancel: cancelLogin, answer, unsaved, active: activeLogins } = useSshLogin();
-  // Pending tabs whose latest connect attempt failed. They stay `pending` and
+  // Pending tabs whose last connect failed or whose restore timed out. They
   // show a Connect action instead of the "waiting" placeholder, because
   // nothing is actually in flight for them anymore.
   const [failedPendingTabIds, setFailedPendingTabIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -1051,13 +1051,19 @@ function AppContent() {
 
         for (let i = 0; i < eager.length; i++) {
           if (restoreCancelled) {
-            // Overall timeout fired: stop initiating new connections. The
-            // remaining eager tabs degrade to lazy — they still reconnect
-            // when activated.
-            for (let j = i; j < eager.length; j++) {
-              lazyRestoreTabIdsRef.current.add(eager[j].id);
+            // The lazy effect runs on every group update, including a late
+            // success from the in-flight tab. Only hidden tabs can wait for
+            // activation. Visible tabs need an explicit Connect action.
+            const current = stateRef.current;
+            const visibleSkipped: string[] = [];
+            for (const { id } of eager.slice(i)) {
+              const group = current.groups[current.tabToGroupMap[id]];
+              if (!group?.tabs.some(tab => tab.id === id && tab.connectionStatus === 'pending')) continue;
+              if (group.activeTabId === id) visibleSkipped.push(id);
+              else lazyRestoreTabIdsRef.current.add(id);
             }
-            console.warn(`[Restore] Cancelled at connection ${i + 1}/${eager.length}; remaining tabs will reconnect when activated`);
+            if (visibleSkipped.length) setFailedPendingTabIds(prev => new Set([...prev, ...visibleSkipped]));
+            console.warn(`[Restore] Cancelled at connection ${i + 1}/${eager.length}`);
             break;
           }
 
