@@ -39,6 +39,13 @@ impl AddressFamily {
             Self::Inet6 => "-6",
         }
     }
+
+    fn directive(self) -> &'static str {
+        match self {
+            Self::Inet => "AddressFamily inet",
+            Self::Inet6 => "AddressFamily inet6",
+        }
+    }
 }
 
 /// Shared by imported targets and jump hosts. Secrets are absent in imports.
@@ -131,6 +138,16 @@ pub struct ImportPreview {
     pub source_path: String,
     pub entries: Vec<ImportedHost>,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug)]
+struct ResolvedHost {
+    endpoint: SshEndpoint,
+    jump: Option<Directive>,
+    // Validate this after resolving any prefix and applying command-line overrides.
+    family: Option<(AddressFamily, Directive)>,
+    diagnostics: Vec<Diagnostic>,
+    explicit: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -661,7 +678,7 @@ impl Parser {
         alias: &str,
         user: Option<&str>,
         port: Option<u16>,
-    ) -> Result<(SshEndpoint, Option<Directive>, Vec<Diagnostic>, bool), Reason> {
+    ) -> Result<ResolvedHost, Reason> {
         let mut values = HashMap::<String, Directive>::new();
         let mut identities = Vec::new();
         let mut diagnostics = Vec::new();
@@ -832,7 +849,21 @@ impl Parser {
         let jump = values
             .remove("proxyjump")
             .or_else(|| values.remove("proxycommand"));
-        Ok((endpoint, jump, diagnostics, explicit))
+        let family = values.remove("addressfamily").and_then(|source| {
+            let family = match source.args.first()?.to_ascii_lowercase().as_str() {
+                "inet" => AddressFamily::Inet,
+                "inet6" => AddressFamily::Inet6,
+                _ => return None, // Explicit "any" already won over later defaults.
+            };
+            Some((family, source))
+        });
+        Ok(ResolvedHost {
+            endpoint,
+            jump,
+            family,
+            diagnostics,
+            explicit,
+        })
     }
 
     fn route(
@@ -898,9 +929,14 @@ impl Parser {
             if stack.len() > MAX_JUMPS + 1 {
                 return Err(Reason::TooManyJumps { limit: MAX_JUMPS });
             }
-            let (mut endpoint, via, mut notes, _) =
-                self.resolve(nodes, &name, user.as_deref(), port)?;
-            diagnostics.append(&mut notes);
+            let ResolvedHost {
+                mut endpoint,
+                jump: via,
+                family,
+                diagnostics: notes,
+                ..
+            } = self.resolve(nodes, &name, user.as_deref(), port)?;
+            diagnostics.extend(notes);
             // Explicit predecessors in a comma-separated chain override the
             // later hop's own ProxyJump (the OpenSSH -J command-line rule).
             if index == 0 {
@@ -912,17 +948,23 @@ impl Parser {
                 }
             }
             stack.pop();
-            if let Some(family) = address_family {
+            // ssh -4/-6 takes precedence over the gateway alias's own config.
+            // It never changes the target or a gateway earlier in the route.
+            let selection = address_family.map(|f| (f, jump, f.flag())).or_else(|| {
+                family
+                    .as_ref()
+                    .map(|(f, source)| (*f, source, f.directive()))
+            });
+            if let Some((family, source, flag)) = selection {
                 // A direct-tcpip request lets the upstream server resolve the name.
                 // Local resolution here would change DNS scope and routing.
-                let flag = family.flag();
                 if !hops.is_empty() {
                     diagnostics.push(
-                        jump.diagnostic("error", Reason::ProxyCommandOptionUnsupported { flag }),
+                        source.diagnostic("error", Reason::ProxyCommandOptionUnsupported { flag }),
                     );
                 } else if endpoint.host.parse().is_ok_and(|ip| !family.matches(ip)) {
                     diagnostics.push(
-                        jump.diagnostic("error", Reason::ProxyCommandAddressMismatch { flag }),
+                        source.diagnostic("error", Reason::ProxyCommandAddressMismatch { flag }),
                     );
                 }
                 endpoint.address_family = Some(family);
@@ -1161,7 +1203,17 @@ fn evaluate(
                     identities.push(n.clone());
                 }
             }
+            "addressfamily"
+                if n.args.len() == 1
+                    && !matches!(
+                        n.args[0].to_ascii_lowercase().as_str(),
+                        "any" | "inet" | "inet6"
+                    ) =>
+            {
+                diagnostics.push(n.diagnostic("error", Reason::UnsupportedOption));
+            }
             "hostname"
+            | "addressfamily"
             | "user"
             | "port"
             | "identityagent"
@@ -1424,11 +1476,26 @@ fn preview_with_home(
         if processed.len() > 4096 {
             return Err(Reason::TooManyAliases { limit: 4096 });
         }
-        let (endpoint, jump, mut diagnostics, explicit) =
-            parser.resolve(&nodes, &alias, None, None)?;
+        let ResolvedHost {
+            endpoint,
+            jump,
+            family,
+            mut diagnostics,
+            explicit,
+        } = parser.resolve(&nodes, &alias, None, None)?;
         names.append(&mut parser.discovered);
         if !explicit {
             continue;
+        }
+        // The saved target has no address-family selector. The same alias
+        // can still be used as a first jump when resolving other entries.
+        if let Some((family, source)) = family {
+            diagnostics.push(source.diagnostic(
+                "error",
+                Reason::ProxyCommandOptionUnsupported {
+                    flag: family.directive(),
+                },
+            ));
         }
         let mut jump_hosts = Vec::new();
         if let Some(jump) = jump {
@@ -1838,6 +1905,87 @@ mod tests {
             "inet6"
         );
         assert_eq!(preview.entries[0].config.endpoint.address_family, None);
+    }
+
+    #[test]
+    fn gateway_address_family_uses_first_matching_value_and_command_line_precedence() {
+        let (home, _) = fixture(
+            "Host prod\n ProxyCommand ssh gate -W %h:%p\n\
+             Host via-jump\n ProxyJump gate\n\
+             Host override\n ProxyCommand ssh -4 gate -W %h:%p\n\
+             Host automatic\n ProxyJump other\n\
+             Host gate other\n Include family.conf\n\
+             Host *\n AddressFamily any\n",
+        );
+        std::fs::write(
+            home.path().join(".ssh/family.conf"),
+            "Host other\n AddressFamily any\nHost *\n AddressFamily INET6\n AddressFamily inet\n",
+        )
+        .unwrap();
+        let preview = preview_with_home(None, home.path().into(), "local-user".into()).unwrap();
+        for (alias, family) in [
+            ("prod", Some(AddressFamily::Inet6)),
+            ("via-jump", Some(AddressFamily::Inet6)),
+            ("override", Some(AddressFamily::Inet)),
+            ("automatic", None),
+        ] {
+            let entry = preview.entries.iter().find(|e| e.alias == alias).unwrap();
+            assert!(entry.importable, "{alias}: {:?}", entry.diagnostics);
+            assert!(entry.diagnostics.is_empty());
+            assert_eq!(entry.config.endpoint.address_family, None);
+            assert_eq!(entry.config.jump_hosts[0].address_family, family, "{alias}");
+        }
+        // Only the locally dialed gateway has a versioned address-family
+        // field. Never let a standalone alias silently shed the restriction.
+        assert!(
+            !preview
+                .entries
+                .iter()
+                .find(|e| e.alias == "gate")
+                .unwrap()
+                .importable
+        );
+    }
+
+    #[test]
+    fn nested_gateway_family_rejects_wrong_literals_at_the_source_line() {
+        for (family, host) in [
+            ("inet6", "127.0.0.1"),
+            ("inet6", "::ffff:127.0.0.1"),
+            ("inet", "::1"),
+        ] {
+            let (_, preview) = fixture(&format!(
+                "Host gate\n HostName {host}\n AddressFamily {family}\n\
+                 Host next\n ProxyCommand ssh gate -W %h:%p\nHost prod\n ProxyJump next\n"
+            ));
+            let prod = preview.entries.iter().find(|e| e.alias == "prod").unwrap();
+            assert!(!prod.importable);
+            assert!(matches!(prod.diagnostics.as_slice(),
+                [Diagnostic { line: 3, option, severity: "error",
+                    reason: Reason::ProxyCommandAddressMismatch { .. }, .. }]
+                if option == "addressfamily"));
+        }
+    }
+
+    #[test]
+    fn gateway_family_rejects_invalid_values_and_nonlocal_selection() {
+        for (directive, route) in [
+            ("AddressFamily ipv4", "ProxyJump gate"),
+            ("AddressFamily inet6 extra", "ProxyJump gate"),
+            ("AddressFamily inet6", "ProxyJump outer,gate"),
+            (
+                "AddressFamily inet\n ProxyJump outer",
+                "ProxyCommand ssh gate -W %h:%p",
+            ),
+        ] {
+            let (_, preview) = fixture(&format!("Host prod\n {route}\nHost gate\n {directive}\n"));
+            let prod = preview.entries.iter().find(|e| e.alias == "prod").unwrap();
+            assert!(!prod.importable, "{directive} with {route}");
+            assert!(prod
+                .diagnostics
+                .iter()
+                .any(|d| d.option == "addressfamily" && d.line == 4 && d.severity == "error"));
+        }
     }
 
     #[test]

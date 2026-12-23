@@ -52,6 +52,7 @@ merged into it.
 | `StrictHostKeyChecking yes` | Each target or jump host with this setting requires a matching key in the user's `~/.ssh/known_hosts`. Entries marked `@revoked` for that endpoint are rejected. Connections cannot add or replace the key. Other explicit values remain unsupported. |
 | `ProxyJump` | Supports aliases, explicit users and ports, SSH URIs with percent-encoded usernames, bracketed IPv6, comma-separated chains, and a first hop's own route. Every hop resolves its own user and identity settings. |
 | `ProxyCommand` | A literal `ssh [options] <alias> -W %h:%p` becomes one jump host. The gateway resolves its own host, port, user, identities and upstream route. See [Gateway address selection](#gateway-address-selection). |
+| `AddressFamily` | The locally dialed jump host honors `any`, `inet` and `inet6`. An explicit `-4` or `-6` overrides the gateway’s setting. |
 | Connection options | Maps `ConnectTimeout`, `Compression`, `ServerAliveInterval`, and `ServerAliveCountMax`. An omitted timeout uses the application setting. |
 
 Paths support `~`, named Unix users, `${VARIABLE}`, and the applicable OpenSSH
@@ -99,9 +100,16 @@ first jump host's **IP version** in the connection editor.
 
 | SSH option | IP version | Connection behavior |
 | --- | --- | --- |
-| Omitted | Automatic | Keep the system resolver's address order. |
-| `-4` | IPv4 only | Try only IPv4 addresses for the gateway. |
-| `-6` | IPv6 only | Try only IPv6 addresses for the gateway. |
+| Omitted or `AddressFamily any` | Automatic | Keep the system resolver's address order. |
+| `-4` or `AddressFamily inet` | IPv4 only | Try only IPv4 addresses for the gateway. |
+| `-6` or `AddressFamily inet6` | IPv6 only | Try only IPv6 addresses for the gateway. |
+
+For both `ProxyJump` and `ProxyCommand`, the first matching
+[`AddressFamily`](https://man.openbsd.org/ssh_config#AddressFamily) for each
+gateway wins, including values from `Include` files and wildcard blocks. An
+explicit `any` keeps a later wildcard from setting a restriction. A restricted
+alias can serve as the first jump even when its standalone entry is blocked.
+R-Shell cannot store this restriction on a destination itself.
 
 Preview shows the selected restriction without querying DNS. At connection
 time, DNS lookup and all matching TCP attempts share the original timeout.
