@@ -2450,6 +2450,19 @@ mod auth_timeout_tests {
     }
 
     #[test]
+    fn rsa_public_key_auth_prefers_sha512_then_sha256_then_legacy_sha1() {
+        use russh::keys::{Algorithm, HashAlg};
+        assert_eq!(
+            crate::ssh::public_key_hash_algorithms(Algorithm::Rsa { hash: None }),
+            &[Some(HashAlg::Sha512), Some(HashAlg::Sha256), None]
+        );
+        assert_eq!(
+            crate::ssh::public_key_hash_algorithms(Algorithm::Ed25519),
+            &[Some(HashAlg::Sha256)]
+        );
+    }
+
+    #[test]
     fn output_cap_accepts_the_20mb_base64_preview() {
         // `read_remote_file_base64` supports files up to 20 MB, which travel
         // as base64 (~26.7 MiB). A smaller cap would turn a supported image

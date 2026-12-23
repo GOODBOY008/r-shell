@@ -1030,7 +1030,8 @@ fn load_private_key(path: &str, shown: &str, passphrase: Option<&str>) -> Result
     })
 }
 
-/// Try the legacy RSA signature only if the server rejected the first offer.
+/// Try newer RSA signatures first, falling back to the legacy `ssh-rsa`
+/// (SHA-1) method only if the server rejected them.
 async fn offer_key(
     session: &mut client::Handle<Client>,
     username: &str,
@@ -1057,9 +1058,10 @@ async fn offer_key(
 
 // Agent and file identities must offer the same algorithms before an identity
 // is considered rejected. Loading a key into an agent cannot remove fallback.
+// Prefer rsa-sha2-512 like OpenSSH: some hardened servers accept only it.
 fn public_key_hash_algorithms(algorithm: Algorithm) -> &'static [Option<HashAlg>] {
     if matches!(algorithm, Algorithm::Rsa { .. }) {
-        &[Some(HashAlg::Sha256), None]
+        &[Some(HashAlg::Sha512), Some(HashAlg::Sha256), None]
     } else {
         &[Some(HashAlg::Sha256)]
     }
