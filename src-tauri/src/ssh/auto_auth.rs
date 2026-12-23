@@ -97,15 +97,11 @@ const WELL_KNOWN_AGENT_SOCKETS: &[&str] = &[
     ".var/app/com.bitwarden.desktop/data/.bitwarden-ssh-agent.sock",
 ];
 
-/// Agent locations to try, in order. An explicit selector yields exactly one
-/// candidate; the system default tries `SSH_AUTH_SOCK`, then well-known
-/// sockets that exist on disk.
+/// An explicit socket selects one agent, while `none` disables discovery.
+/// The default tries `SSH_AUTH_SOCK`, then well-known sockets that exist on disk.
 fn agent_candidates(selector: Option<&str>) -> Result<Vec<String>> {
-    let selector = selector.filter(|v| !v.is_empty());
-    if selector == Some("none") {
-        return Err(anyhow!("SSH Agent is disabled"));
-    }
-    let explicit = match selector {
+    let explicit = match selector.filter(|v| !v.is_empty()) {
+        Some("none") => return Ok(Vec::new()),
         Some("SSH_AUTH_SOCK") => Some(std::env::var("SSH_AUTH_SOCK")?),
         Some(s) if s.starts_with('$') && !s.starts_with("${") => {
             let name = &s[1..];
@@ -421,13 +417,12 @@ pub(super) async fn authenticate(
     timeout: Duration,
     prompt: Option<&AuthPromptContext>,
 ) -> Result<client::AuthResult> {
-    // `identityAgent none` is an explicit choice, not an unavailable agent.
-    let candidates = if options.identity_agent.as_deref() == Some("none") {
-        Ok(Vec::new())
-    } else {
-        agent_candidates(options.identity_agent.as_deref())
-    };
+    let candidates = agent_candidates(options.identity_agent.as_deref());
     authenticate_with_candidates(session, username, options, candidates, timeout, prompt).await
+}
+
+fn rejected_key_error(path: &str) -> String {
+    format!("{path}: public key not accepted by the server")
 }
 
 enum Initial {
@@ -486,6 +481,7 @@ async fn try_available_identities(
                         Ok(Some(result)) => return Ok(Initial::Authenticated(result)),
                         Ok(None) => {
                             attempted.insert(id.clone());
+                            errors.push(rejected_key_error(&file.path));
                             // The server rejected this identity; another signer
                             // for the same key cannot change that decision.
                             break;
@@ -509,15 +505,13 @@ async fn try_available_identities(
                 if factor_accepted(&result) {
                     return Ok(Initial::Authenticated(result));
                 }
-                errors.push(format!(
-                    "{}: public key not accepted by the server",
-                    file.path
-                ));
+                errors.push(rejected_key_error(&file.path));
             }
         }
     }
     if !options.identities_only {
         for agent in &mut agents {
+            let mut rejected = false;
             for key in &agent.keys {
                 let id = fingerprint(key);
                 if attempted.contains(&id) {
@@ -527,11 +521,18 @@ async fn try_available_identities(
                     Ok(Some(result)) => return Ok(Initial::Authenticated(result)),
                     Ok(None) => {
                         attempted.insert(id);
+                        rejected = true;
                     }
                     // A signer-specific refusal must not suppress the same
                     // identity held by a later agent.
                     Err(e) => errors.push(format!("Agent {} signing failed: {e}", agent.path)),
                 }
+            }
+            if rejected {
+                errors.push(format!(
+                    "Agent {}: public keys not accepted by the server",
+                    agent.path
+                ));
             }
         }
     }
@@ -550,7 +551,7 @@ async fn authenticate_with_candidates(
     timeout: Duration,
     prompt: Option<&AuthPromptContext>,
 ) -> Result<client::AuthResult> {
-    let (files, mut attempted, errors) = match auth_exchange(
+    let (files, mut attempted, mut errors) = match auth_exchange(
         timeout,
         try_available_identities(session, username, options, candidates),
     )
@@ -625,8 +626,12 @@ async fn authenticate_with_candidates(
                 }
                 return Ok(result);
             }
+            errors.push(rejected_key_error(&file.path));
             break;
         }
+    }
+    if errors.is_empty() {
+        errors.push("No SSH identities available for authentication.".into());
     }
     Err(anyhow!(
         "Public key authentication failed for {}. {}",
@@ -673,7 +678,7 @@ mod tests {
 
     #[test]
     fn agent_selectors_resolve_to_candidates() {
-        assert!(agent_candidates(Some("none")).is_err());
+        assert!(agent_candidates(Some("none")).unwrap().is_empty());
         assert_eq!(
             agent_candidates(Some("/tmp/explicit.sock")).unwrap(),
             vec!["/tmp/explicit.sock".to_string()]
