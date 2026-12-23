@@ -51,6 +51,7 @@ merged into it.
 | `IdentitiesOnly` | Restricts agent offers to configured/default identities. The agent may still sign for a configured public identity. |
 | `StrictHostKeyChecking yes` | Each target or jump host with this setting requires a matching key in the user's `~/.ssh/known_hosts`. Entries marked `@revoked` for that endpoint are rejected. Connections cannot add or replace the key. Other explicit values remain unsupported. |
 | `ProxyJump` | Supports aliases, explicit users and ports, SSH URIs with percent-encoded usernames, bracketed IPv6, comma-separated chains, and a first hop's own route. Every hop resolves its own user and identity settings. |
+| `ProxyCommand` | The standard forwarding form `ssh [options] <alias> -W %h:%p` is imported as an equivalent jump host. The gateway alias resolves its own host, port, user, and identity settings. Other commands remain unsupported. |
 | Connection options | Maps `ConnectTimeout`, `Compression`, `ServerAliveInterval`, and `ServerAliveCountMax`. An omitted timeout uses the application setting. |
 
 Paths support `~`, named Unix users, `${VARIABLE}`, and the applicable OpenSSH
@@ -61,9 +62,9 @@ only host-dependent Includes and no discoverable explicit aliases cannot supply
 a host inventory.
 
 `Match` prevents importing the source because its complete effect cannot be
-determined. Effective `ProxyCommand`, custom host-key verification, unsupported
-authentication providers, and other connection semantics that cannot be
-preserved block affected hosts. Commands, agent forwarding, port forwarding,
+determined. `ProxyCommand` values other than the `ssh ... -W %h:%p` forwarding
+form, custom host-key verification, unsupported authentication providers, and
+other connection semantics that cannot be preserved block affected hosts. Commands, agent forwarding, port forwarding,
 connection multiplexing, and other ignored options produce notices and prevent
 automatic selection. Endpoints without an explicit host-key requirement follow
 the application setting and use the shared OpenSSH `known_hosts` file.

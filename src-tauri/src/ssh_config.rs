@@ -797,12 +797,11 @@ impl Parser {
                 }
             }
         }
-        Ok((
-            endpoint,
-            values.get("proxyjump").cloned(),
-            diagnostics,
-            explicit,
-        ))
+        let jump = values
+            .get("proxyjump")
+            .cloned()
+            .or_else(|| values.get("proxycommand").and_then(proxy_command_jump));
+        Ok((endpoint, jump, diagnostics, explicit))
     }
 
     fn route(
@@ -1137,12 +1136,73 @@ fn evaluate(
     // Diagnose the effective transport, not a shadowed ProxyCommand.
     if let Some(n) = values.get("proxycommand") {
         if n.args.first().is_some_and(|s| s != "none")
+            && proxy_command_jump(n).is_none()
             && !diagnostics.iter().any(|d| d.option == "proxycommand")
         {
             diagnostics.push(n.diagnostic("error", Reason::ProxyCommandUnsupported));
         }
     }
     Ok(())
+}
+
+/// The standard OpenSSH jump-host form `ProxyCommand ssh <alias> -W %h:%p`
+/// (and its option variants) is equivalent to a ProxyJump hop. Other commands
+/// genuinely cannot be represented, so they must stay unsupported rather than
+/// silently becoming a direct connection.
+fn proxy_command_jump(command: &Directive) -> Option<Directive> {
+    let mut args = command.args.iter();
+    let program = args.next()?;
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    if !name.eq_ignore_ascii_case("ssh") && !name.eq_ignore_ascii_case("ssh.exe") {
+        return None;
+    }
+    let mut forward_target = None;
+    let mut destination = None;
+    let mut user = None;
+    let mut port = None;
+    while let Some(arg) = args.next() {
+        if let Some(rest) = arg.strip_prefix("-W") {
+            forward_target = Some(if rest.is_empty() {
+                args.next()?.clone()
+            } else {
+                rest.to_string()
+            });
+            continue;
+        }
+        match arg.as_str() {
+            "-p" => port = Some(args.next()?.clone()),
+            "-l" => user = Some(args.next()?.clone()),
+            "-q" | "-T" | "-v" | "-4" | "-6" => {}
+            _ if arg.starts_with('-') => return None,
+            _ if destination.is_none() => destination = Some(arg.clone()),
+            _ => return None,
+        }
+    }
+    if forward_target.as_deref() != Some("%h:%p") {
+        return None;
+    }
+    let destination = destination?;
+    let (dest_user, host) = match destination.rsplit_once('@') {
+        Some((u, h)) if !u.is_empty() => (Some(u), h),
+        _ => (None, destination.as_str()),
+    };
+    let mut spec = String::new();
+    if let Some(user) = dest_user.or(user.as_deref()) {
+        spec.push_str(user);
+        spec.push('@');
+    }
+    spec.push_str(host);
+    if let Some(port) = port {
+        if host.contains(':') {
+            return None;
+        }
+        spec.push(':');
+        spec.push_str(&port);
+    }
+    let mut jump = command.clone();
+    jump.option = "proxyjump".into();
+    jump.args = vec![spec];
+    Some(jump)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1598,6 +1658,53 @@ mod tests {
             home.path().join("agent#prod").to_str()
         );
     }
+    #[test]
+    fn proxy_command_ssh_forwarding_imports_as_a_jump_host() {
+        let (home, p) = fixture(
+            "Host gateway\n HostName 192.0.2.2\n Port 60022\n User ops\n IdentityFile ~/.ssh/id_gateway\nHost target\n HostName 192.0.2.3\n Port 65432\n User root\n ProxyCommand ssh gateway -W %h:%p\nHost target2\n HostName 192.0.2.4\n ProxyCommand ssh -p 2222 -l other gateway -q -W %h:%p\n",
+        );
+        let target = p.entries.iter().find(|e| e.alias == "target").unwrap();
+        assert!(target.importable, "{:?}", target.diagnostics);
+        let hop = &target.config.jump_hosts[0];
+        assert_eq!(hop.host, "192.0.2.2");
+        assert_eq!(hop.port, 60022);
+        assert_eq!(hop.username, "ops");
+        assert_eq!(
+            hop.identity_files.as_deref(),
+            Some(
+                &[home
+                    .path()
+                    .join(".ssh/id_gateway")
+                    .to_string_lossy()
+                    .into_owned()][..]
+            )
+        );
+        let target2 = p.entries.iter().find(|e| e.alias == "target2").unwrap();
+        assert!(target2.importable, "{:?}", target2.diagnostics);
+        let hop2 = &target2.config.jump_hosts[0];
+        assert_eq!(hop2.host, "192.0.2.2");
+        assert_eq!(hop2.port, 2222);
+        assert_eq!(hop2.username, "other");
+    }
+
+    #[test]
+    fn other_proxy_commands_stay_unsupported() {
+        let (_, p) = fixture(
+            "Host nc-target\n ProxyCommand nc %h %p\nHost plain\n ProxyCommand ssh gateway -L 8080:localhost:80\n",
+        );
+        for entry in &p.entries {
+            assert!(!entry.importable, "{}", entry.alias);
+            assert!(
+                entry
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.option == "proxycommand" && d.severity == "error"),
+                "{:?}",
+                entry.diagnostics
+            );
+        }
+    }
+
     #[test]
     fn unsafe_routes_and_match_never_silently_become_direct_connections() {
         let (_, p) =
