@@ -409,15 +409,15 @@ impl Drop for AgentProcess {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-#[ignore = "requires local ssh-agent and disposable Docker OpenSSH fixtures"]
-async fn real_agent_public_only_identity_constraints_and_file_fallback() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("agent.sock");
-    let _agent = AgentProcess(
+async fn start_agent(socket: &std::path::Path, identities: &[&str]) -> AgentProcess {
+    assert!(
+        !identities.is_empty(),
+        "ssh-add needs explicit fixture keys"
+    );
+    let agent = AgentProcess(
         std::process::Command::new("ssh-agent")
             .args(["-D", "-a"])
-            .arg(&socket)
+            .arg(socket)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -430,13 +430,23 @@ async fn real_agent_public_only_identity_constraints_and_file_fallback() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(std::process::Command::new("ssh-add")
-        .env("SSH_AUTH_SOCK", &socket)
-        .arg(key("target"))
+        .env("SSH_AUTH_SOCK", socket)
+        .args(identities.iter().copied().map(key))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .unwrap()
         .success());
+    agent
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires local ssh-agent and disposable Docker OpenSSH fixtures"]
+async fn real_agent_public_only_identity_constraints_and_file_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agent.sock");
+    let _agent = start_agent(&socket, &["target"]).await;
     let mut cfg = config(0);
     let AuthMethod::AutoKey { options } = &mut cfg.auth_method else {
         unreachable!()
@@ -518,35 +528,13 @@ async fn rsa_agent_keeps_legacy_algorithm_fallback() {
     let mut cfg = config(0);
     cfg.username = "legacyrsa".into();
     cfg.auth_method = auth("legacyrsa", "target");
-    // This account only accepts ssh-rsa, not rsa-sha2-256. First establish
-    // that the local-key path can authenticate before loading the same key.
+    // This account accepts only ssh-rsa. First authenticate with the local
+    // key before loading that same key into the agent.
     connect(&cfg).await.unwrap().disconnect().await.unwrap();
 
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("agent.sock");
-    let _agent = AgentProcess(
-        std::process::Command::new("ssh-agent")
-            .args(["-D", "-a"])
-            .arg(&socket)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    for _ in 0..100 {
-        if socket.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(std::process::Command::new("ssh-add")
-        .env("SSH_AUTH_SOCK", &socket)
-        .arg(key("legacyrsa"))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap()
-        .success());
+    let _agent = start_agent(&socket, &["legacyrsa"]).await;
 
     for files in [vec![key("legacyrsa")], vec![key("legacyrsa.pub")], vec![]] {
         let AuthMethod::AutoKey { options } = &mut cfg.auth_method else {
@@ -556,6 +544,38 @@ async fn rsa_agent_keeps_legacy_algorithm_fallback() {
         options.identities_only = !files.is_empty();
         options.identity_files = Some(files);
         connect(&cfg).await.unwrap().disconnect().await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires local ssh-agent and disposable Docker OpenSSH fixtures"]
+async fn rsa_sha2_local_and_agent_reach_the_third_key_within_six_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agent.sock");
+    let _agent = start_agent(&socket, &["legacyrsa", "rsa512", "rsa256"]).await;
+
+    // Each account allows only its named SHA-2 signature. Three offers per
+    // unrelated key would exhaust MaxAuthTries before reaching the right key.
+    for (username, other) in [("rsa512", "rsa256"), ("rsa256", "rsa512")] {
+        for (agent, suffix) in [("none", ""), (socket.to_str().unwrap(), ".pub")] {
+            let mut cfg = config(0);
+            cfg.username = username.into();
+            let AuthMethod::AutoKey { options } = &mut cfg.auth_method else {
+                unreachable!()
+            };
+            options.identity_agent = Some(agent.into());
+            options.identity_files = Some(
+                ["legacyrsa", other, username]
+                    .iter()
+                    .map(|name| key(&format!("{name}{suffix}")))
+                    .collect(),
+            );
+            let mut client = connect(&cfg)
+                .await
+                .unwrap_or_else(|e| panic!("login as {username} with {agent}: {e}"));
+            client.disconnect().await.unwrap();
+        }
     }
 }
 

@@ -136,8 +136,16 @@ endpoint and is cleared after the attempt.
 
 Authentication deduplicates public identities, tries the appropriate agent
 signer, and falls back to permitted local keys if the agent is unavailable or
-refuses signing. Agent and file identities use the same RSA algorithm fallback,
-including legacy `ssh-rsa` servers. Encrypted OpenSSH and PEM keys return a structured
+refuses signing. For RSA user authentication, R-Shell checks the server's
+signature advertisement once per login. It prefers `rsa-sha2-512` when
+available and starts with `rsa-sha2-256` when that is the highest advertised
+RSA SHA-2 option. Without an advertisement it tries both, starting with
+SHA-512. A server can apply a different policy to each account. When trying
+multiple available identities, R-Shell defers legacy `ssh-rsa` fallback
+until after the SHA-2 attempts so other keys get a chance within the
+server's login limit. An accepted first factor ends the search immediately.
+
+Encrypted OpenSSH and PEM keys return a structured
 `auth_required` result identifying the attempt, endpoint, key path, key digest,
 and reason.
 The UI offers unlock, skip, and cancel. Wrong passphrases can be retried; skipping
@@ -197,7 +205,9 @@ with different users and keys. It verifies direct, single-hop, and two-hop
 connections; terminal input and commands; SFTP; remote editing; parallel upload
 and download; per-hop host-key refusal; encrypted keys and skipped identities;
 agent identity restrictions, unavailable agents, refused signatures, and legacy
-RSA algorithm fallback with private-key and public-key-only identities. Tests
+RSA algorithm fallback with private-key and public-key-only identities.
+SHA-512-only and SHA-256-only accounts also exercise a valid third RSA
+identity under a six-attempt limit. Tests
 use temporary known-hosts files, not personal credentials or host-key records.
 Containers, networks, and fixture keys are removed on exit. The Linux runner
 keeps reusable Cargo cache volumes named `rshell-import-linux-target` and

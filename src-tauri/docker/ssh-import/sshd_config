@@ -16,3 +16,11 @@ Subsystem sftp internal-sftp
 # that both local keys and Agent signers keep the existing fallback behavior.
 Match User legacyrsa
     PubkeyAcceptedAlgorithms ssh-rsa
+
+# Exercise per-user policies with the usual OpenSSH authentication limit.
+Match User rsa512
+    PubkeyAcceptedAlgorithms rsa-sha2-512
+    MaxAuthTries 6
+Match User rsa256
+    PubkeyAcceptedAlgorithms rsa-sha2-256
+    MaxAuthTries 6
