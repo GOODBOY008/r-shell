@@ -100,6 +100,11 @@ and reason.
 The UI offers unlock, skip, and cancel. Wrong passphrases can be retried; skipping
 applies only to the requested endpoint and identity.
 
+`IdentityAgent none` turns off agent discovery. If the server rejects all
+offered keys, the error lists the paths of rejected file identities, including
+keys unlocked during login. Setting both `IdentityAgent none` and
+`IdentityFile none` leaves no SSH identities available for automatic login.
+
 By default, unlock replies stay in the current attempt, session, and its
 transfers. Select **Remember passphrase on this device** to reuse a passphrase
 across connections and restarts. R-Shell saves it after the key decrypts and the
