@@ -82,6 +82,7 @@ enum KeyEvent {
 
 struct AcceptKey {
     key: PublicKey,
+    required_rsa_hash: Option<HashAlg>,
     require_second_factor: bool,
     events: Arc<Mutex<Vec<KeyEvent>>>,
 }
@@ -97,7 +98,10 @@ impl server::Handler for AcceptKey {
             .lock()
             .unwrap()
             .push(KeyEvent::Offered(key.algorithm.clone()));
-        Ok(if key.public_key == &self.key {
+        let allowed = self
+            .required_rsa_hash
+            .is_none_or(|hash| *key.algorithm == (Algorithm::Rsa { hash: Some(hash) }));
+        Ok(if key.public_key == &self.key && allowed {
             Auth::Accept
         } else {
             Auth::reject()
@@ -140,6 +144,7 @@ async fn session_with_auth(
 ) -> (client::Handle<Client>, Task) {
     let handler = AcceptKey {
         key: accepted.public_key().clone(),
+        required_rsa_hash: None,
         require_second_factor,
         events: Default::default(),
     };
@@ -228,6 +233,7 @@ async fn rsa_file_uses_the_best_advertised_signature_and_stops_after_partial_suc
         let events = Arc::new(Mutex::new(Vec::new()));
         let handler = AcceptKey {
             key: accepted.public_key().clone(),
+            required_rsa_hash: None,
             require_second_factor: true,
             events: events.clone(),
         };
@@ -254,6 +260,232 @@ async fn rsa_file_uses_the_best_advertised_signature_and_stops_after_partial_suc
             ]
         );
     }
+}
+
+#[tokio::test]
+async fn a_server_without_rsa_still_reaches_the_next_ed25519_identity() {
+    let dir = directory();
+    let rsa = dir.path().join("rsa");
+    let ed = dir.path().join("ed");
+    let accepted = key();
+    std::fs::write(
+        &rsa,
+        openssl::rsa::Rsa::generate(2048)
+            .unwrap()
+            .private_key_to_pem()
+            .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &ed,
+        accepted.to_openssh(Default::default()).unwrap().as_bytes(),
+    )
+    .unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handler = AcceptKey {
+        key: accepted.public_key().clone(),
+        required_rsa_hash: None,
+        require_second_factor: false,
+        events: events.clone(),
+    };
+    let preferred = russh::Preferred {
+        key: vec![Algorithm::Ed25519].into(),
+        ..russh::Preferred::DEFAULT
+    };
+    let (mut session, _server) = session_with_server(handler, preferred).await;
+    let options = AutoKeyOptions {
+        identity_agent: Some("none".into()),
+        identity_files: Some(vec![rsa.display().to_string(), ed.display().to_string()]),
+        ..options()
+    };
+    let result = authenticate(&mut session, "user", &options, Duration::from_secs(5), None)
+        .await
+        .unwrap();
+    assert_eq!(result, client::AuthResult::Success);
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            KeyEvent::Offered(Algorithm::Ed25519),
+            KeyEvent::Verified(Algorithm::Ed25519)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn unlock_precedes_fallback_and_skip_only_resumes_an_unchanged_key() {
+    let dir = directory();
+    let file = dir.path().join("ready");
+    let locked = dir.path().join("locked");
+    let pem = openssl::rsa::Rsa::generate(2048)
+        .unwrap()
+        .private_key_to_pem()
+        .unwrap();
+    let accepted = decode_secret_key(std::str::from_utf8(&pem).unwrap(), None).unwrap();
+    std::fs::write(&locked, b"-----BEGIN ENCRYPTED PRIVATE KEY-----\n").unwrap();
+    let config = AutoKeyOptions {
+        identity_files: Some(vec![
+            file.display().to_string(),
+            locked.display().to_string(),
+        ]),
+        identity_agent: Some("none".into()),
+        ..options()
+    };
+    let sha512 = Algorithm::Rsa {
+        hash: Some(HashAlg::Sha512),
+    };
+    let sha256 = Algorithm::Rsa {
+        hash: Some(HashAlg::Sha256),
+    };
+    for action in ["skip", "cancel", "replace"] {
+        std::fs::write(&file, &pem).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        // An older server advertises both hashes and never sends an update.
+        let handler = AcceptKey {
+            key: accepted.public_key().clone(),
+            required_rsa_hash: Some(HashAlg::Sha256),
+            require_second_factor: false,
+            events: events.clone(),
+        };
+        let (mut session, _server) = session_with_server(handler, russh::Preferred::DEFAULT).await;
+        let (ctx, mut requests) = auth_prompt::test_context("host", 22);
+        let login = authenticate(
+            &mut session,
+            "user",
+            &config,
+            Duration::from_secs(5),
+            Some(&ctx),
+        );
+        let answer = async {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(
+                request.unlock.unwrap().key_path,
+                locked.display().to_string()
+            );
+            assert_eq!(*events.lock().unwrap(), [KeyEvent::Offered(sha512.clone())]);
+            if action == "replace" {
+                std::fs::write(
+                    &file,
+                    key().to_openssh(Default::default()).unwrap().as_bytes(),
+                )
+                .unwrap();
+            }
+            assert!(auth_prompt::respond(
+                &request.id,
+                (action != "cancel").then(Vec::new)
+            ));
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(login, answer)
+        })
+        .await
+        .unwrap();
+        match action {
+            "skip" => {
+                assert_eq!(result.unwrap(), client::AuthResult::Success);
+                assert_eq!(
+                    *events.lock().unwrap(),
+                    [
+                        KeyEvent::Offered(sha512.clone()),
+                        KeyEvent::Offered(sha256.clone()),
+                        KeyEvent::Verified(sha256.clone())
+                    ]
+                );
+            }
+            "replace" => assert!(result.unwrap_err().to_string().contains("SSH key changed")),
+            _ => assert!(result.unwrap_err().is::<auth_prompt::Cancelled>()),
+        }
+        if action != "skip" {
+            assert_eq!(*events.lock().unwrap(), [KeyEvent::Offered(sha512.clone())]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn sha256_only_rsa_agent_needs_one_approval_even_when_the_server_accepts_both() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = directory();
+    let pem = openssl::rsa::Rsa::generate(2048)
+        .unwrap()
+        .private_key_to_pem()
+        .unwrap();
+    let accepted = decode_secret_key(std::str::from_utf8(&pem).unwrap(), None).unwrap();
+    let signer = TestAgent::start(
+        &dir.path().join("signer"),
+        &[&accepted],
+        AgentPolicy::default(),
+    )
+    .await;
+    let socket = dir.path().join("sha256");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let mut backend = tokio::net::UnixStream::connect(&signer.path).await.unwrap();
+    // Model an older agent. Forward valid frames to the real test signer,
+    // rejecting every RSA flag except SSH_AGENT_RSA_SHA2_256.
+    let flags = Arc::new(Mutex::new(Vec::new()));
+    let observed = flags.clone();
+    let _agent = Task(tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        while let Ok(len) = stream.read_u32().await {
+            let mut packet = vec![0; len as usize];
+            stream.read_exact(&mut packet).await.unwrap();
+            if packet[0] == 13 {
+                let flag = u32::from_be_bytes(packet[packet.len() - 4..].try_into().unwrap());
+                observed.lock().unwrap().push(flag);
+                if flag != 2 {
+                    stream.write_all(&[0, 0, 0, 1, 5]).await.unwrap();
+                    continue;
+                }
+            }
+            backend.write_u32(len).await.unwrap();
+            backend.write_all(&packet).await.unwrap();
+            let size = backend.read_u32().await.unwrap();
+            packet.resize(size as usize, 0);
+            backend.read_exact(&mut packet).await.unwrap();
+            stream.write_u32(size).await.unwrap();
+            stream.write_all(&packet).await.unwrap();
+        }
+    }));
+    let (mut session, _server) = session(&accepted).await;
+    let options = AutoKeyOptions {
+        identity_agent: Some(socket.display().to_string()),
+        ..options()
+    };
+    let result = authenticate(&mut session, "user", &options, Duration::from_secs(5), None).await;
+    assert_eq!(*flags.lock().unwrap(), [2]);
+    assert_eq!(result.unwrap(), client::AuthResult::Success);
+    assert_eq!(signer.signatures(), 1);
+}
+
+#[tokio::test]
+async fn a_refused_configured_rsa_identity_is_not_reprompted_as_an_unlisted_agent_key() {
+    let dir = directory();
+    let pem = openssl::rsa::Rsa::generate(2048)
+        .unwrap()
+        .private_key_to_pem()
+        .unwrap();
+    let accepted = decode_secret_key(std::str::from_utf8(&pem).unwrap(), None).unwrap();
+    let path = dir.path().join("configured.pub");
+    std::fs::write(&path, accepted.public_key().to_openssh().unwrap()).unwrap();
+    let signer = TestAgent::start(
+        &dir.path().join("signer"),
+        &[&accepted],
+        AgentPolicy {
+            refuse_signing: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let (mut session, _server) = session(&accepted).await;
+    let options = AutoKeyOptions {
+        identity_files: Some(vec![path.display().to_string()]),
+        identity_agent: Some(signer.path.clone()),
+        ..options()
+    };
+    assert!(
+        authenticate(&mut session, "user", &options, Duration::from_secs(5), None)
+            .await
+            .is_err()
+    );
+    assert_eq!(signer.signatures(), 1);
 }
 
 #[tokio::test]
