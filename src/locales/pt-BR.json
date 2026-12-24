@@ -2549,6 +2549,7 @@
     "deleteHint": "Excluir “{{name}}”? As abas abertas e conexões salvas serão mantidas.",
     "renameHint": "Escolha um nome exclusivo para a área de trabalho.",
     "openHint": "Clique em uma área para abri-la ao lado das abas atuais.",
+    "firstSaveHint": "Salve as abas e a disposição dos painéis para reabri-los juntos.",
     "emptyHint": "Abra uma conexão salva, um terminal local ou um painel para salvar uma área.",
     "skipped": "Uma conexão ou um painel foi removido, ou o protocolo mudou. Abas ignoradas · {{skipped}}",
     "duplicate": "Este nome já está em uso.",

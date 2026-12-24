@@ -2510,6 +2510,7 @@
     "deleteHint": "Delete “{{name}}”? Open tabs and saved connections will stay intact.",
     "renameHint": "Choose a unique name for this workspace.",
     "openHint": "Click a workspace to open it alongside your current tabs.",
+    "firstSaveHint": "Save your tabs and split layout to reopen them together.",
     "emptyHint": "Open a saved connection, local terminal or dashboard to save your first workspace.",
     "skipped": "A connection or dashboard was removed, or its protocol changed. Tabs skipped · {{skipped}}",
     "duplicate": "This name is already in use.",

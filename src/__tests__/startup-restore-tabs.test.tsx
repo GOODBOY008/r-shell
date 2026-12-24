@@ -235,10 +235,12 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     render(<App />);
     await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
     openSidebar();
+    expect(screen.getByText('Save your tabs and split layout to reopen them together.')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Save current workspace' }));
     fireEvent.change(screen.getByLabelText('Workspace name'), { target: { value: '  Build  ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(readWorkspaces().map(item => item.name)).toEqual(['Build']);
+    expect(screen.getByText('Click a workspace to open it alongside your current tabs.')).toBeTruthy();
 
     const actions = async (name: string, label: string) => {
       fireEvent.keyDown(screen.getByRole('button', { name: 'Actions for ' + name }), { key: 'ArrowDown' });
@@ -532,6 +534,7 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     localStorage.setItem(WORKSPACES_KEY, 'broken');
     render(<App />);
     openSidebar();
+    expect(screen.getByRole('alert').textContent).toContain('Could not read the workspaces on this device.');
     expect(screen.getByRole('button', { name: 'Save current workspace' })).toHaveProperty('disabled', true);
     expect(localStorage.getItem(WORKSPACES_KEY)).toBe('broken');
   });
