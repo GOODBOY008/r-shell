@@ -230,6 +230,7 @@ describe('"Reconnect Sessions on Startup" setting', () => {
   }
 
   it('saves a named workspace, reopens with fresh runtime IDs, and keeps running tabs when deleting the snapshot', async () => {
+    ConnectionStorageManager.initialize();
     seedLayout();
     render(<App />);
     await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
@@ -260,6 +261,13 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     expect(readWorkspaces()).toEqual([]);
     expect(screen.getAllByTestId('pty')).toHaveLength(2);
     expect(lifecycle.invoke.mock.calls.some(([command]) => command === 'ssh_disconnect')).toBe(false);
+
+    // Reopening creates a new session for each saved connection. The tree
+    // should follow the focused copy without switching away from Workspaces.
+    expect(loadState()?.activeGroupId).toBe('2');
+    expect(screen.getByRole('tab', { name: 'Workspaces', selected: true })).toBeTruthy();
+    fireEvent.mouseDown(screen.getByRole('tab', { name: 'Connections' }), { button: 0 });
+    expect(screen.getByRole('button', { name: 'Server 1', current: true, pressed: false })).toBeTruthy();
   });
 
   it('opens each workspace split with startup restore off and connects hidden tabs only on activation', async () => {
