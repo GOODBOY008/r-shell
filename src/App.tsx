@@ -2351,6 +2351,7 @@ function AppContent() {
                   onConnectionSelect={handleConnectionSelect}
                   onConnectionConnect={handleConnectionConnect}
                   selectedConnectionId={selectedConnection?.id || null}
+                  currentSession={leftSidebarTab === 'connections' ? activeConnection : null}
                   activeConnections={activeConnectionIds}
                   refreshTrigger={connectionSaveTrigger}
                   onNewConnection={handleNewTab}
