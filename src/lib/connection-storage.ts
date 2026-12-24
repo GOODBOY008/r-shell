@@ -1039,6 +1039,7 @@ export class ConnectionStorageManager {
                 name: c.name,
                 type: 'connection' as const,
                 protocol: c.protocol,
+                ftpsEnabled: c.ftpsEnabled,
                 webOrigin: webOrigin(c),
                 host: c.protocol === 'Serial' ? c.serialDevice ?? c.host : c.host,
                 baudRate: c.baudRate,
@@ -1211,6 +1212,7 @@ export interface ConnectionTreeNode {
   type: 'folder' | 'connection';
   path?: string;
   protocol?: string;
+  ftpsEnabled?: boolean;
   webOrigin?: string;
   host?: string;
   port?: number;

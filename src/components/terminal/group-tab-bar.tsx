@@ -1,6 +1,6 @@
 import React, { useState, useCallback, useLayoutEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { X, Plus, Copy, RefreshCw, ArrowLeft, ArrowRight, XCircle, ArrowUp, ArrowDown, MoveRight, FolderSync, Terminal, Monitor, FileCode, MonitorOff, LayoutDashboard } from 'lucide-react';
+import { X, Plus, Copy, RefreshCw, ArrowLeft, ArrowRight, XCircle, ArrowUp, ArrowDown, MoveRight, FolderSync, Terminal, Monitor, FileCode, MonitorOff } from 'lucide-react';
 import { isInteractiveTerminalTab, type TerminalTab, type SplitDirection } from '../../lib/terminal-group-types';
 import { isSshTerminalTab } from '../../lib/session-health';
 import { getTerminalTabLabel } from '../../lib/terminal-group-utils';
@@ -22,7 +22,7 @@ import {
 } from '../ui/context-menu';
 import { formatKeyboardShortcut, terminalShortcutBinding } from '@/lib/keyboard-shortcuts';
 import { useShortcutBindings } from '@/lib/shortcut-registry';
-import { DashboardTabStatus } from '../dashboard-tab-status';
+import { DashboardTabIcon, DashboardTabStatus } from '../dashboard-tab-status';
 import { announce } from '@/lib/live-announcer';
 
 // One gesture can traverse several mounted terminal groups. The destination
@@ -495,7 +495,7 @@ export function GroupTabBar({
                       title={tab.tabType === 'editor' ? `${tab.host ?? ''} · ${tab.editorFilePath ?? tab.name}` : tabLabels[index]}
                     >
                       {tab.tabType === 'dashboard' ? (
-                        <LayoutDashboard className="h-3.5 w-3.5 shrink-0 text-primary" />
+                        <DashboardTabIcon id={tab.dashboardId} />
                       ) : tab.tabType === 'file-browser' ? (
                         <FolderSync className="h-3.5 w-3.5 shrink-0 text-yellow-500" />
                       ) : tab.tabType === 'desktop' ? (

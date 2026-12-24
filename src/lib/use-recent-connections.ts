@@ -4,7 +4,7 @@ import { isStreamProtocol } from './protocol-config';
 import { webOrigin } from './web-connection';
 
 export type RecentConnection = Pick<ConnectionData,
-  'id' | 'name' | 'host' | 'port' | 'username' | 'protocol' | 'lastConnected'
+  'id' | 'name' | 'host' | 'port' | 'username' | 'protocol' | 'ftpsEnabled' | 'lastConnected'
 > & { webOrigin?: string };
 
 // Keep credentials and full URLs out of menu and welcome-screen state.
@@ -12,7 +12,7 @@ function recentConnections(limit: number): RecentConnection[] {
   return ConnectionStorageManager.getRecentConnections(limit).map(connection => {
     const { id, name, host, port, username, protocol, lastConnected } = connection;
     return {
-      id, name, port, protocol, lastConnected, webOrigin: webOrigin(connection),
+      id, name, port, protocol, ftpsEnabled: connection.ftpsEnabled, lastConnected, webOrigin: webOrigin(connection),
       host: protocol === 'Serial' ? connection.serialDevice ?? host : host,
       username: isStreamProtocol(protocol) ? '' : username,
     };

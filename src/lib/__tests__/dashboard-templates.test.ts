@@ -17,6 +17,7 @@ describe('dashboard starter templates', () => {
     const second = dashboardFromTemplate(template, 'Second', ['other'], false, i18n.t);
     expect(validDashboard(first)).toBe(true);
     expect(validDashboard(second)).toBe(true);
+    expect(first.icon).toBe(template.icon);
     expect(first.paused).toBe(true);
     expect(second.paused).toBe(false);
     expect(first.id).not.toBe(second.id);
@@ -49,6 +50,7 @@ describe('dashboard starter templates', () => {
     const bindings = { linux: ['one', 'two'], docker: ['two'], storage: ['two', 'one'] };
     const plan = planDashboardTemplates(choices, bindings);
     const board = dashboardFromTemplates(choices, 'Mixed', bindings, false, i18n.t);
+    expect(board.icon).toBe('layers');
     expect(plan.blocks.map(block => block.id)).toEqual(['linux', 'docker', 'runbook', 'storage']);
     expect(board.sources.filter(source => source.command === 'LC_ALL=C df -hP')).toHaveLength(1);
     expect(board.widgets.filter(widget => widget.name === i18n.t('dashboard.templates.cards.disks'))).toHaveLength(1);
