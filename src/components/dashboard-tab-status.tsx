@@ -1,11 +1,11 @@
 import { useTranslation } from 'react-i18next';
 import { useDashboardRuntime, useDashboards } from '@/lib/use-dashboards';
-import { DashboardIcon } from './dashboard-icon';
+import { SidebarIcon } from './sidebar-icon';
 
 export function DashboardTabIcon({ id }: { id?: string }) {
   const { boards } = useDashboards();
   const board = boards.find(item => item.id === id);
-  return <DashboardIcon icon={board?.icon} className="size-3.5 shrink-0 text-primary" />;
+  return <SidebarIcon kind="dashboard" icon={board?.icon} className="size-3.5 shrink-0 text-primary" />;
 }
 
 export function DashboardTabStatus({ id }: { id: string }) {

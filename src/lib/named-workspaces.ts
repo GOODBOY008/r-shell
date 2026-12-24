@@ -17,6 +17,8 @@ type Reference =
 export interface NamedWorkspace {
   id: string;
   name: string;
+  /** Missing or unknown icon IDs render with the default workspace icon. */
+  icon?: string;
   layout: WorkspaceLayout<Reference>;
 }
 
@@ -75,6 +77,7 @@ function validLayout(value: unknown): value is NamedWorkspace['layout'] {
 function validWorkspace(value: unknown): value is NamedWorkspace {
   return !!value && typeof value === 'object' && 'id' in value && nonempty(value.id) &&
     'name' in value && nonempty(value.name) && value.name.length <= MAX_WORKSPACE_NAME &&
+    (!('icon' in value) || value.icon === undefined || typeof value.icon === 'string') &&
     'layout' in value && validLayout(value.layout);
 }
 
