@@ -596,140 +596,6 @@ pub(super) async fn rdp_session_loop(
     Ok(())
 }
 
-#[cfg(test)]
-mod resize_tests {
-    use super::{Instant, PendingResize};
-
-    fn encoded(width: u32, height: u32) -> Option<Result<(u32, u32), &'static str>> {
-        Some(Ok((width, height)))
-    }
-
-    #[test]
-    fn initial_resize_survives_delayed_display_control_negotiation() {
-        let mut resize = PendingResize::default();
-        let now = Instant::now();
-        resize.request(1600, 900);
-        for _ in 0..3 {
-            assert_eq!(resize.encode(now, |_, _| None::<Result<(), ()>>), None);
-            assert!(
-                resize.retry_at.is_none(),
-                "unsupported channels must not arm retries"
-            );
-        }
-        assert_eq!(resize.encode(now, encoded), Some(Ok((1600, 900))));
-        resize.acknowledge(1600, 900);
-        assert!(resize.target.is_none());
-        assert!(resize.retry_at.is_none());
-    }
-
-    #[test]
-    fn ignored_startup_resize_retries_until_acknowledged() {
-        let mut resize = PendingResize::default();
-        let now = Instant::now();
-        resize.request(4092, 2580);
-        assert_eq!(resize.encode(now, encoded), Some(Ok((4092, 2580))));
-        assert_eq!(
-            resize.encode(now, encoded),
-            None,
-            "do not resend on each frame"
-        );
-        let retry = now + PendingResize::RETRY_DELAY;
-        assert_eq!(resize.encode(retry, encoded), Some(Ok((4092, 2580))));
-        resize.acknowledge(4092, 2580);
-        assert_eq!(
-            resize.encode(retry + PendingResize::RETRY_DELAY, encoded),
-            None
-        );
-    }
-
-    #[test]
-    fn unacknowledged_resizes_have_a_bounded_retry_budget() {
-        let mut resize = PendingResize::default();
-        let now = Instant::now();
-        resize.request(1600, 900);
-        for attempt in 0..PendingResize::MAX_ATTEMPTS {
-            let time = now + PendingResize::RETRY_DELAY * u32::from(attempt);
-            assert_eq!(resize.encode(time, encoded), Some(Ok((1600, 900))));
-        }
-        assert!(resize.target.is_none());
-        assert!(resize.retry_at.is_none());
-        assert_eq!(
-            resize.encode(now + PendingResize::RETRY_DELAY * 10, encoded),
-            None
-        );
-    }
-
-    #[test]
-    fn unavailable_channel_disarms_an_elapsed_retry_timer() {
-        let mut resize = PendingResize::default();
-        let now = Instant::now();
-        resize.request(1600, 900);
-        assert_eq!(resize.encode(now, encoded), Some(Ok((1600, 900))));
-        assert_eq!(
-            resize.encode(now + PendingResize::RETRY_DELAY, |_, _| None::<
-                Result<(), ()>,
-            >),
-            None
-        );
-        assert!(resize.retry_at.is_none());
-        assert_eq!(resize.target, Some((1600, 900)));
-    }
-
-    #[test]
-    fn fullscreen_round_trip_replaces_inflight_size_and_ignores_stale_ack() {
-        let mut resize = PendingResize::default();
-        let now = Instant::now();
-        resize.request(1600, 900);
-        resize.request(2560, 1440);
-        assert_eq!(resize.encode(now, encoded), Some(Ok((2560, 1440))));
-        resize.request(1600, 900);
-        resize.acknowledge(2560, 1440);
-        assert_eq!(resize.encode(now, encoded), Some(Ok((1600, 900))));
-        resize.acknowledge(1600, 900);
-        assert!(resize.retry_at.is_none());
-    }
-
-    #[test]
-    fn ready_channel_encodes_both_fullscreen_and_restored_window_sizes() {
-        let mut resize = PendingResize::default();
-        let now = Instant::now();
-        for (width, height) in [(1600, 900), (2560, 1440), (1600, 900)] {
-            resize.request(width, height);
-            assert_eq!(
-                resize.encode(now, encoded),
-                Some(Ok((u32::from(width), u32::from(height))))
-            );
-            resize.acknowledge(width, height);
-            assert!(resize.target.is_none());
-        }
-    }
-
-    #[test]
-    fn encoding_errors_do_not_repeat_on_every_server_frame() {
-        let mut resize = PendingResize::default();
-        let now = Instant::now();
-        resize.request(1600, 900);
-        assert_eq!(
-            resize.encode(now, |_, _| Some(Err::<(), _>("rejected"))),
-            Some(Err("rejected"))
-        );
-        assert_eq!(resize.encode(now, encoded), None);
-        assert!(resize.retry_at.is_none());
-    }
-
-    #[test]
-    fn acknowledgement_uses_the_protocol_adjusted_dimensions() {
-        let mut resize = PendingResize::default();
-        resize.request(1601, 100);
-        assert_eq!(
-            resize.encode(Instant::now(), encoded),
-            Some(Ok((1600, 200)))
-        );
-        resize.acknowledge(1600, 200);
-        assert!(resize.target.is_none());
-    }
-}
-
 /// Compact a rect of `image` into a tight `FrameUpdate`. `DecodedImage::
 /// data_for_rect` returns rows at the full image stride; the frame wire
 /// format (and `NativeRenderer::blit`) expect tightly-packed rows.
@@ -1135,4 +1001,138 @@ fn split_concatenated_share_control(frame: &[u8]) -> Vec<Vec<u8>> {
     }
 
     result
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::{Instant, PendingResize};
+
+    fn encoded(width: u32, height: u32) -> Option<Result<(u32, u32), &'static str>> {
+        Some(Ok((width, height)))
+    }
+
+    #[test]
+    fn initial_resize_survives_delayed_display_control_negotiation() {
+        let mut resize = PendingResize::default();
+        let now = Instant::now();
+        resize.request(1600, 900);
+        for _ in 0..3 {
+            assert_eq!(resize.encode(now, |_, _| None::<Result<(), ()>>), None);
+            assert!(
+                resize.retry_at.is_none(),
+                "unsupported channels must not arm retries"
+            );
+        }
+        assert_eq!(resize.encode(now, encoded), Some(Ok((1600, 900))));
+        resize.acknowledge(1600, 900);
+        assert!(resize.target.is_none());
+        assert!(resize.retry_at.is_none());
+    }
+
+    #[test]
+    fn ignored_startup_resize_retries_until_acknowledged() {
+        let mut resize = PendingResize::default();
+        let now = Instant::now();
+        resize.request(4092, 2580);
+        assert_eq!(resize.encode(now, encoded), Some(Ok((4092, 2580))));
+        assert_eq!(
+            resize.encode(now, encoded),
+            None,
+            "do not resend on each frame"
+        );
+        let retry = now + PendingResize::RETRY_DELAY;
+        assert_eq!(resize.encode(retry, encoded), Some(Ok((4092, 2580))));
+        resize.acknowledge(4092, 2580);
+        assert_eq!(
+            resize.encode(retry + PendingResize::RETRY_DELAY, encoded),
+            None
+        );
+    }
+
+    #[test]
+    fn unacknowledged_resizes_have_a_bounded_retry_budget() {
+        let mut resize = PendingResize::default();
+        let now = Instant::now();
+        resize.request(1600, 900);
+        for attempt in 0..PendingResize::MAX_ATTEMPTS {
+            let time = now + PendingResize::RETRY_DELAY * u32::from(attempt);
+            assert_eq!(resize.encode(time, encoded), Some(Ok((1600, 900))));
+        }
+        assert!(resize.target.is_none());
+        assert!(resize.retry_at.is_none());
+        assert_eq!(
+            resize.encode(now + PendingResize::RETRY_DELAY * 10, encoded),
+            None
+        );
+    }
+
+    #[test]
+    fn unavailable_channel_disarms_an_elapsed_retry_timer() {
+        let mut resize = PendingResize::default();
+        let now = Instant::now();
+        resize.request(1600, 900);
+        assert_eq!(resize.encode(now, encoded), Some(Ok((1600, 900))));
+        assert_eq!(
+            resize.encode(now + PendingResize::RETRY_DELAY, |_, _| None::<
+                Result<(), ()>,
+            >),
+            None
+        );
+        assert!(resize.retry_at.is_none());
+        assert_eq!(resize.target, Some((1600, 900)));
+    }
+
+    #[test]
+    fn fullscreen_round_trip_replaces_inflight_size_and_ignores_stale_ack() {
+        let mut resize = PendingResize::default();
+        let now = Instant::now();
+        resize.request(1600, 900);
+        resize.request(2560, 1440);
+        assert_eq!(resize.encode(now, encoded), Some(Ok((2560, 1440))));
+        resize.request(1600, 900);
+        resize.acknowledge(2560, 1440);
+        assert_eq!(resize.encode(now, encoded), Some(Ok((1600, 900))));
+        resize.acknowledge(1600, 900);
+        assert!(resize.retry_at.is_none());
+    }
+
+    #[test]
+    fn ready_channel_encodes_both_fullscreen_and_restored_window_sizes() {
+        let mut resize = PendingResize::default();
+        let now = Instant::now();
+        for (width, height) in [(1600, 900), (2560, 1440), (1600, 900)] {
+            resize.request(width, height);
+            assert_eq!(
+                resize.encode(now, encoded),
+                Some(Ok((u32::from(width), u32::from(height))))
+            );
+            resize.acknowledge(width, height);
+            assert!(resize.target.is_none());
+        }
+    }
+
+    #[test]
+    fn encoding_errors_do_not_repeat_on_every_server_frame() {
+        let mut resize = PendingResize::default();
+        let now = Instant::now();
+        resize.request(1600, 900);
+        assert_eq!(
+            resize.encode(now, |_, _| Some(Err::<(), _>("rejected"))),
+            Some(Err("rejected"))
+        );
+        assert_eq!(resize.encode(now, encoded), None);
+        assert!(resize.retry_at.is_none());
+    }
+
+    #[test]
+    fn acknowledgement_uses_the_protocol_adjusted_dimensions() {
+        let mut resize = PendingResize::default();
+        resize.request(1601, 100);
+        assert_eq!(
+            resize.encode(Instant::now(), encoded),
+            Some(Ok((1600, 200)))
+        );
+        resize.acknowledge(1600, 200);
+        assert!(resize.target.is_none());
+    }
 }
