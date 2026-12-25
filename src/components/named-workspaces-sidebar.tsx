@@ -48,6 +48,8 @@ export function NamedWorkspacesSidebar({ onPending }: {
   const capture = captureWorkspace(state, catalog);
   const tabs = capture ? workspaceTabs(capture).length : 0;
   const omitted = Object.keys(state.tabToGroupMap).length - tabs;
+  const hint = items?.length ? t('namedWorkspaces.openHint')
+    : capture ? t('namedWorkspaces.firstSaveHint') : t('namedWorkspaces.emptyHint');
   const editing = action?.mode === 'create' || action?.mode === 'rename';
   const saving = action?.mode === 'create' || action?.mode === 'update';
   const trimmed = name.trim();
@@ -111,14 +113,16 @@ export function NamedWorkspacesSidebar({ onPending }: {
   return (
     <div className="flex h-full min-h-0 flex-col bg-sidebar">
       <div className="shrink-0 space-y-2 p-3">
-        <Button variant="outline" size="sm" className="h-auto w-full whitespace-normal text-xs"
+        <Button className="h-auto min-h-9 w-full whitespace-normal text-xs"
           onClick={() => edit({ mode: 'create' })} disabled={!items || !capture}>
-          <Save className="size-4" />{t('namedWorkspaces.create')}
+          <Save className="size-4" aria-hidden="true" />
+          <span className="min-w-0 text-balance">{t('namedWorkspaces.create')}</span>
         </Button>
-        <p className="text-xs leading-relaxed text-muted-foreground">
-          {t(capture || items?.length ? 'namedWorkspaces.openHint' : 'namedWorkspaces.emptyHint')}
-        </p>
-        {!items && <p role="alert" className="text-xs text-destructive">{t('namedWorkspaces.readError')}</p>}
+        {items ? (
+          <p className="text-xs leading-relaxed text-balance text-muted-foreground">{hint}</p>
+        ) : (
+          <p role="alert" className="text-xs text-destructive">{t('namedWorkspaces.readError')}</p>
+        )}
       </div>
       <div className="min-h-0 flex-1 space-y-1 overflow-auto px-2">
         {items?.map(item => (

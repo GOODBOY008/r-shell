@@ -2333,17 +2333,27 @@ function AppContent() {
                 maxSize={35}
               >
                 <Tabs value={leftSidebarTab} onValueChange={setLeftSidebarTab} className="h-full min-h-0 min-w-0 flex flex-col gap-0 bg-sidebar @container/sidebar">
-                  <div className="p-2 border-b shrink-0">
-                    <TabsList aria-label={t('dashboard.workspaceSections')} className="grid w-full min-w-0 grid-cols-1 @[190px]/sidebar:grid-cols-2 @[380px]/sidebar:grid-cols-3 h-auto">
-                      <TabsTrigger value="connections" className="h-8 min-w-0 px-1 text-xs" title={t('dashboard.connections')}>
-                        <Server className="size-3.5 hidden @[460px]/sidebar:block" /><span className="truncate">{t('dashboard.connections')}</span>
-                      </TabsTrigger>
-                      <TabsTrigger value="dashboards" className="h-8 min-w-0 px-1 text-xs" title={t('dashboard.title')}>
-                        <LayoutDashboard className="size-3.5 hidden @[460px]/sidebar:block" /><span className="truncate">{t('dashboard.title')}</span>
-                      </TabsTrigger>
-                      <TabsTrigger value="workspaces" className="@[190px]/sidebar:col-span-2 @[380px]/sidebar:col-span-1 h-8 min-w-0 px-1 text-xs" title={t('namedWorkspaces.title')}>
-                        <Layers className="size-3.5 hidden @[190px]/sidebar:block @[380px]/sidebar:hidden @[460px]/sidebar:block" /><span className="truncate">{t('namedWorkspaces.title')}</span>
-                      </TabsTrigger>
+                  <div className="shrink-0 border-b px-1 py-2 @[256px]/sidebar:px-2">
+                    <TabsList aria-label={t('dashboard.workspaceSections')} className="grid h-auto w-full grid-cols-3 items-stretch">
+                      {[
+                        { value: 'connections', label: t('dashboard.connections'), Icon: Server },
+                        { value: 'dashboards', label: t('dashboard.title'), Icon: LayoutDashboard },
+                        { value: 'workspaces', label: t('namedWorkspaces.title'), Icon: Layers },
+                      ].map(({ value, label, Icon }) => (
+                        <TabsTrigger
+                          key={value}
+                          value={value}
+                          title={label}
+                          className="h-auto min-h-9 min-w-0 flex-col gap-1 px-0 py-1.5 text-[11px] leading-tight tracking-tight whitespace-normal
+                            @[256px]/sidebar:text-xs @[256px]/sidebar:tracking-normal
+                            @[420px]/sidebar:flex-row @[420px]/sidebar:gap-1.5"
+                        >
+                          <Icon aria-hidden="true" className="size-4" />
+                          <span className="min-w-0 max-w-full grow content-center text-balance @max-[220px]/sidebar:sr-only @[420px]/sidebar:grow-0">
+                            {label}
+                          </span>
+                        </TabsTrigger>
+                      ))}
                     </TabsList>
                   </div>
                   <TabsContent value="connections" forceMount className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden">

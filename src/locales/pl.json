@@ -2580,6 +2580,7 @@
     "deleteHint": "Usunąć obszar „{{name}}”? Otwarte karty i zapisane połączenia pozostaną bez zmian.",
     "renameHint": "Wybierz unikatową nazwę obszaru roboczego.",
     "openHint": "Kliknij obszar, aby otworzyć go obok bieżących kart.",
+    "firstSaveHint": "Zapisz karty i układ paneli, aby później otworzyć je razem.",
     "emptyHint": "Otwórz zapisane połączenie, terminal lokalny lub pulpit, aby zapisać obszar roboczy.",
     "skipped": "Liczba pominiętych kart wynosi {{skipped}}. Usunięto połączenie lub pulpit albo zmieniono protokół.",
     "duplicate": "Ta nazwa jest już używana.",
