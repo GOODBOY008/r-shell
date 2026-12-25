@@ -748,6 +748,17 @@ export function PtyTerminal({
     let pendingCredits = new Map<(count: number) => void, number>();
     const localOutputDecoder = usesNativeRun ? new TextDecoder('utf-8') : undefined;
     let rafId: number | null = null;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    // WKWebView pauses requestAnimationFrame while the window is occluded.
+    // Background timers still fire, often throttled to about one second.
+    const BACKGROUND_FLUSH_MS = 1000;
+    let flushWhenBackgrounded = () => {};
+    const onVisibilityChange = () => {
+      if (document.hidden) flushWhenBackgrounded();
+    };
+    const onWindowBlur = () => {
+      flushWhenBackgrounded();
+    };
 
     // StartPty handshake watchdog. If the backend never confirms the PTY
     // (Success/PtyStarted) within this window — e.g. the ssh_session_dead
@@ -975,6 +986,8 @@ export function PtyTerminal({
       // 1. Accumulate all incoming frames in a string buffer.
       // 2. Flush once per requestAnimationFrame (~60 writes/s instead of 100+).
       // 3. Return exactly one credit per frame after xterm processes the batch.
+      // 4. If the window is hidden or animation frames pause (macOS background),
+      //    flush from a timer so the PTY reader keeps receiving Resume credits.
       // =========================================================================
 
       const grantCredits = (count: number) => {
@@ -987,8 +1000,20 @@ export function PtyTerminal({
         }
       };
 
+      const clearScheduledFlush = () => {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        if (flushTimer !== null) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+      };
+
       const flushWriteBuffer = () => {
         rafId = null;
+        flushTimer = null;
         if (!writeBuffer) return;
 
         const data = writeBuffer;
@@ -1004,13 +1029,45 @@ export function PtyTerminal({
 
         // If more data arrived during the write, schedule another flush
         if (writeBuffer) {
-          rafId = requestAnimationFrame(flushWriteBuffer);
+          scheduleOutputFlush();
         }
+      };
+
+      const scheduleOutputFlush = () => {
+        if (rafId !== null || flushTimer !== null) return;
+        const backgrounded = document.hidden;
+        if (backgrounded) {
+          flushTimer = setTimeout(flushWriteBuffer, 0);
+          return;
+        }
+        rafId = requestAnimationFrame(() => {
+          if (flushTimer !== null) {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+          }
+          flushWriteBuffer();
+        });
+        // Occluded WKWebView windows can pause animation frames while the page
+        // is still marked visible. A timer keeps draining output and credits.
+        flushTimer = setTimeout(() => {
+          flushTimer = null;
+          if (rafId !== null) {
+            cancelAnimationFrame(rafId);
+            rafId = null;
+          }
+          flushWriteBuffer();
+        }, BACKGROUND_FLUSH_MS);
+      };
+
+      flushWhenBackgrounded = () => {
+        if (!writeBuffer) return;
+        clearScheduledFlush();
+        flushTimer = setTimeout(flushWriteBuffer, 0);
       };
 
       const flushFinalOutput = () => {
         writeBuffer += outputDecoder.decode();
-        if (rafId !== null) cancelAnimationFrame(rafId);
+        clearScheduledFlush();
         flushWriteBuffer();
       };
 
@@ -1024,9 +1081,7 @@ export function PtyTerminal({
         }
         writeBuffer += text;
         pendingCredits.set(grantCredits, (pendingCredits.get(grantCredits) ?? 0) + 1);
-        if (rafId === null) {
-          rafId = requestAnimationFrame(flushWriteBuffer);
-        }
+        scheduleOutputFlush();
       };
 
       ws.onmessage = (event) => {
@@ -1511,6 +1566,9 @@ export function PtyTerminal({
       resizeObserver.observe(terminalRef.current);
     }
 
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('blur', onWindowBlur);
+
     // Cleanup
     return () => {
       console.log(`[PTY Terminal] [${connectionId}] Cleaning up`);
@@ -1525,11 +1583,17 @@ export function PtyTerminal({
         startPtyWatchdog = null;
       }
 
-      // Cancel any pending RAF write batch and discard queued data so no
+      // Cancel any pending write batch and discard queued data so no
       // stale writes reach a terminal that is about to be disposed.
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('blur', onWindowBlur);
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
         rafId = null;
+      }
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
       }
       writeBuffer = '';
       pendingCredits.clear();
