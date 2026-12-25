@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.7.1] - 2026-12-25
+
+### 🔖 R-Shell 3.7.1 — Sidebar Icons and SSH Jump Hosts
+
+Switch tabs or split panes to see the active connection highlighted in the sidebar. To give a dashboard or [saved workspace](https://github.com/GOODBOY008/r-shell/blob/v3.7.1/docs/named-workspaces.md#edit-a-workspace) its own icon, choose **… → Change icon**. You can also pick an icon beside the name when creating one.
+
+The [OpenSSH importer](https://github.com/GOODBOY008/r-shell/blob/v3.7.1/docs/openssh-import.md#gateway-address-selection) now recognizes `ProxyCommand ssh gateway -W %h:%p` as a jump host. If you use `-4` or `-6`, check the first jump host’s **IP version** in the import preview.
+
+**Cloud sync users** should update every device before approving [format v7](https://github.com/GOODBOY008/r-shell/blob/v3.7.1/docs/cloud-sync.md#included-configuration). Choosing **IPv4 only** or **IPv6 only** for the first jump host requires v7 for sync, backups and connection or profile exports. **Automatic** keeps the existing format requirements.
+
+### New Features 🎉
+
+- feat(connections): reveal and highlight the active session’s saved connection while preserving search and folder preferences by @GOODBOY008 in #444
+- feat(sidebar): distinguish ten connection types and let each dashboard use a custom icon by @GOODBOY008 in #446
+- feat(sidebar): choose from the same 18 icons for saved workspaces and keep the choice across renames and layout updates by @GOODBOY008 in #447
+- feat(ssh): import supported OpenSSH forwarding commands as jump hosts and preserve gateway IP version restrictions by @sunxiaobin89 and @GOODBOY008 in #441
+
+### Bug Fixes 🐛
+
+- fix(sidebar): align the three sidebar tabs and restore the height of **Save current workspace** in narrow panels by @GOODBOY008 in #445
+- fix(ssh): prefer RSA SHA-2 signatures supported by the server and try available identities before retrying with legacy signatures by @sunxiaobin89 and @GOODBOY008 in #439
+- fix(ssh): show which keys the server rejected even when the SSH agent is disabled, and report when no keys are available by @sunxiaobin89 and @GOODBOY008 in #440
+- fix(restore): keep skipped tabs pending after a startup timeout so a late login cannot reconnect them unexpectedly by @sunxiaobin89 and @GOODBOY008 in #440
+
+### Contributors
+
+Thanks to [@sunxiaobin89](https://github.com/sunxiaobin89) and [@GOODBOY008](https://github.com/GOODBOY008) for the SSH, session restore and sidebar improvements.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.7.0...v3.7.1
+
 ## [3.7.0] - 2026-12-23
 
 ### 🔖 R-Shell 3.7 — SSH Login Controls and Named Workspaces
