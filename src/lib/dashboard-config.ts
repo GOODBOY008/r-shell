@@ -1,5 +1,4 @@
 import type { ConnectionData } from './connection-storage';
-import type english from '../locales/en.json';
 import { newCommandMonitor, validMonitorDisplay, type MonitorColumns, type MonitorDisplayConfig } from './monitor-config';
 import { monitorPath, MonitorParseError } from './monitor-data';
 
@@ -37,7 +36,6 @@ export const isCommandWidget = (widget: DashboardWidget): widget is DashboardCom
 export type DashboardBreakpoint = 'wide' | 'medium' | 'narrow';
 export interface DashboardCardLayout { x: number; y: number; w: number; h: number }
 export const DASHBOARD_GRID_COLUMNS: Record<DashboardBreakpoint, number> = { wide: 12, medium: 8, narrow: 4 };
-export type DashboardIconId = keyof typeof english.dashboard.icons;
 export interface Dashboard {
   id: string;
   name: string;

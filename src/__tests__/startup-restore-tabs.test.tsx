@@ -229,6 +229,11 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     fireEvent.mouseDown(screen.getByRole('tab', { name: 'Workspaces' }), { button: 0 });
   }
 
+  async function workspaceAction(name: string, label: string) {
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Actions for ' + name }), { key: 'ArrowDown' });
+    fireEvent.click(await screen.findByRole('menuitem', { name: label }));
+  }
+
   it('saves a named workspace, reopens with fresh runtime IDs, and keeps running tabs when deleting the snapshot', async () => {
     ConnectionStorageManager.initialize();
     seedLayout();
@@ -238,27 +243,28 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     expect(screen.getByText('Save your tabs and split layout to reopen them together.')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Save current workspace' }));
     fireEvent.change(screen.getByLabelText('Workspace name'), { target: { value: '  Build  ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Workspace icon' }));
+    const terminal = screen.getByRole('radio', { name: 'Terminal' });
+    fireEvent.click(terminal);
+    fireEvent.keyDown(terminal, { key: 'Escape' });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-    expect(readWorkspaces().map(item => item.name)).toEqual(['Build']);
+    expect(readWorkspaces()).toMatchObject([{ name: 'Build', icon: 'terminal' }]);
     expect(screen.getByText('Click a workspace to open it alongside your current tabs.')).toBeTruthy();
 
-    const actions = async (name: string, label: string) => {
-      fireEvent.keyDown(screen.getByRole('button', { name: 'Actions for ' + name }), { key: 'ArrowDown' });
-      fireEvent.click(await screen.findByRole('menuitem', { name: label }));
-    };
-    await actions('Build', 'Rename');
+    await workspaceAction('Build', 'Rename');
     fireEvent.change(screen.getByLabelText('Workspace name'), { target: { value: 'Release' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(readWorkspaces()[0].icon).toBe('terminal');
     fireEvent.click(screen.getByRole('button', { name: 'Open Release' }));
     await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(2));
     const id = sshConnectCalls()[1][1].request.connection_id;
     expect(id).toMatch(/^conn-1-dup-/);
     expect(loadState()?.tabToGroupMap['conn-1']).toBe('group-1');
     expect(loadState()?.tabToGroupMap[id]).toBe('2');
-    await actions('Release', 'Update from current tabs');
+    await workspaceAction('Release', 'Update from current tabs');
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-    expect(readWorkspaces()[0].layout.type).toBe('branch');
-    await actions('Release', 'Delete');
+    expect(readWorkspaces()[0]).toMatchObject({ icon: 'terminal', layout: { type: 'branch' } });
+    await workspaceAction('Release', 'Delete');
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
     expect(readWorkspaces()).toEqual([]);
     expect(screen.getAllByTestId('pty')).toHaveLength(2);
@@ -270,6 +276,53 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     expect(screen.getByRole('tab', { name: 'Workspaces', selected: true })).toBeTruthy();
     fireEvent.mouseDown(screen.getByRole('tab', { name: 'Connections' }), { button: 0 });
     expect(screen.getByRole('button', { name: 'Server 1', current: true, pressed: false })).toBeTruthy();
+  });
+
+  it('changes just one workspace icon with no open tabs, and restores the default after a restart', async () => {
+    const layout = captureWorkspace(makeSavedLayout(), { connections: ConnectionStorageManager.getConnections(), boards: [] })!;
+    const legacy = { id: 'one', name: 'Build', layout };
+    const other = { id: 'two', name: 'Ops', icon: 'star', layout };
+    saveWorkspaces([legacy, other]);
+    const view = render(<App />);
+    openSidebar();
+    const row = () => screen.getByRole('button', { name: 'Open Build' });
+    expect(row().querySelector('.lucide-layers')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Save current workspace' })).toHaveProperty('disabled', true);
+    await workspaceAction('Build', 'Change icon');
+    expect(screen.getByRole('radio', { name: 'Default' })).toHaveProperty('checked', true);
+    fireEvent.click(screen.getByRole('radio', { name: 'Database' }));
+    expect(screen.getByRole('dialog').querySelector('[data-slot="dialog-description"] .lucide-database')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(readWorkspaces()).toEqual([legacy, other]);
+    await workspaceAction('Build', 'Change icon');
+    fireEvent.click(screen.getByRole('radio', { name: 'Database' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(readWorkspaces()).toEqual([{ ...legacy, icon: 'database' }, other]);
+    expect(row().querySelector('.lucide-database')).toBeTruthy();
+    view.unmount();
+    render(<App />);
+    openSidebar();
+    expect(row().querySelector('.lucide-database')).toBeTruthy();
+    await workspaceAction('Build', 'Change icon');
+    expect(document.activeElement).toBe(screen.getByRole('radio', { name: 'Database' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Default' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(row().querySelector('.lucide-layers')).toBeTruthy();
+    expect(readWorkspaces()[1]).toEqual(other);
+    expect(sshConnectCalls()).toHaveLength(0);
+  });
+
+  it('shows the workspace default for an unknown icon without losing the ID on rename', async () => {
+    const layout = captureWorkspace(makeSavedLayout(), { connections: ConnectionStorageManager.getConnections(), boards: [] })!;
+    const item = { id: 'one', name: 'Build', layout, icon: 'constructor' };
+    saveWorkspaces([item]);
+    render(<App />);
+    openSidebar();
+    expect(screen.getByRole('button', { name: 'Open Build' }).querySelector('.lucide-layers')).toBeTruthy();
+    await workspaceAction('Build', 'Rename');
+    fireEvent.change(screen.getByLabelText('Workspace name'), { target: { value: 'Release' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(readWorkspaces()).toEqual([{ ...item, name: 'Release' }]);
   });
 
   it('opens each workspace split with startup restore off and connects hidden tabs only on activation', async () => {
@@ -503,14 +556,14 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'terminal_stream_open')).toBe(false);
   });
 
-  it('cancels a stale workspace edit after an update from another window', async () => {
+  it.each(['Rename', 'Change icon'])('cancels a stale workspace edit (%s) after an update from another window', async action => {
     const layout = captureWorkspace(makeSavedLayout(), { connections: ConnectionStorageManager.getConnections(), boards: [] })!;
     saveWorkspaces([{ id: 'ws', name: 'Draft', layout }]);
     render(<App />);
     openSidebar();
-    fireEvent.keyDown(screen.getByRole('button', { name: 'Actions for Draft' }), { key: 'ArrowDown' });
-    fireEvent.click(await screen.findByRole('menuitem', { name: 'Rename' }));
-    fireEvent.change(screen.getByLabelText('Workspace name'), { target: { value: 'Local name' } });
+    await workspaceAction('Draft', action);
+    if (action === 'Rename') fireEvent.change(screen.getByLabelText('Workspace name'), { target: { value: 'Local name' } });
+    else fireEvent.click(screen.getByRole('radio', { name: 'Star' }));
     saveWorkspaces([{ id: 'ws', name: 'Other window', layout }]);
     fireEvent(window, new StorageEvent('storage', { key: WORKSPACES_KEY }));
     expect(screen.queryByRole('dialog')).toBeNull();

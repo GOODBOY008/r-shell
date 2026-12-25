@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Layers, MoreHorizontal, Pencil, Save, Trash2 } from 'lucide-react';
+import { MoreHorizontal, Pencil, Save, Shapes, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { ConnectionStorageManager, type ConnectionData } from '@/lib/connection-storage';
 import { useDashboards } from '@/lib/use-dashboards';
@@ -9,6 +9,7 @@ import {
   captureWorkspace, MAX_WORKSPACE_NAME, readWorkspaces, resolveWorkspace, saveWorkspaces,
   WORKSPACES_KEY, workspaceTabs, type NamedWorkspace,
 } from '@/lib/named-workspaces';
+import { SidebarIcon, SidebarIconButton, SidebarIconDialog } from './sidebar-icon';
 import { Button } from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from './ui/dropdown-menu';
@@ -19,7 +20,7 @@ function load() {
   try { return readWorkspaces(); } catch { return null; }
 }
 
-type Action = { mode: 'create' } | { mode: 'rename' | 'update' | 'delete'; item: NamedWorkspace };
+type Action = { mode: 'create' } | { mode: 'rename' | 'changeIcon' | 'update' | 'delete'; item: NamedWorkspace };
 
 export function NamedWorkspacesSidebar({ onPending }: {
   onPending: (id: string, endpoint: string, source: ConnectionData) => void;
@@ -30,6 +31,7 @@ export function NamedWorkspacesSidebar({ onPending }: {
   const [items, setItems] = useState(load);
   const [action, setAction] = useState<Action>();
   const [name, setName] = useState('');
+  const [icon, setIcon] = useState<string>();
   const [error, setError] = useState(false);
 
   useEffect(() => {
@@ -58,6 +60,7 @@ export function NamedWorkspacesSidebar({ onPending }: {
 
   function edit(next: Action) {
     setName(next.mode === 'create' ? '' : next.item.name);
+    setIcon(next.mode === 'create' ? undefined : next.item.icon);
     setError(false);
     setAction(next);
   }
@@ -66,7 +69,7 @@ export function NamedWorkspacesSidebar({ onPending }: {
     if (!action || !items || duplicate || !trimmed || (saving && !capture)) return;
     try {
       const current = readWorkspaces();
-      // Another window may have renamed or removed a workspace during editing.
+      // Another window may have changed or removed a workspace during editing.
       if (JSON.stringify(current) !== JSON.stringify(items)) {
         setItems(current);
         setAction(undefined);
@@ -76,12 +79,16 @@ export function NamedWorkspacesSidebar({ onPending }: {
       let next: NamedWorkspace[];
       if (action.mode === 'create') {
         if (!capture) return;
-        next = [...items, { id: crypto.randomUUID(), name: trimmed, layout: capture }];
+        next = [...items, { id: crypto.randomUUID(), name: trimmed, icon, layout: capture }];
       } else if (action.mode === 'delete') {
         next = items.filter(item => item.id !== action.item.id);
       } else {
-        next = items.map(item => item.id !== action.item.id ? item :
-          { ...item, name: trimmed, layout: action.mode === 'update' && capture ? capture : item.layout });
+        next = items.map(item => {
+          if (item.id !== action.item.id) return item;
+          if (action.mode === 'changeIcon') return { ...item, icon };
+          if (action.mode === 'update' && capture) return { ...item, layout: capture };
+          return { ...item, name: trimmed };
+        });
       }
       saveWorkspaces(next);
       setItems(next);
@@ -126,11 +133,11 @@ export function NamedWorkspacesSidebar({ onPending }: {
       </div>
       <div className="min-h-0 flex-1 space-y-1 overflow-auto px-2">
         {items?.map(item => (
-          <div key={item.id} className="flex items-center rounded-lg hover:bg-accent">
-            <button className="flex min-w-0 flex-1 items-center gap-2 rounded-md p-2 text-start focus-visible:ring-2 focus-visible:ring-ring"
+          <div key={item.id} className="flex items-center rounded-lg border border-transparent hover:bg-accent">
+            <button className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md p-2.5 text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               title={item.name} aria-label={t('namedWorkspaces.open', { name: item.name })}
               onClick={event => { if (event.detail < 2) open(item); }}>
-              <Layers className="size-4 shrink-0 text-muted-foreground" />
+              <SidebarIcon kind="workspace" icon={item.icon} className="size-4 shrink-0 text-muted-foreground" />
               <span className="min-w-0">
                 <span className="block truncate text-sm font-medium">{item.name}</span>
                 <span className="block text-xs text-muted-foreground">{t('namedWorkspaces.tabs', { count: workspaceTabs(item.layout).length })}</span>
@@ -145,13 +152,19 @@ export function NamedWorkspacesSidebar({ onPending }: {
               <DropdownMenuContent align="end">
                 <DropdownMenuItem onSelect={() => edit({ mode: 'update', item })} disabled={!capture}><Save />{t('namedWorkspaces.update')}</DropdownMenuItem>
                 <DropdownMenuItem onSelect={() => edit({ mode: 'rename', item })}><Pencil />{t('common.rename')}</DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => edit({ mode: 'changeIcon', item })}><Shapes />{t('sidebar.changeIcon')}</DropdownMenuItem>
                 <DropdownMenuItem className="text-destructive" onSelect={() => edit({ mode: 'delete', item })}><Trash2 />{t('common.delete')}</DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
         ))}
       </div>
-      {action && <Dialog open onOpenChange={show => { if (!show) setAction(undefined); }}>
+      {action?.mode === 'changeIcon' ? (
+        <SidebarIconDialog kind="workspace" name={action.item.name} value={icon}
+          onChange={value => { setIcon(value); setError(false); }}
+          onSave={commit} onCancel={() => setAction(undefined)}
+          error={error ? t('namedWorkspaces.saveError') : undefined} />
+      ) : action && <Dialog open onOpenChange={show => { if (!show) setAction(undefined); }}>
         <DialogContent className="inset-0! m-auto! h-fit max-h-[calc(100dvh-2rem)] translate-x-0! translate-y-0! overflow-auto sm:max-w-md">
           <DialogHeader>
             <DialogTitle>{t(`namedWorkspaces.${action.mode}`)}</DialogTitle>
@@ -163,8 +176,11 @@ export function NamedWorkspacesSidebar({ onPending }: {
           <form className="space-y-4" onSubmit={event => { event.preventDefault(); commit(); }}>
             {editing && <div className="space-y-2">
               <Label htmlFor="workspace-name">{t('namedWorkspaces.name')}</Label>
-              <Input id="workspace-name" value={name} onChange={event => setName(event.target.value)}
-                autoFocus required maxLength={MAX_WORKSPACE_NAME} />
+              <div className="flex gap-2">
+                {action.mode === 'create' && <SidebarIconButton kind="workspace" value={icon} onChange={setIcon} />}
+                <Input id="workspace-name" value={name} onChange={event => setName(event.target.value)}
+                  autoFocus required maxLength={MAX_WORKSPACE_NAME} />
+              </div>
             </div>}
             {action.mode === 'update' && <p className="break-words text-sm">{t('namedWorkspaces.replaceHint', { name })}</p>}
             {(duplicate || error) && <p role="alert" className="text-sm text-destructive">

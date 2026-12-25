@@ -2,15 +2,15 @@ import { useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowRight, Check, ChevronDown, LayoutTemplate, Search } from 'lucide-react';
 import { DASHBOARD_TEMPLATES, appendDashboardTemplate, dashboardFromTemplates, dashboardTemplateIcon, planDashboardTemplates, type DashboardTemplateBindings, type DashboardTemplateCategory, type DashboardTemplateId } from '@/lib/dashboard-templates';
-import { DASHBOARD_NEW_CONNECTION_EVENT, isDashboardConnection, type Dashboard, type DashboardIconId } from '@/lib/dashboard-config';
+import { DASHBOARD_NEW_CONNECTION_EVENT, isDashboardConnection, type Dashboard } from '@/lib/dashboard-config';
+import type { SidebarIconId } from '@/lib/sidebar-icons';
 import { useDashboards } from '@/lib/use-dashboards';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
-import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 import { DashboardConnectionPicker } from './dashboard-connection-picker';
-import { DashboardIcon, DashboardIconPicker } from './dashboard-icon';
+import { SidebarIcon, SidebarIconButton } from './sidebar-icon';
 
 const categories: Array<DashboardTemplateCategory | 'all'> = ['all', 'system', 'workloads', 'operations', 'mixed', 'custom'];
 
@@ -22,7 +22,7 @@ export function DashboardCreateDialog({ board, onClose }: { board?: Dashboard; o
   const [combine, setCombine] = useState(false);
   const [libraryExpanded, setLibraryExpanded] = useState(true);
   const [nameOverride, setNameOverride] = useState<string | null>(null);
-  const [iconOverride, setIconOverride] = useState<DashboardIconId>();
+  const [iconOverride, setIconOverride] = useState<SidebarIconId>();
   const [bindings, setBindings] = useState<DashboardTemplateBindings>({});
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState<DashboardTemplateCategory | 'all'>('all');
@@ -74,7 +74,7 @@ export function DashboardCreateDialog({ board, onClose }: { board?: Dashboard; o
               {filtered.map(item => {
                 const selected = selection.includes(item.id);
                 return <button key={item.id} type="button" aria-pressed={selected} onClick={() => select(item.id)} className={`w-full text-left rounded-lg border p-3 flex gap-2.5 items-start transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${selected ? 'border-primary/40 bg-primary/5 shadow-xs' : 'border-transparent hover:bg-accent'}`}>
-                  <DashboardIcon icon={item.icon} className={`size-4 shrink-0 mt-0.5 ${selected ? 'text-primary' : 'text-muted-foreground'}`} /><span className="min-w-0 flex-1"><span className="block text-sm font-medium">{t(`dashboard.templates.${item.id}.name`)}</span><span className="block text-xs text-muted-foreground mt-1 leading-relaxed">{t(`dashboard.templates.${item.id}.short`)}</span></span>{selected && <Check className="size-3.5 shrink-0 text-primary mt-1" />}
+                  <SidebarIcon kind="dashboard" icon={item.icon} className={`size-4 shrink-0 mt-0.5 ${selected ? 'text-primary' : 'text-muted-foreground'}`} /><span className="min-w-0 flex-1"><span className="block text-sm font-medium">{t(`dashboard.templates.${item.id}.name`)}</span><span className="block text-xs text-muted-foreground mt-1 leading-relaxed">{t(`dashboard.templates.${item.id}.short`)}</span></span>{selected && <Check className="size-3.5 shrink-0 text-primary mt-1" />}
                 </button>;
               })}
               {!filtered.length && <p className="text-xs text-muted-foreground p-3">{t('dashboard.templates.noResults')}</p>}
@@ -90,18 +90,7 @@ export function DashboardCreateDialog({ board, onClose }: { board?: Dashboard; o
             {!board && <div className="space-y-2">
               <Label htmlFor={`${prefix}-name`}>{t('dashboard.name')}</Label>
               <div className="flex gap-2">
-                <Popover>
-                  <PopoverTrigger asChild>
-                    <Button type="button" variant="outline" className="gap-1.5" title={t('dashboard.icon')}
-                      aria-label={t('dashboard.icon')} aria-description={t(`dashboard.icons.${icon}`)}>
-                      <DashboardIcon icon={icon} className="size-4 text-primary" />
-                      <ChevronDown className="size-3.5 text-muted-foreground" aria-hidden="true" />
-                    </Button>
-                  </PopoverTrigger>
-                  <PopoverContent align="start" aria-label={t('dashboard.icon')} collisionPadding={12} className="max-h-[var(--radix-popover-content-available-height)] overflow-y-auto">
-                    <DashboardIconPicker value={icon} onChange={setIconOverride} />
-                  </PopoverContent>
-                </Popover>
+                <SidebarIconButton kind="dashboard" value={icon} onChange={setIconOverride} />
                 <Input id={`${prefix}-name`} value={name} maxLength={120} onChange={event => setNameOverride(event.target.value)} required />
               </div>
             </div>}

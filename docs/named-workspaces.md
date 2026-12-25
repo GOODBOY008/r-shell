@@ -5,7 +5,7 @@ A workspace saves a set of tabs and the way you arranged them. For example, you 
 ## Save and reopen
 
 1. Open saved connections, local terminals or dashboards. Arrange the splits and select the tab you want to see in each pane.
-2. Choose **Workspaces** in the left sidebar, then **Save current workspace**. Review the tab count, enter a unique name and choose **Save**.
+2. Choose **Workspaces** in the left sidebar, then **Save current workspace**. Review the tab count and enter a unique name. To pick an icon, click the icon beside the name. Choose **Save**.
 3. Click the saved name to open the set. R-Shell keeps existing sessions and unsaved editors open, placing the saved layout alongside them. In an empty window the saved layout fills the available space.
 
 R-Shell restores tab order, split directions and proportions, each pane's selected tab and the focused pane. Visible connections start first. Background connections wait until you select their tabs.
@@ -14,7 +14,11 @@ If an SSH destination or jump host requires [manual login](ssh-authentication.md
 
 If a pending connection changes while the app is running, R-Shell pauses before signing in. This includes changes to the host, port, protocol, linked account name, proxy or jump host, serial device or baud rate. Check the saved profile and choose **Connect** to accept the new settings. The tab menu’s **Reconnect** action performs the same check. A tab waiting for your approval still needs it after restarting the app.
 
-The **…** menu next to a workspace lets you rename or delete it. **Update from current tabs** replaces the saved layout with all eligible tabs in the window, including any open before you loaded the workspace. Deleting a workspace leaves open sessions and saved connections intact.
+## Edit a workspace
+
+Choose **… → Change icon** beside a workspace to preview the same icons available for dashboards. Choose **Save** to apply the change or **Cancel** to discard it. **Default** restores the stacked layers icon. You can change the icon even when no tabs are open.
+
+The **…** menu also lets you rename or delete the workspace. **Update from current tabs** replaces the saved layout with all eligible tabs in the window, including any open before you loaded the workspace. Renaming and updating the layout keep your chosen icon. Deleting a workspace leaves open sessions and saved connections intact.
 
 ## What is saved
 

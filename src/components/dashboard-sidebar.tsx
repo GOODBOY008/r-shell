@@ -10,7 +10,7 @@ import { Label } from './ui/label';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from './ui/dropdown-menu';
 import { DashboardCreateDialog } from './dashboard-create-dialog';
-import { DashboardIcon, DashboardIconPicker } from './dashboard-icon';
+import { SidebarIcon, SidebarIconDialog } from './sidebar-icon';
 
 type DashboardAction = 'rename' | 'changeIcon' | 'delete';
 
@@ -52,13 +52,13 @@ export function DashboardSidebar() {
         const iconColor = runtime.isRunning(board.id) ? 'text-emerald-600 dark:text-emerald-400' : active ? 'text-primary' : 'text-muted-foreground';
         return <div key={board.id} className={`group flex items-center rounded-lg border ${active ? 'bg-primary/8 border-primary/15 text-foreground' : 'border-transparent hover:bg-accent'}`}>
           <button title={board.name} aria-current={active ? 'page' : undefined} className="flex flex-1 min-w-0 items-center gap-2.5 p-2.5 text-left rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => openBoard(board)}>
-            <DashboardIcon icon={board.icon} className={`size-4 shrink-0 ${iconColor}`} />
+            <SidebarIcon kind="dashboard" icon={board.icon} className={`size-4 shrink-0 ${iconColor}`} />
             <span className="min-w-0"><span className="block truncate text-sm font-medium">{board.name}</span><span className="block text-xs text-muted-foreground">{t(`dashboard.states.${runtime.collectionState(board.id)}`)}</span></span>
           </button>
           <DropdownMenu><DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="size-7 mr-1" aria-label={t('dashboard.actions', { name: board.name })}><MoreHorizontal className="size-4" /></Button></DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               <DropdownMenuItem onSelect={() => edit('rename', board)}><Pencil className="size-4" />{t('dashboard.rename')}</DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => edit('changeIcon', board)}><Shapes className="size-4" />{t('dashboard.changeIcon')}</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => edit('changeIcon', board)}><Shapes className="size-4" />{t('sidebar.changeIcon')}</DropdownMenuItem>
               <DropdownMenuItem onSelect={() => { try { const copy = copyDashboard(board, t('dashboard.copyName', { name: board.name })); saveBoard(copy); openBoard(copy); } catch { setError(true); } }}><Copy className="size-4" />{t('dashboard.copy')}</DropdownMenuItem>
               <DropdownMenuItem className="text-destructive" onSelect={() => edit('delete', board)}><Trash2 className="size-4" />{t('common.delete')}</DropdownMenuItem>
             </DropdownMenuContent>
@@ -71,25 +71,21 @@ export function DashboardSidebar() {
     <div className="p-3 border-t shrink-0"><Button variant="outline" size="sm" className="w-full min-w-0 justify-start text-xs" title={t('dashboard.templates.browse')} disabled={storageError} onClick={() => setCreating(true)}><LayoutTemplate className="size-4 shrink-0 text-primary" /><span className="truncate">{t('dashboard.templates.browse')}</span></Button></div>
     {error && !dialog && <p role="alert" className="p-3 text-xs text-destructive">{t('dashboard.saveError')}</p>}
     {creating && <DashboardCreateDialog onClose={() => setCreating(false)} />}
-    {dialog && <Dialog open onOpenChange={open => { if (!open) setDialog(undefined); }}><DialogContent className={`!inset-0 !m-auto !translate-x-0 !translate-y-0 h-fit max-h-[calc(100vh-2rem)] overflow-auto ${dialog.mode === 'changeIcon' ? 'sm:max-w-sm' : 'sm:max-w-md'}`}>
+    {dialog?.mode === 'changeIcon' ? (
+      <SidebarIconDialog kind="dashboard" name={dialog.board.name} value={dialog.board.icon}
+        onChange={icon => edit('changeIcon', { ...dialog.board, icon })}
+        onSave={commit} onCancel={() => setDialog(undefined)}
+        error={error ? t('dashboard.saveError') : undefined} />
+    ) : dialog && <Dialog open onOpenChange={open => { if (!open) setDialog(undefined); }}><DialogContent className="!inset-0 !m-auto !translate-x-0 !translate-y-0 h-fit max-h-[calc(100vh-2rem)] overflow-auto sm:max-w-md">
       <DialogHeader>
         <DialogTitle>{t(`dashboard.${dialog.mode}`)}</DialogTitle>
-        {dialog.mode === 'changeIcon' ? (
-          <DialogDescription className="flex min-w-0 items-center gap-2">
-            <DashboardIcon icon={dialog.board.icon} className="size-4 shrink-0 text-primary" />
-            <span className="truncate" title={dialog.board.name}>{dialog.board.name}</span>
-          </DialogDescription>
-        ) : (
-          <DialogDescription>{dialog.mode === 'delete' ? t('dashboard.deleteConfirm', { name: dialog.board.name }) : t('dashboard.nameHelp')}</DialogDescription>
-        )}
+        <DialogDescription>{dialog.mode === 'delete' ? t('dashboard.deleteConfirm', { name: dialog.board.name }) : t('dashboard.nameHelp')}</DialogDescription>
       </DialogHeader>
       <form onSubmit={event => { event.preventDefault(); commit(); }} className="space-y-4">
         {dialog.mode === 'rename' && <div className="space-y-2"><Label htmlFor="dashboard-name">{t('dashboard.name')}</Label>
           <Input id="dashboard-name" value={dialog.board.name} maxLength={120} autoFocus required
             onChange={event => edit('rename', { ...dialog.board, name: event.target.value })} />
         </div>}
-        {dialog.mode === 'changeIcon' && <DashboardIconPicker value={dialog.board.icon}
-          onChange={icon => edit('changeIcon', { ...dialog.board, icon })} />}
         {error && <p role="alert" className="text-sm text-destructive">{t('dashboard.saveError')}</p>}
         <DialogFooter><Button type="button" variant="outline" onClick={() => setDialog(undefined)}>{t('common.cancel')}</Button><Button type="submit" disabled={dialog.mode === 'rename' && !dialog.board.name.trim()} variant={dialog.mode === 'delete' ? 'destructive' : 'default'}>{t(dialog.mode === 'delete' ? 'common.delete' : 'common.save')}</Button></DialogFooter>
       </form>

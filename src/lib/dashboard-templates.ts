@@ -1,5 +1,6 @@
 import type { TFunction } from 'i18next';
-import { isCommandWidget, newDashboard, newDashboardNote, newDashboardSource, newDashboardWidget, type Dashboard, type DashboardIconId } from './dashboard-config';
+import { isCommandWidget, newDashboard, newDashboardNote, newDashboardSource, newDashboardWidget, type Dashboard } from './dashboard-config';
+import type { SidebarIconId } from './sidebar-icons';
 import type { MonitorDisplayConfig } from './monitor-config';
 import type english from '../locales/en.json';
 
@@ -11,7 +12,7 @@ interface TemplateSource { key: keyof TemplateLabels['sources']; command: string
 interface TemplateCard { key: keyof TemplateLabels['cards']; source: TemplateSource['key']; display: MonitorDisplayConfig['display']; paths?: (keyof TemplateLabels['fields'])[]; unit?: string; decimals?: number; tableFormat?: MonitorDisplayConfig['tableFormat'] }
 interface TemplateNote { key: keyof TemplateLabels['notes']; format: 'text' | 'markdown' }
 export interface DashboardTemplateBlock { id: DashboardTemplateBlockId; sources: TemplateSource[]; cards: TemplateCard[]; notes?: TemplateNote[] }
-export interface DashboardTemplate { id: DashboardTemplateId; icon: DashboardIconId; category: DashboardTemplateCategory; blocks: DashboardTemplateBlockId[] }
+export interface DashboardTemplate { id: DashboardTemplateId; icon: SidebarIconId; category: DashboardTemplateCategory; blocks: DashboardTemplateBlockId[] }
 export type DashboardTemplateBindings = Partial<Record<DashboardTemplateBlockId, string[]>>;
 
 // Capture command failures before parsing so unavailable tools cannot become a healthy zero.
@@ -164,7 +165,7 @@ export const DASHBOARD_TEMPLATES: DashboardTemplate[] = [
   { id: 'blank', icon: 'dashboard', category: 'custom', blocks: [] },
 ];
 
-export function dashboardTemplateIcon(templates: DashboardTemplate[]): DashboardIconId {
+export function dashboardTemplateIcon(templates: DashboardTemplate[]): SidebarIconId {
   return templates.length === 1 ? templates[0].icon : 'layers';
 }
 
