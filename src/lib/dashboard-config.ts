@@ -1,4 +1,5 @@
 import type { ConnectionData } from './connection-storage';
+import type english from '../locales/en.json';
 import { newCommandMonitor, validMonitorDisplay, type MonitorColumns, type MonitorDisplayConfig } from './monitor-config';
 import { monitorPath, MonitorParseError } from './monitor-data';
 
@@ -36,9 +37,12 @@ export const isCommandWidget = (widget: DashboardWidget): widget is DashboardCom
 export type DashboardBreakpoint = 'wide' | 'medium' | 'narrow';
 export interface DashboardCardLayout { x: number; y: number; w: number; h: number }
 export const DASHBOARD_GRID_COLUMNS: Record<DashboardBreakpoint, number> = { wide: 12, medium: 8, narrow: 4 };
+export type DashboardIconId = keyof typeof english.dashboard.icons;
 export interface Dashboard {
   id: string;
   name: string;
+  /** Keep unrecognized IDs readable when opening a newer set of icons. */
+  icon?: string;
   columns: MonitorColumns;
   paused: boolean;
   sources: CommandDataSource[];
@@ -100,6 +104,7 @@ export function validDashboardWidget(value: unknown): value is DashboardWidget {
 function uniqueIds(items: { id: string }[]) { return new Set(items.map(item => item.id)).size === items.length; }
 export function validDashboard(value: unknown): value is Dashboard {
   if (!record(value) || !name(value.id) || !name(value.name) || ![1, 2, 3].includes(value.columns as number)
+    || (value.icon !== undefined && typeof value.icon !== 'string')
     || typeof value.paused !== 'boolean' || !Array.isArray(value.sources) || !value.sources.every(validDashboardSource)
     || !Array.isArray(value.widgets) || !value.widgets.every(validDashboardWidget)) return false;
   const sources = value.sources;

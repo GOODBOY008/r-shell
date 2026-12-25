@@ -65,7 +65,7 @@ first-merge review after recovering any interrupted local apply.
   terminal/editor appearance and background images (existing 5 MiB image limit).
 - Monitor definitions, per-connection monitor overrides, dashboard sources,
   widgets, notes and responsive layouts. New or changed commands/targets remain
-  disabled or paused on the receiving device until enabled there. Enabled/paused
+  disabled or paused on the receiving device until enabled there. Dashboard icons,
   execution state and collected history remain local.
 - Optionally, saved passwords and passphrases, including jump-host credentials.
   Disabling this option stops credential transfers on this device; it does not

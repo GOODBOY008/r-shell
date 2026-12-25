@@ -1,6 +1,6 @@
 import React, { useCallback, useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronRight, ChevronDown, Folder, FolderOpen, FolderSync, FolderLock, Globe, Link, Star, Monitor, MonitorUp, ScreenShare, Server, HardDrive, Plus, Pencil, Copy, Trash2, FolderPlus, FolderEdit, Zap, Clock, Search, X, ArrowUpRight, FileDown, KeyRound } from 'lucide-react';
+import { ChevronRight, ChevronDown, Folder, FolderOpen, Link, Star, Monitor, Plus, Pencil, Copy, Trash2, FolderPlus, FolderEdit, Zap, Clock, Search, X, ArrowUpRight, FileDown, KeyRound } from 'lucide-react';
 import { Button } from './ui/button';
 import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { Badge } from './ui/badge';
@@ -38,10 +38,11 @@ import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { ConnectionStorageManager, type ConnectionTreeNode as ConnectionNode } from '../lib/connection-storage';
 import type { RecentConnection } from '../lib/use-recent-connections';
 import { savedWebAddress } from '../lib/use-web-launcher';
-import { DEFAULT_BAUD_RATE, isStreamProtocol, isSupportedProtocol } from '../lib/protocol-config';
+import { connectionProtocolHint, connectionProtocolLabel, DEFAULT_BAUD_RATE, isStreamProtocol, isSupportedProtocol } from '../lib/protocol-config';
 import { SshConfigImportDialog } from './ssh-config-import-dialog';
 import { SharedCredentialManager } from './shared-credential-manager';
 import { FolderCredentialMenu } from './folder-credential-menu';
+import { ConnectionProtocolIcon } from './connection-protocol-icon';
 import { ConnectionNotes } from './connection-notes';
 import {
   applyCollapsedState,
@@ -212,9 +213,8 @@ export function ConnectionManager({
   const [renameFolderNewName, setRenameFolderNewName] = useState('');
 
   // Drag and drop state (pointer-based — HTML5 DnD is unusable in WKWebView)
-  const [draggedItem, setDraggedItem] = useState<{ node: ConnectionNode; type: 'connection' | 'folder' } | null>(null);
   const [dropTarget, setDropTarget] = useState<{ nodeId: string; position: DropPosition } | null>(null);
-  const [dragGhost, setDragGhost] = useState<{ x: number; y: number; name: string; type: 'connection' | 'folder' } | null>(null);
+  const [dragGhost, setDragGhost] = useState<{ x: number; y: number; node: ConnectionNode } | null>(null);
   const suppressClickRef = useRef(false);
   const treeContainerRef = useRef<HTMLDivElement>(null);
   const currentRowRef = useRef<HTMLDivElement>(null);
@@ -569,11 +569,10 @@ export function ConnectionManager({
         if (Math.abs(dx) + Math.abs(dy) < DRAG_THRESHOLD) return;
         dragging = true;
         suppressClickRef.current = true;
-        setDraggedItem({ node, type: node.type });
         document.body.style.userSelect = 'none';
       }
 
-      setDragGhost({ x: ev.clientX, y: ev.clientY, name: node.name, type: node.type });
+      setDragGhost({ x: ev.clientX, y: ev.clientY, node });
       updateDropTargetFromPoint(ev.clientX, ev.clientY, node);
 
       // Auto-scroll the tree near vertical edges
@@ -605,7 +604,6 @@ export function ConnectionManager({
         }
       }
 
-      setDraggedItem(null);
       setDropTarget(null);
       setDragGhost(null);
       // Release click suppression after the synthetic click has fired
@@ -734,35 +732,6 @@ export function ConnectionManager({
     setConnections(next);
   };
 
-  const getIcon = (node: ConnectionNode) => {
-    if (node.type === 'folder') {
-      return node.isExpanded ? <FolderOpen className="w-4 h-4" /> : <Folder className="w-4 h-4" />;
-    }
-
-    switch (node.protocol) {
-      case 'WEB':
-        return <Globe className="w-4 h-4 text-primary" />;
-      case 'SSH':
-        return <Server className="w-4 h-4 text-primary" />;
-      case 'RDP':
-        return <MonitorUp className="w-4 h-4 text-sky-600 dark:text-sky-400" />;
-      case 'VNC':
-        return <ScreenShare className="w-4 h-4 text-violet-600 dark:text-violet-400" />;
-      case 'FTP':
-        return <FolderSync className="w-4 h-4 text-amber-600 dark:text-amber-400" />;
-      case 'SFTP':
-        return <FolderLock className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />;
-      case 'CMD':
-      case 'PowerShell':
-      case 'Shell':
-        return <Monitor className="w-4 h-4 text-blue-500" />;
-      case 'WSL':
-        return <HardDrive className="w-4 h-4 text-orange-500" />;
-      default:
-        return <Monitor className="w-4 h-4" />;
-    }
-  };
-
   const nodeLabel = (node: ConnectionNode) =>
     node.type === 'folder' && node.path === 'All Connections'
       ? t('connectionManager.folder.allConnections')
@@ -771,7 +740,7 @@ export function ConnectionManager({
   // Filter a derived tree so searching never overwrites saved folder expansion.
   const filterNodes = (nodes: ConnectionNode[]): ConnectionNode[] => nodes.flatMap(node => {
     const tags = Array.isArray(node.tags) ? node.tags : [];
-    const matches = [nodeLabel(node), node.name, node.host, node.username, node.protocol, node.webOrigin, ...tags]
+    const matches = [nodeLabel(node), node.name, node.host, node.username, connectionProtocolHint(node), node.webOrigin, ...tags]
       .some(value => typeof value === 'string' && value.toLocaleLowerCase().includes(query));
     const children = node.children ? filterNodes(node.children) : undefined;
     if (matches) return [{ ...node, children: node.children?.map(expandForSearch), isExpanded: true }];
@@ -796,7 +765,7 @@ export function ConnectionManager({
     const isSelected = selectedConnectionId === node.id;
     const isCurrent = node.type === 'connection' && currentConnectionId === node.id;
     const isConnected = node.type === 'connection' && node.isConnected;
-    const isDragging = draggedItem?.node.id === node.id;
+    const isDragging = dragGhost?.node.id === node.id;
     const isDropBefore = dropTarget?.nodeId === node.id && dropTarget.position === 'before';
     const isDropAfter = dropTarget?.nodeId === node.id && dropTarget.position === 'after';
     const isDropInside = dropTarget?.nodeId === node.id && dropTarget.position === 'inside';
@@ -882,6 +851,7 @@ export function ConnectionManager({
           type="button"
           className="flex min-w-0 flex-1 items-center gap-2 rounded text-left"
           aria-label={label}
+          aria-description={connectionProtocolHint(node)}
           title={address ? `${label} · ${address}` : label}
           aria-current={isCurrent || undefined}
           aria-pressed={isSelected}
@@ -897,7 +867,11 @@ export function ConnectionManager({
               {node.favorite && <Star className="size-3 fill-current text-amber-500" />}
             </span>
           )}
-          <span className="shrink-0 text-muted-foreground">{getIcon(node)}</span>
+          {node.type === 'folder'
+            ? node.isExpanded
+              ? <FolderOpen className="size-4 shrink-0 text-muted-foreground" />
+              : <Folder className="size-4 shrink-0 text-muted-foreground" />
+            : <ConnectionProtocolIcon connection={node} />}
           <span className="min-w-0 flex-1">
             <span className={cn('block truncate', isCurrent ? 'font-semibold' : 'font-medium')} style={connectionNameStyle}>{label}</span>
             {showConnectionHost && node.type === 'connection' && address && (
@@ -1077,9 +1051,7 @@ export function ConnectionManager({
                       onClick={() => onQuickConnect?.(conn.id)}
                       className="flex min-h-7 items-start gap-2 py-1 cursor-pointer"
                     >
-                      {conn.protocol === 'WEB'
-                        ? <Globe className="size-3.5 mt-0.5 text-muted-foreground shrink-0" />
-                        : <Server className="size-3.5 mt-0.5 text-muted-foreground shrink-0" />}
+                      <ConnectionProtocolIcon connection={conn} className="mt-0.5 size-3.5" />
                       <div className="flex-1 min-w-0">
                         <div className="font-medium truncate" style={connectionNameStyle}>{conn.name}</div>
                         {showConnectionHost && (
@@ -1172,6 +1144,7 @@ export function ConnectionManager({
                   onClick={() => onReattachSession?.(session)}
                   title={t('connectionManager.reattachSession')}
                 >
+                  <ConnectionProtocolIcon connection={session} className="size-3.5" />
                   <div className="flex-1 min-w-0">
                     <div className="font-medium truncate" style={connectionNameStyle}>{session.name}</div>
                     {showConnectionHost && session.host && (
@@ -1240,7 +1213,8 @@ export function ConnectionManager({
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium">{t('connectionDetails.type')}</span>
                   <Badge variant="outline" className="text-xs py-0 px-1 h-5">
-                    {selectedConnection.protocol}
+                    <ConnectionProtocolIcon connection={selectedConnection} className="size-3" />
+                    {connectionProtocolLabel(selectedConnection)}
                   </Badge>
                 </div>
 
@@ -1308,7 +1282,7 @@ export function ConnectionManager({
                     {selectedWeb ? t('webConnection.tree.direct')
                       : selectedConnection.protocol && !isSupportedProtocol(selectedConnection.protocol)
                       ? t('connectionDialog.unsupportedProtocol', { protocol: selectedConnection.protocol })
-                      : selectedConnection.protocol}
+                      : connectionProtocolLabel(selectedConnection)}
                   </span>
                 </div>
 
@@ -1407,8 +1381,8 @@ export function ConnectionManager({
         className="fixed z-50 pointer-events-none flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-border bg-popover text-popover-foreground shadow-md text-sm"
         style={{ left: dragGhost.x + 12, top: dragGhost.y + 12 }}
       >
-        {dragGhost.type === 'folder' ? <Folder className="w-3.5 h-3.5" /> : <Server className="w-3.5 h-3.5 text-primary" />}
-        <span className="max-w-[160px] truncate">{dragGhost.name}</span>
+        {dragGhost.node.type === 'folder' ? <Folder className="size-3.5" /> : <ConnectionProtocolIcon connection={dragGhost.node} className="size-3.5" />}
+        <span className="max-w-[160px] truncate">{dragGhost.node.name}</span>
       </div>
     )}
     </>

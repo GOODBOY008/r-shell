@@ -522,7 +522,11 @@ export function buildStorageImage(snapshot: SyncSnapshot, before: StorageImage, 
     const old = oldBoards.find(b => b.id === identity);
     const executeSignature = (sources: unknown) => array(sources).map(source => pick(source, ['connectionIds', 'command', 'intervalSeconds', 'timeoutSeconds']));
     const targetsChanged = array(row.sources).some(source => (source.connectionIds as string[]).some(c => changedTargets.has(c)));
-    return { ...row, id: identity, paused: !old || targetsChanged || stable(executeSignature(old.sources)) !== stable(executeSignature(row.sources)) ? true : old.paused };
+    // Preserve the local icon without adding a field older sync clients reject.
+    return {
+      ...row, id: identity, icon: typeof old?.icon === 'string' ? old.icon : undefined,
+      paused: !old || targetsChanged || stable(executeSignature(old.sources)) !== stable(executeSignature(row.sources)) ? true : old.paused,
+    };
   });
   return Object.fromEntries([
     [CONFIG_KEYS[0], JSON.stringify(connections)], [CONFIG_KEYS[1], JSON.stringify(folders)], [CONFIG_KEYS[2], JSON.stringify(profiles)],

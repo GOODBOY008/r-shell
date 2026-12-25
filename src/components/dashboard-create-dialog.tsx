@@ -1,16 +1,17 @@
 import { useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Activity, ArrowRight, Box, Check, ChevronDown, Cpu, FilePlus2, FileText, HardDrive, Layers, LayoutTemplate, Network, Search, Server, Settings2 } from 'lucide-react';
-import { DASHBOARD_TEMPLATES, appendDashboardTemplate, dashboardFromTemplates, planDashboardTemplates, type DashboardTemplateBindings, type DashboardTemplateCategory, type DashboardTemplateId } from '@/lib/dashboard-templates';
-import { DASHBOARD_NEW_CONNECTION_EVENT, isDashboardConnection, type Dashboard } from '@/lib/dashboard-config';
+import { ArrowRight, Check, ChevronDown, LayoutTemplate, Search } from 'lucide-react';
+import { DASHBOARD_TEMPLATES, appendDashboardTemplate, dashboardFromTemplates, dashboardTemplateIcon, planDashboardTemplates, type DashboardTemplateBindings, type DashboardTemplateCategory, type DashboardTemplateId } from '@/lib/dashboard-templates';
+import { DASHBOARD_NEW_CONNECTION_EVENT, isDashboardConnection, type Dashboard, type DashboardIconId } from '@/lib/dashboard-config';
 import { useDashboards } from '@/lib/use-dashboards';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
+import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 import { DashboardConnectionPicker } from './dashboard-connection-picker';
+import { DashboardIcon, DashboardIconPicker } from './dashboard-icon';
 
-const icons = { linux: Server, docker: Box, storage: HardDrive, processes: Activity, network: Network, services: Settings2, gpu: Cpu, runbook: FileText, mixed: Layers, blank: FilePlus2 };
 const categories: Array<DashboardTemplateCategory | 'all'> = ['all', 'system', 'workloads', 'operations', 'mixed', 'custom'];
 
 export function DashboardCreateDialog({ board, onClose }: { board?: Dashboard; onClose: () => void }) {
@@ -21,6 +22,7 @@ export function DashboardCreateDialog({ board, onClose }: { board?: Dashboard; o
   const [combine, setCombine] = useState(false);
   const [libraryExpanded, setLibraryExpanded] = useState(true);
   const [nameOverride, setNameOverride] = useState<string | null>(null);
+  const [iconOverride, setIconOverride] = useState<DashboardIconId>();
   const [bindings, setBindings] = useState<DashboardTemplateBindings>({});
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState<DashboardTemplateCategory | 'all'>('all');
@@ -33,6 +35,7 @@ export function DashboardCreateDialog({ board, onClose }: { board?: Dashboard; o
   const plan = planDashboardTemplates(templates, validBindings);
   const title = selection.length === 1 ? t(`dashboard.templates.${selection[0]}.name`) : t('dashboard.templates.composedName');
   const name = nameOverride ?? title;
+  const icon = iconOverride ?? dashboardTemplateIcon(templates);
   const ready = selection.length > 0 && !!(board?.name ?? name).trim() && plan.missing.length === 0;
   const query = search.trim().toLocaleLowerCase();
   const filtered = DASHBOARD_TEMPLATES.filter(item => (!board || item.id !== 'blank') && (category === 'all' || item.category === category)
@@ -48,7 +51,7 @@ export function DashboardCreateDialog({ board, onClose }: { board?: Dashboard; o
     if (!ready) return;
     try {
       const created = dashboardFromTemplates(templates, board?.name ?? name, validBindings, board?.paused ?? paused, t);
-      const next = board ? appendDashboardTemplate(board, created) : created;
+      const next = board ? appendDashboardTemplate(board, created) : { ...created, icon };
       saveBoard(next); openBoard(next); onClose();
     } catch { setError(true); }
   };
@@ -69,9 +72,9 @@ export function DashboardCreateDialog({ board, onClose }: { board?: Dashboard; o
             </div>
             <div className="p-2 space-y-1 min-h-0 overflow-y-auto">
               {filtered.map(item => {
-                const Icon = icons[item.id]; const selected = selection.includes(item.id);
+                const selected = selection.includes(item.id);
                 return <button key={item.id} type="button" aria-pressed={selected} onClick={() => select(item.id)} className={`w-full text-left rounded-lg border p-3 flex gap-2.5 items-start transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${selected ? 'border-primary/40 bg-primary/5 shadow-xs' : 'border-transparent hover:bg-accent'}`}>
-                  <Icon className={`size-4 shrink-0 mt-0.5 ${selected ? 'text-primary' : 'text-muted-foreground'}`} /><span className="min-w-0 flex-1"><span className="block text-sm font-medium">{t(`dashboard.templates.${item.id}.name`)}</span><span className="block text-xs text-muted-foreground mt-1 leading-relaxed">{t(`dashboard.templates.${item.id}.short`)}</span></span>{selected && <Check className="size-3.5 shrink-0 text-primary mt-1" />}
+                  <DashboardIcon icon={item.icon} className={`size-4 shrink-0 mt-0.5 ${selected ? 'text-primary' : 'text-muted-foreground'}`} /><span className="min-w-0 flex-1"><span className="block text-sm font-medium">{t(`dashboard.templates.${item.id}.name`)}</span><span className="block text-xs text-muted-foreground mt-1 leading-relaxed">{t(`dashboard.templates.${item.id}.short`)}</span></span>{selected && <Check className="size-3.5 shrink-0 text-primary mt-1" />}
                 </button>;
               })}
               {!filtered.length && <p className="text-xs text-muted-foreground p-3">{t('dashboard.templates.noResults')}</p>}
@@ -84,7 +87,24 @@ export function DashboardCreateDialog({ board, onClose }: { board?: Dashboard; o
               <p className="text-xs text-muted-foreground mt-3" aria-live="polite">{t('dashboard.templates.selectionSummary', { cards: plan.cards.length + plan.notes.length, sources: plan.sources.length, hosts: new Set(plan.sources.flatMap(source => source.connectionIds)).size })}</p>
               {plan.blocks.length > 1 && <p className="text-xs text-muted-foreground mt-2">{t('dashboard.templates.sharedHelp')}</p>}
             </div>
-            {!board && <div className="space-y-2"><Label htmlFor={`${prefix}-name`}>{t('dashboard.name')}</Label><Input id={`${prefix}-name`} value={name} maxLength={120} onChange={event => setNameOverride(event.target.value)} required /></div>}
+            {!board && <div className="space-y-2">
+              <Label htmlFor={`${prefix}-name`}>{t('dashboard.name')}</Label>
+              <div className="flex gap-2">
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <Button type="button" variant="outline" className="gap-1.5" title={t('dashboard.icon')}
+                      aria-label={t('dashboard.icon')} aria-description={t(`dashboard.icons.${icon}`)}>
+                      <DashboardIcon icon={icon} className="size-4 text-primary" />
+                      <ChevronDown className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent align="start" aria-label={t('dashboard.icon')} collisionPadding={12} className="max-h-[var(--radix-popover-content-available-height)] overflow-y-auto">
+                    <DashboardIconPicker value={icon} onChange={setIconOverride} />
+                  </PopoverContent>
+                </Popover>
+                <Input id={`${prefix}-name`} value={name} maxLength={120} onChange={event => setNameOverride(event.target.value)} required />
+              </div>
+            </div>}
             {plan.blocks.map(block => {
               const copyFrom = plan.blocks.find(other => other.id !== block.id && (validBindings[other.id]?.length ?? 0) > 0);
               return <section key={block.id} className="rounded-lg border p-4 space-y-3 min-w-0" aria-label={t(`dashboard.templates.${block.id}.name`)}>

@@ -1,5 +1,5 @@
 import type { TFunction } from 'i18next';
-import { isCommandWidget, newDashboard, newDashboardNote, newDashboardSource, newDashboardWidget, type Dashboard } from './dashboard-config';
+import { isCommandWidget, newDashboard, newDashboardNote, newDashboardSource, newDashboardWidget, type Dashboard, type DashboardIconId } from './dashboard-config';
 import type { MonitorDisplayConfig } from './monitor-config';
 import type english from '../locales/en.json';
 
@@ -11,7 +11,7 @@ interface TemplateSource { key: keyof TemplateLabels['sources']; command: string
 interface TemplateCard { key: keyof TemplateLabels['cards']; source: TemplateSource['key']; display: MonitorDisplayConfig['display']; paths?: (keyof TemplateLabels['fields'])[]; unit?: string; decimals?: number; tableFormat?: MonitorDisplayConfig['tableFormat'] }
 interface TemplateNote { key: keyof TemplateLabels['notes']; format: 'text' | 'markdown' }
 export interface DashboardTemplateBlock { id: DashboardTemplateBlockId; sources: TemplateSource[]; cards: TemplateCard[]; notes?: TemplateNote[] }
-export interface DashboardTemplate { id: DashboardTemplateId; category: DashboardTemplateCategory; blocks: DashboardTemplateBlockId[] }
+export interface DashboardTemplate { id: DashboardTemplateId; icon: DashboardIconId; category: DashboardTemplateCategory; blocks: DashboardTemplateBlockId[] }
 export type DashboardTemplateBindings = Partial<Record<DashboardTemplateBlockId, string[]>>;
 
 // Capture command failures before parsing so unavailable tools cannot become a healthy zero.
@@ -152,17 +152,21 @@ NF { gsub(/[[:space:]]/,"",$1); gsub(/[[:space:]]/,"",$2)
 ];
 
 export const DASHBOARD_TEMPLATES: DashboardTemplate[] = [
-  { id: 'linux', category: 'system', blocks: ['linux'] },
-  { id: 'docker', category: 'workloads', blocks: ['docker'] },
-  { id: 'storage', category: 'system', blocks: ['storage'] },
-  { id: 'processes', category: 'system', blocks: ['processes'] },
-  { id: 'network', category: 'system', blocks: ['network'] },
-  { id: 'services', category: 'operations', blocks: ['services'] },
-  { id: 'gpu', category: 'workloads', blocks: ['gpu'] },
-  { id: 'runbook', category: 'operations', blocks: ['runbook'] },
-  { id: 'mixed', category: 'mixed', blocks: ['linux', 'docker', 'runbook'] },
-  { id: 'blank', category: 'custom', blocks: [] },
+  { id: 'linux', icon: 'server', category: 'system', blocks: ['linux'] },
+  { id: 'docker', icon: 'container', category: 'workloads', blocks: ['docker'] },
+  { id: 'storage', icon: 'storage', category: 'system', blocks: ['storage'] },
+  { id: 'processes', icon: 'activity', category: 'system', blocks: ['processes'] },
+  { id: 'network', icon: 'network', category: 'system', blocks: ['network'] },
+  { id: 'services', icon: 'settings', category: 'operations', blocks: ['services'] },
+  { id: 'gpu', icon: 'cpu', category: 'workloads', blocks: ['gpu'] },
+  { id: 'runbook', icon: 'notes', category: 'operations', blocks: ['runbook'] },
+  { id: 'mixed', icon: 'layers', category: 'mixed', blocks: ['linux', 'docker', 'runbook'] },
+  { id: 'blank', icon: 'dashboard', category: 'custom', blocks: [] },
 ];
+
+export function dashboardTemplateIcon(templates: DashboardTemplate[]): DashboardIconId {
+  return templates.length === 1 ? templates[0].icon : 'layers';
+}
 
 export function dashboardTemplateBlocks(templates: DashboardTemplate[]): DashboardTemplateBlock[] {
   return [...new Set(templates.flatMap(template => template.blocks))].map(id => DASHBOARD_TEMPLATE_BLOCKS.find(block => block.id === id)!);
@@ -215,7 +219,7 @@ export function dashboardFromTemplates(templates: DashboardTemplate[], name: str
     fields: card.paths ? card.paths.map(path => ({ path, label: t(`dashboard.templates.fields.${path}`) })) : [{ path: '', label: '' }],
     unit: card.unit ?? '', decimals: card.decimals ?? 1, ...(card.tableFormat ? { tableFormat: card.tableFormat } : {}),
   }));
-  return { ...newDashboard(name.trim()), paused, sources, widgets: [...widgets, ...plan.notes.map(note => ({
+  return { ...newDashboard(name.trim()), icon: dashboardTemplateIcon(templates), paused, sources, widgets: [...widgets, ...plan.notes.map(note => ({
     ...newDashboardNote(), name: t(`dashboard.templates.notes.${note.key}.name`), format: note.format, content: t(`dashboard.templates.notes.${note.key}.content`),
   }))] };
 }

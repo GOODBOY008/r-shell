@@ -10,9 +10,10 @@ describe('dashboard configuration', () => {
     expect(loadDashboardStore().version).toBe(3);
     expect(localStorage.getItem(DASHBOARD_STORAGE_KEY)).toBe(raw);
     const note = { ...newDashboardNote(), name: 'Runbook', content: '# Hello\n\nKeep  spaces', layouts: { wide: { x: 0, y: 0, w: 12, h: 6 } } };
-    const next = { ...board, widgets: [note] };
+    const next = { ...board, icon: 'notes', widgets: [note] };
     saveDashboard(next); expect(loadDashboardStore().dashboards[0]).toEqual(next);
     const copy = copyDashboard(next, 'Copy');
+    expect(copy.icon).toBe('notes');
     expect(copy.sources).toEqual([]); expect(copy.widgets[0]).toMatchObject({ kind: 'note', content: note.content, layouts: note.layouts });
     expect(copy.widgets[0].id).not.toBe(note.id); expect(copy.widgets[0]).not.toHaveProperty('sourceId');
   });

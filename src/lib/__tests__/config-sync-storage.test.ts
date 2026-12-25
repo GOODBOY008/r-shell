@@ -456,6 +456,20 @@ describe('portable configuration projection', () => {
     expect(restored.jumpHosts[0].password).toBeUndefined(); expect(restored.jumpHosts[0].privateKeyPath).toBeUndefined();
   });
 
+  it('preserves local dashboard icons by identity across sync, even when the name changes', () => {
+    const board = { ...newDashboard('Fleet'), icon: 'server' };
+    localStorage.setItem('r-shell-dashboards', JSON.stringify({ version: 3, dashboards: [board] }));
+    const records = captureConfig();
+    const remote = records[`dashboards/${board.id}`] as { name: string };
+    expect(remote).not.toHaveProperty('icon');
+    records['dashboards/other'] = { ...remote };
+    remote.name = 'Renamed';
+    const after = buildStorageImage(snapshot(records), readStorageImage(), false);
+    const { dashboards } = JSON.parse(after['r-shell-dashboards']!);
+    expect(dashboards[0]).toMatchObject({ id: board.id, name: 'Renamed', icon: 'server' });
+    expect(dashboards[1]).not.toHaveProperty('icon');
+  });
+
   it('pauses new or changed monitor commands and dashboards, but preserves layout-only edits', () => {
     localStorage.setItem('r-shell-connections', JSON.stringify([conn()]));
     const monitor = { ...newCommandMonitor(), name: 'Load', command: 'uptime' };

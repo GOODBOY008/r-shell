@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Activity, AlertTriangle, Check, ChevronDown, Copy, Eye, EyeOff, FileText, GripVertical, Hash, LayoutDashboard, LayoutTemplate, MoreHorizontal, Pause, Pencil, Play, Plus, RotateCcw, Settings2, Table2, TerminalSquare, Trash2, Undo2 } from 'lucide-react';
+import { Activity, AlertTriangle, Check, ChevronDown, Copy, Eye, EyeOff, FileText, GripVertical, Hash, LayoutTemplate, MoreHorizontal, Pause, Pencil, Play, Plus, RotateCcw, Settings2, Table2, TerminalSquare, Trash2, Undo2 } from 'lucide-react';
 import { useDashboards, useDashboardRuntime } from '@/lib/use-dashboards';
 import { isCommandWidget, newDashboardSource, type CommandDataSource, type Dashboard, type DashboardBreakpoint, type DashboardCommandWidget, type DashboardNoteWidget } from '@/lib/dashboard-config';
 import { adjustDashboardCard, dashboardGridKey, dashboardLayout, dashboardLayoutSnapshot, resetDashboardLayout, restoreDashboardLayout, type DashboardLayoutSnapshot } from '@/lib/dashboard-layout';
@@ -12,6 +12,7 @@ import { DashboardEditor } from './dashboard-editor';
 import { DashboardConnectionStatus, DashboardValue } from './dashboard-value';
 import { dashboardConnectionLabel } from '@/lib/dashboard-labels';
 import { DashboardCreateDialog } from './dashboard-create-dialog';
+import { DashboardIcon } from './dashboard-icon';
 import { DashboardGrid } from './dashboard-grid';
 import { DashboardNote } from './dashboard-note';
 import { DashboardNoteEditor } from './dashboard-note-editor';
@@ -83,7 +84,7 @@ export function DashboardView({ dashboardId, visible = true }: { dashboardId: st
       </div></div>}
     </header>
     <div className="flex-1 min-h-0 overflow-auto p-4 sm:p-5" data-dashboard-viewport>
-      {!board.widgets.length ? <div className="flex min-h-80 flex-col items-center justify-center text-center gap-5 rounded-xl border border-dashed p-6 bg-card/50"><div className="size-14 grid place-items-center rounded-2xl bg-primary/8"><LayoutDashboard className="size-7 text-primary" /></div><div><h2 className="font-semibold">{t('dashboard.emptyBoard')}</h2><p className="text-sm text-muted-foreground mt-2 max-w-md leading-relaxed">{t('dashboard.templates.emptyHelp')}</p></div><div className="flex flex-wrap justify-center gap-2"><Button onClick={() => setTemplates(true)}><LayoutTemplate className="size-4" />{t('dashboard.templates.browse')}</Button>{addCard(true)}</div></div> : <DashboardGrid board={board} editing={editing} onLayout={commitLayout} onBreakpoint={setBreakpoint} onResizeKey={(id, view, dx, dy) => commitLayout(adjustDashboardCard(board, view, id, 'resize', dx, dy))}>
+      {!board.widgets.length ? <div className="flex min-h-80 flex-col items-center justify-center text-center gap-5 rounded-xl border border-dashed p-6 bg-card/50"><div className="size-14 grid place-items-center rounded-2xl bg-primary/8"><DashboardIcon icon={board.icon} className="size-7 text-primary" /></div><div><h2 className="font-semibold">{t('dashboard.emptyBoard')}</h2><p className="text-sm text-muted-foreground mt-2 max-w-md leading-relaxed">{t('dashboard.templates.emptyHelp')}</p></div><div className="flex flex-wrap justify-center gap-2"><Button onClick={() => setTemplates(true)}><LayoutTemplate className="size-4" />{t('dashboard.templates.browse')}</Button>{addCard(true)}</div></div> : <DashboardGrid board={board} editing={editing} onLayout={commitLayout} onBreakpoint={setBreakpoint} onResizeKey={(id, view, dx, dy) => commitLayout(adjustDashboardCard(board, view, id, 'resize', dx, dy))}>
         {visibleWidgets.map(widget => {
           const command = isCommandWidget(widget);
           const source = command ? board.sources.find(item => item.id === widget.sourceId) : undefined;
