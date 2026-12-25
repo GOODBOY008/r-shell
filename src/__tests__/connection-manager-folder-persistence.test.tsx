@@ -16,6 +16,8 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 const workId = crypto.randomUUID();
 const prodId = crypto.randomUUID();
 const personalId = crypto.randomUUID();
+const prodBoxId = crypto.randomUUID();
+const homeBoxId = crypto.randomUUID();
 
 function seedStorage() {
   localStorage.clear();
@@ -31,8 +33,8 @@ function seedStorage() {
   localStorage.setItem(
     'r-shell-connections',
     JSON.stringify([
-      { id: crypto.randomUUID(), name: 'Prod box', host: 'prod.internal', port: 22, username: 'u', protocol: 'SSH', folder: 'Work/Prod', createdAt: now },
-      { id: crypto.randomUUID(), name: 'Home box', host: 'home.internal', port: 22, username: 'u', protocol: 'SSH', folder: 'Personal', createdAt: now },
+      { id: prodBoxId, name: 'Prod box', host: 'prod.internal', port: 22, username: 'u', protocol: 'SSH', folder: 'Work/Prod', createdAt: now },
+      { id: homeBoxId, name: 'Home box', host: 'home.internal', port: 22, username: 'u', protocol: 'SSH', folder: 'Personal', createdAt: now },
     ]),
   );
   ConnectionStorageManager.initialize();
@@ -185,6 +187,173 @@ describe('ConnectionManager folder expansion persistence', () => {
     const build = vi.spyOn(ConnectionStorageManager, 'buildConnectionTree');
     mounted.unmount(); fireEvent(window, new Event(event));
     expect(build).not.toHaveBeenCalled(); build.mockRestore();
+  });
+});
+
+describe('ConnectionManager current session', () => {
+  beforeEach(seedStorage);
+  afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+  const prodSession = { connectionId: 'session-1', savedConnectionId: prodBoxId };
+  const homeSession = { connectionId: homeBoxId };
+  const current = () => screen.queryByRole('button', { current: true });
+
+  it('marks just the current saved connection independently of selection, details, and open tabs', () => {
+    const props = {
+      selectedConnectionId: homeBoxId, onConnectionSelect: vi.fn(), onConnectionConnect: vi.fn(),
+      activeConnections: new Set([prodSession.connectionId, homeBoxId]),
+    };
+    const view = render(<ConnectionManager {...props} currentSession={prodSession} />);
+    const prod = screen.getByRole('button', { name: 'Prod box', pressed: false });
+    const home = screen.getByRole('button', { name: 'Home box', pressed: true });
+    expect(current()).toBe(prod);
+    expect(screen.getAllByText('home.internal')).toHaveLength(2); // tree and details
+
+    view.rerender(<ConnectionManager {...props} currentSession={homeSession} />);
+    expect(current()).toBe(home);
+    expect(home.getAttribute('aria-pressed')).toBe('true');
+    expect(prod.hasAttribute('aria-current')).toBe(false);
+
+    view.rerender(<ConnectionManager {...props} currentSession={{ connectionId: 'unsaved' }} />);
+    expect(current()).toBeNull();
+    expect(home.getAttribute('aria-pressed')).toBe('true');
+    expect(props.onConnectionSelect).not.toHaveBeenCalled();
+    expect(props.onConnectionConnect).not.toHaveBeenCalled();
+  });
+
+  it('temporarily opens only the ancestor path and honors manual folding until the next session', () => {
+    const saved = JSON.stringify([workId, prodId, personalId]);
+    localStorage.setItem(COLLAPSED_FOLDERS_STORAGE_KEY, saved);
+    const props = { selectedConnectionId: null, onConnectionSelect: vi.fn() };
+    const { container, rerender } = render(<ConnectionManager {...props} currentSession={prodSession} />);
+    expect(current()?.textContent).toContain('Prod box');
+    expect(screen.queryByText('Home box')).toBeNull();
+    expect(localStorage.getItem(COLLAPSED_FOLDERS_STORAGE_KEY)).toBe(saved);
+
+    // Saving an unrelated toggle must not commit the automatically opened folders.
+    fireEvent.click(chevronOf(container, personalId));
+    expect(JSON.parse(localStorage.getItem(COLLAPSED_FOLDERS_STORAGE_KEY)!)).toEqual([workId, prodId]);
+    fireEvent.click(chevronOf(container, prodId));
+    expect(chevronOf(container, prodId).getAttribute('aria-expanded')).toBe('false');
+    rerender(<ConnectionManager {...props} currentSession={{ ...prodSession }} activeConnections={new Set()} />);
+    expect(screen.queryByText('Prod box')).toBeNull();
+    expect(chevronOf(container, workId).getAttribute('aria-expanded')).toBe('true');
+
+    rerender(<ConnectionManager {...props} currentSession={{ ...prodSession, connectionId: 'session-2' }} />);
+    expect(current()?.textContent).toContain('Prod box');
+    rerender(<ConnectionManager {...props} currentSession={null} />);
+    expect(current()).toBeNull();
+    expect(screen.queryByText('Prod')).toBeNull();
+    expect(screen.getByText('Home box')).toBeTruthy();
+    expect(props.onConnectionSelect).not.toHaveBeenCalled();
+  });
+
+  it('never connects to a different row if the tree moves between the two clicks', () => {
+    const onConnectionSelect = vi.fn();
+    const onConnectionConnect = vi.fn();
+    render(<ConnectionManager
+      selectedConnectionId={null} onConnectionSelect={onConnectionSelect}
+      currentSession={prodSession} onConnectionConnect={onConnectionConnect}
+    />);
+    const prod = screen.getByRole('button', { name: 'Prod box' });
+    const home = screen.getByRole('button', { name: 'Home box' });
+    fireEvent.click(prod, { detail: 1 });
+    fireEvent.click(home, { detail: 2 });
+    fireEvent.doubleClick(home, { detail: 2 });
+    expect(onConnectionSelect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: prodBoxId }));
+    expect(onConnectionConnect).not.toHaveBeenCalled();
+
+    fireEvent.click(home, { detail: 1 });
+    fireEvent.click(home, { detail: 2 });
+    fireEvent.doubleClick(home, { detail: 2 });
+    expect(onConnectionConnect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: homeBoxId }));
+  });
+
+  it('keeps search results intact and follows the latest session after clearing or syncing', () => {
+    localStorage.setItem(COLLAPSED_FOLDERS_STORAGE_KEY, JSON.stringify([workId, prodId]));
+    const props = { selectedConnectionId: null, onConnectionSelect: vi.fn() };
+    const { rerender } = render(<ConnectionManager {...props} currentSession={homeSession} />);
+    const search = screen.getByRole<HTMLInputElement>('searchbox');
+    fireEvent.change(search, { target: { value: 'home' } });
+    expect(current()?.textContent).toContain('Home box');
+    rerender(<ConnectionManager {...props} currentSession={prodSession} />);
+    expect(search.value).toBe('home');
+    expect(current()).toBeNull();
+    expect(screen.queryByText('Prod box')).toBeNull();
+    fireEvent.keyDown(search, { key: 'Escape' });
+    expect(current()?.textContent).toContain('Prod box');
+
+    const savedConnections = ConnectionStorageManager.getConnections();
+    localStorage.setItem('r-shell-connections', JSON.stringify(savedConnections.filter(c => c.id !== prodBoxId)));
+    fireEvent(window, new Event('rshell-connections-changed'));
+    expect(current()).toBeNull();
+    expect(screen.queryByText('Prod')).toBeNull();
+    localStorage.setItem('r-shell-connections', JSON.stringify(savedConnections));
+    fireEvent(window, new Event('rshell-connections-changed'));
+    expect(current()?.textContent).toContain('Prod box');
+  });
+
+  it('scrolls only as far as necessary on a session change without taking focus or chasing refreshes', () => {
+    const props = { selectedConnectionId: null, onConnectionSelect: vi.fn() };
+    const { container, rerender } = render(<ConnectionManager {...props} />);
+    const tree = container.querySelector<HTMLElement>('[data-conn-tree-container]')!;
+    const prod = screen.getByRole('button', { name: 'Prod box' }).closest('[data-conn-node-id]')!;
+    const home = screen.getByRole('button', { name: 'Home box' }).closest('[data-conn-node-id]')!;
+    Object.defineProperty(tree, 'clientHeight', { value: 100 });
+    tree.getBoundingClientRect = () => new DOMRect(0, 10, 200, 100);
+    prod.getBoundingClientRect = () => new DOMRect(0, 120, 200, 30);
+    home.getBoundingClientRect = () => new DOMRect(0, 0, 200, 30);
+    const search = screen.getByRole('searchbox');
+    search.focus();
+    rerender(<ConnectionManager {...props} currentSession={prodSession} />);
+    expect(tree.scrollTop).toBe(40);
+    tree.scrollTop = 20;
+    rerender(<ConnectionManager {...props} currentSession={{ ...prodSession }} refreshTrigger={1} />);
+    expect(tree.scrollTop).toBe(20);
+    rerender(<ConnectionManager {...props} currentSession={homeSession} />);
+    expect(tree.scrollTop).toBe(10);
+    prod.getBoundingClientRect = () => new DOMRect(0, 30, 200, 30);
+    rerender(<ConnectionManager {...props} currentSession={prodSession} />);
+    expect(tree.scrollTop).toBe(10);
+
+    // A broad search still matches both rows. Only clearing it should reveal
+    // the current connection again after the user scrolled away.
+    prod.getBoundingClientRect = () => new DOMRect(0, 120, 200, 30);
+    fireEvent.change(search, { target: { value: 'u' } });
+    expect(tree.scrollTop).toBe(10);
+    fireEvent.keyDown(search, { key: 'Escape' });
+    expect(tree.scrollTop).toBe(50);
+    expect(document.activeElement).toBe(search);
+  });
+
+  it('keeps visible rows above expanding details without pulling back a session scrolled out of view', () => {
+    let resize: () => void;
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private callback: () => void) {}
+      observe(element: Element) {
+        if (element.hasAttribute('data-conn-tree-container')) resize = this.callback;
+      }
+      disconnect() {}
+    });
+    const props = { selectedConnectionId: null, onConnectionSelect: vi.fn() };
+    const { container, rerender } = render(<ConnectionManager {...props} />);
+    const tree = container.querySelector<HTMLElement>('[data-conn-tree-container]')!;
+    const prod = container.querySelector(`[data-conn-node-id="${prodBoxId}"]`)!;
+    const home = container.querySelector(`[data-conn-node-id="${homeBoxId}"]`)!;
+    let height = 160;
+    Object.defineProperty(tree, 'clientHeight', { get: () => height });
+    prod.getBoundingClientRect = () => new DOMRect(0, 90 - tree.scrollTop, 200, 30);
+    home.getBoundingClientRect = () => new DOMRect(0, 120 - tree.scrollTop, 200, 30);
+    rerender(<ConnectionManager {...props} currentSession={prodSession} />);
+    rerender(<ConnectionManager {...props} currentSession={prodSession} selectedConnectionId={homeBoxId} />);
+    height = 90;
+    resize!();
+    expect(tree.scrollTop).toBe(60);
+
+    tree.scrollTop = 160;
+    height = 75;
+    resize!();
+    expect(tree.scrollTop).toBe(160);
   });
 });
 

@@ -1,4 +1,4 @@
-import React, { useCallback, useState, useEffect, useRef } from 'react';
+import React, { useCallback, useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronRight, ChevronDown, Folder, FolderOpen, FolderSync, FolderLock, Globe, Link, Star, Monitor, MonitorUp, ScreenShare, Server, HardDrive, Plus, Pencil, Copy, Trash2, FolderPlus, FolderEdit, Zap, Clock, Search, X, ArrowUpRight, FileDown, KeyRound } from 'lucide-react';
 import { Button } from './ui/button';
@@ -46,6 +46,7 @@ import { ConnectionNotes } from './connection-notes';
 import {
   applyCollapsedState,
   collectCollapsedFolderIds,
+  connectionAncestorIds,
   loadCollapsedFolderIds,
   saveCollapsedFolderIds,
 } from '../lib/folder-expansion';
@@ -60,6 +61,7 @@ import { notify } from '@/lib/notifications';
 import { formatKeyboardShortcut } from '../lib/keyboard-shortcuts';
 import { useShortcutBindings } from '../lib/shortcut-registry';
 import { useConnectionListAppearance } from '../lib/connection-list-appearance';
+import { cn } from '@/lib/utils';
 
 export interface DetachedSession {
   terminalOnly?: boolean;
@@ -76,6 +78,8 @@ interface ConnectionManagerProps {
   onConnectionSelect: (connection: ConnectionNode) => void;
   onConnectionConnect?: (connection: ConnectionNode) => void;
   selectedConnectionId: string | null;
+  /** The session shown in the status bar, independent of the selection for details. */
+  currentSession?: { connectionId: string; savedConnectionId?: string } | null;
   activeConnections?: Set<string>;
   refreshTrigger?: number;
   onNewConnection?: (folderPath?: string) => void;
@@ -92,6 +96,45 @@ interface ConnectionManagerProps {
 
 type DropPosition = 'before' | 'after' | 'inside';
 const ROOT_DROP_ID = '__root__';
+const DETAILS_MAX_PERCENT = 35;
+
+// Selecting a row can grow the details panel and scroll a different host
+// under the pointer before the second click. Hold only the panel's height
+// while a double click is likely, and only when a visible row could move.
+function keepClickTargetStable(details: HTMLElement, clicked: Element, current: HTMLElement | null) {
+  if (!details.animate || !details.parentElement) return;
+  const panel = details.getBoundingClientRect();
+  const maxHeight = details.parentElement.clientHeight * DETAILS_MAX_PERCENT / 100;
+  const safeBottom = panel.bottom - maxHeight;
+  const currentBottom = current?.getBoundingClientRect().bottom ?? 0;
+  if (clicked.getBoundingClientRect().bottom <= safeBottom
+    && (currentBottom <= safeBottom || currentBottom > panel.top + 1)) return;
+  const height = `${panel.height}px`;
+  details.animate({ height: [height, height] }, 400);
+}
+
+function revealCurrentRow(tree: HTMLElement, row: HTMLElement, previousHeight?: number) {
+  const height = tree.clientHeight;
+  if (!height) return;
+  const top = tree.getBoundingClientRect().top + tree.clientTop;
+  const bottom = top + height;
+  let target = row.getBoundingClientRect();
+
+  // When details grow, keep both previously visible rows in view. If they
+  // no longer fit, give the user's explicit selection priority.
+  if (previousHeight) {
+    const wasVisible = (rect: DOMRect) => rect.top >= top - 1 && rect.bottom <= top + previousHeight + 1;
+    if (!wasVisible(target)) return;
+    const selected = tree.querySelector('[aria-pressed="true"]')?.closest('[data-conn-node-id]')?.getBoundingClientRect();
+    if (selected && wasVisible(selected)
+      && (selected.bottom > target.bottom || target.bottom - selected.top > height)) {
+      target = selected;
+    }
+  }
+
+  if (target.top < top) tree.scrollTop += target.top - top;
+  else if (target.bottom > bottom) tree.scrollTop += target.bottom - bottom;
+}
 
 // Keep relative times fresh without re-rendering the whole tree every minute.
 function LastConnected({ iso }: { iso: string }) {
@@ -121,6 +164,7 @@ export function ConnectionManager({
   onConnectionSelect,
   onConnectionConnect,
   selectedConnectionId,
+  currentSession,
   activeConnections,
   refreshTrigger = 0,
   onNewConnection,
@@ -173,6 +217,48 @@ export function ConnectionManager({
   const [dragGhost, setDragGhost] = useState<{ x: number; y: number; name: string; type: 'connection' | 'folder' } | null>(null);
   const suppressClickRef = useRef(false);
   const treeContainerRef = useRef<HTMLDivElement>(null);
+  const currentRowRef = useRef<HTMLDivElement>(null);
+  const detailsRef = useRef<HTMLDivElement>(null);
+  const firstClickId = useRef<string | null>(null);
+
+  const query = searchQuery.trim().toLocaleLowerCase();
+  const searching = !!query;
+  const currentConnectionId = currentSession?.savedConnectionId ?? currentSession?.connectionId;
+  const currentAncestors = useMemo(
+    () => currentConnectionId ? connectionAncestorIds(connections, currentConnectionId) : null,
+    [connections, currentConnectionId],
+  );
+  // A session can appear before its saved record is loaded. Its live id also
+  // distinguishes two tabs that share a single saved connection.
+  const sessionId = currentAncestors ? currentSession?.connectionId : undefined;
+  const [manualFolds, setManualFolds] = useState<{ sessionId: string; ids: Set<string> } | null>(null);
+  if (manualFolds && (manualFolds.sessionId !== sessionId || searching)) {
+    setManualFolds(null);
+  }
+
+  // Scroll just this viewport, without focusing the row or following status
+  // updates, unrelated folder toggles, or each keystroke in the search box.
+  const previousSessionId = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    const tree = treeContainerRef.current;
+    const switched = previousSessionId.current !== sessionId;
+    previousSessionId.current = sessionId;
+    if (!tree || !sessionId) return;
+    if (currentRowRef.current && (switched || !searching)) {
+      revealCurrentRow(tree, currentRowRef.current);
+    }
+    if (typeof ResizeObserver === 'undefined') return;
+    let previousHeight = tree.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const height = tree.clientHeight;
+      if (currentRowRef.current && (!previousHeight || height < previousHeight)) {
+        revealCurrentRow(tree, currentRowRef.current, previousHeight);
+      }
+      previousHeight = height;
+    });
+    observer.observe(tree);
+    return () => observer.disconnect();
+  }, [sessionId, currentConnectionId, searching]);
 
   // Reload saved records after sync as well as session changes, preserving
   // expand state without reconnecting or replacing active sessions.
@@ -621,29 +707,20 @@ export function ConnectionManager({
     }
   };
 
-  // Find the selected connection details
-  const getSelectedConnection = (nodes: ConnectionNode[]): ConnectionNode | null => {
-    for (const node of nodes) {
-      if (node.id === selectedConnectionId) {
-        return node;
-      }
-      if (node.children) {
-        const found = getSelectedConnection(node.children);
-        if (found) return found;
-      }
-    }
-    return null;
-  };
-
-  const selectedConnection = getSelectedConnection(connections);
+  const selectedConnection = selectedConnectionId === null ? null : findNodeById(connections, selectedConnectionId);
   const selectedWeb = selectedConnection?.protocol === 'WEB';
   const isSerial = selectedConnection?.protocol === 'Serial';
 
-  const toggleExpanded = (nodeId: string) => {
+  const toggleExpanded = (folder: ConnectionNode) => {
+    // Toggle the displayed state. Other folders revealed for the session
+    // must retain their original collapsed flags when saving preferences.
+    if (folder.isExpanded && sessionId && currentAncestors?.has(folder.id)) {
+      setManualFolds({ sessionId, ids: new Set(manualFolds?.ids).add(folder.id) });
+    }
     const updateNode = (nodes: ConnectionNode[]): ConnectionNode[] => {
       return nodes.map(node => {
-        if (node.id === nodeId) {
-          return { ...node, isExpanded: !node.isExpanded };
+        if (node.id === folder.id) {
+          return { ...node, isExpanded: !folder.isExpanded };
         }
         if (node.children) {
           return { ...node, children: updateNode(node.children) };
@@ -692,7 +769,6 @@ export function ConnectionManager({
       : node.name;
 
   // Filter a derived tree so searching never overwrites saved folder expansion.
-  const query = searchQuery.trim().toLocaleLowerCase();
   const filterNodes = (nodes: ConnectionNode[]): ConnectionNode[] => nodes.flatMap(node => {
     const tags = Array.isArray(node.tags) ? node.tags : [];
     const matches = [nodeLabel(node), node.name, node.host, node.username, node.protocol, node.webOrigin, ...tags]
@@ -707,21 +783,36 @@ export function ConnectionManager({
   }
   const visibleConnections = query ? filterNodes(connections) : connections;
 
-  const renderNode = (node: ConnectionNode, level: number = 0) => {
+  const renderNode = (source: ConnectionNode, level: number = 0) => {
+    // Reveal only the current path in the view, never in the persisted tree.
+    const node = source.type === 'folder' && !source.isExpanded
+      && currentAncestors?.has(source.id) && !manualFolds?.ids.has(source.id)
+      ? { ...source, isExpanded: true }
+      : source;
     const label = nodeLabel(node);
     const isWeb = node.protocol === 'WEB';
     const address = isWeb ? node.webOrigin : node.host;
     const openLabel = t(isWeb ? 'webConnection.tree.openNamed' : 'welcome.connectTo', { name: node.name });
     const isSelected = selectedConnectionId === node.id;
+    const isCurrent = node.type === 'connection' && currentConnectionId === node.id;
     const isConnected = node.type === 'connection' && node.isConnected;
     const isDragging = draggedItem?.node.id === node.id;
     const isDropBefore = dropTarget?.nodeId === node.id && dropTarget.position === 'before';
     const isDropAfter = dropTarget?.nodeId === node.id && dropTarget.position === 'after';
     const isDropInside = dropTarget?.nodeId === node.id && dropTarget.position === 'inside';
 
-    const handleNodeClick = () => {
+    const handleNodeClick = (event: React.MouseEvent) => {
       // Suppress the synthetic click that follows a completed drag
       if (suppressClickRef.current) return;
+
+      if (event.detail === 1) {
+        firstClickId.current = node.id;
+        if (detailsRef.current && !isSelected && node.type === 'connection') {
+          keepClickTargetStable(detailsRef.current, event.currentTarget, currentRowRef.current);
+        }
+      } else if (event.detail === 2 && firstClickId.current !== node.id) {
+        return;
+      }
 
       // Select the node — folder toggle is handled separately by the chevron button
       onConnectionSelect(node);
@@ -739,17 +830,29 @@ export function ConnectionManager({
 
     const nodeContent = (
       <div
+        ref={isCurrent ? currentRowRef : undefined}
         data-conn-node-id={node.id}
-        className={`relative mx-2 flex min-h-7 items-center gap-2 rounded-md px-2 py-0.5 hover:bg-accent/60 cursor-pointer select-none transition-colors ${
-          isSelected ? 'bg-accent text-accent-foreground' : ''
-        } ${isDragging ? 'opacity-50' : ''} ${isDropInside ? 'bg-accent/60 ring-1 ring-primary/50 rounded-sm' : ''}`}
+        className={cn(
+          'relative mx-2 flex min-h-7 items-center gap-2 rounded-md px-2 py-0.5 hover:bg-accent/60 cursor-pointer select-none transition-colors',
+          isCurrent && 'bg-primary/10 hover:bg-primary/15',
+          isSelected && 'bg-accent text-accent-foreground',
+          isDragging && 'opacity-50',
+          isDropInside && 'bg-accent/60 ring-1 ring-primary/50 rounded-sm',
+        )}
         style={{ paddingLeft: `${level * 16 + 8}px` }}
         onClick={handleNodeClick}
-        onDoubleClick={handleOpenNode}
+        onDoubleClick={(event) => {
+          // A resize or sync can put a different host under the second click.
+          if (event.detail === 2 && firstClickId.current !== node.id) return;
+          handleOpenNode();
+        }}
         onPointerDown={(e) => { if (!query) handleNodePointerDown(e, node); }}
         draggable={false}
         onDragStart={(e) => e.preventDefault()}
       >
+        {isCurrent && (
+          <span aria-hidden="true" className="pointer-events-none absolute inset-y-1 left-0 w-[3px] rounded-full bg-primary" />
+        )}
         {isDropBefore && (
           <div className="absolute top-0 right-0 h-0.5 bg-primary rounded" style={{ left: `${level * 16 + 8}px` }} />
         )}
@@ -766,7 +869,7 @@ export function ConnectionManager({
             disabled={!!query}
             onClick={(e) => {
               e.stopPropagation();
-              toggleExpanded(node.id);
+              toggleExpanded(node);
             }}
           >
             {node.isExpanded ?
@@ -780,6 +883,7 @@ export function ConnectionManager({
           className="flex min-w-0 flex-1 items-center gap-2 rounded text-left"
           aria-label={label}
           title={address ? `${label} · ${address}` : label}
+          aria-current={isCurrent || undefined}
           aria-pressed={isSelected}
           onKeyDown={(event) => {
             if (event.key === 'Enter' && node.type === 'connection') {
@@ -795,7 +899,7 @@ export function ConnectionManager({
           )}
           <span className="shrink-0 text-muted-foreground">{getIcon(node)}</span>
           <span className="min-w-0 flex-1">
-            <span className="block truncate font-medium" style={connectionNameStyle}>{label}</span>
+            <span className={cn('block truncate', isCurrent ? 'font-semibold' : 'font-medium')} style={connectionNameStyle}>{label}</span>
             {showConnectionHost && node.type === 'connection' && address && (
               <span className="block truncate font-mono text-muted-foreground" dir="ltr" style={connectionHostStyle}>{address}</span>
             )}
@@ -1119,7 +1223,7 @@ export function ConnectionManager({
       </div>
 
       {/* Connection Details */}
-      <div className="max-h-[35%] overflow-auto border-t border-border/70">
+      <div ref={detailsRef} className="overflow-auto border-t border-border/70" style={{ maxHeight: `${DETAILS_MAX_PERCENT}%` }}>
         <div className="p-4">
           <h3 className="font-semibold text-[10px] uppercase tracking-wider text-muted-foreground mb-3">{t('connectionManager.connectionDetails')}</h3>
 

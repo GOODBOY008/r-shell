@@ -231,7 +231,7 @@ function TerminalTabContent({ tab, themeKey, appearance }: {
     content = (
       <FileBrowserView
         onOpenInEditor={(path, name) => {
-          const editor = createEditorTab({ connectionId: tab.id, name: tab.name, host: tab.host,
+          const editor = createEditorTab({ connectionId: tab.id, savedConnectionId, name: tab.name, host: tab.host,
             username: tab.username, protocol: tab.protocol, status: tab.connectionStatus }, path, name);
           dispatch({ type: 'OPEN_EDITOR_TAB', tab: editor });
           editorTabs?.focusTab(editor.id);

@@ -2767,7 +2767,10 @@ pub(crate) fn parse_apple_gpu_ioreg(output: &str) -> Option<AppleGpuSample> {
 }
 
 fn gpu_memory_percent(used: u64, total: u64) -> Option<f64> {
-    (total > 0).then(|| used as f64 / total as f64 * 100.0)
+    if total == 0 {
+        return None;
+    }
+    Some(used as f64 / total as f64 * 100.0)
 }
 
 const IOREG_GPU_COMMAND: &str = "ioreg -r -d 1 -w 0 -c IOAccelerator 2>/dev/null";

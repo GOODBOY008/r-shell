@@ -400,6 +400,9 @@ export function GroupTabBar({
 
   const handleTabSelect = useCallback(
     (tabId: string) => {
+      // The drag handler cancels pointerdown, so the group's mousedown and
+      // focus handlers may never run when clicking a tab in another split.
+      dispatch({ type: 'ACTIVATE_GROUP', groupId });
       dispatch({ type: 'ACTIVATE_TAB', groupId, tabId });
     },
     [dispatch, groupId],

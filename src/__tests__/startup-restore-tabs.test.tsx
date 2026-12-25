@@ -109,14 +109,6 @@ vi.mock('@/components/connection-dialog', async () => {
     ConnectionDialog: ({ open }: { open: boolean }) => open ? ReactModule.createElement('div', { role: 'dialog' }) : null,
   };
 });
-vi.mock('@/components/connection-manager', async () => {
-  const ReactModule = await import('react');
-  // The real sidebar would render "Server N" labels too and make the tab-bar
-  // queries below ambiguous.
-  return {
-    ConnectionManager: () => ReactModule.createElement('div'),
-  };
-});
 vi.mock('@/components/system-monitor', async () => {
   const ReactModule = await import('react');
   return { SystemMonitor: () => ReactModule.createElement('div') };
@@ -195,6 +187,7 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     const connections = TAB_IDS.map((id, i) => ({
       id,
       name: `Server ${i + 1}`,
+      folder: 'All Connections',
       host: 'example.com',
       port: 22,
       username: 'root',
@@ -237,6 +230,7 @@ describe('"Reconnect Sessions on Startup" setting', () => {
   }
 
   it('saves a named workspace, reopens with fresh runtime IDs, and keeps running tabs when deleting the snapshot', async () => {
+    ConnectionStorageManager.initialize();
     seedLayout();
     render(<App />);
     await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
@@ -267,6 +261,13 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     expect(readWorkspaces()).toEqual([]);
     expect(screen.getAllByTestId('pty')).toHaveLength(2);
     expect(lifecycle.invoke.mock.calls.some(([command]) => command === 'ssh_disconnect')).toBe(false);
+
+    // Reopening creates a new session for each saved connection. The tree
+    // should follow the focused copy without switching away from Workspaces.
+    expect(loadState()?.activeGroupId).toBe('2');
+    expect(screen.getByRole('tab', { name: 'Workspaces', selected: true })).toBeTruthy();
+    fireEvent.mouseDown(screen.getByRole('tab', { name: 'Connections' }), { button: 0 });
+    expect(screen.getByRole('button', { name: 'Server 1', current: true, pressed: false })).toBeTruthy();
   });
 
   it('opens each workspace split with startup restore off and connects hidden tabs only on activation', async () => {
@@ -620,7 +621,44 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     expect(lifecycle.invoke.mock.calls.filter(([cmd]) => cmd.startsWith('ssh_'))).toHaveLength(0);
   });
 
+  it('follows the restored session, including duplicates, a hidden connections panel and an empty split', () => {
+    ConnectionStorageManager.initialize();
+    const layout = makeSavedLayout();
+    const group = layout.groups['group-1'];
+    const duplicate = { ...group.tabs[0], id: 'another-session', originalConnectionId: 'conn-1' };
+    group.tabs.push(duplicate);
+    group.activeTabId = duplicate.id;
+    layout.tabToGroupMap[duplicate.id] = group.id;
+    saveState(layout);
+    // Leave the tabs pending to check that highlighting needs no live backend.
+    lifecycle.activeConnections = [];
+
+    const { container } = render(<App />);
+    const tree = within(container.querySelector<HTMLElement>('[data-conn-tree-container]')!);
+    const current = () => tree.queryByRole('button', { current: true })?.getAttribute('aria-label');
+    expect(current()).toBe('Server 1');
+    fireEvent.click(tree.getByRole('button', { name: 'Server 3' }));
+    fireEvent.mouseDown(screen.getByRole('tab', { name: 'Dashboards' }), { button: 0 });
+    fireEvent.click(within(screen.getByTestId('terminal-group-view-group-1')).getByText('Server 2'));
+    expect(screen.getByRole('tab', { name: 'Dashboards', selected: true })).toBeTruthy();
+
+    fireEvent.mouseDown(screen.getByRole('tab', { name: 'Connections' }), { button: 0 });
+    expect(current()).toBe('Server 2');
+    expect(tree.getByRole('button', { name: 'Server 3', pressed: true })).toBeTruthy();
+    fireEvent.keyDown(document.body, { key: '\\', code: 'Backslash', ctrlKey: true });
+    expect(screen.getAllByTestId(/^terminal-group-view-/)).toHaveLength(2);
+    expect(current()).toBe('Server 2');
+
+    // The header's drag handler cancels pointerdown, so a click in the
+    // other split must activate its group even without mousedown or focus.
+    fireEvent.click(within(screen.getByTestId('terminal-group-view-group-1')).getByText('Server 3'));
+    expect(current()).toBe('Server 3');
+    expect(tree.getByRole('button', { name: 'Server 3', current: true, pressed: true })).toBeTruthy();
+    expect(sshConnectCalls()).toHaveLength(0);
+  });
+
   it('reopens no tabs and starts no connection when the setting is off', async () => {
+    ConnectionStorageManager.initialize();
     seedLayout();
     localStorage.setItem(
       APP_SETTINGS_STORAGE_KEY,
@@ -633,6 +671,7 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     await new Promise((resolve) => setTimeout(resolve, 150));
     expect(sshConnectCalls()).toHaveLength(0);
     expect(screen.queryByTestId('pty')).toBeNull();
+    expect(screen.queryByRole('button', { current: true })).toBeNull();
     expect(screen.queryByText('Waiting for connection...')).toBeNull();
     expect(lifecycle.toast.info).not.toHaveBeenCalled();
     expect(lifecycle.toast.success).not.toHaveBeenCalled();
@@ -708,6 +747,7 @@ describe('"Reconnect Sessions on Startup" setting', () => {
   });
 
   it('restores an active RDP desktop tab with the connectionId as a top-level invoke arg', async () => {
+    ConnectionStorageManager.initialize();
     // Regression: the desktop restore path used to nest connection_id inside
     // `request`, but the Rust command takes it as a separate top-level arg —
     // Tauri rejected the invoke, restore always failed, and the tab woke up
@@ -734,6 +774,7 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     const rdpConnection = {
       id: 'rdp-1',
       name: 'UTM Win11',
+      folder: 'All Connections',
       host: '192.168.64.2',
       port: 3389,
       username: 'user',
@@ -777,5 +818,6 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     await vi.waitFor(() => expect(lifecycle.desktopProps).toHaveBeenLastCalledWith(expect.objectContaining({
       connectionId: 'rdp-1', isConnected: true, rdpScalingMode: 'native',
     })));
+    expect(screen.getByRole('button', { name: 'UTM Win11', current: true, pressed: false })).toBeTruthy();
   });
 });
