@@ -1,12 +1,11 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { reviewLoginPolicies, type LoginConsent, type LoginReview } from './login-policy';
-import { minimumConnectionVersion } from '../connection-format';
 import { pruneTmuxPreferences } from '../tmux-restore';
 import { isPasswordSavingAllowed } from '../credential-crypto';
 import { applyLanguageFromPreference } from '../i18n';
 import { applyTheme, getSavedTheme } from '../utils';
-import { buildStorageImage, captureConfig, readStorageImage, stable, validateShortcutRecords, writeStorageImage, type StorageImage } from './storage';
+import { buildStorageImage, captureConfig, minimumSyncVersion, readStorageImage, stable, validateShortcutRecords, writeStorageImage, type StorageImage } from './storage';
 import type { ProviderAuth, SyncTarget, SyncBatch, SyncChoices, SyncOptions, SyncPreview, SyncRecords, SyncStatus } from './types';
 
 export type SyncPhase = 'disabled' | 'locked' | 'paused' | 'pending' | 'syncing' | 'synced' | 'review' | 'conflict' | 'error';
@@ -173,7 +172,7 @@ function resolvedPublicSnapshot(preview: SyncPreview, choices: SyncChoices) {
   if (preview.upgradeRequired) {
     for (const [key, row] of Object.entries(snapshot.records)) {
       if (!key.startsWith('connections/') && !key.startsWith('profiles/')) continue;
-      const required = minimumConnectionVersion(row);
+      const required = minimumSyncVersion(row);
       if (required > snapshot.version) snapshot.version = required;
     }
   }

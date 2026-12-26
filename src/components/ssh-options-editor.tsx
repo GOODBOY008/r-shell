@@ -24,6 +24,7 @@ export function SshIdentityEditor({
 }) {
   const { t } = useTranslation();
   const agentDescriptionId = useId();
+  const agentSignatureId = useId();
   return (
     <div className="space-y-4">
       <div className="space-y-2">
@@ -74,9 +75,29 @@ export function SshIdentityEditor({
           {t('openSsh.editor.agentDescription')}
         </p>
       </div>
+      {value.identityAgent !== 'none' && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-3">
+            <Label htmlFor={agentSignatureId} className="min-w-0 leading-5 text-balance">
+              {t('openSsh.editor.preferAgentRsaSha512')}
+            </Label>
+            <Switch
+              dir="ltr"
+              id={agentSignatureId}
+              aria-describedby={agentSignatureId + '-hint'}
+              checked={value.preferAgentRsaSha512 ?? false}
+              onCheckedChange={(checked) => onChange({ preferAgentRsaSha512: checked || undefined })}
+            />
+          </div>
+          <p id={agentSignatureId + '-hint'} className="text-xs text-muted-foreground text-balance">
+            {t('openSsh.editor.agentRsaHint')}
+          </p>
+        </div>
+      )}
       <label className="flex items-center justify-between gap-3">
         <span>{t('openSsh.fields.identitiesOnly')}</span>
         <Switch
+          dir="ltr"
           checked={value.identitiesOnly ?? false}
           onCheckedChange={(identitiesOnly) => onChange({ identitiesOnly })}
         />

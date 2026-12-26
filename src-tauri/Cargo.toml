@@ -126,6 +126,10 @@ png = "0.18"
 rand = "0.10"
 
 
+[patch.crates-io]
+# OpenSSH per-account signature updates. See vendor/README.md.
+russh = { path = "vendor/russh" }
+
 # Performance optimization profiles
 [profile.release]
 opt-level = 3          # Maximum optimization

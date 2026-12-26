@@ -47,6 +47,8 @@ pub struct IdentityRequest {
     #[serde(skip)]
     vault: Option<Result<crate::managed_keys::Vault, String>>,
     pub identity_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_agent_rsa_sha512: bool,
     #[serde(default)]
     pub identities_only: bool,
     #[serde(default)]
@@ -139,6 +141,7 @@ fn build_auth(
                 options: crate::ssh::auto_auth::AutoKeyOptions {
                     identity_files: Some(files),
                     identity_agent: Some("none".into()),
+                    prefer_agent_rsa_sha512: false,
                     identities_only: true,
                     attempt_id: identity.attempt_id.clone(),
                     endpoint,
@@ -151,6 +154,7 @@ fn build_auth(
             options: crate::ssh::auto_auth::AutoKeyOptions {
                 identity_files: identity.identity_files.clone(),
                 identity_agent: identity.identity_agent.clone(),
+                prefer_agent_rsa_sha512: identity.prefer_agent_rsa_sha512,
                 identities_only: identity.identities_only,
                 attempt_id: identity.attempt_id.clone(),
                 endpoint,
@@ -165,7 +169,7 @@ fn build_auth(
     }
 }
 
-fn build_jump_chain(
+pub(crate) fn build_jump_chain(
     hops: &[crate::ssh_config::SshEndpoint],
     identity: &IdentityRequest,
 ) -> Result<Option<TunnelConfig>, String> {
@@ -189,6 +193,7 @@ fn build_jump_chain(
             managed_key_id: hop.managed_key_id.clone(),
             identity_files: hop.identity_files.clone(),
             identity_agent: hop.identity_agent.clone(),
+            prefer_agent_rsa_sha512: hop.prefer_agent_rsa_sha512,
             identities_only: hop.identities_only,
             ..identity.clone()
         };
@@ -6734,6 +6739,29 @@ mod tunnel_config_tests {
         let mut req = proxy_config_tests::request(None);
         req.tunnel_enabled = Some(false);
         assert!(build_tunnel(&req).unwrap().is_none());
+    }
+
+    #[test]
+    fn rsa_agent_preferences_do_not_leak_between_the_target_and_gateways() {
+        let identity: IdentityRequest = serde_json::from_value(serde_json::json!({
+            "prefer_agent_rsa_sha512": true
+        }))
+        .unwrap();
+        let target = build_auth("auto", None, None, None, &identity, "target".into()).unwrap();
+        let hops = serde_json::from_value::<Vec<crate::ssh_config::SshEndpoint>>(serde_json::json!([
+            {"host":"first", "port":22, "username":"ops", "authMethod":"auto"},
+            {"host":"second", "port":22, "username":"ops", "authMethod":"auto", "preferAgentRsaSha512":true}
+        ])).unwrap();
+        let last = build_jump_chain(&hops, &identity).unwrap().unwrap();
+        let prefer_sha512 = |method: &AuthMethod| {
+            let AuthMethod::AutoKey { options } = method else {
+                panic!("expected automatic key authentication")
+            };
+            options.prefer_agent_rsa_sha512
+        };
+        assert!(prefer_sha512(&target));
+        assert!(prefer_sha512(&last.auth_method));
+        assert!(!prefer_sha512(&last.via.unwrap().auth_method));
     }
 
     #[test]

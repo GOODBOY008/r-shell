@@ -4,6 +4,8 @@ mod bitwarden_e2e;
 pub(crate) mod forwarding;
 pub(crate) mod monitor;
 pub(crate) mod passphrase_store;
+mod signatures;
+use signatures::{SignaturePreferences, Signer};
 #[cfg(test)]
 mod ssh_import_e2e;
 
@@ -988,30 +990,45 @@ pub(crate) async fn authenticate_with_key_files(
         ));
     }
     let mut tried = Vec::new();
-    let mut offers = SignaturePreferences::default();
-    let mut legacy = Vec::new();
+    let mut signatures = SignaturePreferences::default();
+    let mut pending = std::collections::VecDeque::new();
     for path in &candidates {
-        match load_private_key(path, path, passphrase) {
-            Ok(key) => {
-                let hashes = offers.for_key(session, key.algorithm()).await?;
-                let key = Arc::new(key);
-                let (first, retry) = defer_legacy(hashes);
-                let result = offer_file(session, username, &key, path, first).await?;
-                if factor_accepted(&result) {
-                    return Ok(result);
-                }
-                if retry {
-                    legacy.push((key, path));
-                }
-                tried.push(format!("{path} (not accepted by the server)"));
+        let key = match load_private_key(path, path, passphrase) {
+            Ok(key) => Arc::new(key),
+            Err(e) => {
+                tried.push(format!("{path} (skipped: {e})"));
+                continue;
             }
-            Err(e) => tried.push(format!("{path} (skipped: {e})")),
-        }
-    }
-    for (key, path) in legacy {
-        let result = offer_file(session, username, &key, path, &[None]).await?;
+        };
+        let mut offered = Vec::new();
+        let Some(result) = signatures
+            .offer(session, username, Signer::File(&key, path), &mut offered)
+            .await?
+        else {
+            tried.push(format!("{path} (no compatible RSA signature)"));
+            continue;
+        };
         if factor_accepted(&result) {
             return Ok(result);
+        }
+        if signatures.has_alternative(&offered) {
+            pending.push_back((key, path, offered));
+        }
+        tried.push(format!("{path} (not accepted by the server)"));
+    }
+    // One turn per identity before trying a different signature for any of them.
+    while let Some((key, path, mut offered)) = pending.pop_front() {
+        let Some(result) = signatures
+            .offer(session, username, Signer::File(&key, path), &mut offered)
+            .await?
+        else {
+            continue;
+        };
+        if factor_accepted(&result) {
+            return Ok(result);
+        }
+        if signatures.has_alternative(&offered) {
+            pending.push_back((key, path, offered));
         }
     }
     Err(anyhow::anyhow!(
@@ -1054,90 +1071,33 @@ async fn offer_key(
     key: PrivateKey,
     path: &str,
 ) -> Result<client::AuthResult> {
-    let hashes = SignaturePreferences::default()
-        .for_key(session, key.algorithm())
-        .await?;
-    offer_file(session, username, &Arc::new(key), path, hashes).await
+    offer_key_with_preferences(
+        session,
+        username,
+        key,
+        path,
+        &mut SignaturePreferences::default(),
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("No compatible RSA signature for key {path}"))
 }
 
-async fn offer_file(
+async fn offer_key_with_preferences(
     session: &mut client::Handle<Client>,
     username: &str,
-    key: &Arc<PrivateKey>,
+    key: PrivateKey,
     path: &str,
-    hashes: &[Option<HashAlg>],
-) -> Result<client::AuthResult> {
-    let mut last = None;
-    for hash in hashes {
-        let result = session
-            .authenticate_publickey(username, PrivateKeyWithHashAlg::new(key.clone(), *hash))
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!("Public key authentication failed with key {path}: {e}.")
-            })?;
-        if factor_accepted(&result) {
+    signatures: &mut SignaturePreferences,
+) -> Result<Option<client::AuthResult>> {
+    let key = Arc::new(key);
+    let mut offered = Vec::new();
+    loop {
+        let result = signatures
+            .offer(session, username, Signer::File(&key, path), &mut offered)
+            .await?;
+        if result.as_ref().is_none_or(factor_accepted) || !signatures.has_alternative(&offered) {
             return Ok(result);
         }
-        last = Some(result);
-    }
-    last.ok_or_else(|| anyhow::anyhow!("No signature algorithm available for key {path}"))
-}
-
-type SignatureHashes = &'static [Option<HashAlg>];
-
-/// Per login. russh can wait up to a second for server-sig-algs, so query
-/// only on the first RSA identity and cache missing advertisements too.
-#[derive(Default)]
-struct SignaturePreferences {
-    rsa: Option<SignatureHashes>,
-}
-
-impl SignaturePreferences {
-    async fn for_pass(
-        &mut self,
-        session: &client::Handle<Client>,
-        algorithm: Algorithm,
-        legacy: bool,
-    ) -> Result<(SignatureHashes, bool)> {
-        if legacy {
-            return Ok((&[None], false));
-        }
-        Ok(defer_legacy(self.for_key(session, algorithm).await?))
-    }
-
-    async fn for_key(
-        &mut self,
-        session: &client::Handle<Client>,
-        algorithm: Algorithm,
-    ) -> Result<SignatureHashes> {
-        if !matches!(algorithm, Algorithm::Rsa { .. }) {
-            return Ok(&[Some(HashAlg::Sha256)]);
-        }
-        if let Some(hashes) = self.rsa {
-            return Ok(hashes);
-        }
-        let hashes = rsa_signature_hashes(session.best_supported_rsa_hash().await?);
-        self.rsa = Some(hashes);
-        Ok(hashes)
-    }
-}
-
-// server-sig-algs describes the server, not each user's authorized keys.
-// A per-user policy can still require a fallback after rejecting SHA-512.
-fn rsa_signature_hashes(advertised: Option<Option<HashAlg>>) -> SignatureHashes {
-    match advertised {
-        Some(Some(HashAlg::Sha256)) => &[Some(HashAlg::Sha256), None],
-        Some(None) => &[None],
-        _ => &[Some(HashAlg::Sha512), Some(HashAlg::Sha256), None],
-    }
-}
-
-/// On OpenSSH, even a rejected unsigned key query can consume MaxAuthTries.
-/// Give other available identities a turn before retrying legacy ssh-rsa.
-fn defer_legacy(hashes: SignatureHashes) -> (SignatureHashes, bool) {
-    match hashes {
-        [modern @ .., None] if !modern.is_empty() => (modern, true),
-        _ => (hashes, false),
     }
 }
 

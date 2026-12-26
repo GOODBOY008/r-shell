@@ -1,6 +1,6 @@
 //! Real OpenSSH fixtures: `bash scripts/test-ssh-import.sh`.
 use super::*;
-use crate::sftp_client::SftpConfig;
+use crate::sftp_client::{SftpConfig, StandaloneSftpClient};
 use auto_auth::{AuthReply, AuthRequired, AutoKeyOptions};
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
@@ -99,6 +99,71 @@ async fn connect(config: &SshConfig) -> Result<SshClient> {
     let mut client = SshClient::new();
     client.connect(config).await?;
     Ok(client)
+}
+
+async fn check_ssh_and_sftp(config: &SshConfig, expected_error: Option<&str>) {
+    let ssh = connect(config).await;
+    let sftp = StandaloneSftpClient::connect(&sftp_config(config)).await;
+    if let Some(expected) = expected_error {
+        for error in [ssh.err(), sftp.err()] {
+            let message = format!("{:#}", error.expect("unexpected login"));
+            assert!(message.contains(expected), "{message}");
+        }
+    } else {
+        ssh.unwrap().disconnect().await.unwrap();
+        sftp.unwrap().disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Docker OpenSSH fixtures and isolated default identities"]
+async fn synced_first_hop_restrictions_keep_working_default_credentials_disabled() {
+    // The fixture's default file is authorized for jumpone. Its default
+    // agent holds the RSA key for rsa256. Prove each control actually works.
+    for (username, agent, files) in [
+        ("jumpone", Some("none"), None),
+        ("rsa256", None, Some(Vec::<String>::new())),
+    ] {
+        let mut cfg = config(1);
+        let mut gateway = serde_json::json!({
+            "host": host("ONE"), "port": port("ONE"), "username": username,
+            "authMethod": "auto", "addressFamily": "inet",
+            "identityFiles": files, "identityAgent": agent
+        });
+        for disabled in [false, true] {
+            if disabled {
+                gateway["identityAgent"] = serde_json::json!("none");
+                gateway["identityFiles"] = serde_json::json!([]);
+            }
+            let hop = serde_json::from_value(gateway.clone()).unwrap();
+            cfg.tunnel = crate::commands::build_jump_chain(&[hop], &Default::default()).unwrap();
+            check_ssh_and_sftp(&cfg, disabled.then_some("No SSH identities available")).await;
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Docker OpenSSH fixtures"]
+async fn imported_nested_gateway_uses_its_own_family_and_rsa_policy_for_ssh_and_sftp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config");
+    std::fs::write(&path, format!(
+        "Host prod\n HostName target\n ProxyJump next\n\
+         Host next\n HostName two\n User rsa512\n IdentityFile \"{}\"\n ProxyCommand ssh gate -W %h:%p\n\
+         Host gate\n HostName {}\n Port {}\n AddressFamily inet\n User rsa256\n IdentityFile \"{}\"\n\
+         Host *\n IdentityAgent none\n IdentitiesOnly yes\n",
+        key("rsa512"), host("ONE"), port("ONE"), key("rsa256"),
+    )).unwrap();
+    let preview = crate::ssh_config::preview(Some(path.to_string_lossy().into_owned())).unwrap();
+    let prod = preview.entries.iter().find(|e| e.alias == "prod").unwrap();
+    assert!(prod.importable, "{:?}", prod.diagnostics);
+    let hops = &prod.config.jump_hosts;
+    assert_eq!(hops.len(), 2);
+    assert_eq!(hops[0].address_family, Some(AddressFamily::Inet));
+    assert_eq!(hops[1].address_family, None);
+    let mut cfg = config(2);
+    cfg.tunnel = crate::commands::build_jump_chain(hops, &Default::default()).unwrap();
+    check_ssh_and_sftp(&cfg, None).await;
 }
 
 #[tokio::test]
@@ -548,34 +613,116 @@ async fn rsa_agent_keeps_legacy_algorithm_fallback() {
 }
 
 #[cfg(unix)]
+fn rsa_route(username: &str, jump: bool, agent: Option<&str>, files: &[&str]) -> SshConfig {
+    let mut cfg = config(usize::from(jump));
+    let (user, auth) = if let Some(first) = &mut cfg.tunnel {
+        (&mut first.username, &mut first.auth_method)
+    } else {
+        (&mut cfg.username, &mut cfg.auth_method)
+    };
+    *user = username.into();
+    let AuthMethod::AutoKey { options } = auth else {
+        unreachable!()
+    };
+    options.identity_agent = Some(agent.unwrap_or("none").into());
+    options.identity_files = Some(
+        files
+            .iter()
+            .map(|name| {
+                if agent.is_some() && *name != "target-locked" {
+                    key(&format!("{name}.pub"))
+                } else {
+                    key(name)
+                }
+            })
+            .collect(),
+    );
+    cfg
+}
+
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires local ssh-agent and disposable Docker OpenSSH fixtures"]
-async fn rsa_sha2_local_and_agent_reach_the_third_key_within_six_attempts() {
+async fn two_rejected_rsa_keys_leave_room_for_interactive_unlock() {
+    use std::sync::atomic::AtomicUsize;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agent.sock");
+    let _agent = start_agent(&socket, &["rsa512", "rsa256"]).await;
+    for jump in [false, true] {
+        for agent in [None, socket.to_str()] {
+            let cfg = rsa_route(
+                "target",
+                jump,
+                agent,
+                &["rsa256", "rsa512", "target-locked"],
+            );
+            let prompts = Arc::new(AtomicUsize::new(0));
+            let count = prompts.clone();
+            let sink: auth_prompt::PromptSink = Arc::new(move |event| {
+                if let auth_prompt::PromptEvent::Ask(request) = event {
+                    let unlock = request.unlock.as_ref().unwrap();
+                    assert_eq!(unlock.key_path, key("target-locked"));
+                    assert_eq!(unlock.endpoint, if jump { "jump 1" } else { "target" });
+                    assert_eq!(count.fetch_add(1, Ordering::SeqCst), 0);
+                    assert!(auth_prompt::respond(
+                        &request.id,
+                        Some(vec!["fixture-passphrase".into(), "once".into()])
+                    ));
+                }
+                Ok(())
+            });
+            let mut client = SshClient::new();
+            client
+                .connect_with_prompt(&cfg, Some(sink))
+                .await
+                .unwrap_or_else(|e| panic!("jump={jump}, agent={}: {e}", agent.is_some()));
+            assert_eq!(prompts.load(Ordering::SeqCst), 1);
+            client.disconnect().await.unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires local ssh-agent and disposable Docker OpenSSH fixtures"]
+async fn per_account_rsa_policy_reaches_every_key_within_six_attempts() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("agent.sock");
     let _agent = start_agent(&socket, &["legacyrsa", "rsa512", "rsa256"]).await;
 
-    // Each account allows only its named SHA-2 signature. Three offers per
-    // unrelated key would exhaust MaxAuthTries before reaching the right key.
-    for (username, other) in [("rsa512", "rsa256"), ("rsa256", "rsa512")] {
-        for (agent, suffix) in [("none", ""), (socket.to_str().unwrap(), ".pub")] {
-            let mut cfg = config(0);
-            cfg.username = username.into();
-            let AuthMethod::AutoKey { options } = &mut cfg.auth_method else {
-                unreachable!()
-            };
-            options.identity_agent = Some(agent.into());
-            options.identity_files = Some(
-                ["legacyrsa", other, username]
-                    .iter()
-                    .map(|name| key(&format!("{name}{suffix}")))
-                    .collect(),
-            );
-            let mut client = connect(&cfg)
-                .await
-                .unwrap_or_else(|e| panic!("login as {username} with {agent}: {e}"));
-            client.disconnect().await.unwrap();
+    // The same server advertises different policies once it knows the user.
+    // Rotate the identities so a specific position cannot hide a regression.
+    for username in ["legacyrsa", "rsa512", "rsa256"] {
+        let mut files = ["legacyrsa", "rsa512", "rsa256"];
+        for _ in 0..files.len() {
+            for jump in [false, true] {
+                for agent in [None, socket.to_str()] {
+                    let cfg = rsa_route(username, jump, agent, &files);
+                    let mut client = connect(&cfg).await.unwrap_or_else(|e| {
+                        panic!(
+                            "{username}, {files:?}, jump={jump}, agent={}: {e}",
+                            agent.is_some()
+                        )
+                    });
+                    client.disconnect().await.unwrap();
+                }
+            }
+            files.rotate_left(1);
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires local ssh-agent and disposable Docker OpenSSH fixtures"]
+async fn a_changed_account_policy_does_not_prompt_for_an_unrelated_locked_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agent.sock");
+    let _agent = start_agent(&socket, &["rsa512"]).await;
+    for (username, agent) in [("rsa256", None), ("rsa512", socket.to_str())] {
+        let cfg = rsa_route(username, false, agent, &[username, "target-locked"]);
+        // No prompt sink. Asking for a passphrase would return AuthRequired.
+        check_ssh_and_sftp(&cfg, None).await;
     }
 }
 

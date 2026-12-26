@@ -176,9 +176,10 @@ describe('sync commit coordination', () => {
     ['profiles/rdp', { protocol: 'RDP', name: 'Desktop', host: 'example.org', port: 3389, username: 'user', rdpAudio: false }, 4],
     ['connections/mac', { protocol: 'VNC', name: 'Mac', host: 'mac.test', port: 5900, username: 'user', folderId: '$root', vncAuth: 'macos' }, 5],
     ['profiles/jump', { ...connection, jumpHosts: [{ ...hop, addressFamily: 'inet6' }] }, 7],
+    ['profiles/disabled', { ...connection, identityAgent: 'none', jumpHosts: [{ ...hop, identityFiles: [] }] }, 8],
   ] as const)('validates a conflict choice introducing %s before approving an upgrade', async (key, row, version) => {
     preview.upgradeRequired = true;
-    preview.snapshot.version = version === 7 ? 6 : version === 5 ? 4 : 3;
+    preview.snapshot.version = version === 8 ? 7 : version === 7 ? 6 : version === 5 ? 4 : 3;
     preview.conflicts = [{ key, local: row, remote: null }];
     const sync = await controller();
     await sync.prepareSync(false);

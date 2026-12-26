@@ -164,10 +164,22 @@ fn has_jump_address_family(row: &Value) -> bool {
         .is_some_and(|hops| hops.iter().any(|hop| hop.get("addressFamily").is_some()))
 }
 
+fn endpoints(row: &Value) -> impl Iterator<Item = &Value> {
+    std::iter::once(row).chain(row["jumpHosts"].as_array().into_iter().flatten())
+}
+
+fn has_identity_restrictions(row: &Value) -> bool {
+    endpoints(row).any(|endpoint| {
+        endpoint.get("identityAgent").is_some() || endpoint.get("identityFiles").is_some()
+    })
+}
+
 // The same record set must select the same format during capture, review
 // and publication. The cloud's existing version is a floor when merging.
 pub(super) fn record_version(records: &Records) -> u32 {
-    if connection_rows(records).any(has_jump_address_family) {
+    if connection_rows(records).any(has_identity_restrictions) {
+        8
+    } else if connection_rows(records).any(has_jump_address_family) {
         7
     } else if connection_rows(records).any(super::login_policy::has_policy) {
         6
@@ -196,11 +208,25 @@ pub fn validate(snapshot: &Snapshot) -> Result<(), String> {
 // merged candidate must pass validate() before publication. All other
 // features, including Mac authentication, require their declared versions.
 pub(super) fn validate_remote(snapshot: &Snapshot) -> Result<(), String> {
-    if !matches!(snapshot.version, 1..=7) {
+    if !matches!(snapshot.version, 1..=8) {
         return Err("SYNC_VERSION".into());
     }
     for row in connection_rows(&snapshot.records) {
         super::login_policy::validate(row, snapshot.version)?;
+        if snapshot.version < 8 && has_identity_restrictions(row) {
+            return Err("SYNC_VERSION".into());
+        }
+        // Neither a socket nor a file name may enter sync, even with
+        // credential sync enabled. Only the two opt-outs are portable.
+        for endpoint in endpoints(row) {
+            if endpoint.get("identityAgent").is_some_and(|v| v != "none")
+                || endpoint
+                    .get("identityFiles")
+                    .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+            {
+                return Err("SYNC_INVALID_DATA".into());
+            }
+        }
         if snapshot.version < 7 && has_jump_address_family(row) {
             return Err("SYNC_VERSION".into());
         }
@@ -692,6 +718,37 @@ mod tests {
     }
 
     #[test]
+    fn only_explicit_discovery_restrictions_are_portable_in_v8() {
+        for owner in ["connections/a", "profiles/a"] {
+            for endpoint in [
+                json!({"identityAgent":"none"}),
+                json!({"identityFiles":[]}),
+                json!({"identityAgent":"/tmp/agent"}),
+                json!({"identityAgent":null}),
+                json!({"identityFiles":["/tmp/key"]}),
+                json!({"identityFiles":false}),
+            ] {
+                let valid =
+                    endpoint["identityAgent"] == "none" || endpoint["identityFiles"] == json!([]);
+                for mut row in [endpoint.clone(), json!({"jumpHosts":[{},endpoint]})] {
+                    let mut snapshot = fixture();
+                    row["folderId"] = json!("$root");
+                    snapshot.records.insert(owner.into(), row);
+                    assert_eq!(record_version(&snapshot.records), 8);
+                    snapshot.version = 7;
+                    assert_eq!(validate_remote(&snapshot), Err("SYNC_VERSION".into()));
+                    snapshot.version = 8;
+                    if valid {
+                        validate(&snapshot).unwrap();
+                    } else {
+                        assert_eq!(validate(&snapshot), Err("SYNC_INVALID_DATA".into()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ordinary_connections_do_not_force_a_format_upgrade() {
         let mut records = fixture().records;
         records.insert("snippets/test".into(), json!({"name":"rdpAudio"}));
@@ -772,7 +829,7 @@ mod tests {
         let mut snapshot = fixture();
         let key = "connections/site";
         snapshot.records.insert(key.into(), web_record());
-        for version in [1, 2, 3, 8] {
+        for version in [1, 2, 3, 9] {
             snapshot.version = version;
             assert_eq!(validate(&snapshot).unwrap_err(), "SYNC_VERSION");
             assert_eq!(validate_remote(&snapshot).unwrap_err(), "SYNC_VERSION");
@@ -875,6 +932,7 @@ mod tests {
         assert_conflict_upgrade(json!({"protocol":"VNC","vncAuth":"macos"}), 5);
         assert_conflict_upgrade(json!({"protocol":"SSH","loginPolicy":"manual"}), 6);
         assert_conflict_upgrade(json!({"jumpHosts":[{"addressFamily":"inet6"}]}), 7);
+        assert_conflict_upgrade(json!({"jumpHosts":[{"identityAgent":"none"}]}), 8);
     }
 
     fn assert_conflict_upgrade(row: Value, version: u32) {
