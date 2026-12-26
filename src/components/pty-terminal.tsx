@@ -752,6 +752,12 @@ export function PtyTerminal({
     // WKWebView pauses requestAnimationFrame while the window is occluded.
     // Background timers still fire, often throttled to about one second.
     const BACKGROUND_FLUSH_MS = 1000;
+    const clearScheduledFlush = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      if (flushTimer !== null) clearTimeout(flushTimer);
+      rafId = null;
+      flushTimer = null;
+    };
     let flushWhenBackgrounded = () => {};
     const onVisibilityChange = () => {
       if (document.hidden) flushWhenBackgrounded();
@@ -1000,19 +1006,7 @@ export function PtyTerminal({
         }
       };
 
-      const clearScheduledFlush = () => {
-        if (rafId !== null) {
-          cancelAnimationFrame(rafId);
-          rafId = null;
-        }
-        if (flushTimer !== null) {
-          clearTimeout(flushTimer);
-          flushTimer = null;
-        }
-      };
-
       const flushWriteBuffer = () => {
-        rafId = null;
         flushTimer = null;
         if (!writeBuffer) return;
 
@@ -1021,8 +1015,7 @@ export function PtyTerminal({
         writeBuffer = '';
         pendingCredits = new Map();
 
-        // Single write per animation frame — the key optimisation.
-        // Reduces term.write() calls from hundreds/s to ~60/s.
+        // Only return credits once xterm has consumed the entire batch.
         term.write(data, () => {
           for (const [grant, count] of credits) grant(count);
         });
@@ -1034,34 +1027,26 @@ export function PtyTerminal({
       };
 
       const scheduleOutputFlush = () => {
-        if (rafId !== null || flushTimer !== null) return;
-        const backgrounded = document.hidden;
-        if (backgrounded) {
+        if (flushTimer !== null) return;
+        // A frame still pending after its timer fired means rendering is
+        // paused. Drain subsequent credit windows without another 1s wait.
+        if (document.hidden || rafId !== null) {
           flushTimer = setTimeout(flushWriteBuffer, 0);
           return;
         }
         rafId = requestAnimationFrame(() => {
-          if (flushTimer !== null) {
-            clearTimeout(flushTimer);
-            flushTimer = null;
-          }
+          rafId = null;
+          if (flushTimer !== null) clearTimeout(flushTimer);
           flushWriteBuffer();
         });
-        // Occluded WKWebView windows can pause animation frames while the page
-        // is still marked visible. A timer keeps draining output and credits.
-        flushTimer = setTimeout(() => {
-          flushTimer = null;
-          if (rafId !== null) {
-            cancelAnimationFrame(rafId);
-            rafId = null;
-          }
-          flushWriteBuffer();
-        }, BACKGROUND_FLUSH_MS);
+        // WKWebView can pause frames even when the page reports visible.
+        // Keep this frame queued so its arrival restores normal batching.
+        flushTimer = setTimeout(flushWriteBuffer, BACKGROUND_FLUSH_MS);
       };
 
       flushWhenBackgrounded = () => {
         if (!writeBuffer) return;
-        clearScheduledFlush();
+        if (flushTimer !== null) clearTimeout(flushTimer);
         flushTimer = setTimeout(flushWriteBuffer, 0);
       };
 
@@ -1587,14 +1572,7 @@ export function PtyTerminal({
       // stale writes reach a terminal that is about to be disposed.
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('blur', onWindowBlur);
-      if (rafId !== null) {
-        cancelAnimationFrame(rafId);
-        rafId = null;
-      }
-      if (flushTimer !== null) {
-        clearTimeout(flushTimer);
-        flushTimer = null;
-      }
+      clearScheduledFlush();
       writeBuffer = '';
       pendingCredits.clear();
 

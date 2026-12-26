@@ -191,9 +191,10 @@ describe('PtyTerminal background output flow', () => {
   afterEach(async () => {
     cleanup();
     await closeLocalShell('background-tab');
-    vi.useRealTimers();
     vi.unstubAllGlobals();
+    vi.useRealTimers();
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    expect(pendingFrames.size).toBe(0);
   });
 
   async function mountLocalShell() {
@@ -212,26 +213,72 @@ describe('PtyTerminal background output flow', () => {
     return socket;
   }
 
-  it('keeps writing local shell output and returning Resume credits when animation frames are paused', async () => {
+  function runAnimationFrame() {
+    act(() => {
+      for (const [id, callback] of [...pendingFrames]) {
+        if (pendingFrames.delete(id)) callback(performance.now());
+      }
+    });
+  }
+
+  it('keeps draining two-credit windows after the first animation frame timeout', async () => {
+    const socket = await mountLocalShell();
+    const completions: Array<() => void> = [];
+    let output = '';
+    mocks.terminals[0].write.mockImplementation((text: string, done: () => void) => {
+      output += text;
+      completions.push(done);
+    });
+
+    // The PTY can only send two frames before xterm must return the credits.
+    for (let batch = 0; batch < 3; batch++) {
+      const credits = 2 * (batch + 1);
+      expect(resumeCount(socket)).toBe(credits);
+      const first = `batch-${batch}-a\n`;
+      const second = `batch-${batch}-b\n`;
+      await act(async () => {
+        sendLocalOutput(socket, first);
+        sendLocalOutput(socket, second);
+        await vi.advanceTimersByTimeAsync(batch === 0 ? 1000 : 50);
+      });
+
+      expect(output).toBe(first + second);
+      expect(resumeCount(socket)).toBe(credits);
+      act(() => {
+        for (const done of completions.splice(0)) done();
+      });
+      expect(resumeCount(socket)).toBe(credits + 2);
+      output = '';
+    }
+  });
+
+  it('returns to batching visible output when animation frames resume', async () => {
     const socket = await mountLocalShell();
     expect(resumeCount(socket)).toBe(2);
 
-    act(() => {
-      sendLocalOutput(socket, 'step-1\n');
-      sendLocalOutput(socket, 'step-2\n');
-      sendLocalOutput(socket, 'step-3\n');
-    });
-
-    // Frames stay paused, as they do while the macOS window is in the background.
-    expect(pendingFrames.size).toBeGreaterThan(0);
-    expect(mocks.terminals[0].write).not.toHaveBeenCalledWith(expect.stringContaining('step-1'), expect.any(Function));
-
+    act(() => sendLocalOutput(socket, 'paused\n'));
+    expect(resumeCount(socket)).toBe(2);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000);
     });
+    expect(resumeCount(socket)).toBe(3);
 
-    expect(mocks.terminals[0].write).toHaveBeenCalledWith('step-1\nstep-2\nstep-3\n', expect.any(Function));
-    expect(resumeCount(socket)).toBe(5);
+    // The first real frame can beat the fast fallback timer. That timer
+    // must not flush the next batch before its own animation frame.
+    act(() => sendLocalOutput(socket, 'resuming\n'));
+    runAnimationFrame();
+    expect(mocks.terminals[0].write).toHaveBeenCalledWith('resuming\n', expect.any(Function));
+    expect(resumeCount(socket)).toBe(4);
+    await act(async () => {
+      sendLocalOutput(socket, 'step-1\n');
+      sendLocalOutput(socket, 'step-2\n');
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(resumeCount(socket)).toBe(4);
+
+    runAnimationFrame();
+    expect(mocks.terminals[0].write).toHaveBeenCalledWith('step-1\nstep-2\n', expect.any(Function));
+    expect(resumeCount(socket)).toBe(6);
   });
 
   it('flushes queued local shell output as soon as the page becomes hidden', async () => {
