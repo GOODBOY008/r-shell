@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.7.2] - 2026-12-27
+
+### 🔖 R-Shell 3.7.2 — Background Terminal Output on macOS
+
+You can now switch to another app while a build or update runs in a local terminal on macOS. Previously, commands that printed a lot of output could stall until you brought R-Shell back to the foreground.
+
+### Bug Fixes 🐛
+
+- fix(terminal): keep processing terminal output when macOS pauses animation frames, then resume normal batching when frames return by @JayChauhan2 and @GOODBOY008 in #450
+
+### Contributors
+
+Thanks to [@piersandro](https://github.com/piersandro) for reporting [#449](https://github.com/GOODBOY008/r-shell/issues/449) and to [@JayChauhan2](https://github.com/JayChauhan2) and [@GOODBOY008](https://github.com/GOODBOY008) for the fix and regression tests.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.7.1...v3.7.2
+
 ## [3.7.1] - 2026-12-25
 
 ### 🔖 R-Shell 3.7.1 — Sidebar Icons and SSH Jump Hosts
