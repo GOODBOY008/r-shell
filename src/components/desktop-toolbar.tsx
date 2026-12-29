@@ -1,11 +1,40 @@
 import React, { useState, useEffect, useRef, useCallback, useId } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from './ui/button';
-import { ChevronDown, ExternalLink, Maximize2, Minimize2, Monitor, Power, RectangleHorizontal } from 'lucide-react';
+import { ChevronDown, ExternalLink, Maximize2, Minimize2, Monitor, Power, RectangleHorizontal, Volume2, VolumeX } from 'lucide-react';
+import { RdpSessionStatus } from './rdp-session-status';
+import type { RdpSessionInfo } from '@/lib/rdp-session-info';
+import type { DesktopScalingMode } from '@/lib/desktop-utils';
+
+interface AudioControl {
+  muted: boolean;
+  pending: boolean;
+  onToggle: () => void;
+}
+
+export function RemoteAudioButton({ muted, pending, onToggle, compact = false }: AudioControl & { compact?: boolean }) {
+  const { t } = useTranslation();
+  const label = muted ? t('desktopToolbar.unmuteAudio') : t('desktopToolbar.muteAudio');
+  const Icon = muted ? VolumeX : Volume2;
+  return (
+    <Button
+      variant={compact ? 'ghost' : 'outline'}
+      size={compact ? 'sm' : 'default'}
+      className={compact ? 'h-7 px-2' : undefined}
+      title={label}
+      aria-label={label}
+      disabled={pending}
+      onClick={onToggle}
+    >
+      <Icon className={compact ? 'size-3.5' : 'size-4'} aria-hidden="true" />
+      {!compact && label}
+    </Button>
+  );
+}
 
 interface DesktopToolbarProps {
   protocol: string;
-  scalingMode: 'fit' | 'native';
+  scalingMode: DesktopScalingMode;
   isFullScreen: boolean;
   onToggleScalingMode: () => void;
   onSendCtrlAltDel: () => void;
@@ -13,6 +42,8 @@ interface DesktopToolbarProps {
   onDisconnect: () => void;
   /** Pop the session out into a standalone native window (RDP only). */
   onPopOut?: () => void;
+  sessionInfo?: RdpSessionInfo | null;
+  audio?: AudioControl;
 }
 
 export function DesktopToolbar({
@@ -24,6 +55,8 @@ export function DesktopToolbar({
   onToggleFullScreen,
   onDisconnect,
   onPopOut,
+  sessionInfo,
+  audio,
 }: DesktopToolbarProps) {
   const { t } = useTranslation();
   const [visible, setVisible] = useState(true);
@@ -122,6 +155,8 @@ export function DesktopToolbar({
           </Button>
         )}
 
+        {protocol.toUpperCase() === 'RDP' && audio && <RemoteAudioButton {...audio} compact />}
+
         <Button
           variant="ghost"
           size="sm"
@@ -151,6 +186,10 @@ export function DesktopToolbar({
         )}
 
         <div className="w-px h-5 bg-border mx-1" />
+
+        {/* Routine status follows the auto-hiding controls; logon warnings
+            stay visible in the viewer's separate notification overlay. */}
+        {sessionInfo && !sessionInfo.notification && <RdpSessionStatus info={sessionInfo} compact />}
 
         <Button
           variant="ghost"

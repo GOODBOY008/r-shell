@@ -4,6 +4,7 @@ import { isTauri } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { readLocalBinaryFile } from '../../lib/local-file-access';
 import { Button } from '../ui/button';
+import { Input } from '../ui/input';
 import { Label } from '../ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select';
 import { Switch } from '../ui/switch';
@@ -13,11 +14,13 @@ import { Slider } from '../ui/slider';
 import { Image as ImageIcon, Upload, X, Terminal as TerminalIcon } from 'lucide-react';
 import {
   TerminalAppearanceSettings,
-  terminalThemes,
+  getThemeAwareTerminalTheme,
   MIN_TERMINAL_SCROLLBACK,
   MAX_TERMINAL_SCROLLBACK,
 } from '../../lib/terminal-config';
-import { englishText, settingMatchesQuery } from './shared';
+import { englishText, settingMatchesQuery, type SettingsState } from './shared';
+import { FontFamilySelect, type CustomFontPickerProps } from '../font-family-select';
+import { TERMINAL_FONT_FAMILIES } from '@/lib/font-families';
 
 // Background image picker: MIME type for the data URL derived from the file extension.
 const IMAGE_MIME: Record<string, string> = {
@@ -40,7 +43,7 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-interface TerminalSectionProps {
+interface TerminalSectionProps extends CustomFontPickerProps {
   appearance: TerminalAppearanceSettings;
   onChange: <K extends keyof TerminalAppearanceSettings>(
     key: K,
@@ -49,8 +52,9 @@ interface TerminalSectionProps {
   query: string;
 }
 
-export function TerminalSection({ appearance, onChange, query }: TerminalSectionProps) {
+export function TerminalSection({ appearance, onChange, query, customFonts, onRemoveFont, beginFontUpload }: TerminalSectionProps) {
   const { t } = useTranslation();
+  const previewTheme = getThemeAwareTerminalTheme(appearance);
 
   // t() is strictly keyed off en.json; the search helper takes dynamic keys,
   // so widen it once at this boundary.
@@ -132,26 +136,15 @@ export function TerminalSection({ appearance, onChange, query }: TerminalSection
             {showFontFamily && (
               <div className="space-y-2">
                 <Label>{t('settings.terminal.fontFamily')}</Label>
-                <Select
+                <FontFamilySelect
+                  customFonts={customFonts}
+                  onRemoveFont={onRemoveFont}
+                  beginFontUpload={beginFontUpload}
                   value={appearance.fontFamily}
+                  options={TERMINAL_FONT_FAMILIES}
                   onValueChange={(value) => onChange('fontFamily', value)}
-                >
-                  <SelectTrigger aria-label={t('settings.terminal.fontFamily')}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {/* Menlo's value must match the stored default spelling
-                        in terminal-config ("Courier New" double-quoted) or
-                        the default renders as a blank SelectValue. */}
-                    <SelectItem value='Menlo, Monaco, "Courier New", monospace'>Menlo</SelectItem>
-                    <SelectItem value="'JetBrains Mono', monospace">JetBrains Mono</SelectItem>
-                    <SelectItem value="'Fira Code', monospace">Fira Code</SelectItem>
-                    <SelectItem value="'Source Code Pro', monospace">Source Code Pro</SelectItem>
-                    <SelectItem value="Consolas, monospace">Consolas</SelectItem>
-                    <SelectItem value="Monaco, monospace">Monaco</SelectItem>
-                    <SelectItem value="'Courier New', monospace">Courier New</SelectItem>
-                  </SelectContent>
-                </Select>
+                  aria-label={t('settings.terminal.fontFamily')}
+                />
               </div>
             )}
             {showFontSize && (
@@ -252,9 +245,9 @@ export function TerminalSection({ appearance, onChange, query }: TerminalSection
             <Slider aria-label={t('settings.terminal.scrollbackLines', { count: appearance.scrollback.toLocaleString() })}
               value={[appearance.scrollback]}
               onValueChange={([value]) => onChange('scrollback', value)}
-              min={MIN_TERMINAL_SCROLLBACK}
+              min={0}
               max={MAX_TERMINAL_SCROLLBACK}
-              step={1000}
+              step={MIN_TERMINAL_SCROLLBACK}
             />
           </div>
         )}
@@ -426,15 +419,14 @@ export function TerminalSection({ appearance, onChange, query }: TerminalSection
         {showPreview && (
           <div className="p-4 bg-muted rounded-lg">
             <div
-              className="font-mono text-sm p-3 rounded relative overflow-hidden"
+              className="font-mono text-sm rounded relative overflow-hidden"
               style={{
                 fontFamily: appearance.fontFamily,
                 fontSize: `${appearance.fontSize}px`,
                 lineHeight: appearance.lineHeight,
                 letterSpacing: `${appearance.letterSpacing}px`,
-                backgroundColor: terminalThemes[appearance.theme]?.background || '#1e1e1e',
-                color: terminalThemes[appearance.theme]?.foreground || '#d4d4d4',
-                opacity: appearance.allowTransparency ? appearance.opacity / 100 : 1,
+                backgroundColor: 'var(--background)',
+                color: previewTheme.foreground,
               }}
             >
               {/* Background image layer */}
@@ -451,15 +443,103 @@ export function TerminalSection({ appearance, onChange, query }: TerminalSection
                   }}
                 />
               )}
-              <div className="relative z-10">
-                <div style={{ color: terminalThemes[appearance.theme]?.green }}>user@host</div>
-                <div>$ ls -la</div>
-                <div style={{ color: terminalThemes[appearance.theme]?.blue }}>drwxr-xr-x</div>
-                <div style={{ color: terminalThemes[appearance.theme]?.yellow }}>-rw-r--r--</div>
+              {/* Fade the backdrop and text together, just like PtyTerminal's
+                  container. The shell wallpaper stays outside this group. */}
+              <div
+                className="relative z-10 p-3"
+                style={{
+                  opacity: appearance.allowTransparency ? appearance.opacity / 100 : 1,
+                  backgroundColor: appearance.backgroundImage ? 'transparent' : previewTheme.background,
+                }}
+              >
+                {appearance.backgroundImage && (
+                  <div
+                    aria-hidden="true"
+                    className="absolute inset-0 pointer-events-none"
+                    style={{ backgroundColor: previewTheme.background, opacity: 0.85 }}
+                  />
+                )}
+                <div className="relative">
+                  <div style={{ color: previewTheme.green }}>user@host</div>
+                  <div>$ ls -la</div>
+                  <div style={{ color: previewTheme.blue }}>drwxr-xr-x</div>
+                  <div style={{ color: previewTheme.yellow }}>-rw-r--r--</div>
+                </div>
               </div>
             </div>
           </div>
         )}
+      </CardContent>
+    </Card>
+  );
+}
+
+type MouseSetting = 'copyOnSelect' | 'rightClickPaste';
+
+export function TerminalMouseSettings({ settings, onChange, query }: {
+  settings: Pick<SettingsState, MouseSetting>;
+  onChange: (key: MouseSetting, value: boolean) => void;
+  query: string;
+}) {
+  const { t } = useTranslation();
+  const visible = (['copyOnSelect', 'rightClickPaste'] as const).filter(key =>
+    settingMatchesQuery(query, [
+      t('settings.terminal.mouse'), 'mouse', 'clipboard',
+      t(`settings.terminal.${key}`), englishText(`settings.terminal.${key}`),
+      t(`settings.terminal.${key}Desc`),
+    ]),
+  );
+  if (!visible.length) return null;
+
+  return (
+    <Card className="gap-4 rounded-lg shadow-none">
+      <CardHeader className="px-4 pt-4">
+        <CardTitle>{t('settings.terminal.mouse')}</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4 px-4 last:pb-4">
+        {visible.map(key => (
+          <div key={key} className="flex items-center justify-between gap-4">
+            <div className="min-w-0 space-y-1">
+              <Label htmlFor={key}>{t(`settings.terminal.${key}`)}</Label>
+              <p id={`${key}-hint`} className="text-sm text-muted-foreground">
+                {t(`settings.terminal.${key}Desc`)}
+              </p>
+            </div>
+            <Switch id={key} aria-describedby={`${key}-hint`} checked={settings[key]}
+              onCheckedChange={checked => onChange(key, checked)} />
+          </div>
+        ))}
+      </CardContent>
+    </Card>
+  );
+}
+
+/** Device-specific shell selection stays separate from synchronized terminal appearance. */
+export function LocalShellSetting({ path, onChange, query }: {
+  path: string;
+  onChange: (value: string) => void;
+  query: string;
+}) {
+  const { t } = useTranslation();
+  if (!settingMatchesQuery(query, [t('localShell.setting'), englishText('localShell.setting'), 'powershell', 'bash', 'zsh'])) {
+    return null;
+  }
+  return (
+    <Card className="gap-2 rounded-lg shadow-none">
+      <CardHeader className="px-4 pt-4">
+        <Label htmlFor="local-shell-path">{t('localShell.setting')}</Label>
+        <CardDescription id="local-shell-hint">{t('localShell.pathHint')}</CardDescription>
+      </CardHeader>
+      <CardContent className="px-4 last:pb-4">
+        <Input
+          id="local-shell-path"
+          aria-describedby="local-shell-hint"
+          placeholder={t('localShell.automatic')}
+          autoComplete="off"
+          spellCheck={false}
+          value={path}
+          onChange={event => onChange(event.target.value)}
+        />
       </CardContent>
     </Card>
   );

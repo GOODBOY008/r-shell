@@ -1,16 +1,24 @@
 //! RDP client built on the ironrdp crate ecosystem.
 
 pub mod input;
+#[cfg(target_os = "macos")]
+pub(crate) mod keyboard_capture;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod keyboard_state;
+#[cfg(any(target_os = "macos", test))]
 pub mod native_input;
 pub mod native_render;
 
+pub(crate) mod audio;
 pub mod cert_store;
+pub(crate) mod clipboard;
 mod connect;
+pub mod diagnostics;
+pub(crate) mod display;
 mod session;
-mod tcp;
 mod tls;
 
-use crate::desktop_protocol::{DesktopProtocol, RdpConfig, SendableHandles};
+use crate::desktop_protocol::{ConnectProgress, DesktopProtocol, RdpConfig, SendableHandles};
 use crate::rdp::input::InputCommand;
 use crate::rdp_keymap;
 use anyhow::Result;
@@ -22,9 +30,6 @@ use tokio_util::sync::CancellationToken;
 
 use self::connect::rdp_connect_inner;
 use self::session::{rdp_session_loop, RenderMode, SessionState};
-
-pub type ConnectProgress =
-    std::sync::Arc<dyn Fn(crate::desktop_protocol::DesktopConnectProgress) + Send + Sync>;
 
 type ErasedStream = Box<dyn AsyncReadWrite + Unpin + Send + Sync>;
 
@@ -84,11 +89,19 @@ pub struct RdpClient {
 impl RdpClient {
     #[cfg(test)]
     pub async fn connect(config: &RdpConfig) -> Result<Self> {
-        Self::connect_with_progress(config, std::sync::Arc::new(|_| {})).await
+        Self::connect_with_progress("test", config, std::sync::Arc::new(|_| {})).await
     }
 
-    pub async fn connect_with_progress(config: &RdpConfig, progress: ConnectProgress) -> Result<Self> {
-        tracing::info!("RdpClient::connect called for {}:{}", config.host, config.port);
+    pub async fn connect_with_progress(
+        connection_id: &str,
+        config: &RdpConfig,
+        progress: ConnectProgress,
+    ) -> Result<Self> {
+        tracing::info!(
+            "RdpClient::connect called for {}:{}",
+            config.host,
+            config.port
+        );
         if config.host.is_empty() {
             return Err(anyhow::anyhow!("RDP host cannot be empty"));
         }
@@ -97,12 +110,12 @@ impl RdpClient {
         }
 
         let cfg = config.clone();
+        let connection_id = connection_id.to_owned();
         let size: SizeHandle = std::sync::Arc::new(std::sync::Mutex::new((0, 0)));
         let (input_tx, input_rx) = mpsc::unbounded_channel();
 
         // Channel to signal the thread to start the session loop
-        let (frame_loop_tx, mut frame_loop_rx) =
-            mpsc::unbounded_channel::<SessionSignal>();
+        let (frame_loop_tx, mut frame_loop_rx) = mpsc::unbounded_channel::<SessionSignal>();
 
         // Channel to receive the desktop size (or error) from the thread
         let (mut result_tx, result_rx) = tokio::sync::oneshot::channel::<Result<(u16, u16)>>();
@@ -128,12 +141,12 @@ impl RdpClient {
                 };
                 let state = match result {
                     Ok((framed, connection_result, new_input_rx)) => {
-                        let enable_server_pointer =
-                            connection_result.enable_server_pointer;
+                        let enable_server_pointer = connection_result.enable_server_pointer;
                         let desktop_size = connection_result.desktop_size;
                         *size_thread.lock().unwrap() = (desktop_size.width, desktop_size.height);
                         let _ = result_tx.send(Ok((desktop_size.width, desktop_size.height)));
                         SessionState {
+                            connection_id,
                             framed,
                             connection_result,
                             input_rx: new_input_rx,
@@ -192,7 +205,11 @@ impl RdpClient {
                         }
                     }
                 };
-                let _ = rdp_session_loop(state, mode, frame_loop_rx, cancel, size_thread).await;
+                if let Err(error) =
+                    rdp_session_loop(state, mode, frame_loop_rx, cancel, size_thread).await
+                {
+                    tracing::error!("RDP session loop failed: {error:#}");
+                }
                 tracing::info!("RDP session loop ended");
             });
         });
@@ -202,7 +219,13 @@ impl RdpClient {
             .await
             .map_err(|_| anyhow::anyhow!("RDP connect thread dropped"))??;
 
-        tracing::info!("RDP connected to {}:{} — desktop {}×{}", config.host, config.port, w, h);
+        tracing::info!(
+            "RDP connected to {}:{} — desktop {}×{}",
+            config.host,
+            config.port,
+            w,
+            h
+        );
 
         Ok(Self {
             config: config.clone(),
@@ -244,9 +267,14 @@ impl DesktopProtocol for RdpClient {
         // consumed) so it can be reused: if the session is already running
         // in native mode, this signal swaps it back to the channel (canvas)
         // path — see the runtime mode-switch handling in `rdp_session_loop`.
-        let sender = self.frame_loop_tx.lock().await.clone()
+        let sender = self
+            .frame_loop_tx
+            .lock()
+            .await
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("RDP thread already exited"))?;
-        sender.send(SessionSignal::FrameLoop(event_tx, cancel))
+        sender
+            .send(SessionSignal::FrameLoop(event_tx, cancel))
             .map_err(|_| anyhow::anyhow!("RDP thread already exited"))?;
 
         Ok(())
@@ -273,9 +301,14 @@ impl DesktopProtocol for RdpClient {
         self.native_active
             .store(true, std::sync::atomic::Ordering::Release);
 
-        let sender = self.frame_loop_tx.lock().await.clone()
+        let sender = self
+            .frame_loop_tx
+            .lock()
+            .await
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("RDP thread already exited"))?;
-        sender.send(SessionSignal::NativeRender(handles, cancel))
+        sender
+            .send(SessionSignal::NativeRender(handles, cancel))
             .map_err(|_| anyhow::anyhow!("RDP thread already exited"))?;
 
         Ok(())
@@ -291,7 +324,11 @@ impl DesktopProtocol for RdpClient {
     async fn stop_native_render(&self) -> Result<()> {
         self.native_active
             .store(false, std::sync::atomic::Ordering::Release);
-        let sender = self.frame_loop_tx.lock().await.clone()
+        let sender = self
+            .frame_loop_tx
+            .lock()
+            .await
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("RDP thread already exited"))?;
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<()>();
         sender
@@ -311,9 +348,14 @@ impl DesktopProtocol for RdpClient {
     /// Resize the native renderer's surface (physical pixels) after its
     /// window changed size. No-op outside native mode.
     async fn resize_native_surface(&self, width: u32, height: u32) -> Result<()> {
-        let sender = self.frame_loop_tx.lock().await.clone()
+        let sender = self
+            .frame_loop_tx
+            .lock()
+            .await
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("RDP thread already exited"))?;
-        sender.send(SessionSignal::ResizeNative { width, height })
+        sender
+            .send(SessionSignal::ResizeNative { width, height })
             .map_err(|_| anyhow::anyhow!("RDP thread already exited"))?;
         Ok(())
     }
@@ -321,10 +363,7 @@ impl DesktopProtocol for RdpClient {
     async fn send_key(&self, key_code: u32, down: bool) -> Result<()> {
         let scancode = rdp_keymap::keycode_to_scancode(key_code);
         if let Some(sc) = scancode {
-            let _ = self.input_tx.send(InputCommand::Key {
-                scancode: sc,
-                down,
-            });
+            let _ = self.input_tx.send(InputCommand::Key { scancode: sc, down });
         } else {
             tracing::debug!("RDP: unmapped keyCode {}", key_code);
         }
@@ -346,7 +385,13 @@ impl DesktopProtocol for RdpClient {
     /// legacy mask-diff path stays coherent) but emits a stateless
     /// PointerButton that always produces the requested DOWN/RELEASE.
     async fn send_pointer_button(&self, x: u16, y: u16, button: u8, pressed: bool) -> Result<()> {
-        tracing::debug!("RDP client send_pointer_button: x={} y={} button={:#04x} pressed={}", x, y, button, pressed);
+        tracing::debug!(
+            "RDP client send_pointer_button: x={} y={} button={:#04x} pressed={}",
+            x,
+            y,
+            button,
+            pressed
+        );
         let prev = if pressed {
             self.prev_pointer_mask.fetch_or(button, Ordering::Relaxed)
         } else {
@@ -367,17 +412,22 @@ impl DesktopProtocol for RdpClient {
         Ok(())
     }
 
-    async fn set_clipboard(&self, _text: String) -> Result<()> {
-        // Honest failure instead of a silent no-op: CLIPRDR (RDP clipboard
-        // virtual channel) is not implemented yet, so a Ctrl+V in the viewer
-        // must surface as unsupported rather than pretend to succeed.
-        Err(anyhow::anyhow!(
-            "clipboard sync is not implemented for RDP yet (CLIPRDR virtual channel)"
-        ))
+    async fn set_clipboard(&self, text: String) -> Result<()> {
+        anyhow::ensure!(
+            self.config.clipboard_enabled,
+            "RDP clipboard sharing is disabled"
+        );
+        self.input_tx
+            .send(InputCommand::Clipboard(text))
+            .map_err(|_| anyhow::anyhow!("RDP session has ended"))
     }
 
     fn desktop_size(&self) -> (u16, u16) {
         *self.size.lock().unwrap()
+    }
+
+    fn audio_playback(&self) -> Option<&audio::Playback> {
+        self.config.audio.as_ref()
     }
 
     /// Ask the remote server to resize via the Display Control channel.
@@ -387,12 +437,26 @@ impl DesktopProtocol for RdpClient {
     /// the viewer. Reporting the requested size here would lie to
     /// `DesktopStarted` whenever the server ignores the request.
     async fn resize(&mut self, width: u16, height: u16) -> Result<()> {
-        let _ = self.input_tx.send(InputCommand::Resize { width, height, scale_factor: None });
+        let _ = self.input_tx.send(InputCommand::Resize {
+            width,
+            height,
+            scale_factor: None,
+        });
         Ok(())
     }
 
-    async fn resize_with_scale(&mut self, width: u16, height: u16, scale_factor: Option<u32>) -> Result<()> {
-        self.input_tx.send(InputCommand::Resize { width, height, scale_factor })
+    async fn resize_with_scale(
+        &mut self,
+        width: u16,
+        height: u16,
+        scale_factor: Option<u32>,
+    ) -> Result<()> {
+        self.input_tx
+            .send(InputCommand::Resize {
+                width,
+                height,
+                scale_factor,
+            })
             .map_err(|_| anyhow::anyhow!("RDP session has ended"))
     }
 
@@ -406,6 +470,7 @@ impl DesktopProtocol for RdpClient {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
     fn input_sender(&self) -> Option<mpsc::UnboundedSender<InputCommand>> {
         Some(self.input_tx.clone())
     }
@@ -496,6 +561,8 @@ mod e2e_tests {
             width: 1920,
             height: 1080,
             desktop_scale_factor: 100,
+            clipboard_enabled: false,
+            audio: None,
         }
     }
 
@@ -547,7 +614,8 @@ mod e2e_tests {
                             break;
                         }
                         let dst_start = (dst_y * w as usize + fx) * 4;
-                        let copy_len = (fw * 4).min(frame.rgba_data.len().saturating_sub(src_start));
+                        let copy_len =
+                            (fw * 4).min(frame.rgba_data.len().saturating_sub(src_start));
                         if copy_len > 0 && dst_start + copy_len <= framebuffer.len() {
                             framebuffer[dst_start..dst_start + copy_len]
                                 .copy_from_slice(&frame.rgba_data[src_start..src_start + copy_len]);
@@ -562,6 +630,7 @@ mod e2e_tests {
                 Ok(Some(DesktopEvent::Resized { width, height })) => {
                     println!("Resized: {}x{}", width, height);
                 }
+                Ok(Some(DesktopEvent::SessionInfo(_) | DesktopEvent::Clipboard(_))) => {}
                 Ok(None) => break,
                 Err(_) => break,
             }
@@ -612,7 +681,13 @@ mod e2e_tests {
         // client-side scaling with no disconnect. Both are acceptable.
         client.resize(1000, 640).await.expect("resize request");
         let resized = wait_for_event(&mut event_rx, 5, |e| {
-            matches!(e, DesktopEvent::Resized { width: 1000, height: 640 })
+            matches!(
+                e,
+                DesktopEvent::Resized {
+                    width: 1000,
+                    height: 640
+                }
+            )
         })
         .await;
         if resized {
@@ -623,7 +698,10 @@ mod e2e_tests {
         // An idle desktop sends no frames, so liveness = the event channel is
         // still open (the session loop has not exited). Poke with a pointer
         // move and assert no channel close within 3s.
-        client.send_pointer(500, 350, 0x00).await.expect("pointer move");
+        client
+            .send_pointer(500, 350, 0x00)
+            .await
+            .expect("pointer move");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -690,7 +768,7 @@ mod e2e_tests {
         crate::rdp::init_e2e_logging();
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config)
+        let client = RdpClient::connect(&config)
             .await
             .expect("NLA logon with valid credentials should succeed");
 
@@ -799,15 +877,19 @@ mod e2e_tests {
             .start_frame_loop(event_tx2, cancel2.clone())
             .await
             .expect("second start_frame_loop should re-attach the channel");
-        let got_resized =
-            wait_for_event(&mut event_rx2, 3, |e| matches!(e, DesktopEvent::Resized { .. })).await;
+        let got_resized = wait_for_event(&mut event_rx2, 3, |e| {
+            matches!(e, DesktopEvent::Resized { .. })
+        })
+        .await;
         assert!(
             got_resized,
             "mode swap should re-sync dimensions via Resized"
         );
-        let got_full_frame = wait_for_event(&mut event_rx2, 5, |e| {
-            matches!(e, DesktopEvent::Frame(f) if f.x == 0 && f.y == 0 && f.width >= 1000)
-        })
+        let got_full_frame = wait_for_event(
+            &mut event_rx2,
+            5,
+            |e| matches!(e, DesktopEvent::Frame(f) if f.x == 0 && f.y == 0 && f.width >= 1000),
+        )
         .await;
         assert!(
             got_full_frame,
@@ -864,6 +946,7 @@ mod e2e_tests {
     /// restricted to a fractional region of the framebuffer (x0..x1, y0..y1
     /// in 0.0..=1.0 of the desktop size). Used to assert that a specific UI
     /// element (e.g. the logon password box) appeared.
+    #[allow(clippy::too_many_arguments)]
     fn fb_region_diff(
         a: &[u8],
         b: &[u8],
@@ -894,7 +977,11 @@ mod e2e_tests {
                 }
             }
         }
-        if total == 0 { 0.0 } else { changed as f64 / total as f64 }
+        if total == 0 {
+            0.0
+        } else {
+            changed as f64 / total as f64
+        }
     }
 
     /// Fraction of sampled pixels differing by more than 24 per channel-sum.
@@ -909,7 +996,11 @@ mod e2e_tests {
                 changed += 1;
             }
         }
-        if total == 0 { 0.0 } else { changed as f64 / total as f64 }
+        if total == 0 {
+            0.0
+        } else {
+            changed as f64 / total as f64
+        }
     }
 
     /// Collect frames into `fb` until `secs` elapse. Returns frames received.
@@ -949,7 +1040,7 @@ mod e2e_tests {
         crate::rdp::init_e2e_logging();
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config).await.expect("connect");
+        let client = RdpClient::connect(&config).await.expect("connect");
         let (w, h) = client.desktop_size();
         println!("connected: desktop {w}x{h}");
 
@@ -967,8 +1058,14 @@ mod e2e_tests {
 
         // 1. Click the administrator tile (top-left user entry).
         let (cx, cy) = ((w as u32) * 43 / 100, (h as u32) * 56 / 100);
-        client.send_pointer_button(cx as u16, cy as u16, 0x01, true).await.expect("down");
-        client.send_pointer_button(cx as u16, cy as u16, 0x00, false).await.expect("up");
+        client
+            .send_pointer_button(cx as u16, cy as u16, 0x01, true)
+            .await
+            .expect("down");
+        client
+            .send_pointer_button(cx as u16, cy as u16, 0x00, false)
+            .await
+            .expect("up");
         let n1 = collect_frames(&mut event_rx, &mut fb, w, h, 4).await;
         save_png("target/rdp_logon_1_after_click.png", &fb, w, h);
         println!("after click: {n1} frames");
@@ -976,8 +1073,14 @@ mod e2e_tests {
         // 2. Focus the password field (the tile click highlights the user and
         // reveals the password box below it), then type the password.
         let (px_, py_) = ((w as u32) * 51 / 100, (h as u32) * 59 / 100);
-        client.send_pointer_button(px_ as u16, py_ as u16, 0x01, true).await.expect("pw down");
-        client.send_pointer_button(px_ as u16, py_ as u16, 0x00, false).await.expect("pw up");
+        client
+            .send_pointer_button(px_ as u16, py_ as u16, 0x01, true)
+            .await
+            .expect("pw down");
+        client
+            .send_pointer_button(px_ as u16, py_ as u16, 0x00, false)
+            .await
+            .expect("pw up");
         let n_pw = collect_frames(&mut event_rx, &mut fb, w, h, 2).await;
         println!("password field click: {n_pw} frames");
 
@@ -1047,7 +1150,7 @@ mod e2e_tests {
         crate::rdp::init_e2e_logging();
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config).await.expect("connect");
+        let client = RdpClient::connect(&config).await.expect("connect");
         let (w, h) = client.desktop_size();
         println!("connected: desktop {w}x{h}");
 
@@ -1081,7 +1184,10 @@ mod e2e_tests {
         let prompt_change = fb_region_diff(&before, &after, w, h, 0.30, 0.35, 0.70, 0.80);
         save_png("target/rdp_pwbox_before.png", &before, w, h);
         save_png("target/rdp_pwbox_after.png", &after, w, h);
-        println!("center region change after click: {:.2}%", prompt_change * 100.0);
+        println!(
+            "center region change after click: {:.2}%",
+            prompt_change * 100.0
+        );
 
         assert!(
             prompt_change > 0.05,
@@ -1107,7 +1213,7 @@ mod e2e_tests {
         crate::rdp::init_e2e_logging();
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config).await.expect("connect");
+        let client = RdpClient::connect(&config).await.expect("connect");
         let (w, h) = client.desktop_size();
         println!("connected: desktop {w}x{h}");
 
@@ -1204,7 +1310,7 @@ mod e2e_tests {
         crate::rdp::init_e2e_logging();
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config).await.expect("connect");
+        let client = RdpClient::connect(&config).await.expect("connect");
         let (w, h) = client.desktop_size();
         println!("connected: desktop {w}x{h}");
 
@@ -1219,9 +1325,12 @@ mod e2e_tests {
         // The VM idle-locks and powers off its display; input wakes it.
         let size = (w as usize) * (h as usize) * 4;
         let black_ratio = |fb: &[u8]| {
-            let px = fb.len() / 4;
-            let black = fb.chunks_exact(4).filter(|p| p[0] < 8 && p[1] < 8 && p[2] < 8).count();
-            black as f64 / px as f64
+            let (pixels, _) = fb.as_chunks::<4>();
+            let black = pixels
+                .iter()
+                .filter(|p| p[0] < 8 && p[1] < 8 && p[2] < 8)
+                .count();
+            black as f64 / pixels.len() as f64
         };
         let mut prev = vec![0u8; size];
         for _ in 0..6 {
@@ -1281,7 +1390,10 @@ mod e2e_tests {
         // Move the tracked cursor onto the target first (every real client
         // streams moves; a cold button event may be delivered at the
         // server's last-known cursor position).
-        client.send_pointer(rx as u16, ry as u16, 0x00).await.expect("move");
+        client
+            .send_pointer(rx as u16, ry as u16, 0x00)
+            .await
+            .expect("move");
         tokio::time::sleep(Duration::from_millis(250)).await;
         client
             .send_pointer_button(rx as u16, ry as u16, 0x02, true)
@@ -1299,7 +1411,10 @@ mod e2e_tests {
         save_png("target/rdp_click_e2e_3_rightmenu.png", &after3, w, h);
         let menu = fb_region_diff(&prev, &after3, w, h, 0.55, 0.05, 1.0, 0.70);
         println!("step3 right-click wallpaper: menu region change {menu:.2}%");
-        assert!(menu > 0.03, "context menu did not appear after right-click ({menu:.2}%)");
+        assert!(
+            menu > 0.03,
+            "context menu did not appear after right-click ({menu:.2}%)"
+        );
 
         // Dismiss the menu.
         client.send_key(27, true).await.expect("esc");
@@ -1311,7 +1426,10 @@ mod e2e_tests {
 
         // ── Left-click Start → Start menu. ──
         let (sx, sy) = ((w as u32) * 36 / 100, (h as u32) * 977 / 1000);
-        client.send_pointer(sx as u16, sy as u16, 0x00).await.expect("move");
+        client
+            .send_pointer(sx as u16, sy as u16, 0x00)
+            .await
+            .expect("move");
         tokio::time::sleep(Duration::from_millis(250)).await;
         client
             .send_pointer_button(sx as u16, sy as u16, 0x01, true)
@@ -1329,7 +1447,10 @@ mod e2e_tests {
         save_png("target/rdp_click_e2e_4_startmenu.png", &after4, w, h);
         let start = fb_region_diff(&settled2, &after4, w, h, 0.05, 0.30, 0.60, 1.0);
         println!("step4 left-click Start: menu region change {start:.2}%");
-        assert!(start > 0.05, "Start menu did not open after left-click ({start:.2}%)");
+        assert!(
+            start > 0.05,
+            "Start menu did not open after left-click ({start:.2}%)"
+        );
 
         println!("PASS: right click (context menu) and left click (Start menu) both acted on real Windows");
 
@@ -1427,7 +1548,7 @@ mod e2e_tests {
         crate::rdp::init_e2e_logging();
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config).await.expect("connect");
+        let client = RdpClient::connect(&config).await.expect("connect");
         let (w, h) = client.desktop_size();
         println!("connected: desktop {w}x{h}");
 
@@ -1448,15 +1569,24 @@ mod e2e_tests {
         // highlight is an unambiguous mouse-visual. The cmd window sits at
         // roughly (55..1165, 60..675) of the 1920×1080 desktop.
         let (dx0, dy0) = ((w as u32) * 8 / 100, (h as u32) * 13 / 100);
-        let (dx1, dy1) = ((w as u32) * 45 / 100, (h as u32) * 13 / 100);
-        client.send_pointer(dx0 as u16, dy0 as u16, 0x01).await.expect("drag down");
+        let (dx1, _dy1) = ((w as u32) * 45 / 100, (h as u32) * 13 / 100);
+        client
+            .send_pointer(dx0 as u16, dy0 as u16, 0x01)
+            .await
+            .expect("drag down");
         tokio::time::sleep(Duration::from_millis(120)).await;
         for step in 1..8 {
             let xx = dx0 + (dx1 - dx0) * step / 8;
-            client.send_pointer(xx as u16, dy0 as u16, 0x01).await.expect("drag move");
+            client
+                .send_pointer(xx as u16, dy0 as u16, 0x01)
+                .await
+                .expect("drag move");
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
-        client.send_pointer(dx1 as u16, dy0 as u16, 0x00).await.expect("drag up");
+        client
+            .send_pointer(dx1 as u16, dy0 as u16, 0x00)
+            .await
+            .expect("drag up");
         tokio::time::sleep(Duration::from_millis(700)).await;
         client.request_full_frame().await.expect("full frame");
         let mut drag_after = vec![0u8; baseline.len()];
@@ -1542,7 +1672,7 @@ mod e2e_tests {
         crate::rdp::init_e2e_logging();
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config).await.expect("connect");
+        let client = RdpClient::connect(&config).await.expect("connect");
         let (w, h) = client.desktop_size();
         println!("connected: desktop {w}x{h}");
 
@@ -1610,7 +1740,7 @@ mod e2e_tests {
         }
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config).await.expect("connect");
+        let client = RdpClient::connect(&config).await.expect("connect");
         let (w, h) = client.desktop_size();
         println!("connected: desktop {w}x{h}");
 
@@ -1675,7 +1805,7 @@ mod e2e_tests {
         crate::rdp::init_e2e_logging();
 
         let config = test_config();
-        let mut client = RdpClient::connect(&config).await.expect("connect");
+        let client = RdpClient::connect(&config).await.expect("connect");
         let (w, h) = client.desktop_size();
         println!("connected: desktop {w}x{h}");
 
@@ -1693,14 +1823,23 @@ mod e2e_tests {
 
         // Click the user tile (~43%, ~56% of the logon screen).
         let (cx, cy) = ((w as u32) * 43 / 100, (h as u32) * 56 / 100);
-        client.send_pointer_button(cx as u16, cy as u16, 0x01, true).await.expect("down");
-        client.send_pointer_button(cx as u16, cy as u16, 0x00, false).await.expect("up");
+        client
+            .send_pointer_button(cx as u16, cy as u16, 0x01, true)
+            .await
+            .expect("down");
+        client
+            .send_pointer_button(cx as u16, cy as u16, 0x00, false)
+            .await
+            .expect("up");
         println!("clicked at ({cx},{cy})");
 
         let mut after_click = vec![0u8; before.len()];
         let n1 = collect_frames(&mut event_rx, &mut after_click, w, h, 4).await;
         let click_change = fb_diff_ratio(&before, &after_click);
-        println!("after click: {n1} frames, changed {:.2}%", click_change * 100.0);
+        println!(
+            "after click: {n1} frames, changed {:.2}%",
+            click_change * 100.0
+        );
         save_png("target/rdp_diag_before_click.png", &before, w, h);
         save_png("target/rdp_diag_after_click.png", &after_click, w, h);
 
@@ -1712,7 +1851,10 @@ mod e2e_tests {
         let mut after_key = vec![0u8; before.len()];
         let n2 = collect_frames(&mut event_rx, &mut after_key, w, h, 4).await;
         let key_change = fb_diff_ratio(&after_click, &after_key);
-        println!("after Enter: {n2} frames, changed {:.2}%", key_change * 100.0);
+        println!(
+            "after Enter: {n2} frames, changed {:.2}%",
+            key_change * 100.0
+        );
         save_png("target/rdp_diag_after_key.png", &after_key, w, h);
 
         println!("VERDICT click_change={click_change:.4} key_change={key_change:.4}");

@@ -1,19 +1,23 @@
-use crate::desktop_protocol::{DesktopConnectRequest, DesktopProtocol, SendableHandles};
+use crate::desktop_protocol::{
+    ConnectProgress, DesktopConnectRequest, DesktopProtocol, SendableHandles,
+};
+use crate::forwarding::{ForwardDetails, ForwardKind, ForwardRegistry, ForwardRule, ForwardRun};
 use crate::ftp_client::FtpClient;
 use crate::os_detect::OsInfoCache;
 use crate::rdp::RdpClient;
 use crate::sftp_client::StandaloneSftpClient;
-use crate::ssh::{PtySession, SshClient, SshConfig};
+use crate::ssh::{PtyEnd, PtySession, SshClient, SshConfig};
 use crate::vnc_client::VncClient;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
 #[cfg(test)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tauri::Emitter;
+#[cfg(test)]
 use tokio::sync::mpsc;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -30,17 +34,16 @@ pub struct SocksProxyInfo {
     pub bind_port: u16,
 }
 
-/// A tracked SOCKS proxy: its public state, the cancel token that stops the
-/// accept loop, the supervisor task's join handle (awaited on same-port
-/// restart so the old socket is closed before rebinding — backfilled after
-/// spawn), and the generation that guards the restart race (an old
-/// supervisor exiting must not remove a newer same-id entry that replaced
-/// it).
-struct SocksProxyEntry {
-    info: SocksProxyInfo,
-    cancel: CancellationToken,
-    exited: Option<tokio::task::JoinHandle<()>>,
-    generation: u64,
+/// The new store refetches the current snapshot on invalidation, so events
+/// from concurrent listeners cannot overwrite newer data with an old list.
+/// Keep emitting the original SOCKS payload for legacy consumers.
+pub(crate) fn emit_forwards_changed(socks: Option<Vec<SocksProxyInfo>>) {
+    if let Some(app) = APP_HANDLE.get() {
+        let _ = app.emit("forwards-changed", ());
+        if let Some(list) = socks {
+            let _ = app.emit(SOCKS_PROXIES_CHANGED_EVENT, list);
+        }
+    }
 }
 
 /// Tauri event emitted on every SOCKS proxy list change, carrying the full
@@ -52,11 +55,9 @@ pub const SOCKS_PROXIES_CHANGED_EVENT: &str = "socks-proxies-changed";
 /// struct field so the manager's type stays tauri-free.
 static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 
-/// The process-global app handle, if it was injected (lib.rs setup). Single
-/// injection point for every backend → frontend event, including the X11
-/// dispatcher's `x11-local-server-unreachable`; `None` in unit tests, where
-/// emits are skipped.
-fn app_handle() -> Option<tauri::AppHandle> {
+/// The native clipboard needs the application event loop. Unit tests
+/// can exercise the protocol without creating a Tauri application.
+pub(crate) fn app_handle() -> Option<tauri::AppHandle> {
     APP_HANDLE.get().cloned()
 }
 
@@ -64,9 +65,9 @@ fn app_handle() -> Option<tauri::AppHandle> {
 /// than in the ssh layer so `ssh/mod.rs` instantiates no tauri types — a
 /// Windows-only loader failure (0xc0000139, see PR #33) follows tauri type
 /// use around, and the connection manager's unit is proven safe.
+#[cfg(target_os = "macos")]
 pub(crate) fn emit_x11_unreachable(connection_id: &str) {
-    if let Some(handle) = app_handle() {
-        use tauri::Emitter;
+    if let Some(handle) = APP_HANDLE.get() {
         let _ = handle.emit("x11-local-server-unreachable", connection_id);
     }
 }
@@ -122,7 +123,6 @@ fn is_session_dead_error(e: &anyhow::Error) -> bool {
 /// only the streaming reader is stopped.
 pub struct DetachedSession {
     pub session: Arc<PtySession>,
-    pub generation: u64,
     /// Cancelled when the session is re-attached or terminated — stops the
     /// background output drain task.
     pub drain_cancel: CancellationToken,
@@ -130,6 +130,14 @@ pub struct DetachedSession {
     /// against this so a session reattached and parked again isn't killed by
     /// a timer left over from an earlier park.
     pub parked_at: tokio::time::Instant,
+}
+
+/// The reader and its generation must always refer to the same attachment.
+#[derive(Debug)]
+pub struct StartedPty {
+    pub session: Arc<PtySession>,
+    pub generation: u64,
+    pub reattached: bool,
 }
 
 /// Point-in-time health of one connection's terminal pipeline, with each
@@ -141,6 +149,8 @@ pub struct DetachedSession {
 pub struct SessionHealth {
     /// The SSH connection exists in the connection map.
     pub ssh_connected: bool,
+    /// A connection usable by the file editor (SSH, standalone SFTP or FTP).
+    pub file_connected: bool,
     /// An interactive PTY session is currently attached to a WebSocket.
     pub has_pty: bool,
     /// Current PTY generation counter, if any session was ever started.
@@ -152,7 +162,13 @@ pub struct SessionHealth {
     pub connection_type: Option<String>,
 }
 
+/// A desktop (RDP/VNC) connection: write-locked because the protocol state is
+/// mutated for every frame and input event.
+pub(crate) type DesktopClient = RwLock<Box<dyn DesktopProtocol>>;
+
 pub struct ConnectionManager {
+    pub(crate) logins: crate::ssh::login::Registry,
+    pub(crate) monitor_jobs: Arc<crate::ssh::monitor::MonitorJobs>,
     connections: Arc<RwLock<HashMap<String, Arc<RwLock<SshClient>>>>>,
     pty_sessions: Arc<RwLock<HashMap<String, Arc<PtySession>>>>,
     /// PTY sessions kept alive in the background after being detached.
@@ -169,7 +185,7 @@ pub struct ConnectionManager {
     /// long transfer from blocking every other connection's operations.
     ftp_connections: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<FtpClient>>>>>,
     /// Remote desktop (RDP/VNC) connections
-    desktop_connections: Arc<RwLock<HashMap<String, Arc<RwLock<Box<dyn DesktopProtocol>>>>>>,
+    desktop_connections: Arc<RwLock<HashMap<String, Arc<DesktopClient>>>>,
     /// Keep cancelled attempts registered until they finish, so an old
     /// attempt cannot clear a newer attempt's token or resurrect a closed tab.
     pending_desktop_connections: RwLock<HashMap<String, CancellationToken>>,
@@ -183,16 +199,14 @@ pub struct ConnectionManager {
     transfer_jobs: Arc<RwLock<HashMap<(String, String), CancellationToken>>>,
     /// Cached OS info per SSH connection (auto-detected on first monitoring call)
     os_info_cache: OsInfoCache,
-    /// Active SOCKS proxy sessions (proxy_id → entry)
-    socks_proxies: Arc<RwLock<HashMap<String, SocksProxyEntry>>>,
-    /// Monotonic id for each started proxy listener, so a supervisor task
-    /// never removes a newer same-id entry that replaced its own.
-    socks_generation: AtomicU64,
+    forwards: ForwardRegistry,
 }
 
 impl ConnectionManager {
     pub fn new() -> Self {
         Self {
+            logins: Default::default(),
+            monitor_jobs: Arc::new(crate::ssh::monitor::MonitorJobs::default()),
             connections: Arc::new(RwLock::new(HashMap::new())),
             pty_sessions: Arc::new(RwLock::new(HashMap::new())),
             detached_sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -205,13 +219,39 @@ impl ConnectionManager {
             connection_types: Arc::new(RwLock::new(HashMap::new())),
             transfer_jobs: Arc::new(RwLock::new(HashMap::new())),
             os_info_cache: OsInfoCache::new(),
-            socks_proxies: Arc::new(RwLock::new(HashMap::new())),
-            socks_generation: AtomicU64::new(0),
+            forwards: ForwardRegistry::default(),
         }
     }
 
+    #[cfg(test)]
     pub async fn create_connection(&self, connection_id: String, config: SshConfig) -> Result<()> {
-        let mut client = SshClient::new();
+        self.create_ssh_connection(connection_id, config, false, None)
+            .await
+    }
+
+    /// Dashboard aliases own their jobs independently, but can lease an existing
+    /// authenticated transport instead of paying for another TCP/SSH handshake.
+    #[cfg(test)]
+    pub async fn create_reusable_connection(
+        &self,
+        connection_id: String,
+        config: SshConfig,
+    ) -> Result<()> {
+        self.create_ssh_connection(connection_id, config, true, None)
+            .await
+    }
+
+    pub(crate) async fn create_ssh_connection(
+        &self,
+        connection_id: String,
+        config: SshConfig,
+        reuse: bool,
+        prompt: Option<crate::ssh::auth_prompt::PromptSink>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !(reuse && config.terminal_only),
+            "Terminal-only connections cannot be used for dashboards"
+        );
         // Two concurrent connects for one id race at the insert below: the
         // second silently replaces the first client, tearing down the live
         // PTY riding on it. No legitimate flow starts two connects for the
@@ -227,19 +267,88 @@ impl ConnectionManager {
                 )
             })?;
 
-        let connect_result = tokio::select! {
-            res = client.connect(&config) => res,
-            _ = cancel_token.cancelled() => Err(anyhow::anyhow!("Connection cancelled by user")),
+        self.finish_pending_connection(
+            &connection_id,
+            &cancel_token,
+            async {
+                if reuse {
+                    let key = config.reuse_key()?;
+                    let connections = self.connections.write().await;
+                    anyhow::ensure!(
+                        !connections.contains_key(&connection_id),
+                        "Connection ID is already in use"
+                    );
+                    let mut shared = None;
+                    for (id, candidate) in connections.iter() {
+                        // Never hold the registry behind a busy client writer.
+                        if candidate
+                            .try_read()
+                            .is_ok_and(|client| client.can_reuse(&key))
+                        {
+                            shared = Some((id.clone(), candidate.clone()));
+                            break;
+                        }
+                    }
+                    if let Some((owner, shared)) = shared {
+                        // Hold the map guard until publication so closing the
+                        // original owner cannot disconnect our new lease.
+                        return Ok((shared, connections, Some(owner)));
+                    }
+                }
+                anyhow::ensure!(
+                    !crate::ssh::login::reuse_only(),
+                    crate::ssh::auth_prompt::NeedsInput("Manual login required")
+                );
+                let mut client = SshClient::new();
+                client.connect_with_prompt(&config, prompt).await?;
+                // A detached terminal can still own listeners under this ID.
+                // Never replace its transport while the old runs are live.
+                let connections = self.connections.write().await;
+                anyhow::ensure!(
+                    !connections.contains_key(&connection_id)
+                        || !self
+                            .forwards
+                            .list()
+                            .iter()
+                            .any(|run| run.owner_session_id == connection_id),
+                    "SSH connection still owns forwarding rules"
+                );
+                Ok((Arc::new(RwLock::new(client)), connections, None))
+            },
+            |(client, mut connections, owner)| {
+                if let Some(owner) = owner {
+                    self.monitor_jobs.share_connection(&connection_id, &owner);
+                }
+                connections.insert(connection_id.clone(), client);
+            },
+        )
+        .await
+    }
+
+    /// Dial and acquire publication guards without holding the pending registry.
+    /// Slow readers of the client maps must not block unrelated cancellation or
+    /// registration. The final cancellation check and synchronous publication
+    /// share the pending lock so a closed tab cannot publish a late connection.
+    async fn finish_pending_connection<T>(
+        &self,
+        connection_id: &str,
+        cancel: &CancellationToken,
+        prepare: impl Future<Output = Result<T>>,
+        publish: impl FnOnce(T),
+    ) -> Result<()> {
+        let prepared = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(anyhow::anyhow!("Connection cancelled by user")),
+            result = prepare => result,
         };
-
-        self.clear_pending_connection(&connection_id).await;
-
-        connect_result?;
-
-        let mut connections = self.connections.write().await;
-        connections.insert(connection_id, Arc::new(RwLock::new(client)));
-
-        Ok(())
+        let mut pending = self.pending_connections.write().await;
+        let result = if cancel.is_cancelled() {
+            Err(anyhow::anyhow!("Connection cancelled by user"))
+        } else {
+            prepared.map(publish)
+        };
+        pending.remove(connection_id);
+        result
     }
 
     /// Mark `connection_id` as connecting and return its cancellation token.
@@ -248,7 +357,7 @@ impl ConnectionManager {
     /// register (the old overwrite also leaked the loser's token, making it
     /// uncancellable).
     async fn register_pending_connection(&self, connection_id: &str) -> Option<CancellationToken> {
-        let token = CancellationToken::new();
+        let token = crate::ssh::login::token();
         let mut pending = self.pending_connections.write().await;
         if pending.contains_key(connection_id) {
             return None;
@@ -257,14 +366,15 @@ impl ConnectionManager {
         Some(token)
     }
 
+    #[cfg(test)]
     async fn clear_pending_connection(&self, connection_id: &str) {
         let mut pending = self.pending_connections.write().await;
         pending.remove(connection_id);
     }
 
     pub async fn cancel_pending_connection(&self, connection_id: &str) -> bool {
-        let mut pending = self.pending_connections.write().await;
-        if let Some(token) = pending.remove(connection_id) {
+        let pending = self.pending_connections.read().await;
+        if let Some(token) = pending.get(connection_id) {
             token.cancel();
             true
         } else {
@@ -277,17 +387,43 @@ impl ConnectionManager {
         connections.get(connection_id).cloned()
     }
 
+    pub(crate) async fn start_monitor_job(
+        &self,
+        connection_id: &str,
+        run_id: &str,
+    ) -> Result<(Arc<RwLock<SshClient>>, crate::ssh::monitor::MonitorJob), String> {
+        // Registration and removal share the map lock: close cannot miss a new job.
+        let connections = self.connections.read().await;
+        let client = connections
+            .get(connection_id)
+            .cloned()
+            .ok_or("Connection not found")?;
+        let job = self.monitor_jobs.begin(connection_id, run_id)?;
+        Ok((client, job))
+    }
+
     pub async fn close_connection(&self, connection_id: &str) -> Result<()> {
+        self.cancel_pending_connection(connection_id).await;
         // Transfers on this connection must stop first: an engine parked on a
         // stalled request otherwise lingers until the per-request timeout,
         // and (pre-fix) it held the client read guard, blocking the disconnect.
         self.cancel_all_connection_transfers(connection_id).await;
 
         let mut connections = self.connections.write().await;
+        self.monitor_jobs.cancel_connection(connection_id);
+        let stops = self.forwards.stop_owned(connection_id);
         if let Some(client) = connections.remove(connection_id) {
+            let last_owner = !connections
+                .values()
+                .any(|other| Arc::ptr_eq(other, &client));
             let mut client = client.write().await;
-            client.disconnect().await?;
+            client.close_x11_forwarding(connection_id).await;
+            if last_owner {
+                client.disconnect().await?;
+            }
         }
+        // A shared transport stays alive; close only this owner's PTY channel.
+        self.close_pty_connection(connection_id, None).await?;
         // If a detached session exists for this connection, cancel it so the
         // SSH channel and PTY are torn down (no reader is streaming it).
         {
@@ -298,8 +434,10 @@ impl ConnectionManager {
         }
         // Clean up cached OS info for this connection
         self.os_info_cache.remove(connection_id).await;
-        // Clean up SOCKS proxies for this connection
-        self.cleanup_socks_proxies(connection_id).await;
+        // Cancel while the owner is removed, but never wait for a server
+        // reply under the connections lock. Other tabs can share this SSH.
+        drop(connections);
+        futures::future::join_all(stops).await;
         Ok(())
     }
 
@@ -395,7 +533,7 @@ impl ConnectionManager {
     /// connection behind for SFTP/monitoring (see `expire_detached_session`),
     /// and nothing evicts it afterwards — those idle control channels have
     /// no shell to kill, so they must not trigger the quit prompt
-    /// ("no open tabs" ⇒ no warning). Dead-flagged sessions (SSH channel
+    /// ("no open tabs" ⇒ no warning). Finished sessions (SSH channel
     /// already gone, awaiting eviction) are equally inert.
     ///
     /// Sync + main-thread only (quit handling); `blocking_read` must never
@@ -407,12 +545,10 @@ impl ConnectionManager {
         connections
             .keys()
             .filter(|id| {
-                let live_pty = ptys
-                    .get(*id)
-                    .is_some_and(|s| !s.dead.load(Ordering::SeqCst));
+                let live_pty = ptys.get(*id).is_some_and(|s| s.end.get().is_none());
                 let live_detached = detached
                     .get(*id)
-                    .is_some_and(|info| !info.session.dead.load(Ordering::SeqCst));
+                    .is_some_and(|info| info.session.end.get().is_none());
                 live_pty || live_detached
             })
             .count()
@@ -436,21 +572,19 @@ impl ConnectionManager {
         connection_id: &str,
         cols: u32,
         rows: u32,
-    ) -> Result<(u64, bool), PtyStartError> {
+        tmux_session: Option<&str>,
+    ) -> Result<StartedPty, PtyStartError> {
         // First try to re-attach a detached session.
         if let Some(detached) = self.take_detached_session(connection_id).await {
             tracing::info!("Re-attaching detached PTY session for {}", connection_id);
-            // Store back as the active PTY session.
-            let mut pty_sessions = self.pty_sessions.write().await;
-            pty_sessions.insert(connection_id.to_string(), detached.session.clone());
-            drop(pty_sessions);
-
-            // Apply the new terminal size so the remote shell redraws.
-            if let Err(e) = detached.session.resize_tx.send((cols, rows)).await {
-                tracing::warn!("Failed to resize re-attached PTY: {}", e);
+            let started = self.attach_pty(connection_id, detached.session, true).await;
+            // A finished shell retains its exit for delivery on reattachment.
+            if started.session.end.get().is_none() {
+                if let Err(e) = started.session.resize_tx.send((cols, rows)).await {
+                    tracing::warn!("Failed to resize re-attached PTY: {}", e);
+                }
             }
-
-            return Ok((detached.generation, true));
+            return Ok(started);
         }
 
         // Get the SSH client. A missing entry means the SSH session is gone
@@ -467,9 +601,15 @@ impl ConnectionManager {
 
         // Create PTY session. The map lock is released first so a slow or
         // failing handshake can't block unrelated connections.
-        let pty = match client.read().await.create_pty_session(cols, rows, connection_id).await {
+        let pty = match client
+            .read()
+            .await
+            .create_pty_session(cols, rows, connection_id, tmux_session)
+            .await
+        {
             Ok(pty) => pty,
             Err(e) => {
+                tracing::warn!("PTY start failed for {}: {}", connection_id, e);
                 if is_session_dead_error(&e) {
                     self.evict_dead_connection(connection_id, &client).await;
                     return Err(PtyStartError::SshSessionDead(format!(
@@ -481,29 +621,27 @@ impl ConnectionManager {
             }
         };
 
-        // Cancel and remove any existing PTY session for this connection first.
-        // This ensures the old SSH channel and reader task are torn down before
-        // we create a new one, preventing orphaned sessions.
-        {
-            let mut pty_sessions = self.pty_sessions.write().await;
-            if let Some(old_session) = pty_sessions.remove(connection_id) {
-                old_session.cancel.cancel();
-                tracing::info!("Cancelled old PTY session for {}", connection_id);
-            }
-        }
+        Ok(self.attach_pty(connection_id, Arc::new(pty), false).await)
+    }
 
-        // Bump generation so any in-flight Close for the old session is ignored
+    async fn attach_pty(
+        &self,
+        connection_id: &str,
+        session: Arc<PtySession>,
+        reattached: bool,
+    ) -> StartedPty {
         let mut generations = self.pty_generations.write().await;
-        let gen = generations.entry(connection_id.to_string()).or_insert(0);
-        *gen += 1;
-        let current_gen = *gen;
-        drop(generations);
-
-        // Store PTY session
-        let mut pty_sessions = self.pty_sessions.write().await;
-        pty_sessions.insert(connection_id.to_string(), Arc::new(pty));
-
-        Ok((current_gen, false))
+        let mut sessions = self.pty_sessions.write().await;
+        let generation = generations.entry(connection_id.to_owned()).or_default();
+        *generation += 1;
+        if let Some(old) = sessions.insert(connection_id.to_owned(), session.clone()) {
+            old.cancel.cancel();
+        }
+        StartedPty {
+            session,
+            generation: *generation,
+            reattached,
+        }
     }
 
     /// Evict a dead SSH connection, guarded by `Arc` identity so a
@@ -520,7 +658,9 @@ impl ConnectionManager {
             if !is_same {
                 return;
             }
+            self.monitor_jobs.cancel_connection(connection_id);
             connections.remove(connection_id);
+            self.forwards.stop_owned(connection_id);
         }
         tracing::info!("Evicted dead SSH session for {}", connection_id);
 
@@ -543,19 +683,14 @@ impl ConnectionManager {
     /// Remove a detached session from the registry (without cancelling the
     /// session itself), stopping its background drain task.
     ///
-    /// A session whose PTY output channel has closed (`dead`) is torn down
-    /// instead of returned: re-attaching it would immediately error again and
-    /// lock the tab into an endless reconnect → reattach → error loop (the
-    /// re-park on each WS drop keeps refreshing the 5-minute expiry timer, so
-    /// the zombie never self-expires). Returning `None` lets
-    /// `start_pty_connection` fall through to the SSH session, which reports
-    /// `SshSessionDead` and lets the frontend escalate to a full reconnect.
+    /// Drop a lost SSH transport to allow a full reconnect. A shell that
+    /// exited on its own retains its outcome for the next reader.
     async fn take_detached_session(&self, connection_id: &str) -> Option<DetachedSession> {
         let mut detached = self.detached_sessions.write().await;
         let session = detached.remove(connection_id)?;
         // Stop the drain so the re-attached reader gets the output stream.
         session.drain_cancel.cancel();
-        if session.session.dead.load(Ordering::SeqCst) {
+        if session.session.end.get() == Some(&PtyEnd::TransportLost) {
             session.session.cancel.cancel();
             tracing::info!("Dropped dead detached PTY session for {}", connection_id);
             return None;
@@ -574,8 +709,8 @@ impl ConnectionManager {
     ) -> Result<()> {
         // Generation check mirrors close_pty_connection to avoid a stale detach
         // racing a newer session.
+        let generations = self.pty_generations.read().await;
         if let Some(gen) = expected_gen {
-            let generations = self.pty_generations.read().await;
             let current_gen = generations.get(connection_id).copied().unwrap_or(0);
             if current_gen != gen {
                 tracing::info!(
@@ -596,25 +731,20 @@ impl ConnectionManager {
         };
 
         if let Some(session) = session {
-            if session.dead.load(Ordering::SeqCst) {
+            if session.end.get() == Some(&PtyEnd::TransportLost) {
                 // The SSH channel is already gone — parking would only keep a
                 // zombie around for StartPty to re-attach and fail again.
                 session.cancel.cancel();
                 tracing::info!("Skipped parking dead PTY session for {}", connection_id);
                 return Ok(());
             }
-            let generation = {
-                let generations = self.pty_generations.read().await;
-                generations.get(connection_id).copied().unwrap_or(0)
-            };
-
             // Spawn a drain task that keeps consuming PTY output while the
             // session is detached. Without it, the bounded output channel
             // fills up and backpressures the SSH channel, stalling the remote
             // process — defeating "keep running in the background".
             let drain_cancel = CancellationToken::new();
             let output_rx = session.output_rx.clone();
-            let dead = session.dead.clone();
+            let end = session.end.clone();
             let drain_cancel_clone = drain_cancel.clone();
             tokio::spawn(async move {
                 loop {
@@ -627,10 +757,9 @@ impl ConnectionManager {
                             match result {
                                 Some(_) => {} // discard output while detached
                                 None => {
-                                    // Channel closed while parked — the SSH
-                                    // channel is gone; mark dead so a later
-                                    // StartPty drops it instead of reattaching.
-                                    dead.store(true, Ordering::SeqCst);
+                                    // Keep a reported exit for the next attachment.
+                                    // A vanished worker has no exit to replay.
+                                    end.get_or_init(|| PtyEnd::TransportLost);
                                     break;
                                 }
                             }
@@ -644,7 +773,6 @@ impl ConnectionManager {
                 connection_id.to_string(),
                 DetachedSession {
                     session,
-                    generation,
                     drain_cancel,
                     parked_at: tokio::time::Instant::now(),
                 },
@@ -687,7 +815,23 @@ impl ConnectionManager {
     /// sequentially (never nested) and unknown ids simply report all-false.
     pub async fn session_health(&self, connection_id: &str) -> SessionHealth {
         let ssh_connected = self.connections.read().await.contains_key(connection_id);
-        let has_pty = self.pty_sessions.read().await.contains_key(connection_id);
+        let file_connected = ssh_connected
+            || self
+                .sftp_connections
+                .read()
+                .await
+                .contains_key(connection_id)
+            || self
+                .ftp_connections
+                .read()
+                .await
+                .contains_key(connection_id);
+        let has_pty = self
+            .pty_sessions
+            .read()
+            .await
+            .get(connection_id)
+            .is_some_and(|session| session.end.get().is_none());
         let pty_generation = self
             .pty_generations
             .read()
@@ -702,6 +846,7 @@ impl ConnectionManager {
         let connection_type = self.get_connection_type(connection_id).await;
         SessionHealth {
             ssh_connected,
+            file_connected,
             has_pty,
             pty_generation,
             detached,
@@ -735,9 +880,19 @@ impl ConnectionManager {
         self.close_connection(connection_id).await
     }
 
-    /// Send data to PTY (user input)
-    /// Uses try_send for better performance (non-blocking)
-    pub async fn write_to_pty(&self, connection_id: &str, data: Vec<u8>) -> Result<()> {
+    /// Bind queued input to the attachment that produced it. A reconnect can
+    /// reuse a tab ID before the old WebSocket has drained. Keep the generation
+    /// lock through the lookup, in the same order as attach_pty.
+    pub async fn write_to_pty(
+        &self,
+        connection_id: &str,
+        generation: u64,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        let generations = self.pty_generations.read().await;
+        if generations.get(connection_id) != Some(&generation) {
+            anyhow::bail!("PTY attachment changed");
+        }
         let pty_sessions = self.pty_sessions.read().await;
         let pty = pty_sessions
             .get(connection_id)
@@ -754,59 +909,13 @@ impl ConnectionManager {
                 });
                 Ok(())
             }
+            // The reader delivers the terminal outcome after draining the final bytes.
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) if pty.end.get().is_some() => {
+                Ok(())
+            }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                 Err(anyhow::anyhow!("PTY channel closed"))
             }
-        }
-    }
-
-    /// Read data from PTY (output for display).
-    ///
-    /// Event-driven, no polling: with `max_wait: None` this blocks until data
-    /// arrives (or the session's output channel closes), so an idle terminal
-    /// consumes zero wakeups. With `Some(duration)` it waits at most that
-    /// long and returns `Ok(None)` on deadline — the caller uses this while
-    /// it has accumulated unflushed data to keep the flush cadence.
-    pub async fn read_from_pty(
-        &self,
-        connection_id: &str,
-        max_wait: Option<std::time::Duration>,
-    ) -> Result<Option<Vec<u8>>> {
-        // Clone the receiver handle out and drop the map read guard BEFORE
-        // blocking in recv(). An idle terminal parks here for an unbounded
-        // time; holding the pty_sessions read guard across that await
-        // deadlocks every later start_pty_connection / close_pty_connection
-        // (write lock) process-wide — new connections stall after the first
-        // one goes idle.
-        let (output_rx, dead) = {
-            let pty_sessions = self.pty_sessions.read().await;
-            let pty = pty_sessions
-                .get(connection_id)
-                .ok_or_else(|| anyhow::anyhow!("PTY connection not found"))?;
-            (pty.output_rx.clone(), pty.dead.clone())
-        };
-
-        let mut rx = output_rx.lock().await;
-
-        // Recv returning None means the output sender was dropped — the SSH
-        // channel is gone. Mark the session dead so it can never be
-        // re-attached from the detached registry (issue: infinite
-        // "Connection lost: PTY connection closed" reconnect loop).
-        let channel_closed = || {
-            dead.store(true, Ordering::SeqCst);
-            anyhow::anyhow!("PTY connection closed")
-        };
-
-        match max_wait {
-            None => match rx.recv().await {
-                Some(data) => Ok(Some(data)),
-                None => Err(channel_closed()),
-            },
-            Some(duration) => match tokio::time::timeout(duration, rx.recv()).await {
-                Ok(Some(data)) => Ok(Some(data)),
-                Ok(None) => Err(channel_closed()),
-                Err(_) => Ok(None), // deadline elapsed — caller should flush
-            },
         }
     }
 
@@ -818,8 +927,8 @@ impl ConnectionManager {
         connection_id: &str,
         expected_gen: Option<u64>,
     ) -> Result<()> {
+        let generations = self.pty_generations.read().await;
         if let Some(gen) = expected_gen {
-            let generations = self.pty_generations.read().await;
             let current_gen = generations.get(connection_id).copied().unwrap_or(0);
             if current_gen != gen {
                 tracing::info!(
@@ -839,28 +948,21 @@ impl ConnectionManager {
         Ok(())
     }
 
-    /// Get the cancellation token for a PTY session (used by WebSocket reader tasks)
-    pub async fn get_pty_cancel_token(&self, connection_id: &str) -> Option<CancellationToken> {
-        let sessions = self.pty_sessions.read().await;
-        sessions.get(connection_id).map(|s| s.cancel.clone())
-    }
-
     /// Resize PTY terminal (send window-change to remote SSH channel)
     pub async fn resize_pty(&self, connection_id: &str, cols: u32, rows: u32) -> Result<()> {
-        // Same clone-out pattern as read_from_pty: never hold the map read
-        // guard across a blocking send.
-        let resize_tx = {
-            let pty_sessions = self.pty_sessions.read().await;
-            let pty = pty_sessions
-                .get(connection_id)
-                .ok_or_else(|| anyhow::anyhow!("PTY connection not found"))?;
-            pty.resize_tx.clone()
-        };
-
-        resize_tx
-            .send((cols, rows))
+        let pty = self
+            .pty_sessions
+            .read()
             .await
-            .map_err(|_| anyhow::anyhow!("PTY resize channel closed"))
+            .get(connection_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("PTY connection not found"))?;
+        // A final resize racing the exit must not report a transport error
+        // ahead of the buffered output and authoritative shell exit.
+        if pty.resize_tx.send((cols, rows)).await.is_err() && pty.end.get().is_none() {
+            anyhow::bail!("PTY resize channel closed");
+        }
+        Ok(())
     }
 
     /// Resize PTY, tolerating a session that is still being (re)started.
@@ -905,12 +1007,29 @@ impl ConnectionManager {
         connection_id: String,
         config: crate::sftp_client::SftpConfig,
     ) -> Result<()> {
-        let client = StandaloneSftpClient::connect(&config).await?;
-        let mut sftp_connections = self.sftp_connections.write().await;
-        sftp_connections.insert(connection_id.clone(), client);
-        let mut types = self.connection_types.write().await;
-        types.insert(connection_id, "SFTP".to_string());
-        Ok(())
+        let cancel = self
+            .register_pending_connection(&connection_id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("A connection attempt is already in progress"))?;
+        self.finish_pending_connection(
+            &connection_id,
+            &cancel,
+            async {
+                anyhow::ensure!(
+                    !crate::ssh::login::reuse_only(),
+                    crate::ssh::auth_prompt::NeedsInput("Manual login required")
+                );
+                let client = StandaloneSftpClient::connect(&config).await?;
+                let connections = self.sftp_connections.write().await;
+                let types = self.connection_types.write().await;
+                Ok((client, connections, types))
+            },
+            |(client, mut connections, mut types)| {
+                connections.insert(connection_id.clone(), client);
+                types.insert(connection_id.clone(), "SFTP".into());
+            },
+        )
+        .await
     }
 
     pub async fn get_sftp_connection(&self) -> Arc<RwLock<HashMap<String, StandaloneSftpClient>>> {
@@ -918,6 +1037,7 @@ impl ConnectionManager {
     }
 
     pub async fn close_sftp_connection(&self, connection_id: &str) -> Result<()> {
+        self.cancel_pending_connection(connection_id).await;
         self.cancel_all_connection_transfers(connection_id).await;
         let mut sftp_connections = self.sftp_connections.write().await;
         if let Some(mut client) = sftp_connections.remove(connection_id) {
@@ -978,7 +1098,7 @@ impl ConnectionManager {
         &self,
         connection_id: String,
         request: &DesktopConnectRequest,
-        progress: crate::rdp::ConnectProgress,
+        progress: ConnectProgress,
     ) -> Result<(u16, u16)> {
         let cancel = CancellationToken::new();
         {
@@ -994,9 +1114,14 @@ impl ConnectionManager {
         let connect = async {
             let client: Box<dyn DesktopProtocol> = match protocol.as_str() {
                 "RDP" => Box::new(
-                    RdpClient::connect_with_progress(&request.to_rdp_config(), progress).await?,
+                    RdpClient::connect_with_progress(
+                        &connection_id,
+                        &request.to_rdp_config(),
+                        progress,
+                    )
+                    .await?,
                 ),
-                "VNC" => Box::new(VncClient::connect(&request.to_vnc_config()).await?),
+                "VNC" => Box::new(VncClient::connect(&request.to_vnc_config()?, progress).await?),
                 _ => return Err(anyhow::anyhow!("Unknown desktop protocol: {}", protocol)),
             };
             Ok(client)
@@ -1030,21 +1155,37 @@ impl ConnectionManager {
     }
 
     /// Get a desktop connection by ID.
-    pub async fn get_desktop_connection(
-        &self,
-        connection_id: &str,
-    ) -> Option<Arc<RwLock<Box<dyn DesktopProtocol>>>> {
+    pub async fn get_desktop_connection(&self, connection_id: &str) -> Option<Arc<DesktopClient>> {
         let desktop = self.desktop_connections.read().await;
         desktop.get(connection_id).cloned()
     }
 
-    /// Close and remove a desktop connection.
+    /// An explicit disconnect also cancels any in-flight dial for this tab.
     pub async fn close_desktop_connection(&self, connection_id: &str) -> Result<()> {
         let pending = self.pending_desktop_connections.write().await;
         if let Some(cancel) = pending.get(connection_id) {
             cancel.cancel();
         }
+        self.remove_desktop_connection(connection_id, None).await
+    }
+
+    /// A viewer closing its stream owns only the client it attached to.
+    /// A reconnect reuses the tab ID and may already be dialing or connected.
+    pub(crate) async fn remove_desktop_connection(
+        &self,
+        connection_id: &str,
+        owner: Option<&Weak<DesktopClient>>,
+    ) -> Result<()> {
         let mut desktop = self.desktop_connections.write().await;
+        // Compare and remove under the same lock as replacement in create_desktop_connection.
+        if let Some(owner) = owner {
+            if !desktop
+                .get(connection_id)
+                .is_some_and(|client| owner.ptr_eq(&Arc::downgrade(client)))
+            {
+                return Ok(());
+            }
+        }
         if let Some(client) = desktop.remove(connection_id) {
             let mut client = client.write().await;
             client.disconnect().await?;
@@ -1054,22 +1195,11 @@ impl ConnectionManager {
         Ok(())
     }
 
-    /// Start the frame update loop for a desktop connection.
-    pub async fn start_desktop_stream(
-        &self,
-        connection_id: &str,
-        event_tx: crate::desktop_frames::DesktopEventSender,
-        cancel: CancellationToken,
-    ) -> Result<()> {
-        let desktop = self.desktop_connections.read().await;
-        let client = desktop
-            .get(connection_id)
-            .ok_or_else(|| anyhow::anyhow!("Desktop connection not found: {}", connection_id))?;
-        let client = client.read().await;
-        client.start_frame_loop(event_tx, cancel).await
-    }
-
     /// Start native rendering for a desktop connection (RDP only).
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "only macOS exposes the native RDP window")
+    )]
     pub async fn start_desktop_native_render(
         &self,
         connection_id: &str,
@@ -1082,16 +1212,6 @@ impl ConnectionManager {
             .ok_or_else(|| anyhow::anyhow!("Desktop connection not found: {}", connection_id))?;
         let client = client.read().await;
         client.start_native_render(handles, cancel).await
-    }
-
-    /// True when the desktop connection is currently displayed in a native
-    /// window (RDP pop-out). Missing connections report `false`.
-    pub async fn is_desktop_native_rendering(&self, connection_id: &str) -> bool {
-        let desktop = self.desktop_connections.read().await;
-        match desktop.get(connection_id) {
-            Some(client) => client.read().await.is_native_rendering(),
-            None => false,
-        }
     }
 
     /// Drop the native renderer for a desktop connection (its window closed).
@@ -1107,6 +1227,10 @@ impl ConnectionManager {
 
     /// Resize the native renderer surface for a desktop connection (its
     /// window changed size). No-op unless rendering natively.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "only macOS exposes the native RDP window")
+    )]
     pub async fn resize_desktop_native_surface(
         &self,
         connection_id: &str,
@@ -1121,7 +1245,7 @@ impl ConnectionManager {
         client.resize_native_surface(width, height).await
     }
 
-    // ===== SOCKS Proxy Management =====
+    // ===== Port forwarding =====
 
     /// Inject the app handle so proxy-list changes can be emitted as Tauri
     /// events. Called once from lib.rs setup; without it (unit tests) emits
@@ -1130,24 +1254,68 @@ impl ConnectionManager {
         let _ = APP_HANDLE.set(handle);
     }
 
-    /// Emit [`SOCKS_PROXIES_CHANGED_EVENT`] with the current proxy list.
-    /// Best-effort: no-op without an app handle, errors only logged.
-    /// Callers must NOT hold the `socks_proxies` lock (this reads it).
-    async fn emit_socks_proxies_changed(&self) {
-        if let Some(app) = APP_HANDLE.get() {
-            let list = self.list_socks_proxies().await;
-            if let Err(e) = app.emit(SOCKS_PROXIES_CHANGED_EVENT, &list) {
-                tracing::warn!("failed to emit {SOCKS_PROXIES_CHANGED_EVENT}: {e}");
-            }
-        }
+    pub(crate) async fn start_forward(
+        &self,
+        session_id: &str,
+        saved_connection_id: Option<String>,
+        rule: ForwardRule,
+    ) -> Result<ForwardRun> {
+        self.start_forward_inner(session_id, saved_connection_id, rule, None)
+            .await
     }
 
-    /// Start a SOCKS4/5 proxy through the given SSH `connection_id`.
-    ///
-    /// Returns the actual port the proxy is listening on. Restarting with
-    /// the same `proxy_id` fully stops the old listener first (and waits for
-    /// its socket to close), so rebinding the same port is deterministic —
-    /// a failed restart leaves no proxy running, like any service restart.
+    async fn start_forward_inner(
+        &self,
+        session_id: &str,
+        saved_connection_id: Option<String>,
+        rule: ForwardRule,
+        legacy_id: Option<String>,
+    ) -> Result<ForwardRun> {
+        let ready = {
+            let connections = self.connections.read().await;
+            let client = connections
+                .get(session_id)
+                .ok_or_else(|| anyhow::anyhow!("Connection not found: {session_id}"))?
+                .read()
+                .await;
+            let handle = client
+                .get_session_handle()
+                .ok_or_else(|| anyhow::anyhow!("SSH session not available"))?;
+            self.forwards.start(
+                session_id,
+                saved_connection_id,
+                rule,
+                handle,
+                client.remote_forwards(),
+                legacy_id,
+            )?
+        };
+        ready.await?
+    }
+
+    pub(crate) async fn stop_forward(&self, run_id: &str) -> Result<()> {
+        self.forwards.stop(run_id)?.await?
+    }
+
+    /// The terminal owner is closing but an editor still needs its SSH session.
+    pub(crate) async fn stop_forwards_for_session(&self, session_id: &str) -> Result<()> {
+        let stops = self.forwards.stop_owned(session_id);
+        for result in futures::future::join_all(stops).await {
+            result??;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn list_forwards(&self) -> Vec<ForwardRun> {
+        self.forwards.list()
+    }
+
+    pub(crate) fn get_forward_details(&self, run_id: &str) -> Option<ForwardDetails> {
+        self.forwards.details(run_id)
+    }
+
+    // The old IPC uses a caller-provided proxy ID, allows port 0, and
+    // treats repeated starts as explicit restarts on the requested port.
     pub async fn start_socks_proxy(
         &self,
         proxy_id: String,
@@ -1155,155 +1323,43 @@ impl ConnectionManager {
         bind_address: String,
         bind_port: u16,
     ) -> Result<u16> {
-        // Get the SSH session handle
-        let connections = self.connections.read().await;
-        let client = connections
-            .get(connection_id)
-            .ok_or_else(|| anyhow::anyhow!("Connection not found: {connection_id}"))?;
-        let handle = {
-            let client = client.read().await;
-            client
-                .get_session_handle()
-                .ok_or_else(|| anyhow::anyhow!("SSH session not available"))?
+        // The old command assembled a SocketAddr string and accepted
+        // bracketed IPv6 literals. Normalize only that legacy representation.
+        let bind_address = bind_address
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .and_then(|value| value.parse::<std::net::Ipv6Addr>().ok())
+            .map(|address| address.to_string())
+            .unwrap_or(bind_address);
+        if let Some(id) = self.forwards.socks_run(&proxy_id) {
+            self.stop_forward(&id).await?;
+        }
+        let rule = ForwardRule {
+            rule_id: proxy_id.clone(),
+            name: "SOCKS".into(),
+            kind: ForwardKind::Dynamic,
+            bind_address,
+            bind_port,
+            target_host: None,
+            target_port: None,
+            start_on_connect: false,
         };
-        drop(connections);
-
-        // Restart semantics: stop an existing proxy with the same id and wait
-        // for its supervisor (accept loop + cleanup) to finish before
-        // binding, so the same port can be rebound without an EADDRINUSE
-        // race. The await happens OUTSIDE the proxies lock — the supervisor's
-        // cleanup needs that lock.
-        let old = {
-            let mut proxies = self.socks_proxies.write().await;
-            proxies.remove(&proxy_id)
-        };
-        if let Some(old) = old {
-            old.cancel.cancel();
-            if let Some(exited) = old.exited {
-                let _ = tokio::time::timeout(Duration::from_secs(1), exited).await;
-            }
-        }
-
-        let (listener, actual_port) =
-            crate::socks_proxy::bind_socks_listener(&bind_address, bind_port)?;
-
-        let generation = self.socks_generation.fetch_add(1, Ordering::Relaxed);
-        let cancel = CancellationToken::new();
-
-        // Insert the entry BEFORE spawning the supervisor: if the session is
-        // already dead the supervisor can exit immediately, and its
-        // remove-if-generation-matches cleanup must find this entry.
-        {
-            let mut proxies = self.socks_proxies.write().await;
-            proxies.insert(
-                proxy_id.clone(),
-                SocksProxyEntry {
-                    info: SocksProxyInfo {
-                        proxy_id: proxy_id.clone(),
-                        connection_id: connection_id.to_string(),
-                        bind_address: bind_address.clone(),
-                        bind_port: actual_port,
-                    },
-                    cancel: cancel.clone(),
-                    exited: None,
-                    generation,
-                },
-            );
-        }
-
-        // Supervisor: run the accept loop, then drop the entry when it exits
-        // (explicit stop, cancel, or SSH session death) — unless a newer
-        // generation already replaced it.
-        let proxies_map = self.socks_proxies.clone();
-        let supervisor_proxy_id = proxy_id.clone();
-        let supervisor = tokio::spawn(async move {
-            crate::socks_proxy::run_socks_proxy(listener, handle, cancel).await;
-
-            let mut proxies = proxies_map.write().await;
-            let superseded = match proxies.get(&supervisor_proxy_id) {
-                Some(entry) => entry.generation != generation,
-                None => true,
-            };
-            if !superseded {
-                proxies.remove(&supervisor_proxy_id);
-            }
-            drop(proxies);
-
-            if let Some(app) = APP_HANDLE.get() {
-                let list: Vec<SocksProxyInfo> = proxies_map
-                    .read()
-                    .await
-                    .values()
-                    .map(|e| e.info.clone())
-                    .collect();
-                if let Err(e) = app.emit(SOCKS_PROXIES_CHANGED_EVENT, &list) {
-                    tracing::warn!("failed to emit {SOCKS_PROXIES_CHANGED_EVENT}: {e}");
-                }
-            }
-        });
-
-        // Backfill the join handle for the next same-id restart. If the
-        // supervisor already exited (and removed the entry), there is
-        // nothing to wait on next time — correct, since the proxy is gone.
-        {
-            let mut proxies = self.socks_proxies.write().await;
-            if let Some(entry) = proxies.get_mut(&proxy_id) {
-                if entry.generation == generation {
-                    entry.exited = Some(supervisor);
-                }
-            }
-        }
-
-        self.emit_socks_proxies_changed().await;
-
-        Ok(actual_port)
+        Ok(self
+            .start_forward_inner(connection_id, None, rule, Some(proxy_id))
+            .await?
+            .actual_port)
     }
 
-    /// Stop a SOCKS proxy by ID.
     pub async fn stop_socks_proxy(&self, proxy_id: &str) -> Result<()> {
-        let stopped = {
-            let mut proxies = self.socks_proxies.write().await;
-            match proxies.remove(proxy_id) {
-                Some(entry) => {
-                    entry.cancel.cancel();
-                    true
-                }
-                None => false,
-            }
-        };
-        if stopped {
-            self.emit_socks_proxies_changed().await;
-            Ok(())
-        } else {
-            Err(anyhow::anyhow!("SOCKS proxy not found: {proxy_id}"))
-        }
+        let id = self
+            .forwards
+            .socks_run(proxy_id)
+            .ok_or_else(|| anyhow::anyhow!("SOCKS proxy not found: {proxy_id}"))?;
+        self.stop_forward(&id).await
     }
 
-    /// List all active SOCKS proxies.
     pub async fn list_socks_proxies(&self) -> Vec<SocksProxyInfo> {
-        let proxies = self.socks_proxies.read().await;
-        proxies.values().map(|e| e.info.clone()).collect()
-    }
-
-    /// Clean up all SOCKS proxies for a given connection (called on disconnect).
-    pub async fn cleanup_socks_proxies(&self, connection_id: &str) {
-        let victim_ids: Vec<String> = {
-            let proxies = self.socks_proxies.read().await;
-            proxies
-                .iter()
-                .filter(|(_, entry)| entry.info.connection_id == connection_id)
-                .map(|(id, _)| id.clone())
-                .collect()
-        };
-        if victim_ids.is_empty() {
-            return;
-        }
-        for id in &victim_ids {
-            if let Some(entry) = self.socks_proxies.write().await.remove(id) {
-                entry.cancel.cancel();
-            }
-        }
-        self.emit_socks_proxies_changed().await;
+        self.forwards.socks()
     }
 }
 
@@ -1338,9 +1394,83 @@ mod tests {
         mgr.clear_pending_connection("conn-1").await;
         assert!(mgr.register_pending_connection("conn-1").await.is_some());
 
-        // … and a cancel (user-initiated retry) frees the slot the same way.
+        // Cancellation reserves the slot until its owner has stopped.
         assert!(mgr.cancel_pending_connection("conn-1").await);
+        assert!(mgr.register_pending_connection("conn-1").await.is_none());
+        mgr.clear_pending_connection("conn-1").await;
         assert!(mgr.register_pending_connection("conn-1").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn waiting_for_sftp_publication_does_not_block_registration_or_cancellation() {
+        let mgr = Arc::new(ConnectionManager::new());
+        let cancel = mgr.register_pending_connection("waiting").await.unwrap();
+        // Remote editing can keep this read guard during a slow network read.
+        let reader = mgr.sftp_connections.read().await;
+        let (preparing, waiting) = tokio::sync::oneshot::channel();
+        let published = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn({
+            let mgr = mgr.clone();
+            let published = published.clone();
+            async move {
+                mgr.finish_pending_connection(
+                    "waiting",
+                    &cancel,
+                    async {
+                        preparing.send(()).unwrap();
+                        Ok(mgr.sftp_connections.write().await)
+                    },
+                    |_| published.store(true, Ordering::SeqCst),
+                )
+                .await
+            }
+        });
+        waiting.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(mgr.register_pending_connection("other").await.is_some());
+            assert!(mgr.cancel_pending_connection("other").await);
+            assert!(mgr.cancel_pending_connection("waiting").await);
+            assert!(task.await.unwrap().is_err());
+            // Cancellation cleans up even before the slow reader releases.
+            assert!(mgr.register_pending_connection("waiting").await.is_some());
+        })
+        .await
+        .expect("a held SFTP guard must not lock the pending registry");
+        assert!(!published.load(Ordering::SeqCst));
+        drop(reader);
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_publication_still_prevents_a_late_connection() {
+        let mgr = Arc::new(ConnectionManager::new());
+        let cancel = mgr.register_pending_connection("waiting").await.unwrap();
+        let pending = mgr.pending_connections.write().await;
+        let (ready, prepared) = tokio::sync::oneshot::channel();
+        let published = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn({
+            let mgr = mgr.clone();
+            let cancel = cancel.clone();
+            let published = published.clone();
+            async move {
+                mgr.finish_pending_connection(
+                    "waiting",
+                    &cancel,
+                    async {
+                        let guard = mgr.connections.write().await;
+                        ready.send(()).unwrap();
+                        Ok(guard)
+                    },
+                    |_| published.store(true, Ordering::SeqCst),
+                )
+                .await
+            }
+        });
+        prepared.await.unwrap();
+        cancel.cancel();
+        drop(pending);
+        assert!(task.await.unwrap().is_err());
+        assert!(!published.load(Ordering::SeqCst));
+        assert!(mgr.register_pending_connection("waiting").await.is_some());
     }
 
     #[tokio::test]
@@ -1460,12 +1590,12 @@ mod tests {
         let (tx, _rx) = mpsc::channel::<Vec<u8>>(1);
         let (rtx, _rrx) = mpsc::channel::<(u32, u32)>(1);
         let session = PtySession {
+            tmux_session: None,
             input_tx: tx,
             output_rx: Arc::new(tokio::sync::Mutex::new(mpsc::channel::<Vec<u8>>(1).1)),
-            channel_id: unsafe { std::mem::transmute(0u32) },
             resize_tx: rtx,
             cancel: CancellationToken::new(),
-            dead: Arc::new(AtomicBool::new(false)),
+            end: Default::default(),
         };
         {
             let mut detached = mgr.detached_sessions.write().await;
@@ -1473,7 +1603,6 @@ mod tests {
                 "park-1".to_string(),
                 DetachedSession {
                     session: Arc::new(session),
-                    generation: 1,
                     drain_cancel: CancellationToken::new(),
                     parked_at: tokio::time::Instant::now() - Duration::from_secs(600),
                 },
@@ -1506,44 +1635,37 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_from_pty_blocking_and_deadline_semantics() {
-        let mgr = ConnectionManager::new();
+        use crate::ssh::PtyRead;
         let (input_tx, _input_rx) = mpsc::channel::<Vec<u8>>(1);
         let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>(8);
         let (resize_tx, _resize_rx) = mpsc::channel::<(u32, u32)>(1);
         let session = PtySession {
+            tmux_session: None,
             input_tx,
             output_rx: Arc::new(tokio::sync::Mutex::new(output_rx)),
-            // ChannelId's field is private; tests can't construct it safely.
-            channel_id: unsafe { std::mem::transmute(0u32) },
             resize_tx,
             cancel: CancellationToken::new(),
-            dead: Arc::new(AtomicBool::new(false)),
+            end: Default::default(),
         };
-        {
-            let mut sessions = mgr.pty_sessions.write().await;
-            sessions.insert("r-1".to_string(), Arc::new(session));
-        }
-
         // Blocking read returns already-queued data immediately.
         output_tx.send(b"hello".to_vec()).await.unwrap();
-        let data = mgr.read_from_pty("r-1", None).await.unwrap().unwrap();
-        assert_eq!(data, b"hello");
+        assert_eq!(
+            session.read_output(None).await,
+            PtyRead::Data(b"hello".to_vec())
+        );
 
-        // No data + deadline → Ok(None) so the caller can flush pending output.
+        // Idle until the flush deadline when there is buffered output.
         let start = std::time::Instant::now();
-        let result = mgr
-            .read_from_pty("r-1", Some(std::time::Duration::from_millis(10)))
-            .await
-            .unwrap();
-        assert!(result.is_none());
+        let result = session.read_output(Some(Duration::from_millis(10))).await;
+        assert_eq!(result, PtyRead::Flush);
         assert!(start.elapsed() >= std::time::Duration::from_millis(10));
 
-        // Dropping the sender closes the output channel → Err on both paths.
         drop(output_tx);
-        assert!(mgr.read_from_pty("r-1", None).await.is_err());
-
-        // Unknown connection → Err.
-        assert!(mgr.read_from_pty("ghost", None).await.is_err());
+        assert_eq!(
+            session.read_output(None).await,
+            PtyRead::Ended(PtyEnd::TransportLost)
+        );
+        assert_eq!(session.end.get(), Some(&PtyEnd::TransportLost));
     }
 
     #[tokio::test]
@@ -1601,7 +1723,7 @@ mod tests {
     #[tokio::test]
     async fn test_read_from_pty_does_not_hold_map_lock_while_idle() {
         // Regression test for the new-connection stall: an idle WebSocket
-        // reader parks in read_from_pty(_, None) until output arrives. It
+        // reader parks in read_output(None) until output arrives. It
         // must NOT hold the pty_sessions read lock while parked, or every
         // later start_pty_connection / close_pty_connection (write lock)
         // deadlocks — the frontend sees "WebSocket connected" and then
@@ -1614,24 +1736,18 @@ mod tests {
         let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>(8);
         let (resize_tx, _resize_rx) = mpsc::channel::<(u32, u32)>(1);
         let session = PtySession {
+            tmux_session: None,
             input_tx,
             output_rx: Arc::new(tokio::sync::Mutex::new(output_rx)),
-            channel_id: unsafe { std::mem::transmute(0u32) },
             resize_tx,
             cancel: CancellationToken::new(),
-            dead: Arc::new(AtomicBool::new(false)),
+            end: Default::default(),
         };
-        {
-            let mut sessions = mgr.pty_sessions.write().await;
-            sessions.insert("idle-1".to_string(), Arc::new(session));
-        }
+        let started = mgr.attach_pty("idle-1", Arc::new(session), false).await;
 
         // The parked reader — this is what the WebSocket reader task does on
         // every idle terminal.
-        let reader_mgr = mgr.clone();
-        let reader = tokio::spawn(async move {
-            let _ = reader_mgr.read_from_pty("idle-1", None).await;
-        });
+        let reader = tokio::spawn(async move { started.session.read_output(None).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         // close_pty_connection takes the same pty_sessions write lock that
@@ -1645,11 +1761,11 @@ mod tests {
         .await;
         assert!(
             close.is_ok(),
-            "pty_sessions write lock deadlocked by an idle reader parked in read_from_pty"
+            "pty_sessions write lock deadlocked by an idle PTY reader"
         );
 
         // Let the parked reader finish: dropping the sender closes its
-        // (already-removed) session's output channel → recv → None → Err.
+        // (already-removed) session's output channel.
         drop(output_tx);
         let _ = reader.await;
     }
@@ -1657,7 +1773,10 @@ mod tests {
     #[tokio::test]
     async fn test_start_pty_missing_connection_reports_session_dead() {
         let mgr = ConnectionManager::new();
-        let err = mgr.start_pty_connection("ghost", 80, 24).await.unwrap_err();
+        let err = mgr
+            .start_pty_connection("ghost", 80, 24, None)
+            .await
+            .unwrap_err();
         assert!(matches!(err, PtyStartError::SshSessionDead(_)));
     }
 
@@ -1667,14 +1786,35 @@ mod tests {
         let (input_tx, _input_rx) = mpsc::channel::<Vec<u8>>(1);
         let (_output_tx, output_rx) = mpsc::channel::<Vec<u8>>(8);
         PtySession {
+            tmux_session: None,
             input_tx,
             output_rx: Arc::new(tokio::sync::Mutex::new(output_rx)),
-            // ChannelId's field is private; tests can't construct it safely.
-            channel_id: unsafe { std::mem::transmute(0u32) },
             resize_tx,
             cancel: CancellationToken::new(),
-            dead: Arc::new(AtomicBool::new(false)),
+            end: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn input_from_a_stale_socket_cannot_reach_a_replacement_pty() {
+        let mgr = ConnectionManager::new();
+        let (resize, _sizes) = mpsc::channel(1);
+        let old = mgr
+            .attach_pty("tab", Arc::new(fake_pty_session(resize.clone())), false)
+            .await;
+        let mut replacement = fake_pty_session(resize);
+        let (tx, mut input) = mpsc::channel(2);
+        replacement.input_tx = tx;
+        let live = mgr.attach_pty("tab", Arc::new(replacement), false).await;
+        assert!(mgr
+            .write_to_pty("tab", old.generation, b"stale\r".to_vec())
+            .await
+            .is_err());
+        mgr.write_to_pty("tab", live.generation, b"current\r".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(input.try_recv().unwrap(), b"current\r");
+        assert!(input.try_recv().is_err());
     }
 
     fn insert_ssh_connection(mgr: &ConnectionManager, id: &str) {
@@ -1709,7 +1849,7 @@ mod tests {
         insert_ssh_connection(&mgr, "zombie");
         let (dead_resize_tx, _rx) = mpsc::channel::<(u32, u32)>(1);
         let dead_session = fake_pty_session(dead_resize_tx);
-        dead_session.dead.store(true, Ordering::SeqCst);
+        dead_session.end.set(PtyEnd::TransportLost).unwrap();
         mgr.pty_sessions
             .blocking_write()
             .insert("zombie".to_string(), Arc::new(dead_session));
@@ -1721,7 +1861,6 @@ mod tests {
             "detached".to_string(),
             DetachedSession {
                 session: Arc::new(fake_pty_session(park_resize_tx)),
-                generation: 1,
                 drain_cancel: CancellationToken::new(),
                 parked_at: tokio::time::Instant::now(),
             },
@@ -1886,12 +2025,15 @@ mod tests {
         }
 
         // Evicting via the stale Arc must leave the newer connection alive.
+        let (_, monitor_job) = mgr.start_monitor_job("conn-1", "monitor-1").await.unwrap();
         mgr.evict_dead_connection("conn-1", &stale_client).await;
         assert!(mgr.get_connection("conn-1").await.is_some());
+        assert!(!monitor_job.cancel.is_cancelled());
 
         // Evicting with the matching Arc removes it.
         mgr.evict_dead_connection("conn-1", &live_client).await;
         assert!(mgr.get_connection("conn-1").await.is_none());
+        assert!(monitor_job.cancel.is_cancelled());
     }
 
     // ===== Transfer job registry =====
@@ -1954,6 +2096,79 @@ mod tests {
             token.is_cancelled(),
             "close_connection must cancel the connection's transfers"
         );
+    }
+
+    #[tokio::test]
+    async fn closing_a_shared_alias_cancels_only_its_own_work() {
+        let mgr = ConnectionManager::new();
+        let client = Arc::new(RwLock::new(SshClient::new()));
+        {
+            let mut connections = mgr.connections.write().await;
+            connections.insert("terminal".into(), client.clone());
+            connections.insert("dashboard".into(), client.clone());
+        }
+        let (_, terminal_job) = mgr.start_monitor_job("terminal", "sample").await.unwrap();
+        let (_, dashboard_job) = mgr.start_monitor_job("dashboard", "sample").await.unwrap();
+        let transfer = mgr.register_transfer("terminal", "transfer").await;
+        mgr.close_connection("dashboard").await.unwrap();
+        assert!(dashboard_job.cancel.is_cancelled());
+        assert!(!terminal_job.cancel.is_cancelled());
+        assert!(!transfer.is_cancelled());
+        assert!(Arc::ptr_eq(
+            &client,
+            &mgr.get_connection("terminal").await.unwrap()
+        ));
+        assert!(mgr.get_connection("dashboard").await.is_none());
+        mgr.close_connection("terminal").await.unwrap();
+        assert!(terminal_job.cancel.is_cancelled());
+        assert!(transfer.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn closing_shared_terminal_releases_only_its_x11_dispatcher() {
+        let mgr = ConnectionManager::new();
+        let client = Arc::new(RwLock::new(SshClient::new()));
+        let registry = client.read().await.x11_registry_for_test();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (other_tx, other_rx) = tokio::sync::mpsc::unbounded_channel();
+        registry.senders.write().await.insert(
+            "terminal".into(),
+            crate::x11::X11DispatcherEntry {
+                tx,
+                token: crate::x11::next_dispatcher_token(),
+            },
+        );
+        registry.senders.write().await.insert(
+            "other".into(),
+            crate::x11::X11DispatcherEntry {
+                tx: other_tx,
+                token: crate::x11::next_dispatcher_token(),
+            },
+        );
+        {
+            let mut connections = mgr.connections.write().await;
+            for id in ["terminal", "dashboard", "other"] {
+                connections.insert(id.into(), client.clone());
+            }
+        }
+        mgr.close_connection("terminal").await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(
+            !other_rx.is_closed(),
+            "another owner's dispatcher must remain registered"
+        );
+        assert!(Arc::ptr_eq(
+            &client,
+            &mgr.get_connection("dashboard").await.unwrap()
+        ));
+        mgr.close_connection("terminal").await.unwrap();
+        mgr.close_connection("dashboard").await.unwrap();
+        assert!(!other_rx.is_closed());
+        mgr.close_connection("other").await.unwrap();
+        assert!(other_rx.is_closed());
     }
 
     #[tokio::test]
@@ -2027,19 +2242,18 @@ mod tests {
             let (tx, _rx) = mpsc::channel::<Vec<u8>>(1);
             let (rtx, _rrx) = mpsc::channel::<(u32, u32)>(1);
             let session = crate::ssh::PtySession {
+                tmux_session: None,
                 input_tx: tx,
                 output_rx: Arc::new(tokio::sync::Mutex::new(mpsc::channel::<Vec<u8>>(1).1)),
-                channel_id: unsafe { std::mem::transmute(0u32) },
                 resize_tx: rtx,
                 cancel: CancellationToken::new(),
-                dead: Arc::new(AtomicBool::new(false)),
+                end: Default::default(),
             };
             let mut detached = mgr.detached_sessions.write().await;
             detached.insert(
                 "det-1".to_string(),
                 DetachedSession {
                     session: Arc::new(session),
-                    generation: 1,
                     drain_cancel: CancellationToken::new(),
                     parked_at: tokio::time::Instant::now(),
                 },
@@ -2061,18 +2275,17 @@ mod tests {
             let (tx, _rx) = mpsc::channel::<Vec<u8>>(1);
             let (rtx, _rrx) = mpsc::channel::<(u32, u32)>(1);
             let session = crate::ssh::PtySession {
+                tmux_session: None,
                 input_tx: tx,
                 output_rx: Arc::new(tokio::sync::Mutex::new(mpsc::channel::<Vec<u8>>(1).1)),
-                channel_id: unsafe { std::mem::transmute(0u32) },
                 resize_tx: rtx,
                 cancel: CancellationToken::new(),
-                dead: Arc::new(AtomicBool::new(false)),
+                end: Default::default(),
             };
             detached.insert(
                 "det-1".to_string(),
                 DetachedSession {
                     session: Arc::new(session),
-                    generation: 1,
                     drain_cancel: CancellationToken::new(),
                     parked_at: tokio::time::Instant::now(),
                 },
@@ -2097,12 +2310,12 @@ mod tests {
         let (input_tx, _input_rx) = mpsc::channel::<Vec<u8>>(1);
         let (resize_tx, _resize_rx) = mpsc::channel::<(u32, u32)>(1);
         PtySession {
+            tmux_session: None,
             input_tx,
             output_rx: Arc::new(tokio::sync::Mutex::new(mpsc::channel::<Vec<u8>>(1).1)),
-            channel_id: unsafe { std::mem::transmute(0u32) },
             resize_tx,
             cancel: CancellationToken::new(),
-            dead: Arc::new(AtomicBool::new(true)),
+            end: Arc::new(std::sync::OnceLock::from(PtyEnd::TransportLost)),
         }
     }
 
@@ -2115,7 +2328,6 @@ mod tests {
                 "zombie-1".to_string(),
                 DetachedSession {
                     session: Arc::new(dead_pty_session()),
-                    generation: 1,
                     drain_cancel: CancellationToken::new(),
                     parked_at: tokio::time::Instant::now(),
                 },
@@ -2126,7 +2338,7 @@ mod tests {
         // escalate to SshSessionDead (frontend then does a full reconnect)
         // instead of reattaching the dead shell.
         let err = mgr
-            .start_pty_connection("zombie-1", 80, 24)
+            .start_pty_connection("zombie-1", 80, 24, None)
             .await
             .unwrap_err();
         assert!(matches!(err, PtyStartError::SshSessionDead(_)));
@@ -2136,42 +2348,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_read_from_pty_marks_session_dead_on_channel_close() {
+    async fn reattach_delivers_shell_exit_and_ignores_close_from_previous_reader() {
         let mgr = ConnectionManager::new();
-        let (input_tx, _input_rx) = mpsc::channel::<Vec<u8>>(1);
-        let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>(8);
-        let (resize_tx, _resize_rx) = mpsc::channel::<(u32, u32)>(1);
-        let session = PtySession {
-            input_tx,
-            output_rx: Arc::new(tokio::sync::Mutex::new(output_rx)),
-            channel_id: unsafe { std::mem::transmute(0u32) },
-            resize_tx,
-            cancel: CancellationToken::new(),
-            dead: Arc::new(AtomicBool::new(false)),
-        };
-        {
-            let mut sessions = mgr.pty_sessions.write().await;
-            sessions.insert("r-dead-1".to_string(), Arc::new(session));
-        }
-
-        // Data flows while the channel is open.
-        output_tx.send(b"hello".to_vec()).await.unwrap();
-        assert_eq!(
-            mgr.read_from_pty("r-dead-1", None).await.unwrap().unwrap(),
-            b"hello"
-        );
-
-        // Dropping the sender (SSH channel gone) → next read errors AND marks dead.
-        drop(output_tx);
-        assert!(mgr.read_from_pty("r-dead-1", None).await.is_err());
-        assert!(mgr
-            .pty_sessions
-            .read()
+        let (resize, _sizes) = mpsc::channel(1);
+        let mut session = fake_pty_session(resize);
+        let token = "ffffffffffffffffffffffffffffffff";
+        session.tmux_session = Some(token.into());
+        let old = mgr.attach_pty("shell", Arc::new(session), false).await;
+        let reason = PtyEnd::Exited { exit_code: Some(0) };
+        old.session.end.set(reason.clone()).unwrap();
+        mgr.detach_pty_connection("shell", Some(old.generation))
             .await
-            .get("r-dead-1")
-            .unwrap()
-            .dead
-            .load(Ordering::SeqCst));
+            .unwrap();
+
+        let next = mgr
+            .start_pty_connection("shell", 80, 24, Some("0123456789abcdef0123456789abcdef"))
+            .await
+            .unwrap();
+        assert!(next.reattached);
+        assert_eq!(next.session.tmux_session.as_deref(), Some(token));
+        assert_ne!(old.generation, next.generation);
+        mgr.close_pty_connection("shell", Some(old.generation))
+            .await
+            .unwrap();
+        assert!(!next.session.cancel.is_cancelled());
+        assert_eq!(
+            next.session.read_output(None).await,
+            crate::ssh::PtyRead::Ended(reason)
+        );
+        mgr.close_pty_connection("shell", Some(next.generation))
+            .await
+            .unwrap();
+        assert!(next.session.cancel.is_cancelled());
+        assert!(!mgr.has_detached_session("shell").await);
     }
 
     #[tokio::test]
@@ -2238,8 +2447,10 @@ mod tests {
                 connect_timeout: 10,
                 proxy: None,
                 host_key_policy: crate::ssh::HostKeyPolicy::default(),
+                require_known_host_key: false,
                 tunnel: None,
                 x11: None,
+                terminal_only: false,
             })
             .await
             .expect("SSH connect to fixture");
@@ -2295,8 +2506,17 @@ mod tests {
             "old supervisor must not remove the replacement entry"
         );
 
+        let ipv6 = mgr
+            .start_socks_proxy("ipv6".into(), "c-restart", "[::1]".into(), 0)
+            .await
+            .expect("legacy bracketed IPv6 bind");
+        assert!(mgr
+            .list_socks_proxies()
+            .await
+            .iter()
+            .any(|p| p.bind_address == "::1" && p.bind_port == ipv6));
         // Full teardown: connection cleanup removes the proxy.
-        mgr.cleanup_socks_proxies("c-restart").await;
+        mgr.close_connection("c-restart").await.unwrap();
         assert!(mgr.list_socks_proxies().await.is_empty());
     }
 }

@@ -1,4 +1,5 @@
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use crate::ssh::{AuthMethod, SshClient, SshConfig};
     use std::sync::Arc;
@@ -23,8 +24,10 @@ mod tests {
             keepalive_max: None,
             proxy: None,
             host_key_policy: crate::ssh::HostKeyPolicy::default(),
+            require_known_host_key: false,
             connect_timeout: 3,
             tunnel: None,
+            terminal_only: false,
             x11: None,
         }
     }
@@ -39,13 +42,54 @@ mod tests {
         assert!(config.tunnel.is_none());
     }
 
+    #[tokio::test]
+    async fn jump_tcp_only_dials_addresses_in_the_requested_family() {
+        use crate::ssh::{connect_ssh_tcp, AddressFamily};
+        use tokio::net::TcpListener;
+
+        let v4 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let v6 = TcpListener::bind(("::1", 0)).await.unwrap();
+        let a = v4.local_addr().unwrap();
+        let b = v6.local_addr().unwrap();
+        for (addresses, family, expected) in [
+            ([a, b], None, a),
+            ([a, b], Some(AddressFamily::Inet6), b),
+            ([b, a], Some(AddressFamily::Inet), a),
+        ] {
+            let stream = connect_ssh_tcp(addresses.as_slice(), family).await.unwrap();
+            assert_eq!(stream.peer_addr().unwrap(), expected);
+        }
+        let mapped = std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+        for (address, family) in [
+            (a, AddressFamily::Inet6),
+            (b, AddressFamily::Inet),
+            ((mapped, a.port()).into(), AddressFamily::Inet6),
+        ] {
+            let err = connect_ssh_tcp(address, Some(family)).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AddrNotAvailable);
+        }
+        // Even if every matching address fails, the reachable IPv4 address
+        // must not be used as an IPv6 fallback.
+        let mut unreachable = b;
+        unreachable.set_port(0);
+        let addresses = [unreachable, a];
+        assert!(
+            connect_ssh_tcp(addresses.as_slice(), Some(AddressFamily::Inet6))
+                .await
+                .is_err()
+        );
+    }
+
     // Unit test - tunnel config carries the jump host credentials
     #[test]
     fn test_tunnel_config_creation() {
         let config = SshConfig {
             host_key_policy: crate::ssh::HostKeyPolicy::default(),
+            require_known_host_key: false,
             connect_timeout: 3,
             tunnel: Some(crate::ssh::TunnelConfig {
+                via: None,
+                options: None,
                 host: "bastion.example.com".to_string(),
                 port: 2222,
                 username: "jumpuser".to_string(),
@@ -135,8 +179,10 @@ mod tests {
             keepalive_max: None,
             proxy: None,
             host_key_policy: crate::ssh::HostKeyPolicy::default(),
+            require_known_host_key: false,
             connect_timeout: 3,
             tunnel: None,
+            terminal_only: false,
             x11: None,
         };
 
@@ -250,9 +296,11 @@ mod tests {
             keepalive_max: None,
             proxy: None,
             host_key_policy: crate::ssh::HostKeyPolicy::default(),
+            require_known_host_key: false,
             connect_timeout: 3,
             tunnel: None,
-                x11: None,
+            terminal_only: false,
+            x11: None,
         }
     }
 
@@ -303,8 +351,9 @@ mod tests {
 mod shell_integration_tests {
     use crate::sftp_client::list_sftp_dir;
     use crate::ssh::{
-        bash_shell_integration_command, bash_version_from_probe, AuthMethod, BashVersion,
-        PtySession, SshClient, SshConfig, TunnelConfig,
+        bash_shell_integration_command, bash_version_from_probe, remote_shell_from_probe,
+        shell_integration_command, zsh_version_from_probe, AuthMethod, BashVersion, PtySession,
+        RemoteShell, SshClient, SshConfig, TunnelConfig,
     };
     use std::time::Duration;
     use tokio::time::{timeout, Instant};
@@ -359,6 +408,97 @@ mod shell_integration_tests {
             "5.2.37",
         ] {
             assert_eq!(bash_version_from_probe(output), None, "output: {output:?}");
+        }
+    }
+
+    #[test]
+    fn detects_zsh_from_the_combined_version_probe() {
+        assert_eq!(
+            zsh_version_from_probe("__RSHELL_BASH_VERSION____RSHELL_ZSH_VERSION__5.9"),
+            Some("5.9")
+        );
+        assert_eq!(
+            remote_shell_from_probe("__RSHELL_BASH_VERSION____RSHELL_ZSH_VERSION__5.9"),
+            Some(RemoteShell::Zsh)
+        );
+    }
+
+    #[test]
+    fn prefers_bash_when_both_version_variables_are_set() {
+        assert_eq!(
+            remote_shell_from_probe("__RSHELL_BASH_VERSION__5.2.15__RSHELL_ZSH_VERSION__5.9"),
+            Some(RemoteShell::Bash(BashVersion { major: 5, minor: 2 }))
+        );
+    }
+
+    #[test]
+    fn does_not_detect_unsupported_or_missing_shells() {
+        for output in [
+            "",
+            "__RSHELL_BASH_VERSION____RSHELL_ZSH_VERSION__",
+            "__RSHELL_ZSH_VERSION__",
+        ] {
+            assert_eq!(remote_shell_from_probe(output), None, "output: {output:?}");
+        }
+    }
+
+    #[test]
+    fn zsh_integration_installs_precmd_hook_and_emits_osc_7() {
+        let command = String::from_utf8(shell_integration_command(RemoteShell::Zsh)).unwrap();
+        assert!(command.starts_with(" stty echo;"));
+        assert!(command.contains("precmd_functions+=(__rshell_report_cwd)"));
+        assert!(command.contains("]7;file://"));
+        assert!(command.ends_with('\n'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_prompt_hooks_round_trip_cwd_in_real_shells() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let paths = [("ordinary", "ordinary"), ("空 格%#?", "空%20格%25%23%3F")];
+        for (name, _) in paths {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+
+        let bash = RemoteShell::Bash(BashVersion { major: 3, minor: 2 });
+        for (program, shell, hook) in [
+            ("bash", bash, "\"$PROMPT_COMMAND\""),
+            ("zsh", RemoteShell::Zsh, "\"${precmd_functions[@]}\""),
+        ] {
+            let mut script = String::from_utf8(shell_integration_command(shell)).unwrap();
+            script.push_str(hook);
+            for (name, encoded_name) in paths {
+                let cwd = root.join(name);
+                let output = std::process::Command::new(program)
+                    .args(["-c", &script])
+                    .current_dir(&cwd)
+                    .env_clear()
+                    .env("HOSTNAME", "rshell.test")
+                    .env("ZDOTDIR", &root)
+                    .output();
+                let output = match output {
+                    // macOS ships both shells. Other Unix hosts may have only one.
+                    Err(err)
+                        if !cfg!(target_os = "macos")
+                            && err.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        break
+                    }
+                    result => result.unwrap(),
+                };
+                assert!(output.status.success(), "{program}: {:?}", output.stderr);
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                let path = stdout
+                    .strip_prefix("\r\x1b[2K\x1b]7;file://rshell.test")
+                    .and_then(|s| s.strip_suffix("\x1b\\"))
+                    .unwrap_or_else(|| panic!("{program} emitted {stdout:?}"));
+                assert!(path.ends_with(encoded_name), "{program} emitted {path:?}");
+                let decoded = percent_encoding::percent_decode_str(path)
+                    .decode_utf8()
+                    .unwrap();
+                assert_eq!(decoded.as_ref(), cwd.to_str().unwrap(), "{program}");
+            }
         }
     }
 
@@ -459,14 +599,19 @@ mod shell_integration_tests {
                 keepalive_max: Some(3),
                 proxy: None,
                 host_key_policy: crate::ssh::HostKeyPolicy::default(),
+                require_known_host_key: false,
                 connect_timeout: 3,
                 tunnel: None,
-                    x11: None,
+                terminal_only: false,
+                x11: None,
             })
             .await
             .expect("connect to Docker SSH server");
 
-        let pty = client.create_pty_session(80, 24, "test-conn").await.expect("create PTY");
+        let pty = client
+            .create_pty_session(80, 24, "test-conn", None)
+            .await
+            .expect("create PTY");
         let _ = read_until(&pty, b"\x1b\\").await; // first prompt is up
 
         pty.resize_tx
@@ -503,14 +648,19 @@ mod shell_integration_tests {
                 keepalive_max: Some(3),
                 proxy: None,
                 host_key_policy: crate::ssh::HostKeyPolicy::default(),
+                require_known_host_key: false,
                 connect_timeout: 3,
                 tunnel: None,
-                    x11: None,
+                terminal_only: false,
+                x11: None,
             })
             .await
             .expect("connect to Docker SSH server");
 
-        let pty = client.create_pty_session(80, 24, "test-conn").await.expect("create PTY");
+        let pty = client
+            .create_pty_session(80, 24, "test-conn", None)
+            .await
+            .expect("create PTY");
         let initial_output = read_until(&pty, b"\x1b\\").await;
         assert!(
             String::from_utf8_lossy(&initial_output).contains("/home/testuser"),
@@ -567,8 +717,11 @@ mod shell_integration_tests {
                 keepalive_max: Some(3),
                 proxy: None,
                 host_key_policy: crate::ssh::HostKeyPolicy::default(),
+                require_known_host_key: false,
                 connect_timeout: 3,
                 tunnel: Some(TunnelConfig {
+                    via: None,
+                    options: None,
                     host,
                     port,
                     username: "testuser".to_string(),
@@ -576,13 +729,17 @@ mod shell_integration_tests {
                         password: "testpass".to_string(),
                     },
                 }),
+                terminal_only: false,
                 x11: None,
             })
             .await
             .expect("connect through SSH tunnel to Docker SSH server");
 
         // The terminal session must work over the tunnel (OSC 7 cwd report).
-        let pty = client.create_pty_session(80, 24, "test-conn").await.expect("create PTY");
+        let pty = client
+            .create_pty_session(80, 24, "test-conn", None)
+            .await
+            .expect("create PTY");
         let initial_output = read_until(&pty, b"\x1b\\").await;
         assert!(
             String::from_utf8_lossy(&initial_output).contains("/home/testuser"),
@@ -631,10 +788,6 @@ mod shell_integration_tests {
         (host, port)
     }
 
-    /// Serialises ignored docker tests that repoint $HOME — a process-wide env
-    /// var other tests could otherwise observe while running in parallel.
-    static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     // The exact path a user hits when creating a connection with publickey auth
     // and no key path: commands.rs resolves the empty key path to "" and
     // authentication offers id_rsa, id_ecdsa, id_ed25519 in turn. Only the last
@@ -643,28 +796,32 @@ mod shell_integration_tests {
     #[tokio::test]
     #[ignore]
     async fn docker_ssh_default_keypath_fallback() {
-        let _guard = HOME_LOCK.lock().unwrap();
         let home = tempfile::tempdir().expect("tempdir for fake HOME");
         let ssh_dir = home.path().join(".ssh");
         std::fs::create_dir_all(&ssh_dir).expect("create $HOME/.ssh");
         // File names only set the order; the decoder reads the key type from
         // the content. id_rsa: a key the server rejects. id_ecdsa: not a key.
         // id_ed25519: the authorized fixture key.
-        let rejected = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
-            .expect("generate unauthorized key");
+        let rejected =
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .expect("generate unauthorized key");
         let mut pem = Vec::new();
         russh::keys::encode_pkcs8_pem(&rejected, &mut pem).expect("encode unauthorized key");
         std::fs::write(ssh_dir.join("id_rsa"), &pem).expect("write unauthorized key");
         std::fs::write(ssh_dir.join("id_ecdsa"), "not a key").expect("write unreadable key");
         let fixture_key =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docker/default-key-sshd/id_rsa");
-        std::fs::copy(&fixture_key, ssh_dir.join("id_ed25519")).expect("copy fixture key to fake HOME");
+        std::fs::copy(&fixture_key, ssh_dir.join("id_ed25519"))
+            .expect("copy fixture key to fake HOME");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             for name in ["id_rsa", "id_ecdsa", "id_ed25519"] {
-                std::fs::set_permissions(ssh_dir.join(name), std::fs::Permissions::from_mode(0o600))
-                    .expect("chmod 600 the test keys");
+                std::fs::set_permissions(
+                    ssh_dir.join(name),
+                    std::fs::Permissions::from_mode(0o600),
+                )
+                .expect("chmod 600 the test keys");
             }
         }
 
@@ -684,7 +841,10 @@ mod shell_integration_tests {
         // The exact production resolution for an empty key path.
         let resolved =
             crate::os_keypath::resolve_private_key_path(None).expect("default key resolves");
-        assert_eq!(resolved, "", "a blank key path means: offer the default keys");
+        assert_eq!(
+            resolved, "",
+            "a blank key path means: offer the default keys"
+        );
 
         let (host, port) = default_key_endpoint();
         let mut client = SshClient::new();
@@ -702,9 +862,11 @@ mod shell_integration_tests {
                 keepalive_max: Some(3),
                 proxy: None,
                 host_key_policy: crate::ssh::HostKeyPolicy::default(),
+                require_known_host_key: false,
                 connect_timeout: 3,
                 tunnel: None,
-                    x11: None,
+                terminal_only: false,
+                x11: None,
             })
             .await
             .expect("connect using the default-key fallback");
@@ -750,8 +912,10 @@ mod shell_integration_tests {
                 keepalive_interval: Some(60),
                 keepalive_max: Some(3),
                 proxy: None,
+                terminal_only: false,
                 x11: None,
                 host_key_policy: crate::ssh::HostKeyPolicy::default(),
+                require_known_host_key: false,
                 connect_timeout: 3,
                 tunnel: None,
             })
@@ -770,38 +934,41 @@ mod shell_integration_tests {
             "fixture runs BusyBox top; probe must not read it as procps"
         );
 
-        // The damage the misdetection caused, verified healed: the BusyBox
-        // process command must return a non-empty list with a recognisable
-        // header (the procps branch returned 0 bytes on this fixture).
+        // Exercise the same parser as the UI command: a nonempty BusyBox ps
+        // response alone is insufficient if its columns are misread as ps aux.
         let ps_out = client
             .execute_command(&os_info.process_cmd("cpu"))
             .await
             .expect("process_cmd executes");
-        assert!(
-            ps_out.contains("PID"),
-            "process list must have a header with PID, got: {:?}",
-            ps_out.lines().next().unwrap_or("")
-        );
-        assert!(
-            ps_out.lines().count() >= 2,
-            "process list must list processes, got {} lines",
-            ps_out.lines().count()
-        );
+        let processes = crate::commands::parse_process_output(&ps_out);
+        assert!(!processes.is_empty(), "no usable processes: {ps_out:?}");
+        assert_eq!(processes.len(), ps_out.lines().count());
+        assert!(processes
+            .iter()
+            .any(|process| process.command.contains("sshd")));
+        for process in &processes {
+            assert!(process.pid.parse::<u32>().unwrap() > 0);
+            assert!(process.cpu.parse::<f64>().unwrap().is_finite());
+            assert!(process.mem.parse::<f64>().unwrap().is_finite());
+        }
 
-        // CPU: the two-read /proc/stat delta must produce a plain bounded
-        // number on BusyBox (the old top-based command smeared since-boot).
+        // CPU: parse the same pair of snapshots as get_system_stats, including
+        // individual logical CPUs on BusyBox.
         let cpu_out = client
             .execute_command(os_info.cpu_cmd())
             .await
             .expect("cpu_cmd executes");
-        let cpu: f64 = cpu_out
-            .trim()
-            .parse()
-            .unwrap_or_else(|_| panic!("cpu_cmd output must be a number: {cpu_out:?}"));
+        let stats = crate::cpu_stats::parse_cpu_stats(&cpu_out);
+        let cpu = stats.percent.expect("aggregate CPU usage");
         assert!(
             (0.0..=100.0).contains(&cpu),
             "cpu reading out of range: {cpu}"
         );
+        assert!(!stats.cores.is_empty());
+        assert_eq!(stats.logical_count, Some(stats.cores.len()));
+        assert!(stats.cores.iter().all(|core| core
+            .percent
+            .is_some_and(|value| (0.0..=100.0).contains(&value))));
 
         // Swap: `Swap:`-token selection must yield `total used free` numbers.
         // Empty output is ALSO valid: BusyBox free omits the Swap: row on
@@ -870,9 +1037,11 @@ mod shell_integration_tests {
                 keepalive_max: Some(3),
                 proxy: None,
                 host_key_policy: crate::ssh::HostKeyPolicy::default(),
+                require_known_host_key: false,
                 connect_timeout: 3,
                 tunnel: None,
-                    x11: None,
+                terminal_only: false,
+                x11: None,
             })
             .await
             .expect_err("an unauthorized key must be rejected");
@@ -929,9 +1098,11 @@ mod shell_integration_tests {
                     keepalive_max: None,
                     proxy: None,
                     host_key_policy: crate::ssh::HostKeyPolicy::default(),
+                    require_known_host_key: false,
                     connect_timeout: 3,
                     tunnel: None,
-                        x11: None,
+                    terminal_only: false,
+                    x11: None,
                 })
                 .await
                 .expect("connect to default-key fixture");
@@ -1151,8 +1322,7 @@ mod shell_integration_tests {
                 ),
                 ..russh::client::Config::default()
             };
-            let (handler, _host_key_report) =
-                crate::ssh::Client::new(
+            let (handler, _host_key_report) = crate::ssh::Client::new(
                 &host,
                 port,
                 crate::ssh::HostKeyPolicy::default(),
@@ -1172,16 +1342,11 @@ mod shell_integration_tests {
                     passphrase: None,
                 },
                 crate::ssh::auth_timeout_for(3),
+                None,
             )
             .await
             .expect("authenticate to default-key fixture");
             session
-        }
-
-        async fn rekey_fixture_session(
-            rekey_write_limit: usize,
-        ) -> russh::client::Handle<crate::ssh::Client> {
-            rekey_fixture_session_on(None, rekey_write_limit, false).await
         }
 
         /// Same connection as the field: the SERVER decides when to rekey.
@@ -1623,21 +1788,27 @@ mod key_loading_tests {
     async fn test_connect_missing_key_file_returns_error() {
         use crate::ssh::{AuthMethod, SshClient, SshConfig};
 
+        // Complete the handshake without relying on a local sshd or the user's known_hosts.
+        let port = super::keyboard_interactive_tests::spawn_key_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing_key");
         let config = SshConfig {
             host: "127.0.0.1".to_string(),
-            port: 22,
+            port,
             username: "user".to_string(),
             auth_method: AuthMethod::PublicKey {
-                key_path: "/nonexistent/path/id_rsa".to_string(),
+                key_path: missing.to_string_lossy().into_owned(),
                 passphrase: None,
             },
             compression: true,
             keepalive_interval: None,
             keepalive_max: None,
             proxy: None,
-            host_key_policy: crate::ssh::HostKeyPolicy::default(),
+            host_key_policy: crate::ssh::HostKeyPolicy::Off,
+            require_known_host_key: false,
             connect_timeout: 3,
             tunnel: None,
+            terminal_only: false,
             x11: None,
         };
 
@@ -1645,9 +1816,7 @@ mod key_loading_tests {
         let err = client.connect(&config).await.unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("not found")
-                || msg.contains("SSH key file")
-                || msg.contains("Connection refused"),
+            msg.contains("SSH key file not found") && msg.contains("missing_key"),
             "Error should mention the missing file, got: {msg}"
         );
     }
@@ -1872,8 +2041,8 @@ mod x11_e2e_tests {
     /// docker-compose, so concurrent fixture runs never collide (2223/2224
     /// are used by other local fixtures).
     fn e2e_endpoint() -> (String, u16) {
-        let host = std::env::var("RSHELL_TEST_X11_SSH_HOST")
-            .unwrap_or_else(|_| "127.0.0.1".to_string());
+        let host =
+            std::env::var("RSHELL_TEST_X11_SSH_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
         let port = std::env::var("RSHELL_TEST_X11_SSH_PORT")
             .ok()
             .and_then(|p| p.parse().ok())
@@ -1913,8 +2082,10 @@ mod x11_e2e_tests {
             // port. AcceptNew is the fixture's documented "host-key
             // auto-accepted" contract (tests/x11-e2e/Dockerfile).
             host_key_policy,
+            require_known_host_key: false,
             connect_timeout: 10,
             tunnel: None,
+            terminal_only: false,
             x11: Some(X11Config {
                 enabled,
                 display: display.map(str::to_string),
@@ -2046,7 +2217,7 @@ mod x11_e2e_tests {
         // request_x11, then request_shell. A server with X11Forwarding off
         // makes request_x11 return Err, failing here.
         let session = client
-            .create_pty_session(80, 24, "x11-e2e-1")
+            .create_pty_session(80, 24, "x11-e2e-1", None)
             .await
             .expect("PTY session (incl. request_x11) should succeed");
 
@@ -2093,7 +2264,7 @@ mod x11_e2e_tests {
             .expect("SSH connect should succeed");
 
         let session = client
-            .create_pty_session(80, 24, "x11-e2e-2")
+            .create_pty_session(80, 24, "x11-e2e-2", None)
             .await
             .expect("PTY session should succeed without X11");
 
@@ -2133,12 +2304,9 @@ mod x11_e2e_tests {
         // local X server, causing instant EOF.
         let config = x11_config(true, None);
 
-        client
-            .connect(&config)
-            .await
-            .expect("connect");
+        client.connect(&config).await.expect("connect");
         let session = client
-            .create_pty_session(80, 24, "x11-e2e-3")
+            .create_pty_session(80, 24, "x11-e2e-3", None)
             .await
             .expect("PTY + request_x11");
 
@@ -2164,7 +2332,10 @@ mod x11_e2e_tests {
         // Read back any error output from xlogo.
         session
             .input_tx
-            .send(b"echo XLOGO_OUT_START; cat /tmp/xlogo.out 2>/dev/null; echo; echo XLOGO_OUT_END\n".to_vec())
+            .send(
+                b"echo XLOGO_OUT_START; cat /tmp/xlogo.out 2>/dev/null; echo; echo XLOGO_OUT_END\n"
+                    .to_vec(),
+            )
             .await
             .ok();
         let out = read_until(&session, "XLOGO_OUT_END", Duration::from_secs(5)).await;
@@ -2177,7 +2348,10 @@ mod x11_e2e_tests {
 
 #[cfg(test)]
 mod auth_timeout_tests {
-    use crate::ssh::{auth_timeout_for, authenticate_session, AuthMethod, Client, HostKeyPolicy};
+    use crate::ssh::{
+        auth_timeout_for, authenticate_session, AuthMethod, AuthPromptContext, Client,
+        HostKeyPolicy,
+    };
     use russh::keys::{Algorithm, PrivateKey};
     use russh::server::Server;
     use std::sync::Arc;
@@ -2234,6 +2408,37 @@ mod auth_timeout_tests {
 
     #[tokio::test]
     async fn authentication_errors_promptly_when_the_server_stays_silent() {
+        let (message, elapsed) = silent_login_outcome(None)
+            .await
+            .expect_err("silent server must surface a timeout, not hang");
+        assert!(message.contains("Authentication timed out"), "{message}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout must fire near its deadline, took {elapsed:?}"
+        );
+    }
+
+    /// A connect that *may* prompt must not buy the extended deadline up front:
+    /// only a login that actually parks on a prompt may wait for a code, so a
+    /// server that never asks anything still fails in seconds.
+    #[tokio::test]
+    async fn a_capable_prompt_does_not_stretch_a_silent_login() {
+        let (prompt, _requests) = crate::ssh::auth_prompt::test_context("127.0.0.1", 22);
+        let (message, elapsed) = silent_login_outcome(Some(&prompt))
+            .await
+            .expect_err("silent server must surface a timeout, not hang");
+        assert!(message.contains("Authentication timed out"), "{message}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "prompt capability must not stretch the deadline, took {elapsed:?}"
+        );
+    }
+
+    /// Run one password login against a server that never answers and return
+    /// the error message with how long the deadline took to fire.
+    async fn silent_login_outcome(
+        prompt: Option<&AuthPromptContext>,
+    ) -> Result<(), (String, Duration)> {
         // In-process SSH server on an ephemeral port whose auth callbacks
         // never resolve.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2266,24 +2471,20 @@ mod auth_timeout_tests {
         .expect("handshake against the in-process server");
 
         let start = Instant::now();
-        let err = authenticate_session(
+        match authenticate_session(
             &mut session,
             "user",
             &AuthMethod::Password {
                 password: "secret".to_string(),
             },
             Duration::from_millis(300),
+            prompt,
         )
         .await
-        .expect_err("silent server must surface a timeout, not hang");
-
-        let message = err.to_string();
-        assert!(message.contains("Authentication timed out"), "{message}");
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "timeout must fire near its deadline, took {:?}",
-            start.elapsed()
-        );
+        {
+            Ok(()) => panic!("silent server must surface a timeout, not hang"),
+            Err(error) => Err((error.to_string(), start.elapsed())),
+        }
     }
 
     #[test]
@@ -2317,5 +2518,1040 @@ mod auth_timeout_tests {
         assert_eq!(summary.chars().count(), 121);
         assert!(summary.ends_with('…'));
         assert_eq!(crate::ssh::summarize_command("echo hi"), "echo hi");
+    }
+}
+
+#[cfg(test)]
+mod keyboard_interactive_tests {
+    use crate::ssh::{
+        auth_prompt, authenticate_session, auto_auth::AutoKeyOptions, connect_via_ssh_tunnel,
+        AuthMethod, Client, HostKeyPolicy, TunnelConfig,
+    };
+    use russh::keys::{Algorithm, PrivateKey};
+    use russh::server::{Auth, Response, VerifiedPublicKey};
+    use russh::MethodKind;
+    use std::borrow::Cow;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    #[derive(Clone, Copy)]
+    enum Flow {
+        Rounds(usize),
+        FirstFactor(MethodKind),
+        RequirePublicKey,
+        AfterInteractive(MethodKind),
+        RepeatWithoutQuestions,
+        NoQuestions(&'static str),
+        SilentAfterReply,
+        WithdrawInteractive,
+    }
+
+    struct InteractiveAuth(Flow, Arc<AtomicUsize>);
+
+    impl InteractiveAuth {
+        fn first_factor(&mut self, method: MethodKind) -> Auth {
+            let next = match self.0 {
+                Flow::FirstFactor(expected) if method == expected => {
+                    MethodKind::KeyboardInteractive
+                }
+                Flow::RequirePublicKey if method == MethodKind::Password => MethodKind::PublicKey,
+                _ => return Auth::reject(),
+            };
+            self.0 = Flow::Rounds(1);
+            Self::require_next(next)
+        }
+
+        fn require_next(next: MethodKind) -> Auth {
+            Auth::Reject {
+                proceed_with_methods: Some([next].as_slice().into()),
+                partial_success: true,
+            }
+        }
+    }
+
+    impl russh::server::Handler for InteractiveAuth {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<Auth, Self::Error> {
+            Ok(self.first_factor(MethodKind::Password))
+        }
+
+        async fn auth_publickey(
+            &mut self,
+            _user: &str,
+            _key: VerifiedPublicKey<'_>,
+        ) -> Result<Auth, Self::Error> {
+            Ok(self.first_factor(MethodKind::PublicKey))
+        }
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            _user: &str,
+            _submethods: &str,
+            response: Option<Response<'a>>,
+        ) -> Result<Auth, Self::Error> {
+            if response.is_none() {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+            if matches!(self.0, Flow::FirstFactor(_) | Flow::RequirePublicKey) {
+                return Ok(Auth::reject());
+            }
+            if matches!(self.0, Flow::RepeatWithoutQuestions) {
+                return Ok(Self::require_next(MethodKind::KeyboardInteractive));
+            }
+            if let Flow::NoQuestions(instructions) = self.0 {
+                return Ok(match response {
+                    None => Auth::Partial {
+                        name: Cow::Borrowed(""),
+                        instructions: Cow::Borrowed(instructions),
+                        prompts: Cow::Borrowed(&[]),
+                    },
+                    Some(mut answers) => {
+                        if answers.next().is_none() {
+                            Auth::Accept
+                        } else {
+                            Auth::reject()
+                        }
+                    }
+                });
+            }
+            if let Some(mut answers) = response {
+                if answers.next().as_deref() != Some(&b"123456"[..]) || answers.next().is_some() {
+                    return Ok(Auth::Reject {
+                        partial_success: false,
+                        proceed_with_methods: Some(
+                            [MethodKind::KeyboardInteractive].as_slice().into(),
+                        ),
+                    });
+                }
+                match self.0 {
+                    Flow::WithdrawInteractive => {
+                        return Ok(Auth::Reject {
+                            partial_success: false,
+                            proceed_with_methods: Some([MethodKind::PublicKey].as_slice().into()),
+                        })
+                    }
+                    Flow::AfterInteractive(next) => {
+                        self.0 = Flow::Rounds(1);
+                        return Ok(Self::require_next(next));
+                    }
+                    Flow::SilentAfterReply => return std::future::pending().await,
+                    Flow::Rounds(1) => return Ok(Auth::Accept),
+                    Flow::Rounds(left) => self.0 = Flow::Rounds(left - 1),
+                    _ => unreachable!(),
+                }
+            }
+            Ok(Auth::Partial {
+                name: Cow::Borrowed("two-step"),
+                instructions: Cow::Borrowed(""),
+                prompts: Cow::Owned(vec![(Cow::Borrowed("Verification code: "), false)]),
+            })
+        }
+    }
+
+    async fn connect(
+        port: u16,
+        prompt: Option<&mut crate::ssh::AuthPromptContext>,
+    ) -> russh::client::Handle<Client> {
+        crate::ssh::dial_ssh(
+            russh::client::Config::default(),
+            "127.0.0.1",
+            port,
+            None,
+            HostKeyPolicy::Off,
+            false,
+            None,
+            None,
+            crate::ssh::fresh_x11_registry(),
+            Duration::from_secs(5),
+            prompt,
+        )
+        .await
+        .expect("handshake against the in-process server")
+        .0
+    }
+
+    pub(super) async fn spawn_key_server() -> u16 {
+        spawn_server(Flow::FirstFactor(MethodKind::PublicKey)).await
+    }
+
+    async fn spawn_server(flow: Flow) -> u16 {
+        spawn_server_with_handle(flow).await.0
+    }
+
+    async fn spawn_server_with_handle(
+        flow: Flow,
+    ) -> (
+        u16,
+        tokio::sync::oneshot::Receiver<russh::server::Handle>,
+        Arc<AtomicUsize>,
+    ) {
+        let (tx, handle) = tokio::sync::oneshot::channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = Arc::new(russh::server::Config {
+            keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        });
+        let starts = Arc::new(AtomicUsize::new(0));
+        let handler = InteractiveAuth(flow, starts.clone());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let connection = russh::server::run_stream(config, stream, handler)
+                .await
+                .unwrap();
+            let _ = tx.send(connection.handle());
+            let _ = connection.await;
+        });
+        (port, handle, starts)
+    }
+
+    fn password() -> AuthMethod {
+        AuthMethod::Password {
+            password: "secret".into(),
+        }
+    }
+
+    /// Answer through the same pending request map as the UI. A late response
+    /// to one round must never be delivered to the next round.
+    async fn login(flow: Flow, method: AuthMethod, dialogs: usize) -> anyhow::Result<()> {
+        let port = spawn_server(flow).await;
+        let (mut prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+        let mut session = connect(port, Some(&mut prompt)).await;
+        let login = authenticate_session(
+            &mut session,
+            "user",
+            &method,
+            Duration::from_secs(2),
+            Some(&prompt),
+        );
+        tokio::pin!(login);
+        timeout(Duration::from_secs(5), async {
+            let mut previous = None;
+            let mut count = 0;
+            let result = loop {
+                tokio::select! {
+                    result = &mut login => break result,
+                    Some(request) = requests.recv() => {
+                        assert!(count < dialogs, "unexpected authentication prompt");
+                        assert_eq!(request.host, "127.0.0.1");
+                        assert_eq!(request.port, port);
+                        assert_eq!(request.username, "user");
+                        if let Some(id) = previous.as_deref() {
+                            assert!(!auth_prompt::respond(id, None));
+                        }
+                        let answers = if let Flow::NoQuestions(message) = flow {
+                            assert_eq!(request.instructions, message);
+                            assert!(request.prompts.is_empty());
+                            vec![]
+                        } else {
+                            assert_eq!(request.prompts.len(), 1);
+                            assert_eq!(request.prompts[0].prompt, "Verification code: ");
+                            assert!(!request.prompts[0].echo);
+                            vec!["123456".into()]
+                        };
+                        assert!(auth_prompt::respond(&request.id, Some(answers)));
+                        previous = Some(request.id);
+                        count += 1;
+                    }
+                }
+            };
+            assert_eq!(count, dialogs, "unexpected prompt count for {result:?}");
+            result
+        })
+        .await
+        .expect("the login must finish")
+    }
+
+    #[tokio::test]
+    async fn server_disconnect_closes_pending_challenge_and_rejects_late_answers() {
+        use auth_prompt::PromptEvent;
+
+        let (port, server, _) = spawn_server_with_handle(Flow::Rounds(1)).await;
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut prompt = crate::ssh::AuthPromptContext {
+            watch: None,
+            host: "127.0.0.1".into(),
+            port,
+            sink: Arc::new(move |event| tx.send(event).map_err(|_| anyhow::anyhow!("UI dropped"))),
+        };
+        let mut session = connect(port, Some(&mut prompt)).await;
+        let login = authenticate_session(
+            &mut session,
+            "user",
+            &AuthMethod::KeyboardInteractive,
+            Duration::from_secs(5),
+            Some(&prompt),
+        );
+        let disconnect = async {
+            assert!(matches!(
+                events.recv().await,
+                Some(PromptEvent::Interactive)
+            ));
+            let Some(PromptEvent::Ask(request)) = events.recv().await else {
+                panic!("expected a challenge")
+            };
+            server
+                .await
+                .unwrap()
+                .disconnect(
+                    russh::Disconnect::ByApplication,
+                    "Login expired".into(),
+                    String::new(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(events.recv().await, Some(PromptEvent::Closed(id)) if id == request.id)
+            );
+            assert!(!auth_prompt::respond(
+                &request.id,
+                Some(vec!["123456".into()])
+            ));
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(login, disconnect)
+        })
+        .await
+        .expect("server disconnect must release the login and close the prompt");
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejected_answers_need_one_fresh_confirmation_per_retry_and_stop_at_two() {
+        for succeed in [true, false] {
+            let (port, _, starts) = spawn_server_with_handle(Flow::Rounds(1)).await;
+            let (mut prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+            let mut session = connect(port, Some(&mut prompt)).await;
+            let login = authenticate_session(
+                &mut session,
+                "user",
+                &AuthMethod::KeyboardInteractive,
+                Duration::from_secs(3),
+                Some(&prompt),
+            );
+            let respond = async {
+                for attempt in 1..=3 {
+                    let question = requests.recv().await.unwrap();
+                    assert_eq!(question.kind, "challenge");
+                    let value = if attempt == 3 && succeed {
+                        "123456"
+                    } else {
+                        "wrong"
+                    };
+                    assert!(auth_prompt::respond(&question.id, Some(vec![value.into()])));
+                    if attempt == 3 {
+                        break;
+                    }
+                    let retry = requests.recv().await.unwrap();
+                    assert_eq!(retry.kind, "retry");
+                    assert!(!auth_prompt::respond(&question.id, None));
+                    assert!(!auth_prompt::respond(
+                        &retry.id,
+                        Some(vec!["123456".into()])
+                    ));
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    assert_eq!(starts.load(Ordering::SeqCst), attempt);
+                    assert!(auth_prompt::respond(&retry.id, Some(vec!["yes".into()])));
+                    assert!(!auth_prompt::respond(&retry.id, Some(vec!["yes".into()])));
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(5), async {
+                tokio::join!(login, respond)
+            })
+            .await
+            .expect("retry authorization cannot loop");
+            assert_eq!(result.is_ok(), succeed, "{result:?}");
+            assert_eq!(starts.load(Ordering::SeqCst), 3);
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_is_unavailable_before_questions_and_after_method_withdrawal() {
+        for (flow, prompts) in [
+            (Flow::FirstFactor(MethodKind::Password), 0),
+            (Flow::WithdrawInteractive, 1),
+        ] {
+            let error = login(flow, AuthMethod::KeyboardInteractive, prompts)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("authentication failed"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_while_waiting_to_retry_revokes_the_button() {
+        let (port, server, starts) = spawn_server_with_handle(Flow::Rounds(1)).await;
+        let (mut prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+        let mut session = connect(port, Some(&mut prompt)).await;
+        let login = authenticate_session(
+            &mut session,
+            "user",
+            &AuthMethod::KeyboardInteractive,
+            Duration::from_secs(5),
+            Some(&prompt),
+        );
+        let disconnect = async {
+            let question = requests.recv().await.unwrap();
+            assert!(auth_prompt::respond(
+                &question.id,
+                Some(vec![String::new()])
+            ));
+            let retry = requests.recv().await.unwrap();
+            assert_eq!(retry.kind, "retry");
+            server
+                .await
+                .unwrap()
+                .disconnect(
+                    russh::Disconnect::ByApplication,
+                    "Closed".into(),
+                    String::new(),
+                )
+                .await
+                .unwrap();
+            retry.id
+        };
+        let (result, id) = timeout(Duration::from_secs(3), async {
+            tokio::join!(login, disconnect)
+        })
+        .await
+        .expect("disconnect must end the retry wait");
+        assert!(result.is_err());
+        assert!(!auth_prompt::respond(&id, Some(vec!["yes".into()])));
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_submitted_login_closes_the_verifying_round() {
+        use auth_prompt::PromptEvent;
+        let port = spawn_server(Flow::SilentAfterReply).await;
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut prompt = crate::ssh::AuthPromptContext {
+            watch: None,
+            host: "127.0.0.1".into(),
+            port,
+            sink: Arc::new(move |event| tx.send(event).map_err(|_| anyhow::anyhow!("UI dropped"))),
+        };
+        let mut session = connect(port, Some(&mut prompt)).await;
+        let login = tokio::spawn(async move {
+            authenticate_session(
+                &mut session,
+                "user",
+                &AuthMethod::KeyboardInteractive,
+                Duration::from_secs(5),
+                Some(&prompt),
+            )
+            .await
+        });
+        timeout(Duration::from_secs(3), async {
+            assert!(matches!(
+                events.recv().await,
+                Some(PromptEvent::Interactive)
+            ));
+            let Some(PromptEvent::Ask(question)) = events.recv().await else {
+                panic!("expected challenge")
+            };
+            assert!(auth_prompt::respond(
+                &question.id,
+                Some(vec!["123456".into()])
+            ));
+            assert!(
+                matches!(events.recv().await, Some(PromptEvent::Verifying(id)) if id == question.id)
+            );
+            login.abort();
+            assert!(login.await.unwrap_err().is_cancelled());
+            assert!(
+                matches!(events.recv().await, Some(PromptEvent::Closed(id)) if id == question.id)
+            );
+            assert!(!auth_prompt::respond(&question.id, None));
+        })
+        .await
+        .expect("dropping a login should dismiss verification");
+    }
+
+    #[tokio::test]
+    async fn the_fourth_reply_can_succeed_but_the_fifth_prompt_is_refused() {
+        login(Flow::Rounds(4), AuthMethod::KeyboardInteractive, 4)
+            .await
+            .unwrap();
+        let error = login(Flow::Rounds(5), AuthMethod::KeyboardInteractive, 4)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("4 rounds"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn partial_password_and_public_key_logins_continue_with_the_advertised_challenge() {
+        login(Flow::FirstFactor(MethodKind::Password), password(), 1)
+            .await
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity");
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        std::fs::write(
+            &path,
+            key.to_openssh(Default::default()).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let key_path = path.to_string_lossy().into_owned();
+        for method in [
+            AuthMethod::PublicKey {
+                key_path: key_path.clone(),
+                passphrase: None,
+            },
+            AuthMethod::AutoKey {
+                options: AutoKeyOptions {
+                    identity_files: Some(vec![key_path]),
+                    identity_agent: Some("none".into()),
+                    identities_only: true,
+                    ..Default::default()
+                },
+            },
+        ] {
+            login(Flow::FirstFactor(MethodKind::PublicKey), method, 1)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_agent_and_empty_identity_list_report_no_available_identities() {
+        let method = AuthMethod::AutoKey {
+            options: AutoKeyOptions {
+                endpoint: "target".into(),
+                identity_files: Some(vec![]),
+                identity_agent: Some("none".into()),
+                ..Default::default()
+            },
+        };
+        let error = login(Flow::Rounds(0), method, 0).await.unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("No SSH identities available"), "{text}");
+        assert!(!text.contains("Agent unavailable"), "{text}");
+        assert!(!text.contains("not accepted"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn rejected_identities_include_both_ready_and_interactively_unlocked_keys() {
+        use openssl::{rsa::Rsa, symm::Cipher};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity");
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        std::fs::write(
+            &path,
+            key.to_openssh(Default::default()).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let phrase = "fixture passphrase";
+        let locked = dir.path().join("locked");
+        let pem = Rsa::generate(2048)
+            .unwrap()
+            .private_key_to_pem_passphrase(Cipher::aes_256_cbc(), phrase.as_bytes())
+            .unwrap();
+        std::fs::write(&locked, pem).unwrap();
+        let paths = [path.display().to_string(), locked.display().to_string()];
+        let method = AuthMethod::AutoKey {
+            options: AutoKeyOptions {
+                endpoint: "target".into(),
+                identity_files: Some(paths.to_vec()),
+                identity_agent: Some("none".into()),
+                identities_only: true,
+                ..Default::default()
+            },
+        };
+        let port = spawn_server(Flow::Rounds(0)).await;
+        let (mut prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+        let mut session = connect(port, Some(&mut prompt)).await;
+        let login = authenticate_session(
+            &mut session,
+            "user",
+            &method,
+            Duration::from_secs(5),
+            Some(&prompt),
+        );
+        let unlock = async {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.unlock.unwrap().key_path, paths[1]);
+            assert!(auth_prompt::respond(
+                &request.id,
+                Some(vec![phrase.into(), "once".into()])
+            ));
+        };
+        let (result, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(login, unlock)
+        })
+        .await
+        .expect("the server should reject both identities");
+        let text = result.unwrap_err().to_string();
+        assert!(!text.contains("Agent unavailable"), "{text}");
+        assert!(!text.contains(phrase), "{text}");
+        for path in paths {
+            let rejection = format!("{path}: public key not accepted by the server");
+            assert_eq!(text.matches(&rejection).count(), 1, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn encrypted_file_and_managed_keys_unlock_in_place_before_the_second_factor() {
+        use crate::managed_keys::{ManagedAuth, Vault};
+        use crate::ssh::passphrase_store::PassphraseAttempt;
+        use openssl::{rsa::Rsa, symm::Cipher};
+
+        let directory = tempfile::tempdir().unwrap();
+        let phrase = "fixture passphrase";
+        let pem = Rsa::generate(2048)
+            .unwrap()
+            .private_key_to_pem_passphrase(Cipher::aes_256_cbc(), phrase.as_bytes())
+            .unwrap();
+        let path = directory.path().join("identity");
+        let skipped = directory.path().join("skip");
+        std::fs::write(&path, &pem).unwrap();
+        std::fs::write(&skipped, b"-----BEGIN ENCRYPTED PRIVATE KEY-----\n").unwrap();
+        let vault = Vault::for_test(directory.path().join("vault/keys"), [7; 32]);
+        let id = vault
+            .import(
+                String::from_utf8(pem).unwrap(),
+                "fixture".into(),
+                Some(phrase.into()),
+                false,
+                true,
+                None,
+            )
+            .unwrap()
+            .id;
+        let store = || PassphraseAttempt::for_test(directory.path().join("store"));
+        for managed in [false, true] {
+            let attempt = store();
+            let method = if managed {
+                AuthMethod::ManagedKey {
+                    revision: vault.revision_for_key(&id).unwrap(),
+                    id: id.clone(),
+                    runtime: Some(ManagedAuth::new(
+                        vault.clone(),
+                        "attempt".into(),
+                        "target".into(),
+                        None,
+                        Some(attempt.clone()),
+                    )),
+                }
+            } else {
+                AuthMethod::AutoKey {
+                    options: AutoKeyOptions {
+                        attempt_id: "attempt".into(),
+                        endpoint: "target".into(),
+                        identity_files: Some(vec![
+                            skipped.display().to_string(),
+                            path.display().to_string(),
+                        ]),
+                        identity_agent: Some("none".into()),
+                        identities_only: true,
+                        passphrases: Some(attempt.clone()),
+                        ..Default::default()
+                    },
+                }
+            };
+            let port = spawn_key_server().await;
+            let (mut prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+            let mut session = connect(port, Some(&mut prompt)).await;
+            let login = authenticate_session(
+                &mut session,
+                "operator",
+                &method,
+                Duration::from_secs(5),
+                Some(&prompt),
+            );
+            let respond = async {
+                if !managed {
+                    let skip = requests.recv().await.unwrap();
+                    assert_eq!(skip.unlock.unwrap().key_path, skipped.display().to_string());
+                    assert!(auth_prompt::respond(&skip.id, Some(vec![])));
+                }
+                let first = requests.recv().await.unwrap();
+                assert_eq!(first.kind, "unlock");
+                assert_eq!(first.username, "operator");
+                let required = first.unlock.unwrap();
+                assert_eq!(required.attempt_id, "attempt");
+                assert_eq!(required.managed_key_id.as_ref(), managed.then_some(&id));
+                assert_eq!(required.reason, "encrypted_key");
+                if managed {
+                    assert!(!auth_prompt::respond(&first.id, Some(vec![])));
+                }
+                assert!(auth_prompt::respond(
+                    &first.id,
+                    Some(vec!["incorrect".into(), "once".into()])
+                ));
+                let second = requests.recv().await.unwrap();
+                assert_eq!(second.unlock.unwrap().reason, "incorrect_passphrase");
+                assert!(!auth_prompt::respond(&first.id, None));
+                assert!(auth_prompt::respond(
+                    &second.id,
+                    Some(vec![phrase.into(), "remember".into()])
+                ));
+                let challenge = requests.recv().await.unwrap();
+                assert_eq!(challenge.kind, "challenge");
+                assert!(store().load(&required.key_digest).is_none());
+                assert!(vault.snapshot(true).unwrap().keys[&id].passphrase.is_none());
+                assert!(auth_prompt::respond(
+                    &challenge.id,
+                    Some(vec!["123456".into()])
+                ));
+                required.key_digest
+            };
+            let (result, digest) = timeout(Duration::from_secs(15), async {
+                tokio::join!(login, respond)
+            })
+            .await
+            .expect("unlocking should resume the same SSH session");
+            result.unwrap();
+            assert!(!attempt.save().await.failed);
+            if managed {
+                assert_eq!(
+                    vault.snapshot(true).unwrap().keys[&id]
+                        .passphrase
+                        .as_deref(),
+                    Some(phrase)
+                );
+            } else {
+                assert_eq!(store().load(&digest).as_deref(), Some(phrase));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_while_unlocking_invalidates_the_decision() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("locked");
+        std::fs::write(&path, b"-----BEGIN ENCRYPTED PRIVATE KEY-----\n").unwrap();
+        let method = AuthMethod::AutoKey {
+            options: AutoKeyOptions {
+                identity_files: Some(vec![path.display().to_string()]),
+                identity_agent: Some("none".into()),
+                ..Default::default()
+            },
+        };
+        let (port, server, _) =
+            spawn_server_with_handle(Flow::FirstFactor(MethodKind::PublicKey)).await;
+        let (mut prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+        let mut session = connect(port, Some(&mut prompt)).await;
+        let login = authenticate_session(
+            &mut session,
+            "user",
+            &method,
+            Duration::from_secs(5),
+            Some(&prompt),
+        );
+        let disconnect = async {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.kind, "unlock");
+            server
+                .await
+                .unwrap()
+                .disconnect(
+                    russh::Disconnect::ByApplication,
+                    "Closed".into(),
+                    String::new(),
+                )
+                .await
+                .unwrap();
+            request.id
+        };
+        let (result, id) = timeout(Duration::from_secs(3), async {
+            tokio::join!(login, disconnect)
+        })
+        .await
+        .expect("disconnect must end the unlock wait");
+        assert!(result.is_err());
+        assert!(!auth_prompt::respond(
+            &id,
+            Some(vec!["late".into(), "once".into()])
+        ));
+    }
+
+    #[tokio::test]
+    async fn partial_interactive_success_restarts_only_when_the_server_allows_it() {
+        login(
+            Flow::AfterInteractive(MethodKind::KeyboardInteractive),
+            AuthMethod::KeyboardInteractive,
+            2,
+        )
+        .await
+        .unwrap();
+        let error = login(
+            Flow::AfterInteractive(MethodKind::PublicKey),
+            AuthMethod::KeyboardInteractive,
+            1,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("additional authentication"), "{error}");
+        assert!(error.contains("publickey"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn partial_success_without_questions_cannot_restart_indefinitely() {
+        let error = login(
+            Flow::RepeatWithoutQuestions,
+            AuthMethod::KeyboardInteractive,
+            0,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("4 rounds"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn rejected_password_does_not_fall_back_to_an_interactive_prompt() {
+        let error = login(Flow::Rounds(1), password(), 0).await.unwrap_err();
+        assert!(
+            error.to_string().contains("Authentication failed"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_password_does_not_prompt_when_only_public_key_is_allowed() {
+        let error = login(Flow::RequirePublicKey, password(), 0)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("additional authentication"), "{error}");
+        assert!(error.contains("publickey"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn zero_questions_only_needs_confirmation_when_there_is_a_message() {
+        login(Flow::NoQuestions(""), AuthMethod::KeyboardInteractive, 0)
+            .await
+            .unwrap();
+        login(
+            Flow::NoQuestions("Check your phone"),
+            AuthMethod::KeyboardInteractive,
+            1,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_user_pauses_only_the_network_deadline() {
+        let port = spawn_server(Flow::SilentAfterReply).await;
+        let (mut prompt, mut requests) = auth_prompt::test_context("127.0.0.1", port);
+        let mut session = connect(port, Some(&mut prompt)).await;
+        let budget = Duration::from_millis(500);
+        let login = authenticate_session(
+            &mut session,
+            "user",
+            &AuthMethod::KeyboardInteractive,
+            budget,
+            Some(&prompt),
+        );
+        let answer = async {
+            let request = requests.recv().await.unwrap();
+            tokio::time::sleep(budget * 2).await;
+            assert!(auth_prompt::respond(
+                &request.id,
+                Some(vec!["123456".into()])
+            ));
+        };
+        let (result, ()) = timeout(Duration::from_secs(4), async {
+            tokio::join!(login, answer)
+        })
+        .await
+        .expect("a silent server must time out after a reply");
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("Authentication timed out"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_logins_fail_fast_when_a_prompt_is_required() {
+        for (flow, method) in [
+            (Flow::Rounds(1), AuthMethod::KeyboardInteractive),
+            (Flow::FirstFactor(MethodKind::Password), password()),
+        ] {
+            let port = spawn_server(flow).await;
+            let mut session = connect(port, None).await;
+            let error = timeout(
+                Duration::from_secs(2),
+                authenticate_session(&mut session, "user", &method, Duration::from_secs(5), None),
+            )
+            .await
+            .expect("headless login must not wait for user input")
+            .unwrap_err();
+            assert!(error.is::<auth_prompt::NeedsInput>(), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("requires interactive authentication"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_jump_prompt_identifies_the_hop_and_stops_the_tunnel() {
+        let port = spawn_server(Flow::FirstFactor(MethodKind::Password)).await;
+        let jump = TunnelConfig {
+            host: "127.0.0.1".into(),
+            port,
+            username: "jump".into(),
+            auth_method: password(),
+            options: None,
+            via: None,
+        };
+        let (prompt, mut requests) = auth_prompt::test_context("target.example", 22);
+        let tunnel = connect_via_ssh_tunnel(
+            &jump,
+            "target.example",
+            22,
+            Duration::from_secs(2),
+            HostKeyPolicy::Off,
+            Some(&prompt),
+        );
+        let cancel = async {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.host, jump.host);
+            assert_eq!(request.port, jump.port);
+            assert_eq!(request.username, jump.username);
+            assert!(auth_prompt::respond(&request.id, None));
+        };
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(tunnel, cancel)
+        })
+        .await
+        .expect("cancellation must stop the jump connection");
+        let Err(error) = result else {
+            panic!("cancelled jump host opened a tunnel")
+        };
+        assert!(error.is::<auth_prompt::Cancelled>(), "{error:#}");
+        assert!(error.to_string().contains("Jump host"), "{error:#}");
+    }
+}
+
+#[cfg(test)]
+mod pty_exit_tests {
+    use crate::ssh::{Client, HostKeyPolicy, PtyEnd, PtyRead, SshClient};
+    use russh::keys::{Algorithm, PrivateKey};
+    use russh::{client, server, Channel, ChannelId};
+    use std::{sync::Arc, time::Duration};
+
+    /// Two prompt levels on a real SSH channel over an in-memory transport.
+    struct ShellPeer {
+        inner: bool,
+    }
+
+    impl server::Handler for ShellPeer {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<server::Auth, Self::Error> {
+            Ok(server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _: Channel<server::Msg>,
+            reply: server::ChannelOpenHandle,
+            _: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            id: ChannelId,
+            _: &[u8],
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            // The shell probe runs on a separate channel. Use the plain PTY path.
+            session.exit_status_request(id, 1)?;
+            session.close(id)
+        }
+
+        async fn shell_request(
+            &mut self,
+            id: ChannelId,
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(id)
+        }
+
+        async fn data(
+            &mut self,
+            id: ChannelId,
+            data: &[u8],
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            assert_eq!(data, b"\x04");
+            if self.inner {
+                self.inner = false;
+                return session.data(id, b"parent$ ".as_slice());
+            }
+            session.data(id, b"logout\r\n".as_slice())?;
+            session.eof(id)?;
+            session.exit_status_request(id, 0)?;
+            session.close(id)
+        }
+    }
+
+    #[tokio::test]
+    async fn ssh_ctrl_d_reaches_the_peer_and_only_top_level_exit_ends_the_pty() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (local, remote) = tokio::io::duplex(64 * 1024);
+            let config = server::Config {
+                keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
+                ..Default::default()
+            };
+            let peer = tokio::spawn(async move {
+                server::run_stream(Arc::new(config), remote, ShellPeer { inner: true })
+                    .await
+                    .unwrap()
+                    .await
+            });
+            let mut ssh = SshClient::new();
+            let (client, _) = Client::with_known_hosts(
+                "shell-test",
+                22,
+                None,
+                HostKeyPolicy::Off,
+                ssh.x11_registry.clone(),
+            );
+            let mut handle =
+                client::connect_stream(Arc::new(client::Config::default()), local, client)
+                    .await
+                    .unwrap();
+            assert!(handle.authenticate_none("test").await.unwrap().success());
+            ssh.session = Some(Arc::new(handle));
+            let pty = ssh.create_pty_session(80, 24, "tab", None).await.unwrap();
+
+            for output in [b"parent$ ".as_slice(), b"logout\r\n".as_slice()] {
+                pty.input_tx.send(vec![4]).await.unwrap();
+                assert_eq!(pty.read_output(None).await, PtyRead::Data(output.to_vec()));
+            }
+            assert_eq!(
+                pty.read_output(None).await,
+                PtyRead::Ended(PtyEnd::Exited { exit_code: Some(0) })
+            );
+            ssh.disconnect().await.unwrap();
+            peer.await.unwrap().unwrap();
+        })
+        .await
+        .expect("SSH shell lifecycle should complete");
     }
 }

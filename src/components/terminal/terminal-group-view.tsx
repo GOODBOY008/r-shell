@@ -14,7 +14,7 @@ interface TerminalGroupViewProps {
 export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
   const { t } = useTranslation();
   const { state, dispatch } = useTerminalGroups();
-  const { onDuplicateTab, onNewTab, onReconnectTab, onCloseTab, onCloseAllTabs, closeTabShortcut, onDetachTab } = useTerminalCallbacks();
+  const { onDuplicateTab, onNewTab, onNewLocalTerminal, onReconnectTab, onCloseTab, onCloseAllTabs, onCloseTabs, closeTabShortcut, onDetachTab } = useTerminalCallbacks();
   const group = state.groups[groupId];
   const isActive = state.activeGroupId === groupId;
 
@@ -44,9 +44,9 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
   const showWelcome = group.tabs.length === 0 && isLastGroup;
 
   // Keep the terminal's dimensions stable when focus moves between groups.
-  const containerClass = `h-full w-full min-w-0 flex flex-col border ${
-    isActive && !isLastGroup ? 'border-primary/60' : 'border-transparent'
-  }`;
+  // The active-group marker is an overlay instead of a border so it neither
+  // consumes layout nor gets covered by the opaque tab bar / terminal surface.
+  const containerClass = 'relative h-full w-full min-w-0 flex flex-col';
 
   return (
     <section
@@ -66,8 +66,10 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
         onReconnect={handleReconnect}
         onDuplicateTab={onDuplicateTab}
         onNewTab={onNewTab}
+        onNewLocalTerminal={onNewLocalTerminal}
         onCloseTab={onCloseTab}
         onCloseAllTabs={onCloseAllTabs}
+        onCloseTabs={onCloseTabs}
         closeTabShortcut={closeTabShortcut}
         onDetachTab={onDetachTab}
       />
@@ -75,6 +77,7 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
         {showWelcome ? (
           <WelcomeScreen
             onNewConnection={() => onNewTab?.()}
+            onNewLocalTerminal={() => onNewLocalTerminal?.(groupId)}
             onOpenSettings={openAppSettings}
           />
         ) : (
@@ -87,6 +90,13 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
           ))
         )}
       </div>
+      {isActive && !isLastGroup && (
+        <div
+          aria-hidden="true"
+          data-testid={`terminal-group-active-marker-${groupId}`}
+          className="pointer-events-none absolute inset-0 z-20 border border-primary/60"
+        />
+      )}
     </section>
   );
 }

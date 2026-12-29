@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { createEditorTab } from '../lib/editor-tabs';
 import type { TerminalTab } from '../lib/terminal-group-types';
 import { getTabDisplayName } from '../lib/terminal-group-utils';
 
@@ -28,6 +29,22 @@ describe('getTabDisplayName', () => {
     expect(getTabDisplayName(tab, [tab])).toBe('My Server');
   });
 
+  it.each(['SSH', 'SFTP', 'FTP'])('keeps editor filenames out of %s session numbering', (protocol) => {
+    const owner = makeTab({
+      id: 'host-dup-1', originalConnectionId: 'host', protocol,
+      tabType: protocol === 'SSH' ? 'terminal' : 'file-browser',
+    });
+    const editor = createEditorTab({
+      connectionId: owner.id, savedConnectionId: owner.originalConnectionId,
+      name: owner.name, protocol, status: owner.connectionStatus,
+    }, '/notes.txt', 'notes.txt');
+    const tabs = [owner, editor];
+    expect(tabs.map(tab => getTabDisplayName(tab, tabs))).toEqual(['My Server', 'notes.txt']);
+
+    tabs.push({ ...owner, id: 'host-dup-2' });
+    expect(tabs.map(tab => getTabDisplayName(tab, tabs))).toEqual(['My Server (1)', 'notes.txt', 'My Server (2)']);
+  });
+
   // Task 7.2: correct suffixes for 2 tabs from same profile
   it('returns correct suffixes for 2 tabs from same profile', () => {
     const tab1 = makeTab({ id: 'conn-1' });
@@ -48,6 +65,22 @@ describe('getTabDisplayName', () => {
     expect(getTabDisplayName(tab1, allTabs)).toBe('My Server (1)');
     expect(getTabDisplayName(tab2, allTabs)).toBe('My Server (2)');
     expect(getTabDisplayName(tab3, allTabs)).toBe('My Server (3)');
+  });
+
+  it('keeps each SSH session number with the same tab after a move', () => {
+    const first = makeTab({ id: 'host-dup-1700000000000-9', originalConnectionId: 'host' });
+    const second = makeTab({ id: 'host-dup-1700000000000-10', originalConnectionId: 'host' });
+    expect([second, first].map(tab => getTabDisplayName(tab, [second, first]))).toEqual(['My Server (2)', 'My Server (1)']);
+  });
+
+  it('distinguishes local sessions of the same shell after reordering and restore', () => {
+    const first = makeTab({ id: 'local:012a', tabType: 'local-terminal', name: 'zsh' });
+    const second = makeTab({ id: 'local:session-dup-1700000000000-0', tabType: 'local-terminal', name: 'zsh' });
+    const bash = makeTab({ id: 'local:other', tabType: 'local-terminal', name: 'bash' });
+    const restored = [{ ...second }, { ...bash }, { ...first }];
+    expect(restored.map(tab => getTabDisplayName(tab, restored, `Local · ${tab.name}`))).toEqual([
+      'Local · zsh (2)', 'Local · bash', 'Local · zsh (1)',
+    ]);
   });
 
   // Task 2.3: suffix removed when sibling count drops to 1

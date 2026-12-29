@@ -1,16 +1,21 @@
+import { displayCredentials, stripLinkedSecrets, withCredentialNames } from './credential-links';
+import { transferLinks } from './credential-transfer';
+import { CURRENT_CONNECTION_VERSION, isConnectionVersion, minimumConnectionVersion, validateArchivedPolicy } from './connection-format';
+import { requireImportConsent, type ConfirmLoginPolicy } from './login-policy-review';
+import type { SshExtendedOptions } from '@/lib/ssh-options';
 /**
  * Connection Profile Management
  * Handles saving, loading, and managing SSH connection profiles
  */
-import { SECRET_FIELDS } from './credential-crypto';
+import { withoutSecrets } from './credential-crypto';
 
-export interface ConnectionProfile {
+export interface ConnectionProfile extends SshExtendedOptions {
   id: string;
   name: string;
   host: string;
   port: number;
   username: string;
-  authMethod: 'password' | 'key';
+  authMethod: 'password' | 'key' | 'auto' | 'keyboard-interactive';
   password?: string; // Note: In production, use encrypted storage
   privateKey?: string;
   createdAt: string;
@@ -21,6 +26,27 @@ export interface ConnectionProfile {
 }
 
 const STORAGE_KEY = 'r-shell-connection-profiles';
+
+// Older readers accept arrays only. Wrap profiles with login or routing
+// requirements that a legacy reader could silently drop.
+export function serializeProfiles(profiles: ConnectionProfile[]): string {
+  let version = 1;
+  for (const row of profiles) {
+    validateArchivedPolicy(row, CURRENT_CONNECTION_VERSION);
+    version = Math.max(version, minimumConnectionVersion(row));
+  }
+  return JSON.stringify(version >= 6 ? { kind: 'r-shell-profiles', version, profiles } : profiles, null, 2);
+}
+
+function parseProfiles(json: string): ConnectionProfile[] {
+  const file = JSON.parse(json) as { kind?: unknown; version?: unknown; profiles?: unknown };
+  const version = file?.kind === 'r-shell-profiles' && isConnectionVersion(file.version) && file.version >= 6 ? file.version : 1;
+  const profiles = version >= 6 ? file.profiles : file;
+  if (!Array.isArray(profiles)) throw new Error('Invalid profile archive');
+  const rows = profiles as ConnectionProfile[];
+  for (const row of rows) validateArchivedPolicy(row, version);
+  return rows;
+}
 
 export class ConnectionProfileManager {
   /**
@@ -52,7 +78,7 @@ export class ConnectionProfileManager {
     const profiles = this.getProfiles();
     
     const newProfile: ConnectionProfile = {
-      ...profile,
+      ...stripLinkedSecrets(profile),
       id: crypto.randomUUID(),
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -73,11 +99,11 @@ export class ConnectionProfileManager {
     
     if (index === -1) return null;
     
-    profiles[index] = {
+    profiles[index] = stripLinkedSecrets({
       ...profiles[index],
       ...updates,
       updatedAt: new Date().toISOString(),
-    };
+    });
     
     localStorage.setItem(STORAGE_KEY, JSON.stringify(profiles));
     return profiles[index];
@@ -100,37 +126,38 @@ export class ConnectionProfileManager {
    * Export profiles as JSON
    */
   static exportProfiles(): string {
-    const profiles = this.getProfiles();
-    return JSON.stringify(profiles, null, 2);
+    const credentials = displayCredentials();
+    const profiles = this.getProfiles().map(profile =>
+      transferLinks(withoutSecrets(withCredentialNames(profile, credentials)))
+    );
+    return serializeProfiles(profiles);
   }
 
   /**
    * Import profiles from JSON
    */
-  static importProfiles(json: string, merge: boolean = false): number {
+  static importProfiles(
+    json: string, merge: boolean = false, importedIds?: ReadonlyMap<string, string>,
+    importedCredentialIds?: ReadonlyMap<string, string>,
+    confirmLoginPolicy?: ConfirmLoginPolicy,
+  ): number {
     try {
-      const imported = JSON.parse(json) as ConnectionProfile[];
-      
-      if (!Array.isArray(imported)) {
-        throw new Error('Invalid JSON format');
-      }
-      
-      const profiles = merge ? this.getProfiles() : [];
-      
+      const imported = parseProfiles(json);
+      const existing = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '[]') as ConnectionProfile[];
+      requireImportConsent(existing, imported, merge, confirmLoginPolicy);
+      const profiles = merge ? existing : [];
+
       // Add imported profiles with new IDs to avoid conflicts. Bundles may
       // predate export sanitization — never persist secrets coming from
       // outside (storage secrets are handled by the startup seal migration).
       imported.forEach(profile => {
-        const clone = { ...profile } as Record<string, unknown>;
-        for (const field of SECRET_FIELDS) {
-          delete clone[field];
-        }
+        const clone = transferLinks(withoutSecrets(profile), importedCredentialIds);
         profiles.push({
           ...clone,
-          id: crypto.randomUUID(),
+          id: importedIds?.get(profile.id) ?? crypto.randomUUID(),
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
-        } as ConnectionProfile);
+        });
       });
       
       localStorage.setItem(STORAGE_KEY, JSON.stringify(profiles));

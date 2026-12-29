@@ -14,6 +14,7 @@
 import React, {
   useState,
   useEffect,
+  useEffectEvent,
   useRef,
   useMemo,
   useCallback,
@@ -371,7 +372,7 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
     } finally {
       setIsDiscovering(false);
     }
-  }, [connectionId]);
+  }, [connectionId, t]);
 
   // Discover when the panel is looked at — on first activation, and again for
   // each new connection the user switches to *while watching*. A connection
@@ -523,16 +524,17 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
         if (!isAutoRefresh) setIsLoading(false);
       }
     },
-    [connectionId, selectedSourceId, selectedSource, lineCount, scrollLocked]
+    [connectionId, selectedSourceId, selectedSource, lineCount, scrollLocked, t]
   );
 
-  // Load when source changes
+  // Scrolling and language changes must not clear a paused log.
+  const loadSelectedSource = useEffectEvent(() => {
+    setRawLines([]);
+    void loadLog();
+  });
   useEffect(() => {
-    if (selectedSourceId) {
-      setRawLines([]);
-      loadLog();
-    }
-  }, [selectedSourceId]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (selectedSourceId) loadSelectedSource();
+  }, [selectedSourceId]);
 
   // Auto-refresh timer. Suspended while hidden so a live tail does not keep
   // reading the remote file for a panel the user cannot see.
@@ -782,7 +784,7 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
     <TooltipProvider delayDuration={300}>
       <div className="log-panel h-full min-w-0 flex flex-col text-foreground">
         {/* ── Row 1: Source selector ── */}
-        <div className="flex flex-wrap items-center gap-1 px-3 py-2 border-b border-border bg-sidebar/40 shrink-0">
+        <div className="flex flex-wrap items-center gap-1 py-2 border-b border-border bg-sidebar/40 shrink-0">
           <Select value={selectedSourceId} onValueChange={handleSourceChange}>
             <SelectTrigger aria-label={t('logMonitor.selectLogSource')} className="log-source-selector h-8! text-xs min-w-0">
               <SelectValue placeholder={t('logMonitor.selectLogSource')} />
@@ -959,32 +961,36 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
         </div>
 
         {selectedSource && (
-          <div className="truncate border-b border-border px-3 py-1.5 font-mono text-[11px] text-muted-foreground" title={selectedSource.path ?? selectedSource.name}>
+          <div className="truncate border-b border-border py-1.5 font-mono text-[11px] text-muted-foreground" title={selectedSource.path ?? selectedSource.name}>
             {selectedSource.path ?? selectedSource.name}
           </div>
         )}
 
         {/* ── Optional: Custom path input ── */}
         {showCustomInput && (
-          <div className="flex items-center gap-1.5 px-2 py-1 border-b border-border bg-muted/20 shrink-0">
+          <form
+            className="flex items-center gap-1.5 py-1 border-b border-border bg-muted/20 shrink-0"
+            onSubmit={(event) => { event.preventDefault(); handleAddCustomPath(); }}
+          >
             <Input
+              name="path"
               placeholder={t('logMonitor.customPathPlaceholder')}
               value={customPath}
               aria-label={t('logMonitor.addCustomPath')}
               onChange={(e) => setCustomPath(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleAddCustomPath()}
               className="h-7 text-xs flex-1"
               autoFocus
             />
             <Button
+              type="submit"
               size="sm"
               className="h-7 text-xs px-2"
-              onClick={handleAddCustomPath}
               disabled={!customPath.trim()}
             >
               {t('logMonitor.add')}
             </Button>
             <Button
+              type="button"
               size="icon"
               variant="ghost"
               className="h-7 w-7"
@@ -993,11 +999,11 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
             >
               <X className="h-3.5 w-3.5" />
             </Button>
-          </div>
+          </form>
         )}
 
         {/* ── Row 2: Filters ── */}
-        <div className="flex flex-wrap items-center gap-1.5 px-3 py-2 border-b border-border shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 py-2 border-b border-border shrink-0">
           {/* Search input */}
           <div className="log-search relative min-w-0">
             <Search className="absolute left-2 top-1/2 -translate-y-1/2 h-3 w-3 text-muted-foreground pointer-events-none" />
@@ -1106,7 +1112,7 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
         </div>
 
         {invalidRegex && (
-          <p id="log-regex-error" role="alert" className="border-b border-border bg-destructive/5 px-3 py-2 text-xs text-destructive">
+          <p id="log-regex-error" role="alert" className="border-b border-border bg-destructive/5 py-2 text-xs text-destructive">
             {t('logMonitor.invalidRegex')}
           </p>
         )}
@@ -1153,7 +1159,7 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
                 <div
                   key={`${line.lineNumber}-${line.raw.substring(0, 20)}`}
                   className={cn(
-                    "flex items-start gap-2 px-2 py-1.5 hover:bg-muted/40 transition-colors group",
+                    "flex items-start gap-2 py-1.5 hover:bg-muted/40 transition-colors group",
                     line.level !== "unknown" && LEVEL_COLORS[line.level].bg
                   )}
                 >
@@ -1199,7 +1205,7 @@ export function LogMonitor({ connectionId, externalLogPath, externalLogPathKey, 
         </div>
 
         {/* ── Status bar ── */}
-        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-1.5 text-[11px] text-muted-foreground border-t border-border bg-muted/30 shrink-0">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-1.5 text-[11px] text-muted-foreground border-t border-border bg-muted/30 shrink-0">
           {/* Line counts */}
           <span>
             {filteredLines.length === parsedLines.length

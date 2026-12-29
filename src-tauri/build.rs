@@ -1,13 +1,49 @@
 fn main() {
+    let mut attributes = tauri_build::Attributes::new();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        // Tauri embeds Common Controls v6 only in binary targets. The library
+        // test executable also links the native clipboard's window subclass
+        // APIs and can fail to load (0xc0000139) without that manifest.
+        // Let MSVC embed it once for every target, including the app.
+        attributes = attributes
+            .windows_attributes(tauri_build::WindowsAttributes::new_without_app_manifest());
+        let manifest =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("windows-app-manifest.xml");
+        println!("cargo:rerun-if-changed=windows-app-manifest.xml");
+        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
+    }
+
     // Declare the app's own commands as an ACL manifest. Without it Tauri 2
     // leaves application commands unrestricted, so every window (including the
     // file-viewer popups) can call every command. The list is kept in sync
     // with the `invoke_handler!` block in src/lib.rs.
-    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
-        tauri_build::AppManifest::new().commands(&[
+    tauri_build::try_build(
+        attributes.app_manifest(tauri_build::AppManifest::new().commands(&[
+            "config_sync_status",
+            "config_sync_test",
+            "config_sync_configure",
+            "config_sync_export_storage",
+            "config_sync_import_storage",
+            "config_sync_prepare",
+            "config_sync_commit",
+            "config_sync_ack",
+            "config_sync_stage_apply",
+            "config_sync_recovery",
+            "config_sync_finish_apply",
             "authorize_local_file",
+            "managed_backup_export",
+            "managed_backup_stage",
+            "managed_backup_commit",
+            "managed_backup_recovery",
+            "managed_backup_finish",
+            "backup_open",
+            "backup_seal",
             "cancel_app_quit",
             "cancel_transfer",
+            "cancel_monitor_command",
             "close_detached_session",
             "confirm_app_quit",
             "copy_file",
@@ -18,6 +54,12 @@ fn main() {
             "create_remote_directory",
             "credential_open",
             "credential_seal",
+            "custom_font_delete",
+            "custom_font_list",
+            "custom_font_migrate",
+            "custom_font_migration_complete",
+            "custom_font_read",
+            "custom_font_store",
             "delete_file",
             "delete_local_item",
             "delete_remote_item",
@@ -33,16 +75,19 @@ fn main() {
             "download_remote_file",
             "download_remote_file_confined",
             "editor_dirty_changed",
+            "forget_ssh_key_passphrase",
             "ftp_connect",
             "ftp_disconnect",
             "get_active_connections",
             "get_disk_usage",
+            "get_forward_details",
             "get_gpu_stats",
             "get_home_directory",
             "get_network_bandwidth",
             "get_network_latency",
             "get_network_stats",
             "get_processes",
+            "get_remote_home_dir",
             "get_session_health",
             "get_system_locale",
             "get_system_stats",
@@ -54,15 +99,29 @@ fn main() {
             "list_connections",
             "list_detached_sessions",
             "list_files",
+            "list_forwards",
             "list_local_files",
             "list_local_files_recursive",
             "list_log_files",
             "list_remote_files",
             "list_remote_files_recursive",
             "list_socks_proxies",
+            "managed_key_list",
+            "managed_key_inspect",
+            "managed_key_import",
+            "managed_key_update",
+            "managed_key_delete",
+            "ssh_session_log_settings",
+            "open_ssh_session_logs",
+            "list_ssh_key_passphrases",
+            "local_shell_start",
+            "local_shell_close",
             "open_in_os",
             "rdp_close_native_window",
             "rdp_open_native_window",
+            "rdp_set_audio_muted",
+            "rdp_set_clipboard_active",
+            "rdp_set_keyboard_capture",
             "read_file_content",
             "read_log",
             "read_remote_file_base64",
@@ -70,25 +129,35 @@ fn main() {
             "rename_local_item",
             "rename_remote_item",
             "request_app_quit",
+            "run_monitor_command",
             "search_log",
             "sftp_connect",
             "sftp_download_file",
             "sftp_standalone_disconnect",
             "sftp_upload_file",
             "ssh_cancel_connect",
+            "ssh_auth_respond",
+            "ssh_login_snapshot",
+            "ssh_invalidate_login_policy",
             "ssh_connect",
+            "preview_ssh_config_import",
             "ssh_disconnect",
             "ssh_execute_command",
-            "ssh_tab_complete",
+            "start_forward",
             "start_socks_proxy",
             "stat_local_path",
+            "stop_forward",
+            "stop_forwards_for_session",
             "stop_socks_proxy",
             "tail_log",
+            "terminal_stream_open",
+            "terminal_stream_close",
+            "transfer_directory",
             "update_menu_language",
             "updater_check",
             "updater_download_and_install",
             "upload_remote_file",
-        ]),
-    ))
+        ])),
+    )
     .expect("failed to build the tauri app");
 }

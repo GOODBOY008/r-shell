@@ -4,7 +4,7 @@
  * Create/edit form for Quick Commands snippets: name, command (multi-line,
  * sent to the terminal as a paste), optional description and tags.
  */
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { notify } from '@/lib/notifications';
 import {
@@ -18,6 +18,7 @@ import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { Textarea } from './ui/textarea';
+import { parseSnippetTemplate } from '@/lib/snippet-parameters';
 import { SnippetStorageManager, parseTagInput, type CommandSnippet } from '@/lib/snippet-storage';
 
 export interface SnippetEditDialogProps {
@@ -53,16 +54,19 @@ function formFromSnippet(snippet: CommandSnippet | null | undefined): SnippetFor
 
 export function SnippetEditDialog({ open, onOpenChange, snippet }: SnippetEditDialogProps) {
   const { t } = useTranslation();
-  const [form, setForm] = useState<SnippetFormState>(emptyForm);
-  const [errors, setErrors] = useState<{ name?: boolean; command?: boolean }>({});
+  // Undefined represents a closed dialog, null represents a new snippet.
+  const source = open ? snippet ?? null : undefined;
+  const [previous, setPrevious] = useState(source);
+  const [form, setForm] = useState(() => formFromSnippet(source));
+  const [errors, setErrors] = useState<{ name?: boolean; command?: 'required' | 'invalid' }>({});
 
-  // Re-seed the form each time the dialog opens (or switches target snippet).
-  useEffect(() => {
+  if (source !== previous) {
+    setPrevious(source);
     if (open) {
-      setForm(formFromSnippet(snippet));
+      setForm(formFromSnippet(source));
       setErrors({});
     }
-  }, [open, snippet]);
+  }
 
   const setField = (field: keyof SnippetFormState, value: string) => {
     setForm(prev => ({ ...prev, [field]: value }));
@@ -73,9 +77,10 @@ export function SnippetEditDialog({ open, onOpenChange, snippet }: SnippetEditDi
 
   const handleSave = () => {
     const nameError = !form.name.trim();
-    const commandError = !form.command.trim();
+    const commandError = !form.command.trim() ? 'required'
+      : parseSnippetTemplate(form.command.trim()).invalid ? 'invalid' : undefined;
     if (nameError || commandError) {
-      setErrors({ name: nameError || undefined, command: commandError || undefined });
+      setErrors({ name: nameError || undefined, command: commandError });
       return;
     }
 
@@ -134,12 +139,20 @@ export function SnippetEditDialog({ open, onOpenChange, snippet }: SnippetEditDi
               placeholder={t('quickCommands.dialog.commandPlaceholder')}
               className="min-h-24 font-mono text-xs"
               aria-invalid={errors.command ? true : undefined}
+              aria-describedby="snippet-command-help"
             />
             {errors.command && (
-              <p className="text-xs text-destructive">{t('quickCommands.dialog.commandRequired')}</p>
+              <p role="alert" className="text-xs text-destructive">
+                {t(errors.command === 'invalid' ? 'quickCommands.parameters.invalidTemplate' : 'quickCommands.dialog.commandRequired')}
+              </p>
             )}
-            <p className="text-xs text-muted-foreground">
-              {t('quickCommands.dialog.commandHint')}
+            <p id="snippet-command-help" className="text-xs leading-relaxed text-muted-foreground">
+              {t('quickCommands.dialog.commandHint')}{' '}
+              {t('quickCommands.parameters.hint', {
+                parameter: '{{name}}',
+                example: '{{service=nginx}}',
+                literal: '\\{{name}}',
+              })}
             </p>
           </div>
 

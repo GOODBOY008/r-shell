@@ -1,24 +1,21 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useId } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
+import { emit, listen } from '@tauri-apps/api/event';
+import { classifyFileByExtension } from '@/lib/editor-config';
+import { EDITOR_FILE_STATE_EVENT, EDITOR_FILE_SAVED_EVENT, EDITOR_FILE_STATE_REQUEST_EVENT, type EditorFileStateEvent, type EditorFileSavedEvent } from '@/lib/editor-windows-store';
 import { writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-manager';
 import { save, open as tauriOpen } from '@tauri-apps/plugin-dialog';
 import { withRetry, CancelledError } from '@/lib/async-retry';
+import { FALLBACK_REMOTE_HOME, resolveRemoteHome } from '@/lib/remote-home';
 import { Button } from './ui/button';
 import { Toggle } from './ui/toggle';
 import { Input } from './ui/input';
+import { Label } from './ui/label';
 import { useTransferQueue, onItemSettled } from '@/lib/transfer-queue-service';
 import { confinedFileDownload } from '@/lib/confined-download';
-import { parentPath } from '@/lib/file-entry-types';
-import {
-  buildDirectoryUploadPlan,
-  buildFileUploadItems,
-  buildMixedDropUploadPlan,
-  type DroppedPathStat,
-  type LocalPathStat,
-  type LocalRecursiveUploadEntry,
-  type UploadQueueInput,
-} from '@/lib/upload-paths';
+import { localParentPath, parentPath, pathJoin } from '@/lib/file-entry-types';
+import { buildFileUploadItems, directoryUploadItem, planDroppedUploads } from '@/lib/upload-paths';
 import { useWebviewFileDrop } from '@/lib/use-webview-file-drop';
 import { TransferQueue } from './transfer-queue';
 import { DirectoryTransferDialog } from './directory-transfer-dialog';
@@ -69,8 +66,9 @@ import {
 } from 'lucide-react';
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger, ContextMenuSeparator } from './ui/context-menu';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "./ui/alert-dialog";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
 import { notify } from '@/lib/notifications';
-import { isEditableTarget } from '@/lib/keyboard-shortcuts';
+import { isEditableTarget, getShortcutContext, useCommandShortcuts } from '@/lib/keyboard-shortcuts';
 
 interface FileItem {
   name: string;
@@ -83,6 +81,114 @@ interface FileItem {
   path: string;
 }
 
+interface FileClipboard {
+  connectionId: string;
+  files: FileItem[];
+  operation: 'copy' | 'cut';
+}
+
+interface FileListChange {
+  connectionId: string;
+  directories: string[];
+}
+
+function normalizePathSeparators(path: string) {
+  return path.replace(/\/+/g, '/').replace(/\/$/, '') || '/';
+}
+
+function pasteDestination(directory: string, name: string) {
+  return pathJoin(normalizePathSeparators(directory), name);
+}
+
+function fileOperationError(error: unknown, fallback: string) {
+  const message = typeof error === 'string' ? error : error instanceof Error ? error.message : '';
+  return message.trim() || fallback;
+}
+
+interface RemoteCreateTarget {
+  kind: 'file' | 'folder';
+  connectionId: string;
+  directory: string;
+  returnFocus: HTMLElement | null;
+}
+
+function RemoteCreateDialog({ target, onCreate, onClose }: {
+  target: RemoteCreateTarget;
+  onCreate: (name: string) => Promise<void>;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const inputId = useId();
+  const inputRef = useRef<HTMLInputElement>(null);
+  const submittingRef = useRef(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const name = inputRef.current?.value;
+    if (!name || submittingRef.current) return;
+
+    submittingRef.current = true;
+    setSubmitting(true);
+    setError(null);
+    try {
+      await onCreate(name);
+      onClose();
+    } catch (error) {
+      const fallback = t(target.kind === 'folder' ? 'fileBrowser.toast.folderCreateFailedDesc' : 'fileBrowser.toast.fileCreateFailedDesc');
+      setError(fileOperationError(error, fallback));
+      inputRef.current?.focus();
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open && !submittingRef.current) onClose(); }}>
+      <DialogContent onCloseAutoFocus={(event) => {
+        event.preventDefault();
+        target.returnFocus?.focus({ preventScroll: true });
+      }}>
+        <DialogHeader>
+          <DialogTitle>{t(target.kind === 'folder' ? 'fileBrowser.contextMenu.newFolder' : 'fileBrowser.contextMenu.newFile')}</DialogTitle>
+          <DialogDescription className="break-all">{t('fileBrowser.createDialog.destination', { path: target.directory })}</DialogDescription>
+        </DialogHeader>
+        <form onSubmit={(event) => { void handleSubmit(event); }} aria-busy={submitting} className="space-y-4">
+          <div className="space-y-2">
+            <Label htmlFor={inputId}>{t('fileBrowser.column.name')}</Label>
+            <Input
+              id={inputId}
+              ref={inputRef}
+              name="name"
+              required
+              autoFocus
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              readOnly={submitting}
+              aria-describedby={error ? `${inputId}-error` : undefined}
+              onChange={() => setError(null)}
+            />
+            {error && <p id={`${inputId}-error`} role="alert" className="break-words text-sm text-destructive">{error}</p>}
+          </div>
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button type="button" variant="outline" disabled={submitting}>{t('common.cancel')}</Button>
+            </DialogClose>
+            <Button type="submit" disabled={submitting}>
+              {submitting && <Loader2 className="size-3.5 animate-spin" />}
+              {t('common.create')}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 interface IntegratedFileBrowserProps {
   connectionId: string;
   host?: string;
@@ -91,12 +197,13 @@ interface IntegratedFileBrowserProps {
   onClose: () => void;
   /** Called when user wants to open a file in the Log Monitor */
   onOpenInLogMonitor?: (filePath: string) => void;
-  /** Called when user wants to open a file in the editor tab */
-  onOpenInEditor?: (filePath: string, fileName: string) => void;
+  /** Opens or focuses the remote file editor tab. */
+  onOpenInEditor?: (filePath: string, fileName: string) => void | Promise<void>;
 }
 
 // Cache to store state per session
 const sessionStateCache = new Map<string, {
+  homePath: string;
   currentPath: string;
   files: FileItem[];
   selectedFiles: Set<string>;
@@ -117,9 +224,21 @@ const FOLLOW_TERMINAL_DIRECTORY_KEY = 'rshell-follow-terminal-directory';
 
 export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, terminalWorkingDirectory, onClose: _onClose, onOpenInLogMonitor, onOpenInEditor }: IntegratedFileBrowserProps) {
   const { t } = useTranslation();
+  const [restoredFor, setRestoredFor] = useState<string | null>(null);
   const [currentPath, setCurrentPath] = useState('/home');
+  // Real remote home directory. `/home` is only the provisional fallback used
+  // until `get_remote_home_dir` answers for the current connection.
+  const [homePath, setHomePath] = useState('/home');
+  const [homeResolvedFor, setHomeResolvedFor] = useState<string | null>(null);
   const [files, setFiles] = useState<FileItem[]>([]);
   const [selectedFiles, setSelectedFiles] = useState<Set<string>>(new Set());
+  const [openingFiles, setOpeningFiles] = useState<Set<string>>(new Set());
+  const openingRef = useRef(new Set<string>());
+  const browserRef = useRef<HTMLDivElement>(null);
+  const fileListRef = useRef<HTMLDivElement>(null);
+  const [editorStates, setEditorStates] = useState<Record<string, EditorFileStateEvent['state']>>({});
+  const [lastSavedFile, setLastSavedFile] = useState<{ connectionId: string; name: string } | null>(null);
+
   // Global transfer queue — the transfer-queue-service owns the execution
   // loop; this component only enqueues and reacts to settled items.
   const { transfers, dispatch: dispatchTransfer } = useTransferQueue();
@@ -132,30 +251,27 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   );
   const loadingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastFailedFollowPathRef = useRef<string | null>(null);
-  // Tracks which connectionId the current path/files state belongs to.
-  // Updated synchronously (via ref) in the restore effect so the save effect
-  // never writes stale data from the previous connection under the new id.
-  const effectiveConnectionIdRef = useRef<string | undefined>(undefined);
   // Monotonic counter: each loadFiles call stamps its own gen; stale responses are discarded.
   const loadGenRef = useRef(0);
-  // Tracks the connectionId for which files were last successfully loaded.
-  const lastLoadedConnectionIdRef = useRef<string | null>(null);
-  // Tracks the previous connectionId so the main load effect can skip
-  // connection-change loads (leaving them to the safety-net) and only handle
-  // path / isConnected changes within the same connection.
-  const prevConnectionIdRef = useRef<string | undefined>(undefined);
   // A successful follow load already fetched its target before committing the
   // breadcrumb path. Skip the normal path-change load once to avoid a duplicate request.
   const followedPathLoadRef = useRef<string | null>(null);
-  // Tracks the path that is authoritative for the current connectionId.
-  // Updated synchronously in the restore effect (before setState), so the load
-  // effect always uses the correct path even before React re-renders with the
-  // new state value. This prevents the stale-path → error-toast race on tab switch.
-  const committedPathRef = useRef('/home');
-  committedPathRef.current = currentPath; // mirror latest state every render
-  const [clipboard, setClipboard] = useState<{ files: FileItem[], operation: 'copy' | 'cut' } | null>(null);
+  const committedPathRef = useRef(currentPath);
+  const homePathRef = useRef(homePath);
+  useLayoutEffect(() => {
+    committedPathRef.current = currentPath;
+    homePathRef.current = homePath;
+  }, [currentPath, homePath, connectionId]);
+  const freshConnectionRef = useRef<string | null>(null);
+  const [fileClipboard, setFileClipboard] = useState<FileClipboard | null>(null);
+  const clipboard = fileClipboard?.connectionId === connectionId ? fileClipboard : null;
+  const [isPasting, setIsPasting] = useState(false);
+  const pasteInProgressRef = useRef(false);
+  const pendingFileListChangesRef = useRef<FileListChange[]>([]);
+  const [treeRefresh, setTreeRefresh] = useState<{ connectionId: string; paths: string[] } | null>(null);
   const [renamingFile, setRenamingFile] = useState<FileItem | null>(null);
   const [newFileName, setNewFileName] = useState('');
+  const [createTarget, setCreateTarget] = useState<RemoteCreateTarget | null>(null);
   const [deletingFiles, setDeletingFiles] = useState<FileItem[] | null>(null);
   const [directoryTransfer, setDirectoryTransfer] = useState<{
     sourcePath: string;
@@ -204,88 +320,97 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     { name: 'data.json', type: 'file', size: 5120, modified: new Date('2024-01-12'), permissions: '-rw-r--r--', owner: 'www-data', group: 'www-data', path: 'data.json' }
   ];
 
-  // Restore or initialize state when connection changes.
-  // IMPORTANT: update effectiveConnectionIdRef and committedPathRef FIRST
-  // (synchronously) so the save effect and load effects read correct values.
-  //
-  // When switching to a connection that has cached state, we deliberately
-  // do NOT call any setState — this avoids an unnecessary re-render that
-  // would flash the previous connection's files.  The safety-net effect
-  // below handles loading fresh files for the new connection.
-  //
-  // For a brand-new connection (no cache), we reset state to defaults so the
-  // UI starts clean.
-  useEffect(() => {
-    effectiveConnectionIdRef.current = connectionId;
-    if (connectionId) {
-      const cached = sessionStateCache.get(connectionId);
-      const newPath = cached?.currentPath ?? '/home';
-      committedPathRef.current = newPath;
-      if (!cached) {
-        // New connection — reset state to defaults.
-        setCurrentPath('/home');
-        setFiles([]);
-        setSelectedFiles(new Set());
-        setSearchTerm('');
-        setNavHistory(['/home']);
-        setNavIndex(0);
-      }
-      // Cached connection: skip setState to avoid re-render.
-      // The safety-net effect will load fresh files.
-    }
+  // Restore the whole listing before rendering the next session. The clipboard
+  // and ongoing paste belong to the browser and must survive a tab switch.
+  if (restoredFor !== connectionId) {
+    const cached = sessionStateCache.get(connectionId);
+    const path = cached?.currentPath ?? '/home';
+    setRestoredFor(connectionId);
+    setHomeResolvedFor(cached ? connectionId : null);
+    setHomePath(cached?.homePath ?? '/home');
+    setCurrentPath(path);
+    setFiles(cached?.files ?? []);
+    setSelectedFiles(cached?.selectedFiles ?? new Set());
+    setSearchTerm(cached?.searchTerm ?? '');
+    setNavHistory([path]);
+    setNavIndex(0);
+    setIsLoading(false);
+    setShowLoadingOverlay(false);
+    setIsEditingPath(false);
+    setRenamingFile(null);
+    setDeletingFiles(null);
+    setDirectoryTransfer(null);
+  }
+  if (createTarget && (!isConnected || createTarget.connectionId !== connectionId)) {
+    setCreateTarget(null);
+  }
+
+  useLayoutEffect(() => {
+    followedPathLoadRef.current = null;
+    freshConnectionRef.current = sessionStateCache.has(connectionId) ? null : connectionId;
+    return () => {
+      // Invalidate outstanding listings and timers on switch or unmount.
+      loadGenRef.current += 1;
+      if (loadingTimerRef.current !== null) clearTimeout(loadingTimerRef.current);
+      loadingTimerRef.current = null;
+    };
   }, [connectionId]);
 
-  // Persist state to cache whenever data changes.
-  // connectionId is intentionally omitted from deps: we only want this to fire
-  // when the *data* changes for the currently active connection, not when we
-  // switch connections (which would write the old connection's path under the
-  // new connection's id before the restore effect sets the correct data).
+  // Resolve the real home directory before the first listing of a fresh
+  // connection. Without this the browser asked for `/home` unconditionally,
+  // which fails on macOS/BSD/`/root` hosts.
   useEffect(() => {
-    const id = effectiveConnectionIdRef.current;
-    if (id) {
-      sessionStateCache.set(id, {
-        currentPath,
-        files,
-        selectedFiles,
-        searchTerm
-      });
-    }
-  }, [currentPath, files, selectedFiles, searchTerm]);
+    if (!connectionId || !isConnected) return;
+    let cancelled = false;
+    void resolveRemoteHome(connectionId).then((resolved) => {
+      if (cancelled) return;
+      const home = resolved ?? FALLBACK_REMOTE_HOME;
+      homePathRef.current = home;
+      setHomePath(home);
+      setHomeResolvedFor(connectionId);
+      // Move a fresh connection off the provisional /home once. Cached
+      // connections already restored their own path above.
+      if (
+        freshConnectionRef.current === connectionId
+        && committedPathRef.current === '/home'
+        && home !== '/home'
+      ) {
+        committedPathRef.current = home;
+        setCurrentPath(home);
+        setNavHistory([home]);
+        setNavIndex(0);
+      }
+      freshConnectionRef.current = null;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [connectionId, isConnected]);
 
-  // Main load effect: handles currentPath and isConnected changes within the
-  // SAME connection.  Connection switches are handled exclusively by the
-  // safety-net effect below, avoiding duplicate concurrent loads that race
-  // on the generation counter and can leave the file list empty.
+  // A provisional /home is not a visited directory. If the panel is closed
+  // while lookup is in flight, the next mount must still resolve the home.
+  const homeReady = homeResolvedFor === connectionId;
   useEffect(() => {
-    if (!isConnected || !connectionId) return;
-    // Skip if connectionId just changed — the safety-net effect handles that.
-    if (prevConnectionIdRef.current !== connectionId) return;
-    if (followedPathLoadRef.current === committedPathRef.current) {
+    if (homeReady) {
+      sessionStateCache.set(connectionId, { currentPath, homePath, files, selectedFiles, searchTerm });
+    }
+  }, [connectionId, currentPath, homePath, homeReady, files, selectedFiles, searchTerm]);
+
+  useEffect(() => {
+    if (!isConnected || !connectionId || !homeReady) return;
+    if (followedPathLoadRef.current === currentPath) {
       followedPathLoadRef.current = null;
       return;
     }
-    void loadFiles(committedPathRef.current);
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- loadFiles is a stable inline fn; adding it would cause infinite re-renders
-  }, [currentPath, isConnected, connectionId]);
-
-  // Safety-net: fires on every connectionId change AND when the connection
-  // (re-)establishes.  Guarantees a fresh directory load when switching
-  // connections, even if the main load effect was short-circuited by the
-  // generation counter during a rapid switch (A→B→A).  Also covers the
-  // case where isConnected was false at switch time (e.g. PtyTerminal
-  // auto-reconnecting) and later became true.
-  useEffect(() => {
-    prevConnectionIdRef.current = connectionId;
-    if (isConnected && connectionId) {
-      void loadFiles(committedPathRef.current);
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- loadFiles is a stable inline fn
-  }, [connectionId, isConnected]);
+    void loadFiles(currentPath);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- loadFiles changes on render
+  }, [connectionId, isConnected, homeReady, currentPath]);
 
   useEffect(() => {
     if (
       !followTerminalDirectory
       || !isConnected
+      || !homeReady
       || !terminalWorkingDirectory
       || terminalWorkingDirectory.path === committedPathRef.current
     ) {
@@ -294,26 +419,31 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
 
     void loadFiles(terminalWorkingDirectory.path, true);
   // eslint-disable-next-line react-hooks/exhaustive-deps -- sequence intentionally re-runs follow after every completed prompt
-  }, [connectionId, isConnected, followTerminalDirectory, terminalWorkingDirectory?.path, terminalWorkingDirectory?.sequence]);
+  }, [connectionId, isConnected, homeReady, followTerminalDirectory, terminalWorkingDirectory?.path, terminalWorkingDirectory?.sequence]);
+
+  useCommandShortcuts({
+    refreshFiles: () => { void loadFiles(); },
+    filterFiles: () => browserRef.current?.querySelector<HTMLInputElement>('[data-file-filter]')?.focus(),
+  }, { enabled: isConnected, element: () => browserRef.current });
 
   // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (isEditableTarget(event.target)) {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.getModifierState('AltGraph') || isEditableTarget(event.target) || getShortcutContext(event.target) !== 'files' || !(event.target instanceof Node) || !browserRef.current?.contains(event.target)) {
         return;
       }
 
       if (event.ctrlKey || event.metaKey) {
         switch (event.key) {
           case 'c':
-            if (selectedFiles.size > 0) {
+            if (!isLoading && selectedFiles.size > 0) {
               event.preventDefault();
               const selectedFileItems = files.filter(f => selectedFiles.has(f.name));
               handleCopyFiles(selectedFileItems);
             }
             break;
           case 'x':
-            if (selectedFiles.size > 0) {
+            if (!isLoading && selectedFiles.size > 0) {
               event.preventDefault();
               const selectedFileItems = files.filter(f => selectedFiles.has(f.name));
               handleCutFiles(selectedFileItems);
@@ -322,7 +452,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
           case 'v':
             if (clipboard) {
               event.preventDefault();
-              void handlePasteFiles();
+              void handlePasteFiles(currentPath);
             }
             break;
           case 'a':
@@ -330,11 +460,11 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
             // Select all real entries, never the ".." parent row.
             setSelectedFiles(new Set(files.filter(f => f.name !== '..').map(f => f.name)));
             break;
-          case 'r':
-            event.preventDefault();
-            void loadFiles();
-            break;
         }
+      } else if (event.key === 'Enter' && selectedFiles.size === 1 && !(event.target instanceof Element && event.target.closest('button, [role=menuitem]'))) {
+        event.preventDefault();
+        const selected = files.find(file => selectedFiles.has(file.name));
+        if (selected) void handleFileDoubleClick(selected);
       } else if (event.key === 'Delete' && selectedFiles.size > 0) {
         event.preventDefault();
         handleDeleteSelected();
@@ -354,8 +484,8 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
 
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- loadFiles/handlePasteFiles are stable inline fns; adding them would cause infinite re-renders
-  }, [selectedFiles, files, clipboard, renamingFile]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- inline handlers close over the view state listed below
+  }, [selectedFiles, files, clipboard, renamingFile, isConnected, onOpenInEditor, connectionId, currentPath, isLoading, isPasting, editorStates]);
 
   // Column resize effect
   useEffect(() => {
@@ -412,14 +542,16 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       if (item.status === 'completed') {
         if (item.direction === 'upload') {
           notify.success(t('fileBrowser.toast.uploaded', { name: item.fileName }));
-          void loadFiles();
+          const parent = parentPath(item.destinationPath);
+          if (item.directory && connectionId) setTreeRefresh({ connectionId, paths: [parent] });
+          if (isConnected && parent === committedPathRef.current) void loadFiles(parent);
         } else {
           const destPath = item.destinationPath;
-          const destDir = destPath.substring(0, destPath.lastIndexOf('/')) || '/';
+          const destDir = localParentPath(destPath);
           notify.success(t('fileBrowser.toast.downloaded', { name: item.fileName }), {
             duration: 5000,
             action: {
-              label: t('fileBrowser.transfer.openFile'),
+              label: t(item.directory ? 'fileBrowser.contextMenu.openFolder' : 'fileBrowser.transfer.openFile'),
               onClick: () => { void invoke('open_in_os', { path: destPath }).catch(() => {}); },
             },
             cancel: {
@@ -437,8 +569,8 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
         });
       }
     });
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- loadFiles is a stable inline fn; adding it would cause infinite re-renders
-  }, [connectionId, t]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- refresh with the current directory's loader
+  }, [connectionId, currentPath, isConnected, t]);
 
   const handleResizeStart = (columnName: string, e: React.MouseEvent) => {
     e.preventDefault();
@@ -499,7 +631,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     [connectionId],
   );
 
-  async function loadFiles(pathOverride?: string, preservePathOnError = false) {
+  async function loadFiles(pathOverride?: string, preservePathOnError = false, afterSave = false) {
     if (!connectionId || !isConnected) {
       // Don't clear files on disconnect — preserve the cached file list so
       // the user still sees their directory contents when reconnecting or
@@ -574,11 +706,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
         
         if (gen !== loadGenRef.current) return; // stale — a newer load superseded us
         setFiles(parsedFiles);
-        // Sync the breadcrumb path with what was actually loaded.
-        // This is essential on connection switch: the restore effect
-        // intentionally skips setCurrentPath to avoid an extra re-render,
-        // so we update it here together with files in a single batched
-        // setState — breadcrumb and file list stay consistent.
+        // A follow or fallback listing may load a path other than the current breadcrumb.
         if (currentPath !== targetPath) {
           if (preservePathOnError) followedPathLoadRef.current = targetPath;
           setCurrentPath(targetPath);
@@ -586,7 +714,6 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
           setNavIndex(0);
           setSelectedFiles(new Set());
         }
-        lastLoadedConnectionIdRef.current = connectionId;
         lastFailedFollowPathRef.current = null;
       } else {
         // Empty or whitespace-only output — directory is genuinely empty
@@ -610,13 +737,16 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
           setNavIndex(0);
           setSelectedFiles(new Set());
         }
-        lastLoadedConnectionIdRef.current = connectionId;
         lastFailedFollowPathRef.current = null;
       }
     } catch (error) {
       // CancelledError means a newer load superseded this one — discard silently.
       if (error instanceof CancelledError || gen !== loadGenRef.current) return;
 
+      if (afterSave) {
+        notify.warning(t('fileBrowser.editor.refreshFailed'));
+        return;
+      }
       if (preservePathOnError) {
         const failedPath = `${connectionId}:${targetPath}`;
         if (lastFailedFollowPathRef.current !== failedPath) {
@@ -629,12 +759,12 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       }
 
       // If the target path doesn't exist on this server (ls exit code 2),
-      // fall back to /home.  This commonly happens when switching to a
-      // connection whose cached path from a previous session doesn't exist
-      // on the new server (e.g. /etc/nginx on server A, but not on B).
-      if (targetPath !== '/home') {
-        committedPathRef.current = '/home';
-        void loadFiles('/home');
+      // fall back to the resolved home.  This commonly happens when switching
+      // to a connection whose cached path from a previous session doesn't
+      // exist on the new server (e.g. /etc/nginx on server A, but not on B).
+      if (targetPath !== homePathRef.current) {
+        committedPathRef.current = homePathRef.current;
+        void loadFiles(homePathRef.current);
         return;
       }
 
@@ -770,21 +900,40 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     }
   };
 
+  const openActionLabel = (file: FileItem) => t(`fileBrowser.editor.${classifyFileByExtension(file.name) === 'text' ? 'edit' : classifyFileByExtension(file.name) === 'image' ? 'preview' : 'open'}`);
   const handleFileDoubleClick = async (file: FileItem) => {
-    console.log('handleFileDoubleClick called', { file, currentPath, connectionId });
-    
-    if (file.type === 'directory') {
-      console.log('Navigating to directory:', file.path);
-      navigateTo(file.path);
-    } else {
-      // Open file in editor tab
-      if (onOpenInEditor) {
-        onOpenInEditor(file.path, file.name);
-      } else {
-        notify.info(t('app.noEditorHandler', { name: file.name }));
-      }
-    }
+    if (!isConnected) return;
+    if (file.type === 'directory') { navigateTo(file.path); return; }
+    const key = `${connectionId}\0${file.path}`;
+    if (openingRef.current.has(key)) return;
+    if (!onOpenInEditor) { notify.info(t('app.noEditorHandler', { name: file.name })); return; }
+    openingRef.current.add(key);
+    setOpeningFiles(new Set(openingRef.current));
+    try { await onOpenInEditor(file.path, file.name); }
+    catch (error) { notify.error(t('app.couldNotOpenWindow'), { description: String(error) }); }
+    finally { openingRef.current.delete(key); setOpeningFiles(new Set(openingRef.current)); }
   };
+
+  useEffect(() => {
+    let disposed = false;
+    const off: Array<() => void> = [];
+    const register = (subscription: Promise<() => void>) => {
+      void subscription.then(fn => { if (disposed) fn(); else { off.push(fn); void emit(EDITOR_FILE_STATE_REQUEST_EVENT, { connectionId }).catch(() => {}); } }).catch(() => {});
+    };
+    register(listen<EditorFileStateEvent>(EDITOR_FILE_STATE_EVENT, ({ payload }) => {
+      if (disposed || payload.connectionId !== connectionId) return;
+      setEditorStates(previous => ({ ...previous, [`${connectionId}\0${payload.filePath}`]: payload.state }));
+    }));
+    register(listen<EditorFileSavedEvent>(EDITOR_FILE_SAVED_EVENT, ({ payload }) => {
+      if (disposed || payload.connectionId !== connectionId) return;
+      setLastSavedFile({ connectionId, name: payload.fileName });
+      // Re-read server metadata while keeping the current selection and scroll.
+      if (parentPath(payload.filePath) === committedPathRef.current) void loadFiles(committedPathRef.current, false, true);
+    }));
+    return () => { disposed = true; off.forEach(fn => fn()); };
+  // loadFiles is an inline handler; subscribe again when its connection/path changes.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connectionId, currentPath, isConnected]);
 
   // Index (within the current sorted list) of the last plain click, used as
   // the anchor for Shift+Click range selection. Reset when the list changes.
@@ -888,64 +1037,11 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       const directoryPaths = Array.isArray(selected) ? selected : [selected];
       if (directoryPaths.length === 0) return;
 
-      const queuedItems: UploadQueueInput[] = [];
-      let createdDirectoryCount = 0;
-      const dirErrors: string[] = [];
-
-      for (const directoryPath of directoryPaths) {
-        const entries = await invoke<LocalRecursiveUploadEntry[]>(
-          "list_local_files_recursive",
-          {
-            path: directoryPath,
-            excludePatterns: [],
-          },
-        );
-        const plan = buildDirectoryUploadPlan(
-          directoryPath,
-          currentPath,
-          entries,
-        );
-
-        // Create remote directories before enqueuing file transfers.
-        // Shell-quote escaping is handled on the Rust side.
-        for (const remoteDirectory of plan.directories) {
-          try {
-            await invoke<boolean>("create_directory", {
-              connectionId,
-              path: remoteDirectory,
-            });
-            createdDirectoryCount += 1;
-          } catch (err) {
-            dirErrors.push(
-              `${remoteDirectory}: ${err instanceof Error ? err.message : String(err)}`,
-            );
-          }
-        }
-        queuedItems.push(...plan.items);
-      }
-
-      if (dirErrors.length > 0) {
-        notify.warning(t('fileBrowser.toast.dirCreationFailed', { count: dirErrors.length }), {
-          description: dirErrors.slice(0, 3).join("\n"),
-        });
-      }
-
-      if (queuedItems.length > 0) {
-        dispatchTransfer({
-          type: "ENQUEUE",
-          items: queuedItems.map((item: UploadQueueInput) => ({
-            ...item,
-            connectionId,
-          })),
-        });
-        notify.info(
-          t('fileBrowser.toast.queuedFolderUpload', { count: queuedItems.length, folderCount: directoryPaths.length, createdCount: createdDirectoryCount }),
-        );
-      } else if (dirErrors.length === 0) {
-        // Folder(s) were empty — just refresh
-        void loadFiles();
-        notify.info(t('fileBrowser.toast.createdRemoteFolders', { count: createdDirectoryCount }));
-      }
+      dispatchTransfer({
+        type: "ENQUEUE",
+        items: directoryPaths.map(path => ({ ...directoryUploadItem(path, currentPath), connectionId })),
+      });
+      notify.info(t('transferQueue.queuedCount', { count: directoryPaths.length }));
     } catch (error) {
       console.error('Upload folder dialog error:', error);
       notify.error(t('fileBrowser.toast.uploadFolderFailed'), {
@@ -977,36 +1073,18 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   };
 
   const handleDownloadMultiple = async (selectedFileItems: FileItem[]) => {
-    // Batch download is scoped to files. If the selection contains folders,
-    // tell the user they are skipped instead of silently dropping them.
-    const filesToDownload = selectedFileItems.filter(f => f.type === 'file');
-    const skippedDirs = selectedFileItems.filter(f => f.type === 'directory').length;
-    if (filesToDownload.length === 0) {
-      if (skippedDirs > 0) {
-        notify.info(t('fileBrowser.toast.downloadFoldersNotSupported'));
-      }
-      return;
-    }
+    if (!selectedFileItems.length) return;
     try {
       const destDir = await tauriOpen({ directory: true });
-      if (!destDir) return;
-
+      if (!destDir || Array.isArray(destDir)) return;
       dispatchTransfer({
         type: "ENQUEUE",
-        items: filesToDownload.map((f) =>
-          confinedFileDownload(connectionId, parentPath(f.path), destDir, f.name, f.size),
-        ),
+        items: selectedFileItems.map(file => ({
+          ...confinedFileDownload(connectionId, parentPath(file.path), destDir, file.name, file.size),
+          ...(file.type === 'directory' ? { directory: { localPath: destDir, directoryName: file.name } } : {}),
+        })),
       });
-      if (skippedDirs > 0) {
-        notify.info(
-          t('fileBrowser.toast.downloadedFilesSkippedFolders', {
-            count: filesToDownload.length,
-            folders: skippedDirs,
-          }),
-        );
-      } else {
-        notify.info(t('fileBrowser.toast.queuedDownload', { count: filesToDownload.length }));
-      }
+      notify.info(t('transferQueue.queuedCount', { count: selectedFileItems.length }));
     } catch (error) {
       console.error('Download dialog error:', error);
     }
@@ -1027,24 +1105,24 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     }
   };
 
-  const handleCreateFolder = async () => {
-    const folderName = prompt(t('fileBrowser.toast.enterFolderName'));
-    if (folderName) {
-      try {
-        const folderPath = currentPath === '/' ? `/${folderName}` : `${currentPath}/${folderName}`;
-        await invoke<boolean>('create_directory', {
-          connectionId,
-          path: folderPath
-        });
-        notify.success(t('fileBrowser.toast.folderCreated', { name: folderName }));
-        void loadFiles();
-      } catch (error) {
-        console.error('Failed to create folder:', error);
-        notify.error(t('fileBrowser.toast.folderCreateFailed'), {
-          description: error instanceof Error ? error.message : t('fileBrowser.toast.folderCreateFailedDesc'),
-        });
-      }
+  const openCreateDialog = (kind: RemoteCreateTarget['kind'], returnFocus: HTMLElement | null) => {
+    setCreateTarget({ kind, connectionId, directory: currentPath, returnFocus });
+  };
+
+  const createRemoteItem = async (target: RemoteCreateTarget, name: string) => {
+    const path = pathJoin(target.directory, name);
+    const isFolder = target.kind === 'folder';
+    const created = isFolder
+      ? await invoke<boolean>('create_directory', { connectionId: target.connectionId, path })
+      : await invoke<boolean>('create_file', { connectionId: target.connectionId, path, content: '' });
+    if (!created) {
+      throw new Error(t(isFolder ? 'fileBrowser.toast.folderCreateFailedDesc' : 'fileBrowser.toast.fileCreateFailedDesc'));
     }
+    notify.success(t(isFolder ? 'fileBrowser.toast.folderCreated' : 'fileBrowser.toast.fileCreated', { name }));
+    pendingFileListChangesRef.current.push({
+      connectionId: target.connectionId,
+      directories: [normalizePathSeparators(target.directory)],
+    });
   };
 
   function handleDeleteFile(file: FileItem) {
@@ -1059,8 +1137,18 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     setDeletingFiles(selectedItems);
   }
 
+  const hasOpenEditor = (file: FileItem) => {
+    const key = `${connectionId}\0${file.path}`;
+    return Object.entries(editorStates).some(([path, state]) => state !== 'closed'
+      && (path === key || (file.type === 'directory' && path.startsWith(`${key}/`))));
+  };
+
   const confirmDeleteFile = async () => {
     if (!deletingFiles || deletingFiles.length === 0) return;
+    if (deletingFiles.some(hasOpenEditor)) {
+      notify.warning(t('filePanel.dialog.closeEditorFirst'));
+      return;
+    }
 
     console.log('[FileBrowser] Confirming delete for', deletingFiles.length, 'items:', deletingFiles.map(f => f.name));
     const failed: string[] = [];
@@ -1106,48 +1194,131 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   };
 
   function handleCopyFiles(files: FileItem[]) {
-    setClipboard({ files, operation: 'copy' });
+    if (files.length === 0) return;
+    setFileClipboard({ connectionId, files, operation: 'copy' });
     notify.success(t('fileBrowser.toast.copiedToClipboard', { count: files.length }));
   };
 
   function handleCutFiles(files: FileItem[]) {
-    setClipboard({ files, operation: 'cut' });
+    if (files.length === 0) return;
+    setFileClipboard({ connectionId, files, operation: 'cut' });
     notify.success(t('fileBrowser.toast.cutToClipboard', { count: files.length }));
   };
 
-  async function handlePasteFiles() {
-    if (clipboard) {
-      try {
-        for (const file of clipboard.files) {
-          const destPath = currentPath === '/' ? `/${file.name}` : `${currentPath}/${file.name}`;
-          
-          if (clipboard.operation === 'copy') {
-            await invoke<boolean>('copy_file', {
-              connectionId,
-              sourcePath: file.path,
-              destPath: destPath
-            });
-          } else {
-            await invoke<boolean>('rename_file', {
-              connectionId,
-              oldPath: file.path,
-              newPath: destPath
-            });
-          }
+  const pasteSources = useMemo(() => {
+    const parentDirectories = new Set<string>();
+    const copiedDirectories = new Set<string>();
+    for (const file of clipboard?.files ?? []) {
+      parentDirectories.add(parentPath(file.path));
+      if (file.type === 'directory') copiedDirectories.add(normalizePathSeparators(file.path));
+    }
+    return { parentDirectories, copiedDirectories };
+  }, [clipboard]);
+
+  function canPasteInto(directory: string) {
+    if (!clipboard || !isConnected || isLoading || isPasting) return false;
+    let path = normalizePathSeparators(directory);
+    if (pasteSources.parentDirectories.has(path)) return false;
+    // Check destination ancestors against copied folders, independent of the clipboard size.
+    while (path !== '/') {
+      if (pasteSources.copiedDirectories.has(path)) return false;
+      path = parentPath(path);
+    }
+    return true;
+  }
+
+  const canPasteHere = canPasteInto(currentPath);
+
+  async function handlePasteFiles(directory: string) {
+    if (!clipboard || pasteInProgressRef.current || !canPasteInto(directory)) return;
+    const { files: entries, operation } = clipboard;
+    if (operation === 'cut' && entries.some(hasOpenEditor)) {
+      notify.warning(t('filePanel.dialog.closeEditorFirst'));
+      return;
+    }
+
+    pasteInProgressRef.current = true;
+    setIsPasting(true);
+    let pastedCount = 0;
+    try {
+      for (const file of entries) {
+        const destPath = pasteDestination(directory, file.name);
+        if (operation === 'copy') {
+          await invoke<boolean>('copy_file', { connectionId, sourcePath: file.path, destPath });
+        } else {
+          await invoke<boolean>('rename_file', { connectionId, oldPath: file.path, newPath: destPath });
         }
-        
-        const operation = clipboard.operation === 'copy' ? 'copied' : 'moved';
-        notify.success(t('fileBrowser.toast.pasted', { count: clipboard.files.length, operation }));
-        setClipboard(null);
-        void loadFiles();
-      } catch (error) {
-        console.error('Failed to paste files:', error);
-        notify.error(t('fileBrowser.toast.pasteFailed'), {
-          description: error instanceof Error ? error.message : t('fileBrowser.toast.pasteFailedDesc'),
+        pastedCount += 1;
+      }
+      notify.success(t('fileBrowser.toast.pasted', { count: pastedCount, path: directory }));
+    } catch (error) {
+      notify.error(t('fileBrowser.toast.pasteFailed'), {
+        description: fileOperationError(error, t('fileBrowser.toast.pasteFailedDesc')),
+      });
+    } finally {
+      if (operation === 'cut' && pastedCount > 0) {
+        // Keep only the remaining items if a move stopped partway through.
+        const remaining = entries.slice(pastedCount);
+        setFileClipboard(previous => {
+          if (previous !== clipboard) return previous;
+          return remaining.length ? { ...clipboard, files: remaining } : null;
         });
       }
+      if (pastedCount > 0) {
+        const pastedEntries = entries.slice(0, pastedCount);
+        pendingFileListChangesRef.current.push({
+          connectionId,
+          directories: operation === 'cut'
+            ? [normalizePathSeparators(directory), ...pastedEntries.map(file => parentPath(file.path))]
+            : [normalizePathSeparators(directory)],
+        });
+        const pastedFolders = pastedEntries.filter(file => file.type === 'directory');
+        if (pastedFolders.length) {
+          const paths = new Set([normalizePathSeparators(directory)]);
+          if (operation === 'cut') {
+            for (const folder of pastedFolders) paths.add(parentPath(folder.path));
+          }
+          // A paste can complete after switching sessions. Invalidate the
+          // source session's saved listings as well as refreshing the live tree.
+          const cached = treeStateCache.get(connectionId);
+          if (cached) {
+            const nodes = new Map(cached.nodes);
+            for (const path of paths) nodes.delete(path);
+            treeStateCache.set(connectionId, { ...cached, nodes });
+          }
+          setTreeRefresh({ connectionId, paths: [...paths] });
+        }
+      }
+      pasteInProgressRef.current = false;
+      setIsPasting(false);
     }
-  };
+  }
+
+  // Refresh a changed directory if it is still visible when the operation finishes.
+  // Wait for pending navigation so the refresh cannot pull the user away.
+  useEffect(() => {
+    const changes = pendingFileListChangesRef.current;
+    if (!changes.length || isLoading || isPasting) return;
+    pendingFileListChangesRef.current = [];
+    const visiblePath = normalizePathSeparators(currentPath);
+    if (isConnected && changes.some(change => change.connectionId === connectionId && change.directories.includes(visiblePath))) {
+      void loadFiles();
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- loadFiles closes over the view state listed below
+  }, [connectionId, currentPath, isConnected, isLoading, isPasting, createTarget]);
+
+  const pasteLabel = clipboard
+    ? t('fileBrowser.contextMenu.pasteWithCount', { count: clipboard.files.length })
+    : t('fileBrowser.contextMenu.paste');
+
+  function pasteMenuItem(path: string, label = pasteLabel, enabled = canPasteInto(path)) {
+    return (
+      <ContextMenuItem disabled={!enabled} onSelect={() => { void handlePasteFiles(path); }}>
+        <ClipboardPaste className="h-4 w-4" />
+        {label}
+      </ContextMenuItem>
+    );
+  }
 
   function handleRenameFile(file: FileItem) {
     setRenamingFile(file);
@@ -1156,6 +1327,10 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
 
   const handleRenameConfirm = async () => {
     if (renamingFile && newFileName.trim()) {
+      if (hasOpenEditor(renamingFile)) {
+        notify.warning(t('filePanel.dialog.closeEditorFirst'));
+        return;
+      }
       try {
         const oldPath = currentPath === '/' ? `/${renamingFile.name}` : `${currentPath}/${renamingFile.name}`;
         const newPath = currentPath === '/' ? `/${newFileName}` : `${currentPath}/${newFileName}`;
@@ -1199,37 +1374,21 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     }));
   };
 
-  const handleNewFile = async () => {
-    const fileName = prompt(t('fileBrowser.toast.enterFileName'));
-    if (fileName) {
-      try {
-        const filePath = currentPath === '/' ? `/${fileName}` : `${currentPath}/${fileName}`;
-        await invoke<boolean>('create_file', {
-          connectionId,
-          path: filePath,
-          content: ''
-        });
-        notify.success(t('fileBrowser.toast.fileCreated', { name: fileName }));
-        void loadFiles();
-      } catch (error) {
-        console.error('Failed to create file:', error);
-        notify.error(t('fileBrowser.toast.fileCreateFailed'), {
-          description: error instanceof Error ? error.message : t('fileBrowser.toast.fileCreateFailedDesc'),
-        });
-      }
-    }
-  };
-
   const handleDuplicateFile = async (file: FileItem) => {
-    const newName = `${file.name}_copy`;
+    const dot = file.type === 'file' ? file.name.lastIndexOf('.') : -1;
+    const hasExtension = dot > 0 && dot < file.name.length - 1;
+    const stem = hasExtension ? file.name.slice(0, dot) : file.name;
+    const extension = hasExtension ? file.name.slice(dot) : '';
+    const existingNames = new Set(files.map(entry => entry.name));
+    let newName = `${stem}_copy${extension}`;
+    for (let n = 2; existingNames.has(newName); n += 1) {
+      newName = `${stem}_copy_${n}${extension}`;
+    }
     try {
-      const sourcePath = file.path;
-      const destPath = currentPath === '/' ? `/${newName}` : `${currentPath}/${newName}`;
-      
       await invoke<boolean>('copy_file', {
         connectionId,
-        sourcePath: sourcePath,
-        destPath: destPath
+        sourcePath: file.path,
+        destPath: pasteDestination(parentPath(file.path), newName),
       });
       
       notify.success(t('fileBrowser.toast.duplicated', { name: file.name, newName }));
@@ -1237,7 +1396,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     } catch (error) {
       console.error('Failed to duplicate file:', error);
       notify.error(t('fileBrowser.toast.duplicateFailed'), {
-        description: error instanceof Error ? error.message : t('fileBrowser.toast.duplicateFailedDesc'),
+        description: fileOperationError(error, t('fileBrowser.toast.duplicateFailedDesc')),
       });
     }
   };
@@ -1260,87 +1419,15 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     if (!isConnected || paths.length === 0) return;
     try {
       // Stat each path in parallel so we know which are files vs directories.
-      const stats = await Promise.all(
-        paths.map((p) =>
-          invoke<LocalPathStat>("stat_local_path", { path: p }),
-        ),
-      );
-
-      // Recurse each dropped directory in parallel to gather entries.
-      const directoryEntries = await Promise.all(
-        stats.map(async (s, idx) => {
-          if (!s.is_directory) return undefined;
-          try {
-            return await invoke<LocalRecursiveUploadEntry[]>(
-              "list_local_files_recursive",
-              { path: paths[idx], excludePatterns: [] },
-            );
-          } catch (err) {
-            console.error(
-              `list_local_files_recursive(${paths[idx]}) failed:`,
-              err,
-            );
-            return [];
-          }
-        }),
-      );
-
-      const dropped: DroppedPathStat[] = paths.map((p, i) => ({
-        path: p,
-        stat: stats[i],
-        entries: directoryEntries[i] ?? undefined,
-      }));
-
-      const plan = buildMixedDropUploadPlan(dropped, currentPath);
-
-      // Create remote directories in order (depth-first). Shell quoting is
-      // handled on the Rust side; failures are accumulated and reported.
-      let createdDirectoryCount = 0;
-      const dirErrors: string[] = [];
-      for (const remoteDirectory of plan.directories) {
-        try {
-          await invoke<boolean>("create_directory", {
-            connectionId,
-            path: remoteDirectory,
-          });
-          createdDirectoryCount += 1;
-        } catch (err) {
-          dirErrors.push(
-            `${remoteDirectory}: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
+      const { items, skipped } = await planDroppedUploads(paths, currentPath);
+      if (items.length) {
+        dispatchTransfer({ type: "ENQUEUE", items: items.map(item => ({ ...item, connectionId })) });
+        notify.info(t('transferQueue.queuedCount', { count: items.length }));
       }
-
-      if (dirErrors.length > 0) {
-        notify.warning(t('fileBrowser.toast.dirCreationFailed', { count: dirErrors.length }), {
-          description: dirErrors.slice(0, 3).join("\n"),
+      if (skipped.length) {
+        notify.warning(t('fileBrowser.toast.droppedPathsSkipped', { count: skipped.length }), {
+          description: skipped.slice(0, 3).join("\n"),
         });
-      }
-
-      if (plan.items.length > 0) {
-        dispatchTransfer({
-          type: "ENQUEUE",
-          items: plan.items.map((item) => ({ ...item, connectionId })),
-        });
-        notify.info(
-          t('fileBrowser.toast.queuedUploadToPath', { count: plan.items.length, path: currentPath }) +
-            (createdDirectoryCount > 0
-              ? "; " + t('fileBrowser.toast.createdRemoteFolders', { count: createdDirectoryCount })
-              : ""),
-        );
-      } else if (dirErrors.length === 0 && plan.skipped.length === 0) {
-        // Nothing to upload — refresh the listing in case folders were created.
-        void loadFiles();
-        if (createdDirectoryCount > 0) {
-          notify.info(t('fileBrowser.toast.createdRemoteFolders', { count: createdDirectoryCount }));
-        }
-      }
-
-      if (plan.skipped.length > 0) {
-        notify.warning(
-          t('fileBrowser.toast.droppedPathsSkipped', { count: plan.skipped.length }),
-          { description: plan.skipped.slice(0, 3).map((s) => s.path).join("\n") },
-        );
       }
     } catch (error) {
       console.error("OS drop handler error:", error);
@@ -1349,7 +1436,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
           error instanceof Error ? error.message : t('fileBrowser.toast.dropUploadFailedDesc'),
       });
     }
-  }, [connectionId, currentPath, isConnected, loadFiles]);
+  }, [connectionId, currentPath, isConnected, dispatchTransfer, t]);
 
   const { isDragOver: isDraggingOver, clearDragOver } = useWebviewFileDrop({
     enabled: isConnected,
@@ -1407,9 +1494,15 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     return sortDirection === 'asc' ? comparison : -comparison;
   });
 
+  const clearFileSelection = () => {
+    setSelectedFiles(new Set());
+    lastSelectedIndexRef.current = null;
+  };
+
   // Reset the Shift+Click range anchor whenever the visible list changes
-  // (files, search, or sort), so stale indexes never mis-select rows.
-  useEffect(() => {
+  // (files, search, or sort), before the rows become interactive. A passive
+  // effect can run after the first click and erase the newly chosen anchor.
+  useLayoutEffect(() => {
     lastSelectedIndexRef.current = null;
   }, [files, searchTerm, sortField, sortDirection]);
 
@@ -1439,9 +1532,9 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   }
 
   return (
-    <div className={`h-full flex flex-col bg-background border-t border-border ${resizingColumn ? 'cursor-col-resize select-none' : ''}`}>
+    <div ref={browserRef} data-shortcut-scope="files" className={`h-full flex flex-col bg-background ${resizingColumn ? 'cursor-col-resize select-none' : ''}`}>
       {/* File Browser Toolbar */}
-      <div className="relative z-10 py-2">
+      <div className="relative z-10">
         <div className="flex flex-wrap items-center gap-1 border-b border-border bg-sidebar px-2 py-1.5 text-xs">
           {/* Back */}
           <Button
@@ -1482,7 +1575,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
             size="icon"
             className="h-7 w-7 shrink-0 rounded-md"
             title={t('fileBrowser.toolbar.home')}
-            onClick={() => navigateTo('/home')}
+            onClick={() => navigateTo(homeResolvedFor === connectionId ? homePath : '/home')}
           >
             <Home className="h-3.5 w-3.5" />
           </Button>
@@ -1511,6 +1604,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                 value={editPathValue}
                 onChange={(e) => setEditPathValue(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === 'Enter') handlePathSubmit();
                   if (e.key === 'Escape') setIsEditingPath(false);
                 }}
@@ -1566,7 +1660,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
 
           <div className="mx-1 h-4 w-px shrink-0 bg-border/60" />
 
-          <Button variant="ghost" size="sm" className="h-7 shrink-0 rounded-md px-2" title={t('fileBrowser.toolbar.newFolder')} onClick={handleCreateFolder}>
+          <Button variant="ghost" size="sm" className="h-7 shrink-0 rounded-md px-2" title={t('fileBrowser.toolbar.newFolder')} onClick={(event) => openCreateDialog('folder', event.currentTarget)}>
             <FolderPlus className="h-3.5 w-3.5" />
           </Button>
           <Button variant="ghost" size="sm" className="h-7 shrink-0 rounded-md px-2" title={t('fileBrowser.toolbar.uploadFiles')} onClick={handleUpload}>
@@ -1575,6 +1669,15 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
           <Button variant="ghost" size="sm" className="h-7 shrink-0 rounded-md px-2" title={t('fileBrowser.toolbar.uploadFolder')} onClick={handleUploadFolder}>
             <FolderUp className="h-3.5 w-3.5" />
           </Button>
+          <Button
+            variant="ghost" size="sm" className="h-7 shrink-0 rounded-md px-2"
+            title={pasteLabel} aria-label={pasteLabel}
+            disabled={!canPasteHere}
+            onClick={() => { void handlePasteFiles(currentPath); }}
+          >
+            <ClipboardPaste className="h-3.5 w-3.5" />
+            {t('fileBrowser.contextMenu.paste')}
+          </Button>
 
           <div className="mx-1 h-4 w-px shrink-0 bg-border/60" />
 
@@ -1582,7 +1685,8 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
             <Input
               placeholder={t('fileBrowser.searchFiles')}
               aria-label={t('fileBrowser.searchFiles')}
-              value={searchTerm}
+              data-file-filter
+                  value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               className="h-7 border-input bg-background text-xs shadow-none placeholder:text-muted-foreground/70 focus-visible:bg-background"
             />
@@ -1607,7 +1711,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       </div>
 
       {/* File List + Directory Tree */}
-      <div className="min-h-0 flex-1 pb-2">
+      <div className="min-h-0 flex-1">
         <ResizablePanelGroup
           direction="horizontal"
           autoSaveId="integrated-file-browser-split"
@@ -1631,6 +1735,16 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
               initialScrollTop={treeInitialScrollTop}
               onSaveState={handleSaveTreeState}
               onSaveScroll={handleSaveTreeScroll}
+              refreshPaths={treeRefresh?.connectionId === connectionId ? treeRefresh.paths : undefined}
+              renderContextMenu={path => (
+                <ContextMenuContent>
+                  <ContextMenuItem onSelect={() => navigateTo(path)}>
+                    <Folder className="h-4 w-4" />
+                    {t('fileBrowser.contextMenu.openFolder')}
+                  </ContextMenuItem>
+                  {pasteMenuItem(path, t('fileBrowser.contextMenu.pasteIntoFolder'))}
+                </ContextMenuContent>
+              )}
             />
           </ResizablePanel>
 
@@ -1640,7 +1754,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
           <ResizablePanel id="ssh-file-list" order={2} defaultSize={78} minSize={40}>
             <div
               ref={dropZoneRef}
-              className="relative flex flex-col h-full overflow-hidden rounded-md border border-border bg-card"
+              className="relative flex flex-col h-full overflow-hidden rounded-md ring-1 ring-inset ring-border bg-card"
               // Required on Linux/WebKit2GTK: without preventDefault the browser
               // never signals "drop accepted", so Tauri's native drop signal
               // never fires. Also suppresses the browser's default file-open
@@ -1757,10 +1871,21 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                 </div>
               </div>
 
-              <div className={`flex-1 transition-opacity duration-150 ${showLoadingOverlay && files.length > 0 ? 'opacity-40' : ''}`}>
                 <ContextMenu>
                   <ContextMenuTrigger asChild>
-                    <div className="min-h-full py-1" data-columns-container>
+                    <div
+                      ref={fileListRef}
+                      className={`flex-1 py-1 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring transition-opacity duration-150 ${showLoadingOverlay && files.length > 0 ? 'opacity-40' : ''}`}
+                      data-columns-container
+                      role="region"
+                      aria-label={t('fileBrowser.fileList')}
+                      tabIndex={0}
+                      onClick={event => {
+                        if (!(event.target instanceof Element) || !event.currentTarget.contains(event.target) || event.target.closest('[data-file-path]')) return;
+                        event.currentTarget.focus({ preventScroll: true });
+                        clearFileSelection();
+                      }}
+                    >
                       {/* Initial loading indicator */}
                       {isLoading && files.length === 0 && (
                         <div className="flex flex-col items-center justify-center h-40 gap-2">
@@ -1769,26 +1894,27 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                         </div>
                       )}
                       {/* File Rows */}
-                      {sortedFiles.length === 0 && !isLoading && searchTerm && (
-                        <div className="flex flex-col items-center justify-center py-16 gap-2 text-muted-foreground/60">
-                          <SearchX className="h-8 w-8" />
-                          <span className="text-xs">{t('fileBrowser.empty.noResults')}</span>
+                      {actualItemCount === 0 && !isLoading && (
+                        <div className="flex flex-col items-center justify-center py-6 gap-2 text-muted-foreground">
+                          {searchTerm ? <SearchX className="h-6 w-6" /> : <Folder className="h-6 w-6" />}
+                          <span className="text-xs">{t(searchTerm ? 'fileBrowser.empty.noResults' : 'fileBrowser.empty.folder')}</span>
                         </div>
                       )}
                       {sortedFiles.map((file, index) => {
                         const isParent = file.name === '..';
                         const isDir = file.type === 'directory' && !isParent;
                         const isSel = selectedFiles.has(file.name);
+                        const opening = openingFiles.has(`${connectionId}\0${file.path}`);
+                        const editorState = editorStates[`${connectionId}\0${file.path}`];
                         return (
-                        <ContextMenu key={index} onOpenChange={(open) => {
-                          // Clear the right-click selection when the context menu closes (loses focus)
-                          if (!open) {
-                            setSelectedFiles(new Set());
-                          }
-                        }}>
+                        <ContextMenu key={file.path}>
                           <ContextMenuTrigger asChild>
                             <div
-                              className={`select-none flex items-center px-2 py-1 cursor-pointer transition-colors duration-100 rounded-md mx-1 my-px ${
+                              data-file-path={file.path}
+                              tabIndex={0}
+                              aria-label={file.name}
+                              aria-busy={opening}
+                              className={`group/file select-none flex items-center px-2 py-1 cursor-pointer focus-visible:outline-2 focus-visible:outline-ring transition-colors duration-100 rounded-md mx-1 my-px ${
                                 isSel
                                   ? 'bg-accent/80 ring-1 ring-inset ring-accent-foreground/10'
                                   : isParent
@@ -1797,13 +1923,20 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                                       ? 'hover:bg-muted/60'
                                       : 'bg-muted/15 hover:bg-muted/60'
                               }`}
-                              onClick={(e) => handleFileClick(file, e)}
+                              onClick={(e) => { e.currentTarget.focus(); handleFileClick(file, e); }}
+                              onKeyDown={event => {
+                                if (event.target !== event.currentTarget || event.nativeEvent.isComposing || event.keyCode === 229 || event.key !== 'Enter') return;
+                                event.preventDefault(); event.stopPropagation();
+                                if (file.name !== '..') setSelectedFiles(new Set([file.name]));
+                                void handleFileDoubleClick(file);
+                              }}
                               onDoubleClick={() => handleFileDoubleClick(file)}
                               onContextMenu={() => {
                                 // Right-clicking a non-selected row singles it out,
                                 // except the ".." parent row, which is never selectable.
                                 if (file.name !== '..' && !selectedFiles.has(file.name)) {
                                   setSelectedFiles(new Set([file.name]));
+                                  lastSelectedIndexRef.current = index;
                                 }
                               }}
                             >
@@ -1811,18 +1944,28 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                       {getFileIcon(file)}
                       {renamingFile?.name === file.name ? (
                         <Input
+                          aria-label={t('fileBrowser.column.name')}
                           value={newFileName}
                           onChange={(e) => setNewFileName(e.target.value)}
                           onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                             if (e.key === 'Enter') void handleRenameConfirm();
                             if (e.key === 'Escape') handleRenameCancel();
                           }}
+                          onContextMenu={event => event.stopPropagation()}
                           onBlur={handleRenameConfirm}
                           className="text-sm h-6 px-1"
                           autoFocus
                         />
                       ) : (
-                        <span className={`text-[13px] truncate ${isDir ? 'font-medium' : ''}`}>{file.name}</span>
+                        <span className={`overflow-hidden text-ellipsis whitespace-pre text-[13px] ${isDir ? 'font-medium' : ''}`} title={file.name}>{file.name}</span>
+                      )}
+                      {file.type === 'file' && !renamingFile && (<>
+                        {editorState && editorState !== 'closed' && <span className={`shrink-0 text-[10px] ${editorState === 'modified' || editorState === 'error' ? 'text-warning' : 'text-muted-foreground'}`} title={t(`fileBrowser.editor.state.${editorState}`)} aria-label={t(`fileBrowser.editor.state.${editorState}`)}>{editorState === 'modified' ? '●' : editorState === 'saving' ? <Loader2 className="h-3 w-3 animate-spin" /> : editorState === 'error' ? '!' : '↗'}</span>}
+                        <button type="button" className="ml-auto mr-1 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring" aria-label={`${openActionLabel(file)}: ${file.name}`} disabled={opening} onClick={event => { event.stopPropagation(); setSelectedFiles(new Set([file.name])); void handleFileDoubleClick(file); }} onDoubleClick={event => event.stopPropagation()}>
+                          {opening ? <Loader2 className="h-3 w-3 animate-spin" /> : openActionLabel(file)}
+                        </button>
+                      </>
                       )}
                     </div>
                     <div className="text-[11px] font-mono text-muted-foreground truncate text-right pr-2" style={{ width: `${columnWidths.size}px` }}>
@@ -1845,12 +1988,8 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                   {file.type === 'file' && (
                     <>
                       <ContextMenuItem onClick={() => handleFileDoubleClick(file)}>
-                        <Eye className="mr-2 h-4 w-4" />
-                        {t('fileBrowser.contextMenu.open')}
-                      </ContextMenuItem>
-                      <ContextMenuItem onClick={() => handleFileDoubleClick(file)}>
-                        <Edit className="mr-2 h-4 w-4" />
-                        {t('fileBrowser.contextMenu.edit')}
+                        {classifyFileByExtension(file.name) === 'text' ? <Edit className="mr-2 h-4 w-4" /> : <Eye className="mr-2 h-4 w-4" />}
+                        {openActionLabel(file)}
                       </ContextMenuItem>
                       {onOpenInLogMonitor && (
                         <ContextMenuItem onClick={() => {
@@ -1868,16 +2007,21 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                   )}
                   
                   {/* Directory-specific actions */}
-                  {file.type === 'directory' && file.name !== '..' && (
+                  {file.type === 'directory' && (
                     <>
                       <ContextMenuItem onClick={() => handleFileDoubleClick(file)}>
                         <Folder className="mr-2 h-4 w-4" />
                         {t('fileBrowser.contextMenu.openFolder')}
                       </ContextMenuItem>
-                      <ContextMenuItem onClick={() => handleDownloadDirectory(file)}>
-                        <FolderDown className="mr-2 h-4 w-4" />
-                        {t('fileBrowser.contextMenu.downloadDirectory')}
-                      </ContextMenuItem>
+                      {pasteMenuItem(file.path, t('fileBrowser.contextMenu.pasteIntoFolder'))}
+                      {!isParent && (
+                        <ContextMenuItem onClick={() => selectedFiles.size > 1 && selectedFiles.has(file.name)
+                          ? handleDownloadMultiple(files.filter(f => selectedFiles.has(f.name) && f.name !== '..'))
+                          : handleDownloadDirectory(file)}>
+                          <FolderDown className="mr-2 h-4 w-4" />
+                          {t('fileBrowser.contextMenu.downloadDirectory')}
+                        </ContextMenuItem>
+                      )}
                       <ContextMenuSeparator />
                     </>
                   )}
@@ -1885,27 +2029,22 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                   {/* Common actions */}
                   {file.name !== '..' && (
                     <>
-                      <ContextMenuItem onClick={() => handleCopyFiles(selectedFiles.has(file.name) && selectedFiles.size > 1 ? files.filter(f => selectedFiles.has(f.name) && f.name !== '..') : [file])}>
+                      <ContextMenuItem disabled={isLoading} onSelect={() => handleCopyFiles(selectedFiles.has(file.name) && selectedFiles.size > 1 ? files.filter(f => selectedFiles.has(f.name) && f.name !== '..') : [file])}>
                         <Copy className="mr-2 h-4 w-4" />
                         {t('fileBrowser.contextMenu.copy')}
                       </ContextMenuItem>
-                      <ContextMenuItem onClick={() => handleCutFiles(selectedFiles.has(file.name) && selectedFiles.size > 1 ? files.filter(f => selectedFiles.has(f.name) && f.name !== '..') : [file])}>
+                      <ContextMenuItem disabled={isLoading} onSelect={() => handleCutFiles(selectedFiles.has(file.name) && selectedFiles.size > 1 ? files.filter(f => selectedFiles.has(f.name) && f.name !== '..') : [file])}>
                         <Scissors className="mr-2 h-4 w-4" />
                         {t('fileBrowser.contextMenu.cut')}
                       </ContextMenuItem>
-                      {clipboard && (
-                        <ContextMenuItem onClick={handlePasteFiles}>
-                          <ClipboardPaste className="mr-2 h-4 w-4" />
-                          {t('fileBrowser.contextMenu.pasteWithCount', { count: clipboard.files.length })}
-                        </ContextMenuItem>
-                      )}
+                      {file.type === 'file' && clipboard && pasteMenuItem(currentPath, pasteLabel, canPasteHere)}
                       <ContextMenuSeparator />
                       
                       <ContextMenuItem onClick={() => handleRenameFile(file)}>
                         <FileEdit className="mr-2 h-4 w-4" />
                         {t('fileBrowser.contextMenu.rename')}
                       </ContextMenuItem>
-                      <ContextMenuItem onClick={() => handleDuplicateFile(file)}>
+                      <ContextMenuItem disabled={isLoading} onSelect={() => { void handleDuplicateFile(file); }}>
                         <Layers className="mr-2 h-4 w-4" />
                         {t('fileBrowser.contextMenu.duplicate')}
                       </ContextMenuItem>
@@ -1962,25 +2101,17 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
 
                   {/* Empty space context menu */}
                   <ContextMenuContent className="w-48">
-              <ContextMenuItem onClick={handleNewFile}>
+              {pasteMenuItem(currentPath, pasteLabel, canPasteHere)}
+              <ContextMenuSeparator />
+              <ContextMenuItem onSelect={() => openCreateDialog('file', fileListRef.current)}>
                 <File className="mr-2 h-4 w-4" />
                 {t('fileBrowser.contextMenu.newFile')}
               </ContextMenuItem>
-              <ContextMenuItem onClick={handleCreateFolder}>
+              <ContextMenuItem onSelect={() => openCreateDialog('folder', fileListRef.current)}>
                 <FolderPlus className="mr-2 h-4 w-4" />
                 {t('fileBrowser.contextMenu.newFolder')}
               </ContextMenuItem>
               <ContextMenuSeparator />
-              
-              {clipboard && (
-                <>
-                  <ContextMenuItem onClick={handlePasteFiles}>
-                    <ClipboardPaste className="mr-2 h-4 w-4" />
-                    {t('fileBrowser.contextMenu.pasteWithCount', { count: clipboard.files.length })}
-                  </ContextMenuItem>
-                  <ContextMenuSeparator />
-                </>
-              )}
               
               <ContextMenuItem onClick={handleUpload}>
                 <Upload className="mr-2 h-4 w-4" />
@@ -1996,13 +2127,12 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
               </ContextMenuItem>
               <ContextMenuSeparator />
               
-              <ContextMenuItem onClick={() => setSelectedFiles(new Set())}>
+              <ContextMenuItem disabled={selectedFiles.size === 0} onSelect={clearFileSelection}>
                 <X className="mr-2 h-4 w-4" />
                 {t('fileBrowser.clearSelection')}
               </ContextMenuItem>
                   </ContextMenuContent>
                 </ContextMenu>
-              </div>
                 </div>
               </div>
 
@@ -2010,6 +2140,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
               <div className="flex items-center justify-between px-3 py-1 text-[11px] text-muted-foreground border-t border-border bg-muted/20 shrink-0">
                 <span>
                   {t('fileBrowser.status.items', { dirs: statusStats.dirs, files: statusStats.fileCount })}
+                  <span className="ml-3" role="status">{lastSavedFile?.connectionId === connectionId ? t('fileBrowser.editor.saved', { name: lastSavedFile.name }) : t('fileBrowser.editor.openHint')}</span>
                 </span>
                 {selectedFiles.size > 0 && statusStats.selectedSize > 0 && (
                   <span className="text-primary/80">
@@ -2042,6 +2173,14 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
           destPath={directoryTransfer.destinationRoot}
           destinationDirectoryName={directoryTransfer.destinationDirectoryName}
           onComplete={() => {}}
+        />
+      )}
+
+      {createTarget?.connectionId === connectionId && (
+        <RemoteCreateDialog
+          target={createTarget}
+          onCreate={(name) => createRemoteItem(createTarget, name)}
+          onClose={() => setCreateTarget((active) => active === createTarget ? null : active)}
         />
       )}
 

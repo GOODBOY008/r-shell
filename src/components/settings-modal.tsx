@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { notify } from '@/lib/notifications';
+import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from './ui/dialog';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -15,6 +16,7 @@ import {
   Code2,
   Search,
   X,
+  Cloud,
 } from 'lucide-react';
 import {
   TerminalAppearanceSettings,
@@ -25,6 +27,7 @@ import {
 import {
   APP_SETTINGS_CHANGED_EVENT,
   APP_SETTINGS_STORAGE_KEY,
+  SHORTCUT_BINDINGS_VERSION,
   stripRemovedSettingsKeys,
 } from '../lib/keyboard-shortcuts';
 import {
@@ -41,8 +44,10 @@ import {
   DEFAULT_EDITOR_CONFIG,
   type EditorConfig,
 } from '@/lib/editor-config';
+import { getCustomFonts, subscribeCustomFonts, removeCustomFonts, type CustomFont } from '@/lib/custom-fonts';
+import { normalizeFontFamily, EDITOR_FONT_FAMILIES, TERMINAL_FONT_FAMILIES } from '@/lib/font-families';
 import { normalizeUpdateProxy } from '@/lib/update-proxy';
-import { loadConnectionListAppearance, normalizeConnectionListAppearance } from '@/lib/connection-list-appearance';
+import { normalizeConnectionListAppearance } from '@/lib/connection-list-appearance';
 import { isTauri, invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
 import {
@@ -53,20 +58,27 @@ import {
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
 import {
   DEFAULT_SETTINGS,
+  loadSettings,
   SETTINGS_SECTION_IDS,
   type SettingsSectionId,
   type SettingsState,
 } from './settings/shared';
-import { TerminalSection } from './settings/terminal-section';
+import { readLocalShellPath, saveLocalShellPath } from '../lib/local-shell-settings';
+import { LocalShellSetting, TerminalMouseSettings, TerminalSection } from './settings/terminal-section';
+import { useSessionLogs } from '@/lib/use-session-logs';
+import { SessionLogSection } from './settings/session-log-section';
 import { EditorSection } from './settings/editor-section';
 import { ConnectionSection } from './settings/connection-section';
 import { SecuritySection } from './settings/security-section';
 import { InterfaceSection } from './settings/interface-section';
 import { KeyboardSection } from './settings/keyboard-section';
 import { AdvancedSection } from './settings/advanced-section';
-import { getLanguagePreference, changeLanguage } from '@/lib/i18n';
+import { CloudSyncSection } from './settings/cloud-sync-section';
+import { getSyncView, openSyncReview, prepareSync } from '@/lib/config-sync/controller';
+import { AUTO, getLanguagePreference, changeLanguage, applyLanguageFromPreference } from '@/lib/i18n';
 
 interface SettingsModalProps {
+  showLocalShell?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCheckForUpdates?: () => void;
@@ -79,6 +91,7 @@ const SECTION_ICONS: Record<SettingsSectionId, typeof TerminalIcon> = {
   security: Shield,
   interface: Palette,
   keyboard: Keyboard,
+  cloudSync: Cloud,
   advanced: Monitor,
 };
 
@@ -92,15 +105,23 @@ const SECTION_ICONS: Record<SettingsSectionId, typeof TerminalIcon> = {
  * `shortcut-registry`) and Save is blocked while any conflict exists, since
  * the first-match-wins engine would silently shadow a command otherwise.
  */
-export function SettingsModal({ open, onOpenChange, onCheckForUpdates }: SettingsModalProps) {
+export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocalShell }: SettingsModalProps) {
   const { t } = useTranslation();
   // Mirrors formatKeyboardShortcut's platform check: labels must show the
   // keys this machine actually uses (⌘N vs Ctrl+N, ⌃Tab vs Ctrl+Tab).
-  const isMac = typeof navigator !== 'undefined' && navigator.platform.toUpperCase().includes('MAC');
+  const isMac = currentPlatformIsMac();
 
   const [languagePref, setLanguagePref] = useState<string>(() => getLanguagePreference());
+  const sessionLogs = useSessionLogs(open);
+  const [localShellPath, setLocalShellPath] = useState('');
   const [terminalAppearance, setTerminalAppearance] = useState<TerminalAppearanceSettings>(defaultAppearanceSettings);
   const [editorConfig, setEditorConfig] = useState<EditorConfig>(DEFAULT_EDITOR_CONFIG);
+  const catalog = useSyncExternalStore(subscribeCustomFonts, getCustomFonts);
+  const [removedFonts, setRemovedFonts] = useState<CustomFont[]>([]);
+  const fontRemovalHistory = useRef<string[]>([]);
+  const customFonts = catalog.filter(font => !removedFonts.some(removed => removed.id === font.id));
+  const saving = useRef(false);
+  const [isSaving, setIsSaving] = useState(false);
   const [settings, setSettings] = useState<SettingsState>(DEFAULT_SETTINGS);
   const [shortcutOverrides, setShortcutOverrides] = useState<ShortcutOverrides>({});
   const [searchQuery, setSearchQuery] = useState('');
@@ -129,59 +150,53 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates }: Setting
 
   const searching = searchQuery.trim().length > 0;
 
-  // Load settings when modal opens
-  useEffect(() => {
+  // Reload the draft before showing it. Keep the selected section across
+  // ordinary opens and the session log listener active even while closed.
+  const target = !open ? null : showLocalShell ? 'local-shell' : 'settings';
+  const [loadedTarget, setLoadedTarget] = useState<typeof target>(null);
+  if (target !== loadedTarget) {
+    setLoadedTarget(target);
     if (open) {
-      const appearance = loadAppearanceSettings();
-      setTerminalAppearance(appearance);
+      setTerminalAppearance(loadAppearanceSettings());
+      setLocalShellPath(readLocalShellPath() ?? '');
+      if (showLocalShell) setActiveSection('terminal');
       setEditorConfig(loadEditorConfig());
+      setRemovedFonts([]);
       setShortcutOverrides(loadShortcutOverrides());
       setSearchQuery('');
-
-      // Load other settings from localStorage
-      try {
-        const savedSettings = localStorage.getItem(APP_SETTINGS_STORAGE_KEY);
-        if (savedSettings) {
-          const parsed = JSON.parse(savedSettings) as Record<string, unknown>;
-          // Drop fields whose controls no longer exist so saving this session
-          // writes a clean blob instead of resurrecting the removed keys.
-          stripRemovedSettingsKeys(parsed);
-          setSettings(prev => ({ ...prev, ...parsed, ...normalizeConnectionListAppearance(parsed) }));
-        } else {
-          setSettings(prev => ({ ...prev, ...loadConnectionListAppearance() }));
-        }
-      } catch {
-        setSettings(prev => ({ ...prev, ...loadConnectionListAppearance() }));
-      }
-
-      // Load the real autostart state from the OS so the toggle reflects
-      // the actual launch-at-login configuration, not a cached value.
-      // Skip in browser dev mode where the Tauri backend is absent.
-      if (isTauri()) {
-        invoke<UpdateContext>('get_update_context')
-          .then(setUpdateContext)
-          .catch(() => setUpdateContext(null));
-
-        // Current app version shown in the update group (each open re-reads)
-        getVersion()
-          .then(setAppVersion)
-          .catch(() => setAppVersion(null));
-
-        // Each open re-reads the OS state; discard any prior touch flag
-        autostartTouchedRef.current = false;
-        isAutostartEnabled()
-          .then((enabled) => {
-            // A manual toggle made while the query was in flight wins
-            if (!autostartTouchedRef.current) {
-              setSettings(prev => ({ ...prev, autostart: enabled }));
-            }
-          })
-          .catch(() => {
-            // Plugin unavailable — keep stored/default value
-          });
-      }
+      setSettings(loadSettings());
+      setLanguagePref(getLanguagePreference());
     }
-  }, [open]);
+  }
+
+  useEffect(() => {
+    if (!target) return;
+    fontRemovalHistory.current = [];
+    if (!isTauri()) return;
+    let active = true;
+    autostartTouchedRef.current = false;
+
+    invoke<UpdateContext>('get_update_context')
+      .then(context => { if (active) setUpdateContext(context); })
+      .catch(() => { if (active) setUpdateContext(null); });
+
+    getVersion()
+      .then(version => { if (active) setAppVersion(version); })
+      .catch(() => { if (active) setAppVersion(null); });
+
+    // The OS owns the launch-at-login setting. A manual toggle or a new
+    // dialog opened while the query was in flight takes precedence.
+    isAutostartEnabled()
+      .then(enabled => {
+        if (active && !autostartTouchedRef.current) {
+          setSettings(prev => ({ ...prev, autostart: enabled }));
+        }
+      })
+      .catch(() => {
+        // Plugin unavailable — keep stored/default value
+      });
+    return () => { active = false; };
+  }, [target]);
 
   const updateTerminalAppearance = <K extends keyof TerminalAppearanceSettings>(
     key: K,
@@ -206,28 +221,40 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates }: Setting
     });
   };
 
+  const beginFontUpload = () => {
+    const start = fontRemovalHistory.current.length;
+    return (font: CustomFont) => {
+      // A re-import undoes an earlier removal. A later removal in either picker wins.
+      if (fontRemovalHistory.current.includes(font.id, start)) return false;
+      setRemovedFonts(prev => prev.filter(removed => removed.id !== font.id));
+      return true;
+    };
+  };
+
+  const stageFontRemoval = (font: CustomFont) => {
+    fontRemovalHistory.current.push(font.id);
+    setRemovedFonts(prev => [...prev, font]);
+    const terminalValue = normalizeFontFamily(font.value, TERMINAL_FONT_FAMILIES);
+    const editorValue = normalizeFontFamily(font.value, EDITOR_FONT_FAMILIES);
+    setTerminalAppearance(prev => normalizeFontFamily(prev.fontFamily, TERMINAL_FONT_FAMILIES) === terminalValue
+      ? { ...prev, fontFamily: defaultAppearanceSettings.fontFamily } : prev);
+    setEditorConfig(prev => normalizeFontFamily(prev.fontFamily, EDITOR_FONT_FAMILIES) === editorValue
+      ? { ...prev, fontFamily: DEFAULT_EDITOR_CONFIG.fontFamily } : prev);
+  };
+
   const reloadImportedStores = () => {
+    setRemovedFonts([]);
     setTerminalAppearance(loadAppearanceSettings());
     setEditorConfig(loadEditorConfig());
     setShortcutOverrides(loadShortcutOverrides());
-    setSettings(prev => ({ ...prev, ...loadConnectionListAppearance() }));
+    // Launch-at-login is owned by the OS. Importing a cached value must not
+    // overwrite the queried state (or a deliberate unsaved toggle change).
+    setSettings(prev => ({ ...loadSettings(), ...(isTauri() ? { autostart: prev.autostart } : {}) }));
+    setLanguagePref(getLanguagePreference());
+    void applyLanguageFromPreference();
   };
 
-  const handleSave = (): boolean => {
-    // Conflicts are also surfaced by the disabled Save button; keep the
-    // guard here so programmatic callers (Check Now) can't bypass it.
-    if (hasShortcutConflicts) {
-      return false;
-    }
-
-    let updateProxy: string | undefined;
-    try {
-      updateProxy = normalizeUpdateProxy(settings.updateProxy);
-    } catch {
-      notify.error(t('settings.advanced.updateProxyInvalid'));
-      return false;
-    }
-
+  const saveSettings = (updateProxy: string | undefined) => {
     // Apply the launch-at-login preference to the OS (best effort — revert
     // the toggle and warn if the plugin call fails so the UI stays truthful).
     // Skipped in browser dev mode where the Tauri backend is absent.
@@ -275,7 +302,8 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates }: Setting
     })();
 
     // Save terminal appearance settings
-    saveAppearanceSettings(terminalAppearance);
+    if (!saveAppearanceSettings(terminalAppearance)) return false;
+    saveLocalShellPath(localShellPath);
 
     // Save editor config and notify live editors
     saveEditorConfig(editorConfig);
@@ -294,19 +322,85 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates }: Setting
       // moved to a Homebrew install or an older macOS) falls back to stable.
       updateChannel: settings.updateChannel === 'current' && currentChannelEligible ? 'current' : 'stable',
       shortcutBindings: shortcutOverrides,
+      shortcutBindingsVersion: SHORTCUT_BINDINGS_VERSION,
     }));
     window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
-    onOpenChange(false);
     return true;
+  };
+
+  const handleSave = async (afterSave?: () => void) => {
+    // Conflicts are also surfaced by the disabled Save button; keep the
+    // guard here so programmatic callers (Check Now) can't bypass it.
+    if (hasShortcutConflicts || saving.current) {
+      return;
+    }
+
+    let updateProxy: string | undefined;
+    try {
+      updateProxy = normalizeUpdateProxy(settings.updateProxy);
+    } catch {
+      notify.error(t('settings.advanced.updateProxyInvalid'));
+      return;
+    }
+
+    saving.current = true;
+    let errorMessage: 'settings.saveError' | 'fontFamilySelect.removeError' | 'sessionLogs.saveFailed' = 'settings.saveError';
+    try {
+      // A failure writing unrelated preferences or deleting fonts must not
+      // leave capture running. Enabling waits for those saves.
+      if (sessionLogs.pending && !sessionLogs.config?.enabled) {
+        setIsSaving(true);
+        errorMessage = 'sessionLogs.saveFailed';
+        if (!(await sessionLogs.save())) return;
+        errorMessage = 'settings.saveError';
+      }
+      // Drop saved references before deleting the underlying files.
+      if (!saveSettings(updateProxy)) {
+        notify.error(t('settings.saveError'));
+        return;
+      }
+      if (removedFonts.length) {
+        setIsSaving(true);
+        errorMessage = 'fontFamilySelect.removeError';
+        await removeCustomFonts(removedFonts.map(font => font.id));
+        setRemovedFonts([]);
+      }
+      if (sessionLogs.pending && sessionLogs.config?.enabled) {
+        setIsSaving(true);
+        errorMessage = 'sessionLogs.saveFailed';
+        if (!(await sessionLogs.save())) return;
+      }
+    } catch (error) {
+      notify.error(t(errorMessage), { description: String(error) });
+      return;
+    } finally {
+      saving.current = false;
+      setIsSaving(false);
+    }
+    onOpenChange(false);
+    afterSave?.();
+  };
+
+  const handleLanguageChange = async (value: string) => {
+    setLanguagePref(value);
+    const result = await changeLanguage(value);
+    if (result === 'superseded') return;
+    // Settings may have reopened and read the old preference while the pack loaded.
+    setLanguagePref(result === 'applied' ? value : getLanguagePreference());
+    if (result === 'failed') notify.error(t('settings.language.loadFailed'));
   };
 
   const handleReset = () => {
     if (confirm(t('settings.resetConfirm'))) {
       // Reset terminal appearance, editor config, and shortcut overrides
       setTerminalAppearance(defaultAppearanceSettings);
+      setRemovedFonts([]);
+      setLocalShellPath('');
+      sessionLogs.reset();
       setEditorConfig(DEFAULT_EDITOR_CONFIG);
       setShortcutOverrides({});
       setSettings(DEFAULT_SETTINGS);
+      void handleLanguageChange(AUTO);
 
       // Resetting is a deliberate change — don't let a pending OS query undo it
       if (settings.autostart) {
@@ -320,17 +414,35 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates }: Setting
 
   const renderSection = (section: SettingsSectionId) => {
     switch (section) {
+      case 'cloudSync':
+        return <CloudSyncSection query={searchQuery} onSync={() => {
+          void handleSave(() => {
+            // Let the settings dialog unmount before opening a sync review.
+            setTimeout(() => { if (getSyncView().preview) openSyncReview(); else void prepareSync(true); }, 100);
+          });
+        }} />;
       case 'terminal':
         return (
-          <TerminalSection
-            appearance={terminalAppearance}
-            onChange={updateTerminalAppearance}
-            query={searchQuery}
-          />
+          <>
+            <LocalShellSetting path={localShellPath} onChange={setLocalShellPath} query={searchQuery} />
+            <TerminalMouseSettings settings={settings} onChange={updateSetting} query={searchQuery} />
+            <SessionLogSection logs={sessionLogs} query={searchQuery} />
+            <TerminalSection
+              customFonts={customFonts}
+              onRemoveFont={stageFontRemoval}
+              beginFontUpload={beginFontUpload}
+              appearance={terminalAppearance}
+              onChange={updateTerminalAppearance}
+              query={searchQuery}
+            />
+          </>
         );
       case 'editor':
         return (
           <EditorSection
+            customFonts={customFonts}
+            onRemoveFont={stageFontRemoval}
+            beginFontUpload={beginFontUpload}
             config={editorConfig}
             onChange={setEditorConfig}
             query={searchQuery}
@@ -372,10 +484,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates }: Setting
               // Apply theme immediately for instant preview
               applyTheme(value as ThemeMode);
             }}
-            onLanguageChange={(value) => {
-              setLanguagePref(value);
-              void changeLanguage(value);
-            }}
+            onLanguageChange={(value) => { void handleLanguageChange(value); }}
             onAutostartChange={(checked) => {
               autostartTouchedRef.current = true;
               updateSetting('autostart', checked);
@@ -388,6 +497,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates }: Setting
           <KeyboardSection
             overrides={shortcutOverrides}
             onOverrideChange={handleOverrideChange}
+            onResetAll={() => setShortcutOverrides({})}
             query={searchQuery}
           />
         );
@@ -400,11 +510,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates }: Setting
             updateChannel={settings.updateChannel}
             updateProxy={settings.updateProxy}
             onChange={(key, value) => updateSetting(key, value as SettingsState[typeof key])}
-            onSaveAndCheckForUpdates={() => {
-              if (handleSave()) {
-                onCheckForUpdates?.();
-              }
-            }}
+            onSaveAndCheckForUpdates={() => { void handleSave(onCheckForUpdates); }}
             onConfigImported={reloadImportedStores}
             query={searchQuery}
           />
@@ -413,8 +519,8 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates }: Setting
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="inset-0! m-auto! translate-x-0! translate-y-0! w-[min(960px,calc(100vw-2rem))] max-w-none h-[min(760px,calc(100dvh-2rem))] flex flex-col overflow-hidden p-0 gap-0">
+    <Dialog open={open} onOpenChange={next => { if (!saving.current) onOpenChange(next); }}>
+      <DialogContent inert={isSaving} aria-busy={isSaving} className="inset-0! m-auto! translate-x-0! translate-y-0! w-[min(960px,calc(100vw-2rem))] max-w-none h-[min(760px,calc(100dvh-2rem))] flex flex-col overflow-hidden p-0 gap-0">
         <DialogHeader className="px-5 py-5 pr-14 border-b border-border bg-sidebar/50">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-start gap-3">
@@ -507,8 +613,8 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates }: Setting
               {t('common.cancel')}
             </Button>
             <Button
-              onClick={handleSave}
-              disabled={hasShortcutConflicts}
+              onClick={() => { void handleSave(); }}
+              disabled={hasShortcutConflicts || isSaving}
               title={hasShortcutConflicts ? t('settings.shortcuts.conflictSaveBlocked') : undefined}
               className="min-w-[120px]"
             >

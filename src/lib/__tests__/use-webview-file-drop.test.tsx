@@ -92,7 +92,7 @@ function DropZone({
   useEffect(() => {
     if (targetRef.current) patchRect(targetRef.current, rect);
   }, [rect]);
-  const { isDragOver } = useWebviewFileDrop({
+  const { isDragOver, pathCount } = useWebviewFileDrop({
     enabled,
     targetRef,
     onDrop,
@@ -106,6 +106,7 @@ function DropZone({
       ref={targetRef}
       data-testid={label}
       data-drag-over={isDragOver ? "1" : "0"}
+      data-path-count={pathCount ?? undefined}
     />
   );
 }
@@ -138,6 +139,30 @@ describe("useWebviewFileDrop", () => {
     });
 
     expect(getByTestId("zone").getAttribute("data-drag-over")).toBe("0");
+    expect(listenCount).toBe(1);
+  });
+
+  it("keeps the native item count when a drag enters outside a pane and moves inside", () => {
+    const view = render(<DropZone enabled onDrop={vi.fn()} rect={makeRect(10, 20, 100, 100)} />);
+    act(() => fire({ type: "enter", position: { x: 0, y: 0 }, paths: ["/a", "/b"] }));
+    act(() => fire({ type: "over", position: { x: 30, y: 40 } }));
+    expect(view.getByTestId("zone").dataset.pathCount).toBe("2");
+    act(() => fire({ type: "leave" }));
+    expect(view.getByTestId("zone").dataset.pathCount).toBeUndefined();
+  });
+
+  it("uses the new drop callback without replacing the subscription during a drag", () => {
+    const original = vi.fn();
+    const replacement = vi.fn();
+    const rect = makeRect(0, 0, 100, 100);
+    const view = render(<DropZone enabled onDrop={original} rect={rect} />);
+    const payload = { position: { x: 10, y: 10 }, paths: ["/tmp/example"] };
+    act(() => fire({ type: "enter", ...payload }));
+    view.rerender(<DropZone enabled onDrop={replacement} rect={rect} />);
+    expect(view.getByTestId("zone").dataset.dragOver).toBe("1");
+    act(() => fire({ type: "drop", ...payload }));
+    expect(original).not.toHaveBeenCalled();
+    expect(replacement).toHaveBeenCalledExactlyOnceWith(payload.paths);
     expect(listenCount).toBe(1);
   });
 

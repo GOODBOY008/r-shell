@@ -1,5 +1,4 @@
 use anyhow::Result;
-use russh::keys::*;
 use russh::*;
 use russh_sftp::client::SftpSession;
 use serde::{Deserialize, Serialize};
@@ -16,12 +15,16 @@ pub struct SftpConfig {
     pub port: u16,
     pub username: String,
     pub auth_method: SftpAuthMethod,
+    #[serde(default)]
+    pub options: Option<crate::ssh::JumpConnectionOptions>,
     /// Optional SSH jump host (bastion) to route the connection through.
     pub tunnel: Option<TunnelConfig>,
     /// Host-key policy for this connection and its jump host (`AcceptNew`
     /// names the one hop it applies to).
     #[serde(default)]
     pub host_key_policy: HostKeyPolicy,
+    #[serde(default)]
+    pub require_known_host_key: bool,
     /// TCP/SSH handshake timeout in seconds — from the Settings "Connection
     /// Timeout" slider. `None` keeps the backend default (10 s).
     #[serde(default = "default_sftp_connect_timeout")]
@@ -32,17 +35,7 @@ fn default_sftp_connect_timeout() -> u64 {
     10
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type")]
-pub enum SftpAuthMethod {
-    Password {
-        password: String,
-    },
-    PublicKey {
-        key_path: String,
-        passphrase: Option<String>,
-    },
-}
+pub type SftpAuthMethod = crate::ssh::AuthMethod;
 
 /// A single file/directory entry returned from directory listings.
 /// Used by both local and remote (SFTP/FTP) file operations.
@@ -124,6 +117,7 @@ pub struct StandaloneSftpClient {
     /// Connection configuration, kept so bulk transfers can dial additional
     /// independent SSH connections (parallel segmented transfer).
     config: Option<SftpConfig>,
+    extra_connections: crate::ssh::login::Expansion,
 }
 
 /// Authenticate a freshly connected session per `config` — shared by
@@ -139,7 +133,10 @@ async fn authenticate_sftp_session(
     session: &mut client::Handle<Client>,
     config: &SftpConfig,
 ) -> Result<()> {
-    let timeout = auth_timeout_for(config.connect_timeout);
+    let timeout = crate::ssh::auth_timeout_for_method(
+        auth_timeout_for(config.connect_timeout),
+        &config.auth_method,
+    );
     tokio::time::timeout(timeout, authenticate_sftp_session_inner(session, config))
         .await
         .map_err(|_| {
@@ -154,124 +151,75 @@ async fn authenticate_sftp_session_inner(
     session: &mut client::Handle<Client>,
     config: &SftpConfig,
 ) -> Result<()> {
-    let authenticated = match &config.auth_method {
-        SftpAuthMethod::Password { password } => session
-            .authenticate_password(&config.username, password)
-            .await
-            .map_err(|e| anyhow::anyhow!("SFTP password authentication failed: {}", e))?,
-        SftpAuthMethod::PublicKey {
-            key_path,
-            passphrase,
-        } => {
-            return crate::ssh::authenticate_with_key_files(
-                session,
-                &config.username,
-                key_path,
-                passphrase.as_deref(),
-            )
-            .await;
-        }
-    };
-
-    if !authenticated.success() {
-        return Err(anyhow::anyhow!(
-            "SFTP authentication failed. Please check your credentials."
-        ));
-    }
-    Ok(())
+    crate::ssh::authenticate_session(
+        session,
+        &config.username,
+        &config.auth_method,
+        auth_timeout_for(config.connect_timeout),
+        None,
+    )
+    .await
 }
 
+fn sftp_transport_config(config: &SftpConfig, window_size: u32) -> client::Config {
+    let options = config.options.clone().unwrap_or_default();
+    let mut transport = crate::ssh::SshClient::build_russh_client_config(&crate::ssh::SshConfig {
+        host: config.host.clone(),
+        port: config.port,
+        username: config.username.clone(),
+        auth_method: config.auth_method.clone(),
+        terminal_only: false,
+        tunnel: config.tunnel.clone(),
+        proxy: None,
+        compression: options.compression,
+        keepalive_interval: options.keepalive_interval,
+        keepalive_max: options.keepalive_max,
+        host_key_policy: config.host_key_policy.clone(),
+        require_known_host_key: config.require_known_host_key,
+        connect_timeout: config.connect_timeout,
+        x11: None,
+    });
+    transport.window_size = window_size;
+    transport
+}
+
+// `new` and the transfer helpers are covered by the unit tests; the
+// connection-manager path only calls `connect`, so keep the surface quiet.
+#[cfg_attr(not(test), allow(dead_code))]
 impl StandaloneSftpClient {
     pub fn new() -> Self {
         Self {
             session: None,
             sftp: None,
             config: None,
+            extra_connections: Default::default(),
         }
     }
 
     /// Establish an SSH connection, authenticate, and open the SFTP subsystem.
     pub async fn connect(config: &SftpConfig) -> Result<Self> {
-        let ssh_config = client::Config {
-            preferred: russh::Preferred {
-                key: std::borrow::Cow::Borrowed(crate::ssh::PREFERRED_HOST_KEY_ALGOS),
-                ..russh::Preferred::DEFAULT
-            },
-            // The "SFTP" connection type transfers over this session, so it
-            // needs the same large receive window as the terminal-oriented
-            // connections — see crate::ssh::CHANNEL_WINDOW_SIZE.
-            window_size: crate::ssh::CHANNEL_WINDOW_SIZE,
-            ..client::Config::default()
-        };
+        let ssh_config = sftp_transport_config(config, crate::ssh::CHANNEL_WINDOW_SIZE);
         // Floor at 1 s so a zero/garbage value from the settings can't time
         // out instantly.
         let connection_timeout = Duration::from_secs(config.connect_timeout.max(1));
 
-        let (handler, host_key_error) =
-            Client::new(
-                &config.host,
-                config.port,
-                config.host_key_policy.clone(),
-                crate::ssh::fresh_x11_registry(),
-            );
-        let mut ssh_session = if let Some(tunnel) = &config.tunnel {
-            // Route through an SSH jump host, then run the target handshake
-            // over the tunneled channel.
-            let stream = crate::ssh::connect_via_ssh_tunnel(
-                tunnel,
-                &config.host,
-                config.port,
-                connection_timeout,
-                config.host_key_policy.clone(),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("SFTP SSH tunnel failed: {e}"))?;
-            tokio::time::timeout(
-                connection_timeout,
-                client::connect_stream(Arc::new(ssh_config), stream, handler),
-            )
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "SFTP connection timed out after {} seconds. Please check the host and network.",
-                    connection_timeout.as_secs()
-                )
-            })?
-            .map_err(|e| {
-                host_key_error.explain_or(anyhow::anyhow!(
-                    "Failed to connect to {}:{}: {}",
-                    config.host,
-                    config.port,
-                    e
-                ))
-            })?
-        } else {
-            tokio::time::timeout(
-                connection_timeout,
-                client::connect(
-                    Arc::new(ssh_config),
-                    (&config.host[..], config.port),
-                    handler,
-                ),
-            )
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "SFTP connection timed out after {} seconds. Please check the host and network.",
-                    connection_timeout.as_secs()
-                )
-            })?
-            .map_err(|e| {
-                host_key_error.explain_or(anyhow::anyhow!(
-                    "Failed to connect to {}:{}: {}",
-                    config.host,
-                    config.port,
-                    e
-                ))
-            })?
-        };
+        let (mut ssh_session, _) = crate::ssh::dial_ssh(
+            ssh_config,
+            &config.host,
+            config.port,
+            None,
+            config.host_key_policy.clone(),
+            config.require_known_host_key,
+            config.tunnel.as_ref(),
+            None,
+            crate::ssh::fresh_x11_registry(),
+            connection_timeout,
+            None,
+        )
+        .await?;
 
         authenticate_sftp_session(&mut ssh_session, config).await?;
+        crate::ssh::login::authenticated(None)?;
 
         let session = Arc::new(ssh_session);
 
@@ -283,6 +231,7 @@ impl StandaloneSftpClient {
         Ok(Self {
             session: Some(session),
             sftp: Some(sftp),
+            extra_connections: crate::ssh::login::expansion(),
             config: Some(SftpConfig {
                 host_key_policy: config.host_key_policy.after_connect(),
                 ..config.clone()
@@ -293,7 +242,7 @@ impl StandaloneSftpClient {
     /// Sessions for a large-file upload: the main session plus as many
     /// extra independently-dialed SSH connections as the transfer wants
     /// (see [`crate::sftp_transfer::upload_stream_target`]). Tunnelled
-    /// configurations dial nothing.
+    /// configurations rebuild the same authenticated hop chain.
     pub(crate) async fn prepare_upload_transfer_sessions(
         &self,
         local_path: &str,
@@ -348,51 +297,32 @@ impl StandaloneSftpClient {
         let Some(config) = &self.config else {
             return Vec::new();
         };
-        if config.tunnel.is_some() || count == 0 {
+        if count == 0 {
             return Vec::new();
         }
         let timeout = Duration::from_secs(config.connect_timeout.max(1));
         let dials = (0..count).map(|_| {
-            let ssh_config = Arc::new(client::Config {
-                preferred: russh::Preferred {
-                    key: std::borrow::Cow::Borrowed(crate::ssh::PREFERRED_HOST_KEY_ALGOS),
-                    ..russh::Preferred::DEFAULT
-                },
-                window_size,
-                ..client::Config::default()
-            });
-            let (handler, host_key_error) =
-                Client::new(
-                &config.host,
-                config.port,
-                config.host_key_policy.clone(),
-                crate::ssh::fresh_x11_registry(),
-            );
-            let host = config.host.clone();
+            let ssh_config = sftp_transport_config(config, window_size);
             async move {
-                let mut session = tokio::time::timeout(
+                let (mut session, _) = crate::ssh::dial_ssh(
+                    ssh_config,
+                    &config.host,
+                    config.port,
+                    None,
+                    config.host_key_policy.clone(),
+                    config.require_known_host_key,
+                    config.tunnel.as_ref(),
+                    None,
+                    crate::ssh::fresh_x11_registry(),
                     timeout,
-                    client::connect(ssh_config, (&host[..], config.port), handler),
+                    None,
                 )
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "extra session connect timed out after {}s",
-                        timeout.as_secs()
-                    )
-                })?
-                .map_err(|e| {
-                    host_key_error
-                        .explain_or(anyhow::anyhow!("extra session connect failed: {}", e))
-                })?;
+                .await?;
                 authenticate_sftp_session(&mut session, config).await?;
                 Ok::<_, anyhow::Error>(Arc::new(session))
             }
         });
-        let raced = tokio::select! {
-            results = futures::future::join_all(dials) => results,
-            _ = cancel.cancelled() => return Vec::new(),
-        };
+        let raced = self.extra_connections.collect(cancel, dials).await;
         raced
             .into_iter()
             .filter_map(|r| match r {
@@ -410,6 +340,7 @@ impl StandaloneSftpClient {
     }
 
     pub async fn disconnect(&mut self) -> Result<()> {
+        self.config.take();
         // Drop SFTP session first
         self.sftp.take();
         // Disconnect SSH session

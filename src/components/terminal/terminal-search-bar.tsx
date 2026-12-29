@@ -1,13 +1,13 @@
 import React, { useState, useCallback, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import { SearchAddon } from '@xterm/addon-search';
+import type { SearchAddon } from '@xterm/addon-search';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 
 import { ChevronUp, ChevronDown, X, CaseSensitive, Regex } from 'lucide-react';
 
 interface TerminalSearchBarProps {
-  searchAddon: SearchAddon;
+  searchAddonRef: React.RefObject<Pick<SearchAddon, 'findNext' | 'findPrevious'> | null>;
   visible: boolean;
   focusTrigger: number;
   onClose: () => void;
@@ -20,13 +20,11 @@ export interface TerminalSearchState {
   regex: boolean;
 }
 
-export function TerminalSearchBar({ searchAddon, visible, focusTrigger, onClose, onSearchStateChange }: TerminalSearchBarProps) {
+export function TerminalSearchBar({ searchAddonRef, visible, focusTrigger, onClose, onSearchStateChange }: TerminalSearchBarProps) {
   const { t } = useTranslation();
   const [query, setQuery] = useState('');
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [useRegex, setUseRegex] = useState(false);
-  const [_currentIndex, _setCurrentIndex] = useState(0);
-  const [_totalMatches, _setTotalMatches] = useState(0);
   const inputRef = React.useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -57,7 +55,8 @@ export function TerminalSearchBar({ searchAddon, visible, focusTrigger, onClose,
   }, [visible, focusTrigger]);
 
   const performSearch = useCallback((direction: 'next' | 'previous' = 'next') => {
-    if (!query) return;
+    const searchAddon = searchAddonRef.current;
+    if (!query || !searchAddon) return;
 
     const searchOptions = {
       caseSensitive,
@@ -76,7 +75,7 @@ export function TerminalSearchBar({ searchAddon, visible, focusTrigger, onClose,
     } else {
       console.log('No match found');
     }
-  }, [query, caseSensitive, useRegex, searchAddon]);
+  }, [query, caseSensitive, useRegex, searchAddonRef]);
 
   const handleSearch = useCallback((e: React.FormEvent) => {
     e.preventDefault();
@@ -84,33 +83,20 @@ export function TerminalSearchBar({ searchAddon, visible, focusTrigger, onClose,
   }, [performSearch]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       onClose();
-    } else if (e.key === 'Enter') {
-      if (e.shiftKey) {
-        performSearch('previous');
-      } else {
-        performSearch('next');
-      }
+    } else if (e.key === 'F3' || (e.key === 'Enter' && e.shiftKey)) {
       e.preventDefault();
-    } else if (e.key === 'F3') {
-      if (e.shiftKey) {
-        performSearch('previous');
-      } else {
-        performSearch('next');
-      }
-      e.preventDefault();
+      performSearch(e.shiftKey ? 'previous' : 'next');
     }
   }, [onClose, performSearch]);
 
-  // Clear selection when closing
-  useEffect(() => {
-    if (!visible) {
-      setQuery('');
-    }
-  }, [visible]);
-
-  if (!visible) return null;
+  if (!visible) {
+    // Reset only the query. Match options persist when the bar reopens.
+    if (query) setQuery('');
+    return null;
+  }
 
   return (
     <div 
@@ -123,6 +109,8 @@ export function TerminalSearchBar({ searchAddon, visible, focusTrigger, onClose,
         <Input
           ref={inputRef}
           type="text"
+          name="query"
+          aria-label={t('terminalSearchBar.findInTerminal')}
           placeholder={t('terminalSearchBar.findInTerminal')}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -169,11 +157,10 @@ export function TerminalSearchBar({ searchAddon, visible, focusTrigger, onClose,
           </Button>
           
           <Button
-            type="button"
+            type="submit"
             variant="ghost"
             size="icon"
             className="h-8 w-8"
-            onClick={() => performSearch('next')}
             title={t('terminalSearchBar.nextMatch')}
           >
             <ChevronDown className="h-4 w-4" />

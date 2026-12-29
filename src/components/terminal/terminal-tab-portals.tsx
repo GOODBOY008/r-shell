@@ -1,5 +1,7 @@
 import React, {
+  Suspense,
   createContext,
+  lazy,
   useCallback,
   useContext,
   useEffect,
@@ -15,13 +17,27 @@ import { Button } from '../ui/button';
 import { useTerminalGroups } from '../../lib/terminal-group-context';
 import { useTerminalCallbacks } from '../../lib/terminal-callbacks-context';
 import { APP_SETTINGS_CHANGED_EVENT } from '../../lib/keyboard-shortcuts';
-import type { TerminalTab } from '../../lib/terminal-group-types';
+import { ensureCustomFont } from '../../lib/custom-fonts';
+import { loadAppearanceSettings, type TerminalAppearanceSettings } from '../../lib/terminal-config';
+import { isInteractiveTerminalTab, type TerminalTab } from '../../lib/terminal-group-types';
 import { isTerminalTabVisible } from '../../lib/terminal-group-reducer';
 import { ConnectionStorageManager } from '../../lib/connection-storage';
+import { isStreamProtocol } from '../../lib/protocol-config';
+import { desktopTabDisplay } from '../../lib/desktop-connect';
+import type { DesktopScalingMode } from '../../lib/desktop-utils';
+import { SshLoginPanel } from './ssh-login-panel';
 import { PtyTerminal } from '../pty-terminal';
 import { FileBrowserView } from '../file-browser-view';
 import { DesktopViewer } from '../desktop-viewer';
-import { FileEditorView } from '../file-editor-view';
+import { createEditorTab } from '../../lib/editor-tabs';
+import { useEditorTabs } from '../../lib/editor-tabs-context';
+import { DashboardView } from '../dashboard-view';
+
+// The editor owns CodeMirror (~1 MB of chunks). Most sessions never open a
+// file, so load it on first use instead of paying for it at startup.
+const FileEditorView = lazy(() =>
+  import('../file-editor-view').then((module) => ({ default: module.FileEditorView })),
+);
 
 interface TerminalTabPortalContextValue {
   getPortalNode: (tabId: string) => HTMLDivElement;
@@ -53,33 +69,55 @@ function useThemeKey(): number {
   return themeKey;
 }
 
-/**
- * Bumped every time Settings are saved (APP_SETTINGS_CHANGED_EVENT) so
- * terminals re-read the terminal-appearance settings without a remount —
- * previously the value was wired in the prop but never updated by any
- * parent, so appearance changes only applied after reconnect.
- */
-function useAppearanceKey(): number {
-  const [appearanceKey, setAppearanceKey] = useState(0);
+// Read settings (including any wallpaper) once per change for all live tabs.
+function useTerminalAppearance() {
+  const [appearance, setAppearance] = useState(loadAppearanceSettings);
 
   useEffect(() => {
-    const onSettingsChanged = () => setAppearanceKey((key) => key + 1);
+    let revision = 0;
+    const onSettingsChanged = () => {
+      // xterm builds its glyph atlas as soon as the font option changes.
+      const current = ++revision;
+      const next = loadAppearanceSettings();
+      void ensureCustomFont(next.fontFamily).catch(() => {}).then(() => {
+        if (current === revision) setAppearance(next);
+      });
+    };
     window.addEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
-    return () => window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+    return () => {
+      revision++;
+      window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+    };
   }, []);
 
-  return appearanceKey;
+  return appearance;
 }
 
-function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab; themeKey: number; appearanceKey: number }) {
+function TerminalTabContent({ tab, themeKey, appearance }: {
+  tab: TerminalTab;
+  themeKey: number;
+  appearance: TerminalAppearanceSettings;
+}) {
   const { t } = useTranslation();
   const { state, dispatch } = useTerminalGroups();
-  const { onReconnectTab, onDetachTab, failedPendingTabIds } = useTerminalCallbacks();
+  const editorTabs = useEditorTabs();
+  const { onReconnectTab, onDetachTab, onCloseTab, failedPendingTabIds, sshLogin } = useTerminalCallbacks();
+  const login = sshLogin?.displays.get(tab.id);
+  const savedConnectionId = tab.originalConnectionId || tab.id;
   const groupId = state.tabToGroupMap[tab.id];
   const group = groupId ? state.groups[groupId] : undefined;
   const isActive = groupId === state.activeGroupId && group?.activeTabId === tab.id;
   const isVisible = isTerminalTabVisible(state, tab.id);
-  const isTerminal = tab.tabType === undefined || tab.tabType === 'terminal';
+  const isLocal = tab.tabType === 'local-terminal';
+  const isStream = isStreamProtocol(tab.protocol);
+  const isTerminal = isInteractiveTerminalTab(tab);
+  // A restored local shell starts in its visible pane. Once mounted, switching
+  // tabs only hides the portal and must preserve the shell and scrollback.
+  const [localMounted, setLocalMounted] = useState(isLocal && isVisible);
+  if (isLocal && isVisible && !localMounted) setLocalMounted(true);
+  const handleShellName = useCallback((name: string) => {
+    dispatch({ type: 'UPDATE_TAB_NAME', tabId: tab.id, name });
+  }, [dispatch, tab.id]);
   const isViewingTerminal = isVisible && isTerminal && tab.connectionStatus !== 'pending';
 
   // This content owner survives grid host reparenting. A layout-only host remount
@@ -139,52 +177,108 @@ function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab
     [handleReconnect, isActive, tab.connectionStatus, tab.tabType],
   );
 
+  // A stale PTY may report closed after a new login has already started.
+  // A pending pane cannot accept status from the previous PTY generation.
+  const mountedGeneration = useRef<number | undefined>(undefined);
+  useLayoutEffect(() => {
+    mountedGeneration.current = login ? undefined : tab.reconnectCount;
+    return () => { mountedGeneration.current = undefined; };
+  }, [login, tab.reconnectCount]);
   const handleConnectionStatusChange = useCallback(
     (
       connectionId: string,
       status: 'connected' | 'connecting' | 'disconnected' | 'pending',
     ) => {
-      dispatch({ type: 'UPDATE_TAB_STATUS', tabId: connectionId, status });
+      if (mountedGeneration.current === tab.reconnectCount) {
+        dispatch({ type: 'UPDATE_TAB_STATUS', tabId: connectionId, status });
+      }
     },
-    [dispatch],
+    [dispatch, tab.reconnectCount],
   );
+
+  const handleScalingChange = useCallback((mode: DesktopScalingMode) => {
+    try {
+      ConnectionStorageManager.rememberRdpScalingMode(savedConnectionId, mode);
+    } catch (error) {
+      console.warn('Failed to save RDP scaling preference:', error);
+    }
+  }, [savedConnectionId]);
 
   let content: React.ReactNode;
 
-  if (tab.tabType === 'desktop') {
+  if (tab.tabType === 'dashboard') {
+    content = <DashboardView dashboardId={tab.dashboardId ?? ''} visible={isVisible} />;
+  } else if (tab.tabType === 'desktop' && tab.connectionStatus !== 'pending') {
+    const profile = tab.rdpResolution === undefined || tab.rdpScalingMode === undefined
+      ? ConnectionStorageManager.getConnection(savedConnectionId)
+      : undefined;
     content = (
       <DesktopViewer
         connectionId={tab.id}
         connectionName={tab.name}
         host={tab.host}
         protocol={tab.protocol}
-        rdpResolution={tab.rdpResolution ?? ConnectionStorageManager.getConnection(tab.originalConnectionId || tab.id)?.rdpResolution}
+        rdpResolution={tab.rdpResolution ?? profile?.rdpResolution}
+        rdpScalingMode={tab.rdpScalingMode ?? (profile && desktopTabDisplay(profile).rdpScalingMode)}
+        onScalingChange={handleScalingChange}
         isConnected={tab.connectionStatus === 'connected'}
-        onReconnect={handleReconnect}
+        isActive={isActive}
+        onReconnect={onReconnectTab ? automatic => void onReconnectTab(tab.id, automatic) : handleReconnect}
         onDisconnected={() => handleConnectionStatusChange(tab.id, 'disconnected')}
       />
     );
-  } else if (tab.tabType === 'file-browser') {
+  } else if (tab.tabType === 'file-browser' && tab.connectionStatus !== 'pending') {
     content = (
       <FileBrowserView
+        onOpenInEditor={(path, name) => {
+          const editor = createEditorTab({ connectionId: tab.id, savedConnectionId, name: tab.name, host: tab.host,
+            username: tab.username, protocol: tab.protocol, status: tab.connectionStatus }, path, name);
+          dispatch({ type: 'OPEN_EDITOR_TAB', tab: editor });
+          editorTabs?.focusTab(editor.id);
+        }}
         connectionId={tab.id}
         connectionName={tab.name}
         host={tab.host}
         protocol={tab.protocol}
         isConnected={tab.connectionStatus === 'connected'}
+        isActive={isActive}
         onReconnect={handleReconnect}
       />
     );
   } else if (tab.tabType === 'editor' && tab.editorFilePath && tab.editorConnectionId) {
     content = (
-      <FileEditorView
-        connectionId={tab.editorConnectionId}
-        filePath={tab.editorFilePath}
-        fileName={tab.name}
-        isConnected={tab.connectionStatus === 'connected'}
-      />
+      <Suspense
+        fallback={
+          <div className="flex h-full items-center justify-center">
+            <RefreshCw className="h-4 w-4 animate-spin text-muted-foreground" />
+          </div>
+        }
+      >
+        <FileEditorView
+          tabId={tab.id}
+          backTarget={tab.protocol === 'SFTP' || tab.protocol === 'FTP' ? 'files' : 'terminal'}
+          isActive={isActive}
+          host={tab.host}
+          onClose={onCloseTab ? () => onCloseTab(tab.id) : undefined}
+          onBackToTerminal={tab.editorConnectionId && state.tabToGroupMap[tab.editorConnectionId] ? () => {
+            const ownerId = tab.editorConnectionId!;
+            const ownerGroup = state.tabToGroupMap[ownerId];
+            dispatch({ type: 'ACTIVATE_GROUP', groupId: ownerGroup });
+            dispatch({ type: 'ACTIVATE_TAB', groupId: ownerGroup, tabId: ownerId });
+          } : undefined}
+          connectionId={tab.editorConnectionId}
+          filePath={tab.editorFilePath}
+          fileName={tab.name}
+          isConnected={tab.connectionStatus === 'connected'}
+        />
+      </Suspense>
     );
-  } else if (tab.connectionStatus === 'pending') {
+  } else if (isLocal && !isVisible && !localMounted) {
+    content = null;
+  } else if (sshLogin && login && !isStream) {
+    const owner = login.owner ? state.groups[state.tabToGroupMap[login.owner]]?.tabs.find(item => item.id === login.owner) : undefined;
+    content = <SshLoginPanel tab={tab} view={login} login={sshLogin} active={isActive} ownerName={owner?.name} connect={handleReconnect} />;
+  } else if (!isLocal && tab.connectionStatus === 'pending') {
     // A `pending` tab whose latest connect attempt failed is not waiting for
     // anything: offer an explicit Connect action instead of the pulsing
     // placeholder.
@@ -194,14 +288,14 @@ function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab
         <div className="text-center text-muted-foreground space-y-3">
           {hasFailedConnect ? (
             <>
-              <div>{t('app.connectFailedHint')}</div>
+              {tab.tabType !== 'desktop' && <div>{t('app.connectFailedHint')}</div>}
               <Button size="sm" variant="outline" onClick={handleReconnect}>
                 <RefreshCw className="mr-2 h-4 w-4" />
                 {t('app.connectNow')}
               </Button>
             </>
           ) : (
-            <div className="animate-pulse">{t('app.waitingForConnection')}</div>
+            <div className="animate-pulse">{t(isStream ? 'terminalStream.opening' : 'app.waitingForConnection')}</div>
           )}
         </div>
       </div>
@@ -211,15 +305,19 @@ function TerminalTabContent({ tab, themeKey, appearanceKey }: { tab: TerminalTab
       <PtyTerminal
         key={`${tab.id}-${tab.reconnectCount}`}
         connectionId={tab.id}
+        savedConnectionId={isLocal || isStream ? undefined : savedConnectionId}
+        protocol={tab.protocol}
+        localShell={isLocal}
+        onShellName={isLocal ? handleShellName : undefined}
         connectionName={tab.name}
         host={tab.host}
         username={tab.username}
         themeKey={themeKey}
-        appearanceKey={appearanceKey}
+        appearance={appearance}
         isActive={isActive}
         onOutput={!isVisible && !tab.hasUnreadOutput ? handleOutput : undefined}
         onConnectionStatusChange={handleConnectionStatusChange}
-        onDetach={handleDetach}
+        onDetach={isLocal || isStream ? undefined : handleDetach}
       />
     );
   }
@@ -250,7 +348,7 @@ export function TerminalTabPortalProvider({ children }: { children: React.ReactN
   const { state } = useTerminalGroups();
   const [portalNodes] = useState(() => new Map<string, HTMLDivElement>());
   const themeKey = useThemeKey();
-  const appearanceKey = useAppearanceKey();
+  const appearance = useTerminalAppearance();
 
   const allTabs = useMemo(
     () => Object.values(state.groups).flatMap((group) => group.tabs),
@@ -285,7 +383,7 @@ export function TerminalTabPortalProvider({ children }: { children: React.ReactN
       {children}
       {allTabs.map((tab) =>
         createPortal(
-          <TerminalTabContent tab={tab} themeKey={themeKey} appearanceKey={appearanceKey} />,
+          <TerminalTabContent tab={tab} themeKey={themeKey} appearance={appearance} />,
           getPortalNode(tab.id),
           tab.id,
         ),

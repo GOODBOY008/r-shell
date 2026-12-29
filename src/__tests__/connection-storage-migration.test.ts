@@ -11,6 +11,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  ActiveConnectionsManager,
   ConnectionStorageManager,
   markSealFailed,
   clearSealFailed,
@@ -35,6 +36,30 @@ const baseConnection = {
 beforeEach(() => {
   localStorage.clear();
   vi.clearAllMocks();
+});
+
+describe('active session migration', () => {
+  it('restores valid tabs and duplicate links without copying unrelated legacy fields', () => {
+    localStorage.setItem('r-shell-active-sessions', JSON.stringify([
+      { tabId: 't1', sessionId: 'a', order: 4, password: 'secret' },
+      null,
+      { tabId: 't2', sessionId: 'a-copy', order: 0, originalSessionId: 'a' },
+      { tabId: 't3', sessionId: 3, order: 1 },
+      { tabId: 't4', sessionId: 'b', originalSessionId: {} },
+    ]));
+    expect(ActiveConnectionsManager.getActiveConnections()).toEqual([
+      { tabId: 't1', connectionId: 'a', order: 4 },
+      { tabId: 't2', connectionId: 'a-copy', order: 0, originalConnectionId: 'a' },
+      { tabId: 't4', connectionId: 'b', order: 4 },
+    ]);
+    expect(localStorage.getItem('r-shell-active-connections')).not.toContain('secret');
+  });
+
+  it('leaves non-array data alone rather than committing an empty migration', () => {
+    localStorage.setItem('r-shell-active-sessions', '{}');
+    expect(ActiveConnectionsManager.getActiveConnections()).toEqual([]);
+    expect(localStorage.getItem('r-shell-active-connections')).toBeNull();
+  });
 });
 
 describe('connection storage: legacy migration keeps plaintext', () => {

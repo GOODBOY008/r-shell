@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { invoke, isTauri } from '@tauri-apps/api/core';
@@ -11,6 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from './ui/dialog';
+import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { Button } from './ui/button';
 import { Separator } from './ui/separator';
 import { 
@@ -26,9 +27,10 @@ import {
   DropdownMenuLabel
 } from './ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from './ui/tooltip';
-import { ConnectionStorageManager, type ConnectionData } from '@/lib/connection-storage';
-import { formatKeyboardShortcut } from '@/lib/keyboard-shortcuts';
-import { useShortcutBindings } from '@/lib/shortcut-registry';
+import { useRecentConnections, type RecentConnection } from '@/lib/use-recent-connections';
+import { ConnectionProtocolIcon } from './connection-protocol-icon';
+import { formatKeyboardShortcut, focusedFindCommand, terminalShortcutBinding } from '@/lib/keyboard-shortcuts';
+import { useShortcutBindings, type ShortcutCommandId } from '@/lib/shortcut-registry';
 import type { UpdateAnnouncement } from './update-checker';
 import rShellLogo from '@/assets/r-shell-logo.svg';
 import rShellIcon from '@/assets/r-shell-icon.svg';
@@ -42,6 +44,7 @@ import {
   Search, 
   Settings, 
   RefreshCw,
+  RadioTower,
   Download,
   Scissors,
   ArrowRight,
@@ -58,6 +61,7 @@ import {
 } from 'lucide-react';
 
 interface MenuBarProps {
+  onBroadcast?: () => void;
   onNewConnection?: () => void;
   onOpenConnection?: () => void;
   onSaveConnection?: () => void;
@@ -80,11 +84,15 @@ interface MenuBarProps {
   onOpenUpdateDialog?: () => void;
   onNewTab?: () => void;
   onCloneTab?: () => void;
+  onReconnect?: () => void;
+  hasActiveEditor?: boolean;
+  findCommand?: ShortcutCommandId;
   onNextTab?: () => void;
   onPreviousTab?: () => void;
-  onRecentConnectionSelect?: (connection: ConnectionData) => void;
+  onRecentConnectionSelect?: (connection: RecentConnection) => void;
   hasActiveConnection?: boolean;
   hasActiveTerminal?: boolean;
+  hasActiveLocalShell?: boolean;
   canPaste?: boolean;
   // Layout controls (VS Code-style, right-aligned)
   onToggleLeftSidebar?: () => void;
@@ -99,6 +107,7 @@ interface MenuBarProps {
 }
 
 export function MenuBar({
+  onBroadcast,
   onNewConnection,
   onOpenConnection,
   onSaveConnection,
@@ -120,11 +129,15 @@ export function MenuBar({
   onOpenUpdateDialog,
   onNewTab,
   onCloneTab,
+  onReconnect,
+  hasActiveEditor = false,
+  findCommand = 'findInTerminal',
   onNextTab,
   onPreviousTab,
   onRecentConnectionSelect,
   hasActiveConnection = false,
   hasActiveTerminal,
+  hasActiveLocalShell = false,
   canPaste = true,
   onToggleLeftSidebar,
   onToggleRightSidebar,
@@ -137,33 +150,16 @@ export function MenuBar({
   zenMode,
 }: MenuBarProps) {
   const { t } = useTranslation();
-  const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
+  const isMac = useMemo(() => currentPlatformIsMac(), []);
   const formatShortcut = (shortcut: string) => formatKeyboardShortcut(shortcut, isMac);
   // Menu shortcut hints follow the customizable bindings (shortcut registry)
   // so they can never drift from what the engine registers.
   const shortcutBindings = useShortcutBindings();
+  const bindingHint = (id: ShortcutCommandId) => formatShortcut(hasActiveTerminal ? terminalShortcutBinding(id, shortcutBindings, isMac) : shortcutBindings[id]);
+  const [menuFindCommand, setMenuFindCommand] = useState(findCommand);
   const terminalActionsAvailable = hasActiveTerminal ?? hasActiveConnection;
 
-  // Load recent connections
-  const [recentConnections, setRecentConnections] = useState<ConnectionData[]>([]);
-
-  useEffect(() => {
-    // Load recent connections on mount and whenever the component updates
-    const loadRecentConnections = () => {
-      const connections = ConnectionStorageManager.getRecentConnections(5); // Get top 5 recent connections
-      setRecentConnections(connections);
-    };
-
-    loadRecentConnections();
-
-    // Listen for storage changes to update recent connections
-    const handleStorageChange = () => {
-      loadRecentConnections();
-    };
-
-    window.addEventListener('storage', handleStorageChange);
-    return () => window.removeEventListener('storage', handleStorageChange);
-  }, []);
+  const recentConnections = useRecentConnections(5);
 
   const handleDragRegionDoubleClick = useCallback(() => {
     // On non-macOS, data-tauri-drag-region doesn't zoom on double-click, so we do it manually
@@ -185,7 +181,8 @@ export function MenuBar({
 
   return (
     <div
-      className="border-b border-border bg-sidebar min-h-11 py-1.5 flex items-center gap-1"
+      className="relative z-10 border-b border-border bg-sidebar min-h-11 py-1.5 flex items-center gap-1"
+      data-shortcut-menu
       style={{ paddingLeft: isMac ? '80px' : '8px' }}
     >
       <div className="mr-3 flex shrink-0 items-center gap-2 px-2" data-tauri-drag-region>
@@ -204,12 +201,11 @@ export function MenuBar({
           <DropdownMenuItem onClick={onNewConnection}>
             <Plus className="mr-2 h-4 w-4" />
             {t('menuBar.newConnection')}
-            <DropdownMenuShortcut>{formatShortcut(shortcutBindings.newSession)}</DropdownMenuShortcut>
+            <DropdownMenuShortcut>{bindingHint('newSession')}</DropdownMenuShortcut>
           </DropdownMenuItem>
-          <DropdownMenuItem onClick={onOpenConnection}>
+          <DropdownMenuItem onClick={onOpenConnection} disabled={!onOpenConnection}>
             <FolderOpen className="mr-2 h-4 w-4" />
             {t('menuBar.openConnection')}
-            <DropdownMenuShortcut>{formatShortcut('Ctrl+O')}</DropdownMenuShortcut>
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           <DropdownMenuSub>
@@ -225,8 +221,11 @@ export function MenuBar({
                     onClick={() => onRecentConnectionSelect?.(connection)}
                   >
                     <span className="flex items-center gap-2">
+                      <ConnectionProtocolIcon connection={connection} />
                       <span className="font-medium">{connection.name}</span>
-                      <span className="text-xs text-muted-foreground">({connection.username}@{connection.host})</span>
+                      <span className="text-xs text-muted-foreground" dir="ltr">
+                        ({connection.protocol === 'WEB' ? connection.webOrigin : connection.username ? `${connection.username}@${connection.host}` : connection.host})
+                      </span>
                     </span>
                   </DropdownMenuItem>
                 ))
@@ -238,34 +237,28 @@ export function MenuBar({
             </DropdownMenuSubContent>
           </DropdownMenuSub>
           <DropdownMenuSeparator />
-          <DropdownMenuItem onClick={onSaveConnection} disabled={!hasActiveConnection}>
+          <DropdownMenuItem onClick={onSaveConnection} disabled={!hasActiveEditor}>
             <Save className="mr-2 h-4 w-4" />
-            {t('menuBar.saveConnection')}
-            <DropdownMenuShortcut>{formatShortcut('Ctrl+S')}</DropdownMenuShortcut>
-          </DropdownMenuItem>
-          <DropdownMenuItem disabled={!hasActiveConnection}>
-            <Save className="mr-2 h-4 w-4" />
-            {t('menuBar.saveConnectionAs')}
-            <DropdownMenuShortcut>{formatShortcut('Ctrl+Shift+S')}</DropdownMenuShortcut>
+            {t('menuBar.saveFile')}
+            <DropdownMenuShortcut>{formatShortcut(shortcutBindings.saveFile)}</DropdownMenuShortcut>
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           <DropdownMenuItem onClick={onCloseConnection} disabled={!hasActiveConnection}>
             <X className="mr-2 h-4 w-4" />
             {t('menuBar.closeConnection')}
-            <DropdownMenuShortcut>{formatShortcut(shortcutBindings.closeSession)}</DropdownMenuShortcut>
+            <DropdownMenuShortcut>{bindingHint('closeSession')}</DropdownMenuShortcut>
           </DropdownMenuItem>
           {/* Route Exit through the backend quit guard so dirty file-editor
               windows are prompted before the app quits (quit_guard.rs). */}
           <DropdownMenuItem onClick={() => { void invoke('request_app_quit').catch(() => {}); }}>
             <X className="mr-2 h-4 w-4" />
             {t('menuBar.exit')}
-            <DropdownMenuShortcut>{formatShortcut('Ctrl+Q')}</DropdownMenuShortcut>
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
 
       {/* Edit Menu */}
-      <DropdownMenu>
+      <DropdownMenu onOpenChange={open => { if (open) setMenuFindCommand(focusedFindCommand(findCommand)); }}>
         <DropdownMenuTrigger asChild>
           <Button variant="ghost" size="sm">{t('menuBar.edit')}</Button>
         </DropdownMenuTrigger>
@@ -273,28 +266,28 @@ export function MenuBar({
           <DropdownMenuItem onClick={onCopy} disabled={!terminalActionsAvailable || !onCopy}>
             <Copy className="mr-2 h-4 w-4" />
             {t('menuBar.copy')}
-            <DropdownMenuShortcut>{formatShortcut('Ctrl+C')}</DropdownMenuShortcut>
+            <DropdownMenuShortcut>{formatShortcut('Mod+C')}</DropdownMenuShortcut>
           </DropdownMenuItem>
           <DropdownMenuItem onClick={onPaste} disabled={!terminalActionsAvailable || !canPaste || !onPaste}>
             <Clipboard className="mr-2 h-4 w-4" />
             {t('menuBar.paste')}
-            <DropdownMenuShortcut>{formatShortcut('Ctrl+V')}</DropdownMenuShortcut>
+            <DropdownMenuShortcut>{formatShortcut('Mod+V')}</DropdownMenuShortcut>
           </DropdownMenuItem>
           <DropdownMenuItem disabled>
             <Scissors className="mr-2 h-4 w-4" />
             {t('menuBar.cut')}
-            <DropdownMenuShortcut>{formatShortcut('Ctrl+X')}</DropdownMenuShortcut>
+            <DropdownMenuShortcut>{formatShortcut('Mod+X')}</DropdownMenuShortcut>
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           <DropdownMenuItem onClick={onSelectAll} disabled={!terminalActionsAvailable || !onSelectAll}>
             {t('menuBar.selectAll')}
-            <DropdownMenuShortcut>{formatShortcut('Ctrl+A')}</DropdownMenuShortcut>
+            <DropdownMenuShortcut>{formatShortcut('Mod+A')}</DropdownMenuShortcut>
           </DropdownMenuItem>
           <DropdownMenuSeparator />
-          <DropdownMenuItem onClick={onFind} disabled={!terminalActionsAvailable || !onFind}>
+          <DropdownMenuItem onClick={onFind} disabled={!(menuFindCommand === 'findInTerminal' ? terminalActionsAvailable : hasActiveConnection) || !onFind}>
             <Search className="mr-2 h-4 w-4" />
             {t('menuBar.find')}
-            <DropdownMenuShortcut>{formatShortcut('Ctrl+F')}</DropdownMenuShortcut>
+            <DropdownMenuShortcut>{formatShortcut(shortcutBindings[menuFindCommand])}</DropdownMenuShortcut>
           </DropdownMenuItem>
           <DropdownMenuItem onClick={onFindNext} disabled={!terminalActionsAvailable || !onFindNext}>
             <Search className="mr-2 h-4 w-4" />
@@ -310,7 +303,7 @@ export function MenuBar({
           <DropdownMenuItem onClick={onClearScreen} disabled={!terminalActionsAvailable || !onClearScreen}>
             <RefreshCw className="mr-2 h-4 w-4" />
             {t('menuBar.clearScreen')}
-            <DropdownMenuShortcut>{formatShortcut('Ctrl+L')}</DropdownMenuShortcut>
+            <DropdownMenuShortcut>{formatShortcut(shortcutBindings.clearTerminal)}</DropdownMenuShortcut>
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
@@ -415,12 +408,12 @@ export function MenuBar({
           <DropdownMenuItem onClick={onNewTab}>
             <Plus className="mr-2 h-4 w-4" />
             {t('menuBar.newTab')}
-            <DropdownMenuShortcut>{formatShortcut('Ctrl+T')}</DropdownMenuShortcut>
+            <DropdownMenuShortcut>{bindingHint('newSession')}</DropdownMenuShortcut>
           </DropdownMenuItem>
           <DropdownMenuItem onClick={onCloneTab} disabled={!hasActiveConnection}>
             <Copy className="mr-2 h-4 w-4" />
             {t('menuBar.duplicateTab')}
-            <DropdownMenuShortcut>{formatShortcut('Ctrl+D')}</DropdownMenuShortcut>
+            <DropdownMenuShortcut>{formatShortcut(shortcutBindings.duplicateSession)}</DropdownMenuShortcut>
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           <DropdownMenuItem onClick={onNextTab} disabled={!hasActiveConnection}>
@@ -434,14 +427,10 @@ export function MenuBar({
             <DropdownMenuShortcut>{formatShortcut(shortcutBindings.previousTab)}</DropdownMenuShortcut>
           </DropdownMenuItem>
           <DropdownMenuSeparator />
-          <DropdownMenuItem disabled={!hasActiveConnection}>
+          <DropdownMenuItem onClick={onReconnect} disabled={!hasActiveConnection || hasActiveEditor || !onReconnect}>
             <RefreshCw className="mr-2 h-4 w-4" />
-            {t('menuBar.reconnect')}
-            <DropdownMenuShortcut>F5</DropdownMenuShortcut>
-          </DropdownMenuItem>
-          <DropdownMenuItem disabled={!hasActiveConnection}>
-            <X className="mr-2 h-4 w-4" />
-            {t('menuBar.disconnect')}
+            {hasActiveLocalShell ? t('localShell.restart') : t('menuBar.reconnect')}
+            <DropdownMenuShortcut>{formatShortcut(shortcutBindings.reconnect)}</DropdownMenuShortcut>
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
@@ -507,6 +496,16 @@ export function MenuBar({
             </Tooltip>
           )}
 
+          {onBroadcast && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={onBroadcast} aria-label={t('terminalBroadcast.title')}>
+                  <RadioTower className="size-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{t('terminalBroadcast.title')}</TooltipContent>
+            </Tooltip>
+          )}
           <Separator orientation="vertical" className="h-4 mx-1" />
 
           <Tooltip>
@@ -520,7 +519,7 @@ export function MenuBar({
             <TooltipContent className="flex items-center gap-2">
               <span>{t(leftSidebarVisible ? 'common.hide' : 'common.show')} {t('menuBar.toggleConnectionManager')}</span>
               <kbd className="rounded border border-border bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground">
-                {formatShortcut(shortcutBindings.toggleLeftSidebar)}
+                {bindingHint('toggleLeftSidebar')}
               </kbd>
             </TooltipContent>
           </Tooltip>
@@ -536,7 +535,7 @@ export function MenuBar({
             <TooltipContent className="flex items-center gap-2">
               <span>{t(bottomPanelVisible ? 'common.hide' : 'common.show')} {t('menuBar.toggleFileBrowser')}</span>
               <kbd className="rounded border border-border bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground">
-                {formatShortcut(shortcutBindings.toggleBottomPanel)}
+                {bindingHint('toggleBottomPanel')}
               </kbd>
             </TooltipContent>
           </Tooltip>
@@ -552,7 +551,7 @@ export function MenuBar({
             <TooltipContent className="flex items-center gap-2">
               <span>{t(rightSidebarVisible ? 'common.hide' : 'common.show')} {t('menuBar.toggleMonitorPanel')}</span>
               <kbd className="rounded border border-border bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground">
-                {formatShortcut(shortcutBindings.toggleRightSidebar)}
+                {bindingHint('toggleRightSidebar')}
               </kbd>
             </TooltipContent>
           </Tooltip>
@@ -573,7 +572,7 @@ export function MenuBar({
             <TooltipContent className="flex items-center gap-2">
               <span>{t('menuBar.toggleZenMode')}</span>
               <kbd className="rounded border border-border bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground">
-                {formatShortcut(shortcutBindings.toggleZenMode)}
+                {bindingHint('toggleZenMode')}
               </kbd>
             </TooltipContent>
           </Tooltip>

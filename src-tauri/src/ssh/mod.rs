@@ -1,5 +1,18 @@
+pub mod auto_auth;
+#[cfg(all(test, unix))]
+mod bitwarden_e2e;
+pub(crate) mod forwarding;
+pub(crate) mod monitor;
+pub(crate) mod passphrase_store;
+mod signatures;
+use signatures::{SignaturePreferences, Signer};
+#[cfg(test)]
+mod ssh_import_e2e;
+
 use crate::proxy::ProxyConfig;
+use crate::ssh_config::AddressFamily;
 use anyhow::Result;
+use forwarding::RemoteForwards;
 use russh::client::{ChannelOpenHandle, Msg, Session};
 use russh::keys::*;
 use russh::*;
@@ -8,13 +21,21 @@ use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+mod pty;
+pub use pty::{PtyEnd, PtyRead, PtySession};
+pub(crate) mod auth_prompt;
+mod auth_transport;
+pub(crate) mod login;
+#[cfg(test)]
+mod login_tests;
+pub(crate) mod remote_shell;
 
 /// Preferred host-key algorithms advertised to the server, ordered from most to
 /// least preferred.  The legacy `ssh-rsa` (SHA-1) entry is kept so that older
@@ -52,15 +73,41 @@ pub static PREFERRED_HOST_KEY_ALGOS: &[Algorithm] = &[
 /// (`sftp_client::StandaloneSftpClient::connect`).
 pub(crate) const CHANNEL_WINDOW_SIZE: u32 = 32 * 1024 * 1024;
 
-const BASH_VERSION_PROBE: &str = r#"printf '__RSHELL_BASH_VERSION__%s' "${BASH_VERSION-}""#;
+const SHELL_VERSION_PROBE: &str = r#"printf '__RSHELL_BASH_VERSION__%s' "${BASH_VERSION-}"; printf '__RSHELL_ZSH_VERSION__%s' "${ZSH_VERSION-}""#;
+const TMUX_PROBE: &str =
+    r#"sh -c 'test -z "$TMUX" && command -v tmux >/dev/null && echo __RSHELL_TMUX__'"#;
+const TMUX_MARKER: &str = "__RSHELL_TMUX__";
+
+/// Accept only an opaque, device-generated token. Connection names, hosts,
+/// usernames and arbitrary shell commands must never reach the exec request.
+fn tmux_command(token: &str) -> Option<String> {
+    if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    // -A atomically attaches or creates without detaching other clients.
+    // Recover a login shell even if tmux failed after the availability probe.
+    Some(format!(
+        r#"sh -c 'tmux new-session -A -s rshell-{token} || exec "${{SHELL:-/bin/sh}}" -l'"#
+    ))
+}
+
 const BASH_VERSION_MARKER: &str = "__RSHELL_BASH_VERSION__";
-const BASH_SHELL_INTEGRATION_PREFIX: &str = r#" stty echo; __rshell_report_cwd(){ local p=${PWD//%/%25}; p=${p// /%20}; p=${p//#/%23}; p=${p//\?/%3F}; printf '\033]7;file://%s%s\033\\' "${HOSTNAME:-localhost}" "$p"; }; "#;
-const BASH_SHELL_INTEGRATION_SUFFIX: &str = "printf '\\r\\033[2K'\n";
+const ZSH_VERSION_MARKER: &str = "__RSHELL_ZSH_VERSION__";
+// In zsh substitution patterns, an unescaped leading % or # anchors the match.
+const SHELL_INTEGRATION_PREFIX: &str = r#" stty echo; __rshell_report_cwd(){ local p=${PWD//\%/%25}; p=${p// /%20}; p=${p//\#/%23}; p=${p//\?/%3F}; printf '\033]7;file://%s%s\033\\' "${HOSTNAME:-localhost}" "$p"; }; "#;
+const SHELL_INTEGRATION_SUFFIX: &str = "printf '\\r\\033[2K'\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct BashVersion {
     pub(crate) major: u32,
     pub(crate) minor: u32,
+}
+
+/// Login shell family that supports the OSC 7 cwd integration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteShell {
+    Bash(BashVersion),
+    Zsh,
 }
 
 pub(crate) fn bash_version_from_probe(output: &str) -> Option<BashVersion> {
@@ -69,6 +116,22 @@ pub(crate) fn bash_version_from_probe(output: &str) -> Option<BashVersion> {
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
     Some(BashVersion { major, minor })
+}
+
+pub(crate) fn zsh_version_from_probe(output: &str) -> Option<&str> {
+    let version = output.rsplit_once(ZSH_VERSION_MARKER)?.1.trim();
+    let version = version.split_whitespace().next()?;
+    (!version.is_empty()).then_some(version)
+}
+
+/// Detect Bash or zsh from the combined version probe. Bash is checked first
+/// so a shell that exports both variables (unusual, but possible) keeps the
+/// Bash integration.
+pub(crate) fn remote_shell_from_probe(output: &str) -> Option<RemoteShell> {
+    if let Some(version) = bash_version_from_probe(output) {
+        return Some(RemoteShell::Bash(version));
+    }
+    zsh_version_from_probe(output).map(|_| RemoteShell::Zsh)
 }
 
 pub(crate) fn bash_shell_integration_command(version: BashVersion) -> Vec<u8> {
@@ -80,9 +143,26 @@ pub(crate) fn bash_shell_integration_command(version: BashVersion) -> Vec<u8> {
 
     format!(
         "{}{}{}",
-        BASH_SHELL_INTEGRATION_PREFIX, prompt_command, BASH_SHELL_INTEGRATION_SUFFIX
+        SHELL_INTEGRATION_PREFIX, prompt_command, SHELL_INTEGRATION_SUFFIX
     )
     .into_bytes()
+}
+
+/// zsh has no `PROMPT_COMMAND`; the standard hook array is `precmd_functions`,
+/// which zsh runs before every prompt regardless of the prompt theme.
+pub(crate) fn zsh_shell_integration_command() -> Vec<u8> {
+    format!(
+        "{}precmd_functions+=(__rshell_report_cwd); {}",
+        SHELL_INTEGRATION_PREFIX, SHELL_INTEGRATION_SUFFIX
+    )
+    .into_bytes()
+}
+
+pub(crate) fn shell_integration_command(shell: RemoteShell) -> Vec<u8> {
+    match shell {
+        RemoteShell::Bash(version) => bash_shell_integration_command(version),
+        RemoteShell::Zsh => zsh_shell_integration_command(),
+    }
 }
 
 /// Compression algorithms to advertise, ordered so zlib is preferred over none.
@@ -109,6 +189,9 @@ pub struct SshConfig {
     pub port: u16,
     pub username: String,
     pub auth_method: AuthMethod,
+    /// A menu gateway accepts only a PTY, independently of the login method.
+    #[serde(default)]
+    pub terminal_only: bool,
     /// Enable zlib compression negotiation (default: false, matching the UI/OpenSSH).
     pub compression: bool,
     /// Keepalive interval in seconds. `None` disables keepalive.
@@ -124,6 +207,9 @@ pub struct SshConfig {
     /// names the one hop it applies to).
     #[serde(default)]
     pub host_key_policy: HostKeyPolicy,
+    /// Require an already trusted key for the target, independently of Settings.
+    #[serde(default)]
+    pub require_known_host_key: bool,
     /// TCP/SSH handshake timeout in seconds. `None` in the request keeps the
     /// historical hard-coded default; the Settings "Connection Timeout"
     /// slider overrides it per launch.
@@ -133,6 +219,27 @@ pub struct SshConfig {
     /// (backwards compatible via serde default).
     #[serde(default)]
     pub x11: Option<crate::x11::X11Config>,
+}
+
+impl SshConfig {
+    /// Compare the complete route, credentials and transport settings. Only the
+    /// UI attempt nonce is irrelevant to an already authenticated transport.
+    /// Keep this value transient: it contains credentials and must not be logged.
+    pub(crate) fn reuse_key(&self) -> Result<serde_json::Value> {
+        fn clear_attempt(auth: &mut AuthMethod) {
+            if let AuthMethod::AutoKey { options } = auth {
+                options.attempt_id.clear();
+            }
+        }
+        let mut config = self.clone();
+        clear_attempt(&mut config.auth_method);
+        let mut hop = config.tunnel.as_mut();
+        while let Some(tunnel) = hop {
+            clear_attempt(&mut tunnel.auth_method);
+            hop = tunnel.via.as_deref_mut();
+        }
+        Ok(serde_json::to_value(config)?)
+    }
 }
 
 fn default_connect_timeout() -> u64 {
@@ -153,33 +260,77 @@ pub(crate) fn auth_timeout_for(connect_timeout_secs: u64) -> Duration {
     Duration::from_secs(connect_timeout_secs.max(MIN_AUTH_TIMEOUT_SECS))
 }
 
+/// Upper bound on keyboard-interactive prompt rounds. Bastions with a password
+/// plus a one-time code use one or two; more than that is a server loop.
+const MAX_KEYBOARD_INTERACTIVE_ROUNDS: usize = 4;
+
+/// Agent-backed logins may wait on the user approving the request in a
+/// password manager (Bitwarden, 1Password), so they get a longer deadline.
+pub(crate) fn auth_timeout_for_method(timeout: Duration, method: &AuthMethod) -> Duration {
+    match method {
+        AuthMethod::AutoKey { options } if auto_auth::uses_agent(options) => {
+            timeout.max(auto_auth::AGENT_APPROVAL_TIMEOUT)
+        }
+        _ => timeout,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum AuthMethod {
+    ManagedKey {
+        id: String,
+        revision: u64,
+        #[serde(skip)]
+        runtime: Option<crate::managed_keys::ManagedAuth>,
+    },
+    AutoKey {
+        options: auto_auth::AutoKeyOptions,
+    },
     Password {
         password: String,
     },
+    /// Ask the server for challenges directly. Answers are scoped to one round.
+    KeyboardInteractive,
     PublicKey {
         key_path: String,
         passphrase: Option<String>,
     },
 }
 
+/// The connection and endpoint that the authentication challenge belongs to.
+#[derive(Clone)]
+pub(crate) struct AuthPromptContext {
+    pub(super) sink: auth_prompt::PromptSink,
+    watch: Option<auth_transport::Watch>,
+    pub(super) host: String,
+    pub(super) port: u16,
+}
+
 /// An intermediate SSH server (jump host / bastion) used to tunnel the SSH
 /// connection to its final target.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TunnelConfig {
+    #[serde(default)]
+    pub via: Option<Box<TunnelConfig>>,
+    #[serde(default)]
+    pub options: Option<JumpConnectionOptions>,
     pub host: String,
     pub port: u16,
     pub username: String,
     pub auth_method: AuthMethod,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct SshSession {
-    pub id: String,
-    pub config: SshConfig,
-    pub connected: bool,
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JumpConnectionOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_family: Option<AddressFamily>,
+    #[serde(default)]
+    pub require_known_host_key: bool,
+    pub connect_timeout: Option<u64>,
+    pub compression: bool,
+    pub keepalive_interval: Option<u64>,
+    pub keepalive_max: Option<u32>,
 }
 
 /// Default hard ceiling for a single non-interactive command. Monitoring
@@ -244,33 +395,18 @@ fn summarize_command(command: &str) -> String {
 
 pub struct SshClient {
     session: Option<Arc<client::Handle<Client>>>,
+    remote_forwards: RemoteForwards,
     /// The configuration this client connected with, kept so bulk transfers
     /// can dial additional independent SSH connections (parallel segmented
     /// upload — bbcp/Globus style). `None` until `connect` succeeds.
     config: Option<SshConfig>,
+    extra_connections: login::Expansion,
     /// X11 dispatcher registry shared with the russh Handler. Populated in
     /// new(); read by create_pty_session to register per-session senders.
     x11_registry: Arc<crate::x11::X11DispatcherRegistry>,
     /// The stored X11 config, captured at connect time so create_pty_session
     /// can read it without the caller re-passing it.
     x11_config: Option<crate::x11::X11Config>,
-}
-
-// PTY session handle for interactive shell
-pub struct PtySession {
-    pub input_tx: mpsc::Sender<Vec<u8>>,
-    pub output_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>>,
-    pub channel_id: ChannelId,
-    /// Sender for resize requests (cols, rows) — forwarded to the SSH channel
-    pub resize_tx: mpsc::Sender<(u32, u32)>,
-    /// Cancellation token — cancelled when this session is torn down.
-    /// The WebSocket reader task should select on this to stop promptly.
-    pub cancel: CancellationToken,
-    /// Set once the PTY output channel has closed because the SSH channel is
-    /// gone (transport dropped). A dead session must never be re-attached:
-    /// its reader errors instantly with "PTY connection closed" and the tab
-    /// would otherwise loop reconnect → reattach → error forever.
-    pub dead: Arc<AtomicBool>,
 }
 
 /// How the server's host key is checked. Set per connection from the
@@ -281,6 +417,8 @@ pub enum HostKeyPolicy {
     /// Verify against known_hosts; record unknown hosts; refuse a changed key.
     #[default]
     Strict,
+    /// OpenSSH StrictHostKeyChecking yes. Verify without modifying known_hosts.
+    KnownHostsOnly,
     /// Like `Strict`, but a changed key of exactly this `host:port` replaces
     /// the recorded one. Sent only after the user confirmed that key in the
     /// "host key changed" dialog; every other hop stays `Strict`.
@@ -314,6 +452,7 @@ pub struct HostKeyChanged {
     pub host: String,
     pub port: u16,
     pub fingerprint: String,
+    pub algorithm: String,
     pub line: usize,
     pub file: String,
 }
@@ -346,13 +485,20 @@ impl HostKeyReport {
     }
 }
 
-/// Where OpenSSH keeps the user's known hosts on every platform, including
-/// Windows (`%USERPROFILE%\.ssh\known_hosts`). Sharing the file means a host
-/// already trusted from the command line needs no new decision here.
-///
-/// Not `russh_keys::check_known_hosts`: on Windows that looks in `~/ssh/`
-/// (no dot), which OpenSSH for Windows does not use.
+// Where OpenSSH keeps the user's known hosts on every platform, including
+// Windows (`%USERPROFILE%\.ssh\known_hosts`). Sharing the file means a host
+// already trusted from the command line needs no new decision here.
+//
+// Not `russh_keys::check_known_hosts`: on Windows that looks in `~/ssh/`
+// (no dot), which OpenSSH for Windows does not use.
+#[cfg(test)]
+tokio::task_local! { static TEST_KNOWN_HOSTS: PathBuf; }
+
 pub fn default_known_hosts_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Ok(path) = TEST_KNOWN_HOSTS.try_with(Clone::clone) {
+        return Some(path);
+    }
     dirs::home_dir().map(|home| home.join(".ssh").join("known_hosts"))
 }
 
@@ -388,6 +534,8 @@ pub(crate) fn forget_known_host_lines(path: &Path, lines: &[usize]) -> std::io::
 pub(crate) enum HostKeyVerdict {
     /// The recorded key for this host:port matches.
     Known,
+    /// A matching key was required but no key was recorded.
+    Unknown,
     /// No key was recorded for this host:port; it has now been recorded
     /// (trust on first use).
     Learned,
@@ -396,20 +544,14 @@ pub(crate) enum HostKeyVerdict {
     Replaced,
 }
 
-/// Verify `key` for `host:port` against the known_hosts file at `path`.
-///
-/// A mismatch — including a host recorded with a key of another type —
-/// surfaces as `russh::keys::Error::KeyChanged { line }`; the caller must
-/// refuse the connection. An unknown host is recorded and accepted, which is
-/// what most GUI clients do; a confirmation prompt can be layered on top later.
-pub(crate) fn verify_host_key(
+/// Check the recorded key without adding or replacing an entry.
+fn check_recorded_host_key(
     host: &str,
     port: u16,
     key: &PublicKey,
     path: &Path,
-    accept_new: bool,
-) -> std::result::Result<HostKeyVerdict, russh::keys::Error> {
-    let checked = match check_known_hosts_path(host, port, key, path) {
+) -> std::result::Result<bool, russh::keys::Error> {
+    match check_known_hosts_path(host, port, key, path) {
         // russh only compares keys of the presented algorithm, so a host
         // recorded with another key type looks unknown. Treat that as a
         // changed key: otherwise an impostor could offer just a key type the
@@ -422,8 +564,71 @@ pub(crate) fn verify_host_key(
             }
         }
         other => other,
+    }
+}
+
+fn reject_revoked_host_key(host: &str, port: u16, key: &PublicKey, path: &Path) -> Result<()> {
+    use anyhow::Context;
+    use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
+    use ssh_key::known_hosts::HostPatterns;
+    use std::io::{BufRead, BufReader};
+
+    // Russh's known_hosts lookup skips marker lines. Check revocations before
+    // accepting an otherwise matching key under StrictHostKeyChecking yes.
+    let file =
+        std::fs::File::open(path).with_context(|| format!("Could not read {}", path.display()))?;
+    let hostname = host.to_ascii_lowercase();
+    let endpoint = if port == 22 {
+        hostname
+    } else {
+        format!("[{hostname}]:{port}")
     };
-    match checked {
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.with_context(|| format!("Could not read {}", path.display()))?;
+        let mut fields = line.split_ascii_whitespace();
+        if fields.next() != Some("@revoked") {
+            continue;
+        }
+        let (Some(patterns), Some(encoded_key)) = (fields.next(), fields.nth(1)) else {
+            continue;
+        };
+        let Ok(revoked) = parse_public_key_base64(encoded_key) else {
+            continue;
+        };
+        if revoked.key_data() != key.key_data() {
+            continue;
+        }
+
+        let matches = match patterns.parse::<HostPatterns>() {
+            Ok(HostPatterns::Patterns(patterns)) => {
+                crate::ssh_config::host_matches(&patterns, &endpoint)
+            }
+            Ok(HostPatterns::HashedName { salt, hash }) => {
+                let hmac = PKey::hmac(&salt)?;
+                let mut signer = Signer::new(MessageDigest::sha1(), &hmac)?;
+                signer.sign_oneshot_to_vec(endpoint.as_bytes())? == hash
+            }
+            Err(_) => continue,
+        };
+        anyhow::ensure!(
+            !matches,
+            "HOST KEY REVOKED for {host}:{port}. The key is marked revoked at line {} of {}.",
+            index + 1,
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Verify a host key, learning it on first use or replacing it after confirmation.
+pub(crate) fn verify_host_key(
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    path: &Path,
+    accept_new: bool,
+) -> std::result::Result<HostKeyVerdict, russh::keys::Error> {
+    match check_recorded_host_key(host, port, key, path) {
         Ok(true) => Ok(HostKeyVerdict::Known),
         Ok(false) => {
             russh::keys::known_hosts::learn_known_hosts_path(host, port, key, path)?;
@@ -448,11 +653,13 @@ pub(crate) fn verify_host_key(
 pub struct Client {
     host: String,
     port: u16,
+    remote_forwards: RemoteForwards,
     /// `None` when the home directory cannot be located; every key is then
     /// refused rather than silently trusted.
     known_hosts: Option<PathBuf>,
     policy: HostKeyPolicy,
     report: HostKeyReport,
+    host_key_check: Option<auth_transport::HostKeyCheck>,
     /// Registry this handler routes inbound X11 channels into. Exactly ONE
     /// handler per connection owns the live registry (the main connection's
     /// handler, which shares `SshClient`'s registry); every other handler
@@ -475,13 +682,7 @@ impl Client {
         policy: HostKeyPolicy,
         x11_registry: Arc<crate::x11::X11DispatcherRegistry>,
     ) -> (Self, HostKeyReport) {
-        Self::with_known_hosts(
-            host,
-            port,
-            default_known_hosts_path(),
-            policy,
-            x11_registry,
-        )
+        Self::with_known_hosts(host, port, default_known_hosts_path(), policy, x11_registry)
     }
 
     /// Handler with an explicit known_hosts location (tests).
@@ -500,7 +701,9 @@ impl Client {
                 known_hosts,
                 policy,
                 report: report.clone(),
+                host_key_check: None,
                 x11_registry,
+                remote_forwards: RemoteForwards::default(),
             },
             report,
         )
@@ -531,6 +734,7 @@ impl client::Handler for Client {
             russh::keys::PublicKeyOrCertificate::Certificate(_) => None,
         };
         async move {
+            let check = self.host_key_check.take();
             let Some(presented) = presented else {
                 tracing::error!(
                     "Server for {}:{} presented a certificate instead of a host key; refusing",
@@ -559,9 +763,36 @@ impl client::Handler for Client {
                 return Ok(false);
             };
             let fingerprint = presented.fingerprint(HashAlg::Sha256).to_string();
-            let accept_new = self.policy.accepts_new_key_for(&self.host, self.port);
-            match verify_host_key(&self.host, self.port, &presented, path, accept_new) {
+            let verdict = if self.policy == HostKeyPolicy::KnownHostsOnly {
+                check_recorded_host_key(&self.host, self.port, &presented, path).map(|known| {
+                    if known {
+                        HostKeyVerdict::Known
+                    } else {
+                        HostKeyVerdict::Unknown
+                    }
+                })
+            } else {
+                let accept_new = self.policy.accepts_new_key_for(&self.host, self.port);
+                verify_host_key(&self.host, self.port, &presented, path, accept_new)
+            };
+            match verdict {
+                Ok(HostKeyVerdict::Known) if self.policy == HostKeyPolicy::KnownHostsOnly => {
+                    match reject_revoked_host_key(&self.host, self.port, &presented, path) {
+                        Ok(()) => Ok(true),
+                        Err(error) => {
+                            self.report.set(HostKeyRejection::Other(error.to_string()));
+                            Ok(false)
+                        }
+                    }
+                }
                 Ok(HostKeyVerdict::Known) => Ok(true),
+                Ok(HostKeyVerdict::Unknown) => {
+                    self.report.set(HostKeyRejection::Other(format!(
+                        "Refusing to connect to {}:{}: StrictHostKeyChecking yes requires an existing matching host key in {}.",
+                        self.host, self.port, path.display()
+                    )));
+                    Ok(false)
+                }
                 Ok(HostKeyVerdict::Learned) => {
                     tracing::info!(
                         "Host key for {}:{} was not in {}; recorded it (trust on first use). Fingerprint: {}",
@@ -583,13 +814,37 @@ impl client::Handler for Client {
                     Ok(true)
                 }
                 Err(russh::keys::Error::KeyChanged { line }) => {
-                    self.report.set(HostKeyRejection::Changed(HostKeyChanged {
+                    let changed = HostKeyChanged {
                         host: self.host.clone(),
                         port: self.port,
                         fingerprint,
+                        algorithm: presented.algorithm().to_string(),
                         line,
                         file: path.display().to_string(),
-                    }));
+                    };
+                    if self.policy != HostKeyPolicy::KnownHostsOnly {
+                        if let Some(check) = check {
+                            let (approve, approved) = tokio::sync::oneshot::channel();
+                            if check.send((changed, approve)).is_err() || approved.await.is_err() {
+                                return Ok(false);
+                            }
+                            // This approval is bound to this exact key and handshake.
+                            // No accept-new policy is retained or forwarded to other hops.
+                            if let Err(error) =
+                                verify_host_key(&self.host, self.port, &presented, path, true)
+                            {
+                                self.report.set(HostKeyRejection::Other(error.to_string()));
+                                return Ok(false);
+                            }
+                            return Ok(true);
+                        }
+                    }
+                    self.report
+                        .set(if self.policy == HostKeyPolicy::KnownHostsOnly {
+                            HostKeyRejection::Other(changed.to_string())
+                        } else {
+                            HostKeyRejection::Changed(changed)
+                        });
                     Ok(false)
                 }
                 Err(e) => {
@@ -606,6 +861,22 @@ impl client::Handler for Client {
                 }
             }
         }
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.remote_forwards
+            .dispatch(connected_address, connected_port, channel, reply)
+            .await;
+        Ok(())
     }
 
     /// Inbound X11 channel (server → client, opened when a remote X client
@@ -656,30 +927,34 @@ impl client::Handler for Client {
     }
 }
 
-/// Authenticate a connected SSH session with the given credentials, returning
-/// an error when the server rejects them.
-///
-/// The deadline is not optional. Everything else in [`SshClient::connect`] is
-/// bounded by the connect timeout, but russh's authenticate calls have no
-/// internal deadline: a server that completes the handshake and then stays
-/// silent on the first userauth request (observed on Windows in issue #220)
-/// parks `wait_recv_reply` forever, so `ssh_connect` never returns and the UI
-/// stays "connecting" until the user clicks Stop. Bounding it turns that into
-/// a normal connect error.
-async fn authenticate_session(
-    session: &mut client::Handle<Client>,
-    username: &str,
-    method: &AuthMethod,
+/// Bound the network exchange separately from any wait for a user's answer.
+async fn auth_exchange<T, E>(
     timeout: Duration,
-) -> Result<()> {
-    tokio::time::timeout(timeout, authenticate(session, username, method))
+    exchange: impl Future<Output = std::result::Result<T, E>>,
+) -> Result<T>
+where
+    E: Into<anyhow::Error>,
+{
+    tokio::time::timeout(timeout, exchange)
         .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "Authentication timed out after {} seconds. The server accepted the connection but never answered the login request. If this host is slow to log in (reverse-DNS or PAM delays), raise the Connection Timeout in Settings.",
-                timeout.as_secs()
-            )
-        })?
+        .map_err(|_| anyhow::anyhow!(
+            "Authentication timed out after {} seconds. The server accepted the connection but never answered the login request. If this host is slow to log in (reverse-DNS or PAM delays), raise the Connection Timeout in Settings.",
+            timeout.as_secs()
+        ))?
+        .map_err(Into::into)
+}
+
+/// A partial success consumes the first factor. Trying a fallback password,
+/// signature or identity now would restart the wrong method.
+fn factor_accepted(result: &client::AuthResult) -> bool {
+    matches!(
+        result,
+        client::AuthResult::Success
+            | client::AuthResult::Failure {
+                partial_success: true,
+                ..
+            }
+    )
 }
 
 /// Public-key login shared by the terminal and SFTP paths.
@@ -693,12 +968,13 @@ pub(crate) async fn authenticate_with_key_files(
     username: &str,
     key_path: &str,
     passphrase: Option<&str>,
-) -> Result<()> {
+) -> Result<client::AuthResult> {
     if !key_path.trim().is_empty() {
         let path = crate::os_keypath::expand_tilde(key_path);
         let key = load_private_key(&path, key_path, passphrase)?;
-        if offer_key(session, username, key, &path).await? {
-            return Ok(());
+        let result = offer_key(session, username, key, &path).await?;
+        if factor_accepted(&result) {
+            return Ok(result);
         }
         return Err(anyhow::anyhow!(
             "Public key authentication failed with key {}. The key may not be authorized on the server.",
@@ -714,15 +990,45 @@ pub(crate) async fn authenticate_with_key_files(
         ));
     }
     let mut tried = Vec::new();
+    let mut signatures = SignaturePreferences::default();
+    let mut pending = std::collections::VecDeque::new();
     for path in &candidates {
-        match load_private_key(path, path, passphrase) {
-            Ok(key) => {
-                if offer_key(session, username, key, path).await? {
-                    return Ok(());
-                }
-                tried.push(format!("{path} (not accepted by the server)"));
+        let key = match load_private_key(path, path, passphrase) {
+            Ok(key) => Arc::new(key),
+            Err(e) => {
+                tried.push(format!("{path} (skipped: {e})"));
+                continue;
             }
-            Err(e) => tried.push(format!("{path} (skipped: {e})")),
+        };
+        let mut offered = Vec::new();
+        let Some(result) = signatures
+            .offer(session, username, Signer::File(&key, path), &mut offered)
+            .await?
+        else {
+            tried.push(format!("{path} (no compatible RSA signature)"));
+            continue;
+        };
+        if factor_accepted(&result) {
+            return Ok(result);
+        }
+        if signatures.has_alternative(&offered) {
+            pending.push_back((key, path, offered));
+        }
+        tried.push(format!("{path} (not accepted by the server)"));
+    }
+    // One turn per identity before trying a different signature for any of them.
+    while let Some((key, path, mut offered)) = pending.pop_front() {
+        let Some(result) = signatures
+            .offer(session, username, Signer::File(&key, path), &mut offered)
+            .await?
+        else {
+            continue;
+        };
+        if factor_accepted(&result) {
+            return Ok(result);
+        }
+        if signatures.has_alternative(&offered) {
+            pending.push_back((key, path, offered));
         }
     }
     Err(anyhow::anyhow!(
@@ -758,79 +1064,250 @@ fn load_private_key(path: &str, shown: &str, passphrase: Option<&str>) -> Result
     })
 }
 
-/// Offer one key. `Ok(false)` means the server rejected it (russh reports that
-/// as a failed AuthResult, not an error). RSA keys go first with rsa-sha2-256,
-/// then legacy `ssh-rsa` (SHA-1) for ancient servers; other key types are
-/// offered once, so trying several keys stays within the server's MaxAuthTries.
+/// A single configured or managed identity has no other candidates to try.
 async fn offer_key(
     session: &mut client::Handle<Client>,
     username: &str,
     key: PrivateKey,
     path: &str,
-) -> Result<bool> {
-    let is_rsa = matches!(key.algorithm(), Algorithm::Rsa { .. });
-    let key = Arc::new(key);
-    let hashes: &[Option<HashAlg>] = if is_rsa {
-        &[Some(HashAlg::Sha256), None]
-    } else {
-        &[Some(HashAlg::Sha256)]
-    };
-    for hash in hashes {
-        let result = session
-            .authenticate_publickey(username, PrivateKeyWithHashAlg::new(key.clone(), *hash))
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!("Public key authentication failed with key {}: {}.", path, e)
-            })?;
-        if result.success() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+) -> Result<client::AuthResult> {
+    offer_key_with_preferences(
+        session,
+        username,
+        key,
+        path,
+        &mut SignaturePreferences::default(),
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("No compatible RSA signature for key {path}"))
 }
 
-async fn authenticate(
+async fn offer_key_with_preferences(
+    session: &mut client::Handle<Client>,
+    username: &str,
+    key: PrivateKey,
+    path: &str,
+    signatures: &mut SignaturePreferences,
+) -> Result<Option<client::AuthResult>> {
+    let key = Arc::new(key);
+    let mut offered = Vec::new();
+    loop {
+        let result = signatures
+            .offer(session, username, Signer::File(&key, path), &mut offered)
+            .await?;
+        if result.as_ref().is_none_or(factor_accepted) || !signatures.has_alternative(&offered) {
+            return Ok(result);
+        }
+    }
+}
+
+pub(crate) async fn authenticate_session(
     session: &mut client::Handle<Client>,
     username: &str,
     method: &AuthMethod,
+    timeout: Duration,
+    prompt: Option<&AuthPromptContext>,
 ) -> Result<()> {
+    login::starting_authentication()?;
     let authenticated = match method {
+        AuthMethod::KeyboardInteractive => {
+            return keyboard_interactive_login(session, username, timeout, prompt).await;
+        }
         AuthMethod::Password { password } => {
-            // A blank password can mean two things: the host has an
-            // empty-password account (PermitEmptyPasswords) or the host needs
-            // no credentials at all (it grants the SSH "none" method). Send
-            // the password request FIRST — servers with an explicit
-            // AuthenticationMethods list disconnect on a "none" probe, and
-            // PermitEmptyPasswords is the common case — then fall back to
-            // "none" only when the blank password is rejected. Non-blank
-            // passwords never send "none".
-            let mut authenticated = session
-                .authenticate_password(username, password)
-                .await
-                .map_err(|e| anyhow::anyhow!("Password authentication failed: {}", e))?;
-            if !authenticated.success() && password.is_empty() {
-                authenticated = session
-                    .authenticate_none(username)
+            auth_exchange(timeout, async {
+                let result = session
+                    .authenticate_password(username, password)
                     .await
-                    .map_err(|e| anyhow::anyhow!("Password authentication failed: {}", e))?;
-            }
-            authenticated
+                    .map_err(|e| anyhow::anyhow!("Password authentication failed: {e}"))?;
+                // Preserve the blank-password / "none" fallback, but never
+                // restart auth after the server has accepted the first factor.
+                if password.is_empty() && !factor_accepted(&result) {
+                    return session
+                        .authenticate_none(username)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Password authentication failed: {e}"));
+                }
+                Ok(result)
+            })
+            .await?
         }
         AuthMethod::PublicKey {
             key_path,
             passphrase,
         } => {
-            return authenticate_with_key_files(session, username, key_path, passphrase.as_deref())
-                .await;
+            auth_exchange(
+                timeout,
+                authenticate_with_key_files(session, username, key_path, passphrase.as_deref()),
+            )
+            .await?
+        }
+        AuthMethod::ManagedKey { id, runtime, .. } => {
+            let mut runtime = runtime
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("MANAGED_KEY_STORAGE"))?;
+            let mut round = None;
+            let (key, remember) = loop {
+                match auth_exchange(timeout, runtime.unlock(id)).await {
+                    Ok(unlocked) => break unlocked,
+                    Err(error) => {
+                        let required = error.downcast::<auto_auth::AuthRequired>()?;
+                        drop(round);
+                        let (reply, verifying) =
+                            auth_prompt::unlock(prompt, username, session, required).await?;
+                        runtime.set_reply(reply);
+                        round = Some(verifying);
+                    }
+                }
+            };
+            let result = auth_exchange(timeout, offer_key(session, username, key, id)).await?;
+            anyhow::ensure!(
+                factor_accepted(&result),
+                "Public key authentication rejected for managed key {id}"
+            );
+            if let Some(passphrase) = remember {
+                runtime.stage(id, passphrase);
+            }
+            result
+        }
+        AuthMethod::AutoKey { options } => {
+            auto_auth::authenticate(
+                session,
+                username,
+                options,
+                auth_timeout_for_method(timeout, method),
+                prompt,
+            )
+            .await?
         }
     };
 
-    if !authenticated.success() {
-        return Err(anyhow::anyhow!(
-            "Authentication failed. Please check your credentials and try again."
-        ));
+    match authenticated {
+        client::AuthResult::Success => Ok(()),
+        client::AuthResult::Failure {
+            partial_success: true,
+            remaining_methods,
+        } => {
+            require_interactive_method(&remaining_methods)?;
+            keyboard_interactive_login(session, username, timeout, prompt).await
+        }
+        client::AuthResult::Failure { .. } => {
+            anyhow::bail!("Authentication failed. Please check your credentials and try again.")
+        }
+    }
+}
+
+// Only proceed with a method the server advertised. Never fall back to
+// passwords or keys that the user did not select for this connection.
+fn require_interactive_method(remaining: &MethodSet) -> Result<()> {
+    if !remaining.contains(&MethodKind::KeyboardInteractive) {
+        let methods: Vec<&str> = remaining.iter().map(Into::into).collect();
+        anyhow::bail!(
+            "The server requires additional authentication. Remaining methods: {}",
+            methods.join(", ")
+        );
     }
     Ok(())
+}
+
+/// Each challenge has a bounded reply wait in the UI. Only the start/respond
+/// exchanges use the network timeout, including the final success or rejection.
+async fn keyboard_interactive_login(
+    session: &mut client::Handle<Client>,
+    username: &str,
+    timeout: Duration,
+    prompt: Option<&AuthPromptContext>,
+) -> Result<()> {
+    let context = prompt.ok_or(auth_prompt::NeedsInput(
+        "The server requires interactive authentication. Start this connection manually to answer its prompts.",
+    ))?;
+    const MAX_USER_RETRIES: usize = 2;
+    (context.sink)(auth_prompt::PromptEvent::Interactive)?;
+    let mut retries = 0;
+    let mut rounds = 0;
+    let mut starts = 0;
+    let limit = || {
+        anyhow::anyhow!(
+            "Keyboard-interactive authentication did not finish after {MAX_KEYBOARD_INTERACTIVE_ROUNDS} rounds."
+        )
+    };
+
+    let mut retry = None;
+    loop {
+        starts += 1;
+        let mut reply = auth_exchange(
+            timeout,
+            session.authenticate_keyboard_interactive_start(username, None),
+        )
+        .await?;
+        drop(retry.take());
+        // A rejection before the first question of this method is terminal,
+        // even if a previous method received an answer.
+        let mut submitted = false;
+        loop {
+            match reply {
+                client::KeyboardInteractiveAuthResponse::Success => return Ok(()),
+                client::KeyboardInteractiveAuthResponse::Failure {
+                    partial_success,
+                    remaining_methods,
+                } => {
+                    if partial_success {
+                        require_interactive_method(&remaining_methods)?;
+                    } else if !submitted
+                        || retries >= MAX_USER_RETRIES
+                        || !remaining_methods.contains(&MethodKind::KeyboardInteractive)
+                    {
+                        anyhow::bail!("Keyboard-interactive authentication failed. Please check your credentials and try again.");
+                    }
+                    // Bounds apply collectively across partial successes, explicit
+                    // retries and prompt-free exchanges. Never offer a dead button.
+                    if starts >= MAX_KEYBOARD_INTERACTIVE_ROUNDS
+                        || rounds >= MAX_KEYBOARD_INTERACTIVE_ROUNDS
+                    {
+                        return Err(limit());
+                    }
+                    if !partial_success {
+                        retry = Some(auth_prompt::retry(context, username, session).await?);
+                        retries += 1;
+                    }
+                    break;
+                }
+                client::KeyboardInteractiveAuthResponse::InfoRequest {
+                    name,
+                    instructions,
+                    prompts,
+                } => {
+                    if rounds >= MAX_KEYBOARD_INTERACTIVE_ROUNDS {
+                        return Err(limit());
+                    }
+                    rounds += 1;
+                    let (answers, _round) = if prompts.is_empty()
+                        && name.is_empty()
+                        && instructions.is_empty()
+                    {
+                        (Vec::new(), None)
+                    } else {
+                        submitted |= !prompts.is_empty();
+                        let fields = prompts
+                            .into_iter()
+                            .map(|field| auth_prompt::AuthPromptField {
+                                prompt: field.prompt,
+                                echo: field.echo,
+                            })
+                            .collect();
+                        let (answers, guard) =
+                            auth_prompt::challenge(context, username, name, instructions, fields)
+                                .await?;
+                        (answers, Some(guard))
+                    };
+                    reply = auth_exchange(
+                        timeout,
+                        session.authenticate_keyboard_interactive_respond(answers),
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
 }
 
 /// A byte stream that relays to the final target through an SSH jump host.
@@ -840,7 +1317,7 @@ async fn authenticate(
 /// connection. Implements `AsyncRead`/`AsyncWrite` by delegating to the channel
 /// so russh's `connect_stream` can run the target SSH handshake over it.
 pub struct SshTunnelStream {
-    _session: client::Handle<Client>,
+    _session: Arc<client::Handle<Client>>,
     stream: ChannelStream<client::Msg>,
 }
 
@@ -875,92 +1352,229 @@ impl AsyncWrite for SshTunnelStream {
 /// Establish an SSH session to the jump host, authenticate, and open a
 /// direct-tcpip channel to the final target. Returns a stream the target SSH
 /// handshake runs over.
-pub async fn connect_via_ssh_tunnel(
+async fn connect_via_ssh_tunnel(
     tunnel: &TunnelConfig,
     host: &str,
     port: u16,
     timeout: Duration,
     policy: HostKeyPolicy,
-) -> Result<SshTunnelStream> {
-    let ssh_config = client::Config {
-        preferred: russh::Preferred {
-            key: std::borrow::Cow::Borrowed(PREFERRED_HOST_KEY_ALGOS),
-            ..russh::Preferred::DEFAULT
-        },
-        // The direct-tcpip channel to the final target carries the whole
-        // tunnelled session; give it the same receive window as a direct
-        // connection so tunnelled SFTP downloads aren't window-capped.
-        window_size: CHANNEL_WINDOW_SIZE,
-        ..client::Config::default()
+    prompt: Option<&AuthPromptContext>,
+) -> Result<(SshTunnelStream, String)> {
+    let options = tunnel.options.clone().unwrap_or_default();
+    let timeout = options
+        .connect_timeout
+        .map(Duration::from_secs)
+        .unwrap_or(timeout);
+    let index = route_depth(tunnel.via.as_deref());
+    let session = if let Some(session) = login::retained(index)? {
+        session
+    } else {
+        let ssh_config = client::Config {
+            preferred: russh::Preferred {
+                key: std::borrow::Cow::Borrowed(PREFERRED_HOST_KEY_ALGOS),
+                compression: std::borrow::Cow::Borrowed(compression_preferences(
+                    options.compression,
+                )),
+                ..russh::Preferred::DEFAULT
+            },
+            keepalive_interval: options.keepalive_interval.map(Duration::from_secs),
+            keepalive_max: options.keepalive_max.unwrap_or(3) as usize,
+            window_size: CHANNEL_WINDOW_SIZE,
+            ..client::Config::default()
+        };
+        // A prompt from this hop is about the hop, not the target: label the
+        // dialog with the endpoint that is actually asking, while the answer
+        // stays addressed to the original connection attempt.
+        let mut hop_prompt = prompt.map(|prompt| AuthPromptContext {
+            watch: None,
+            host: tunnel.host.clone(),
+            port: tunnel.port,
+            sink: prompt.sink.clone(),
+        });
+        let (mut session, _) = Box::pin(dial_ssh(
+            ssh_config,
+            &tunnel.host,
+            tunnel.port,
+            options.address_family,
+            policy,
+            options.require_known_host_key,
+            tunnel.via.as_deref(),
+            None,
+            fresh_x11_registry(),
+            timeout,
+            hop_prompt.as_mut(),
+        ))
+        .await?;
+
+        authenticate_session(
+            &mut session,
+            &tunnel.username,
+            &tunnel.auth_method,
+            auth_timeout_for(timeout.as_secs()),
+            hop_prompt.as_ref(),
+        )
+        .await
+        .map_err(|error| {
+            error.context(format!(
+                "Jump host {}@{}:{} authentication failed",
+                tunnel.username, tunnel.host, tunnel.port
+            ))
+        })?;
+
+        let session = Arc::new(session);
+        login::authenticated(Some(session.clone()))?;
+        session
     };
 
-    // Jump-host outer session: fresh X11 registry, never the target's —
-    // an inbound X11 channel on the tunneled hop must not be routed into
-    // the target connection's dispatcher (cross-session pollution).
-    let (handler, host_key_error) =
-        Client::new(&tunnel.host, tunnel.port, policy, fresh_x11_registry());
-    let mut session = tokio::time::timeout(
+    let username = login::enter(index + 1)?;
+    // Open a direct-tcpip channel through the jump host to the final target.
+    // The originator is our local end and only reported to the server; the
+    // loopback address is the conventional placeholder (as OpenSSH does).
+    let channel = tokio::time::timeout(
         timeout,
-        client::connect(
-            Arc::new(ssh_config),
-            (&tunnel.host[..], tunnel.port),
-            handler,
-        ),
+        session.channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0),
     )
     .await
     .map_err(|_| {
         anyhow::anyhow!(
-            "SSH tunnel connection to {}:{} timed out after {}s. Please check the tunnel host and network connectivity.",
+            "Tunnel channel through {}:{} timed out",
             tunnel.host,
-            tunnel.port,
-            timeout.as_secs()
+            tunnel.port
         )
     })?
     .map_err(|e| {
-        host_key_error.explain_or(anyhow::anyhow!(
-            "Failed to connect to SSH tunnel host {}:{}: {}",
+        anyhow::anyhow!(
+            "Failed to open tunnel to {}:{} through {}:{}: {}",
+            host,
+            port,
             tunnel.host,
             tunnel.port,
             e
-        ))
+        )
     })?;
 
-    authenticate_session(
-        &mut session,
-        &tunnel.username,
-        &tunnel.auth_method,
-        auth_timeout_for(timeout.as_secs()),
-    )
-    .await?;
+    Ok((
+        SshTunnelStream {
+            _session: session,
+            stream: channel.into_stream(),
+        },
+        username,
+    ))
+}
 
-    // Open a direct-tcpip channel through the jump host to the final target.
-    // The originator is our local end and only reported to the server; the
-    // loopback address is the conventional placeholder (as OpenSSH does).
-    let channel = session
-        .channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0)
+fn route_depth(mut tunnel: Option<&TunnelConfig>) -> usize {
+    let mut depth = 0;
+    while let Some(hop) = tunnel {
+        depth += 1;
+        tunnel = hop.via.as_deref();
+    }
+    depth
+}
+
+/// Resolve once within the dial deadline and pass only matching addresses to
+/// TCP. The SSH handler keeps the original hostname for host-key checks.
+async fn connect_ssh_tcp(
+    endpoint: impl tokio::net::ToSocketAddrs,
+    family: Option<AddressFamily>,
+) -> std::io::Result<tokio::net::TcpStream> {
+    use tokio::net::{lookup_host, TcpStream};
+
+    let Some(family) = family else {
+        return TcpStream::connect(endpoint).await;
+    };
+    let addresses: Vec<_> = lookup_host(endpoint)
+        .await?
+        .filter(|addr| family.matches(addr.ip()))
+        .collect();
+    if addresses.is_empty() {
+        let version = match family {
+            AddressFamily::Inet => "IPv4",
+            AddressFamily::Inet6 => "IPv6",
+        };
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("No {version} address available for the SSH jump host"),
+        ));
+    }
+    TcpStream::connect(addresses.as_slice()).await
+}
+
+/// Common transport for terminals, SFTP and additional transfer sessions.
+/// Each handler owns a fresh reverse-forward registry. Only the main SSH
+/// connection retains it, so a jump or transfer session cannot reach a rule
+/// registered on the terminal transport.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dial_ssh(
+    config: client::Config,
+    host: &str,
+    port: u16,
+    address_family: Option<AddressFamily>,
+    policy: HostKeyPolicy,
+    require_known_host_key: bool,
+    tunnel: Option<&TunnelConfig>,
+    proxy: Option<&ProxyConfig>,
+    registry: Arc<crate::x11::X11DispatcherRegistry>,
+    timeout: Duration,
+    prompt: Option<&mut AuthPromptContext>,
+) -> Result<(client::Handle<Client>, RemoteForwards)> {
+    anyhow::ensure!(
+        address_family.is_none() || (tunnel.is_none() && proxy.is_none()),
+        "An SSH address family requires a direct TCP connection"
+    );
+    let endpoint_policy = if require_known_host_key {
+        HostKeyPolicy::KnownHostsOnly
+    } else {
+        policy.clone()
+    };
+    let (handler, report) = Client::new(host, port, endpoint_policy, registry);
+    let remote_forwards = handler.remote_forwards.clone();
+    let config = Arc::new(config);
+    let result = if let Some(tunnel) = tunnel {
+        let (stream, username) =
+            connect_via_ssh_tunnel(tunnel, host, port, timeout, policy, prompt.as_deref()).await?;
+        auth_transport::connect(config, stream, handler, prompt, &username, timeout).await
+    } else if let Some(proxy) = proxy {
+        let username = login::enter(0)?;
+        let stream = crate::proxy::connect_via_proxy(proxy, host, port, timeout).await?;
+        auth_transport::connect(config, stream, handler, prompt, &username, timeout).await
+    } else {
+        let username = login::enter(0)?;
+        let start = tokio::time::Instant::now();
+        let stream = tokio::time::timeout(timeout, connect_ssh_tcp((host, port), address_family))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Connection to {host}:{port} timed out after {} seconds",
+                    timeout.as_secs()
+                )
+            })??;
+        if config.nodelay {
+            if let Err(error) = stream.set_nodelay(true) {
+                tracing::warn!("Failed to set TCP_NODELAY: {error}");
+            }
+        }
+        auth_transport::connect(
+            config,
+            stream,
+            handler,
+            prompt,
+            &username,
+            timeout.saturating_sub(start.elapsed()),
+        )
         .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to open tunnel to {}:{} through {}:{}: {}",
-                host,
-                port,
-                tunnel.host,
-                tunnel.port,
-                e
-            )
-        })?;
-
-    Ok(SshTunnelStream {
-        _session: session,
-        stream: channel.into_stream(),
-    })
+    };
+    result
+        .map(|handle| (handle, remote_forwards))
+        .map_err(|e| report.explain_or(e.context(format!("Failed to connect to {host}:{port}"))))
 }
 
 impl SshClient {
     pub fn new() -> Self {
         Self {
             session: None,
+            remote_forwards: RemoteForwards::default(),
             config: None,
+            extra_connections: Default::default(),
             x11_registry: Arc::new(crate::x11::X11DispatcherRegistry::new()),
             x11_config: None,
         }
@@ -969,7 +1583,7 @@ impl SshClient {
     /// The russh-level client configuration shared by every connection this
     /// client dials (the main one in `connect` and the extra bulk-transfer
     /// connections), so windows/keepalive/limits behave identically.
-    fn build_russh_client_config(config: &SshConfig) -> client::Config {
+    pub(crate) fn build_russh_client_config(config: &SshConfig) -> client::Config {
         let keepalive_interval = config.keepalive_interval.map(Duration::from_secs);
         client::Config {
             preferred: russh::Preferred {
@@ -1000,92 +1614,74 @@ impl SshClient {
         }
     }
 
+    #[cfg(test)]
     pub async fn connect(&mut self, config: &SshConfig) -> Result<()> {
+        self.connect_with_prompt(config, None).await
+    }
+
+    pub(crate) async fn connect_with_prompt(
+        &mut self,
+        config: &SshConfig,
+        sink: Option<auth_prompt::PromptSink>,
+    ) -> Result<()> {
         // X11 semantics (from PR): capture the config for create_pty_session.
         self.x11_config = config.x11.clone();
         let ssh_config = Self::build_russh_client_config(config);
-
         // Connection timeout: configurable via the Settings "Connection
         // Timeout" slider (SshConfig::connect_timeout); floor at 1 s so a
         // zero/garbage value can't time out instantly.
         let connection_timeout = Duration::from_secs(config.connect_timeout.max(1));
 
-        let (handler, host_key_error) = Client::new(
+        let mut prompt = sink.map(|sink| AuthPromptContext {
+            watch: None,
+            sink,
+            host: config.host.clone(),
+            port: config.port,
+        });
+        let (mut ssh_session, remote_forwards) = dial_ssh(
+            ssh_config,
             &config.host,
             config.port,
+            None,
             config.host_key_policy.clone(),
+            config.require_known_host_key,
+            config.tunnel.as_ref(),
+            config.proxy.as_ref(),
             self.x11_registry.clone(),
-        );
-        let mut ssh_session = if let Some(tunnel) = &config.tunnel {
-            // Route the connection through an SSH jump host: connect to the
-            // tunnel host, open a direct-tcpip channel to the final target,
-            // then hand that channel to russh so the target SSH handshake
-            // runs over the tunnel.
-            let stream = connect_via_ssh_tunnel(
-                tunnel,
-                &config.host,
-                config.port,
-                connection_timeout,
-                config.host_key_policy.clone(),
-            )
-            .await
-            .map_err(|e| {
-                // Keep a typed host-key refusal so the UI can offer the dialog.
-                if e.downcast_ref::<HostKeyChanged>().is_some() {
-                    e
-                } else {
-                    anyhow::anyhow!("SSH tunnel failed: {e}")
-                }
-            })?;
-            tokio::time::timeout(
-                connection_timeout,
-                client::connect_stream(Arc::new(ssh_config), stream, handler),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("Connection timed out after {} seconds. Please check the host address and network connectivity.", connection_timeout.as_secs()))?
-            .map_err(|e| host_key_error.explain_or(anyhow::anyhow!("Failed to connect to {}:{}: {}", config.host, config.port, e)))?
-        } else if let Some(proxy) = &config.proxy {
-            // Tunnel through the proxy first, then hand the established stream
-            // to russh so the SSH handshake runs over the tunnel.
-            let stream = crate::proxy::connect_via_proxy(
-                proxy,
-                &config.host,
-                config.port,
-                connection_timeout,
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("Proxy connection failed: {e}"))?;
-            tokio::time::timeout(
-                connection_timeout,
-                client::connect_stream(Arc::new(ssh_config), stream, handler),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("Connection timed out after {} seconds. Please check the host address and network connectivity.", connection_timeout.as_secs()))?
-            .map_err(|e| host_key_error.explain_or(anyhow::anyhow!("Failed to connect to {}:{}: {}", config.host, config.port, e)))?
-        } else {
-            tokio::time::timeout(
-                connection_timeout,
-                client::connect(Arc::new(ssh_config), (&config.host[..], config.port), handler),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("Connection timed out after {} seconds. Please check the host address and network connectivity.", connection_timeout.as_secs()))?
-            .map_err(|e| host_key_error.explain_or(anyhow::anyhow!("Failed to connect to {}:{}: {}", config.host, config.port, e)))?
-        };
+            connection_timeout,
+            prompt.as_mut(),
+        )
+        .await?;
 
-        authenticate_session(
+        if let Err(error) = authenticate_session(
             &mut ssh_session,
             &config.username,
             &config.auth_method,
             auth_timeout_for(config.connect_timeout),
+            prompt.as_ref(),
         )
-        .await?;
-
+        .await
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                ssh_session.disconnect(Disconnect::ByApplication, "", "en"),
+            )
+            .await;
+            return Err(error);
+        }
+        login::authenticated(None)?;
+        self.extra_connections = login::expansion();
         self.session = Some(Arc::new(ssh_session));
+        self.remote_forwards = remote_forwards;
         self.config = Some(SshConfig {
             host_key_policy: config.host_key_policy.after_connect(),
             ..config.clone()
         });
         Ok(())
+    }
+
+    pub(crate) fn remote_forwards(&self) -> RemoteForwards {
+        self.remote_forwards.clone()
     }
 
     /// Dial `count` additional, fully independent SSH connections to the
@@ -1095,8 +1691,8 @@ impl SshClient {
     /// receive window, so high-RTT links need separate connections, not just
     /// separate channels, to saturate the link.
     ///
-    /// Direct connections only: a jump-host or proxy setup is NOT replicated
-    /// (an empty result just means the transfer runs single-connection).
+    /// Each connection recreates the configured proxy and complete jump chain,
+    /// retaining session-scoped key unlock replies for authentication.
     /// Failures are tolerated per connection — whatever dials and
     /// authenticates in time is returned (possibly fewer than `count`,
     /// possibly none); the transfer falls back to the main session.
@@ -1115,54 +1711,40 @@ impl SshClient {
         let Some(config) = &self.config else {
             return Vec::new();
         };
-        if config.tunnel.is_some() || config.proxy.is_some() || count == 0 {
+        if count == 0 {
             return Vec::new();
         }
         let timeout = Duration::from_secs(config.connect_timeout.max(1));
         let dials = (0..count).map(|_| {
             let mut ssh_config = Self::build_russh_client_config(config);
             ssh_config.window_size = window_size;
-            let ssh_config = Arc::new(ssh_config);
-            // Bulk-transfer dials carry no terminal session: fresh X11
-            // registry so inbound X11 channels are rejected, never routed
-            // into the interactive connection's dispatcher.
-            let (handler, host_key_error) = Client::new(
-                &config.host,
-                config.port,
-                config.host_key_policy.clone(),
-                fresh_x11_registry(),
-            );
-            let host = config.host.clone();
             async move {
-                let mut session = tokio::time::timeout(
+                let (mut session, _) = dial_ssh(
+                    ssh_config,
+                    &config.host,
+                    config.port,
+                    None,
+                    config.host_key_policy.clone(),
+                    config.require_known_host_key,
+                    config.tunnel.as_ref(),
+                    config.proxy.as_ref(),
+                    fresh_x11_registry(),
                     timeout,
-                    client::connect(ssh_config, (&host[..], config.port), handler),
+                    None,
                 )
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "extra session connect timed out after {}s",
-                        timeout.as_secs()
-                    )
-                })?
-                .map_err(|e| {
-                    host_key_error
-                        .explain_or(anyhow::anyhow!("extra session connect failed: {}", e))
-                })?;
+                .await?;
                 authenticate_session(
                     &mut session,
                     &config.username,
                     &config.auth_method,
                     auth_timeout_for(timeout.as_secs()),
+                    None,
                 )
                 .await?;
                 Ok::<_, anyhow::Error>(Arc::new(session))
             }
         });
-        let raced = tokio::select! {
-            results = futures::future::join_all(dials) => results,
-            _ = cancel.cancelled() => return Vec::new(),
-        };
+        let raced = self.extra_connections.collect(cancel, dials).await;
         let ok: Vec<_> = raced
             .into_iter()
             .filter_map(|r| match r {
@@ -1209,96 +1791,126 @@ impl SshClient {
         command: &str,
         deadline: Duration,
     ) -> Result<String> {
-        if let Some(session) = &self.session {
-            let mut channel = session.channel_open_session().await?;
-            channel.exec(true, command).await?;
+        let session = self.command_session()?;
+        let mut channel = session.channel_open_session().await?;
+        channel.exec(true, command).await?;
 
-            let mut output = String::new();
-            let mut code = None;
-            let mut eof_received = false;
-            let mut server_closed = false;
-            let mut output_overflow = false;
+        let mut output = String::new();
+        let mut stderr = Vec::new();
+        const MAX_ERROR_BYTES: usize = 4 * 1024;
+        let mut code = None;
+        let mut eof_received = false;
+        let mut server_closed = false;
+        let mut output_overflow = false;
 
-            // A command whose channel never reaches EOF (a non-POSIX `top`, a
-            // blocking script, an idle shell wrapper) must not park this call
-            // forever: monitoring polls run on this path while holding the
-            // connection's read guard, and `disconnect` needs the write lock,
-            // so an unbounded wait also makes the connection impossible to
-            // close. The same applies to the output buffer: an unbounded
-            // `cat` of a huge file used to grow it without limit.
-            let exchange = async {
-                loop {
-                    let msg = channel.wait().await;
-                    match msg {
-                        Some(ChannelMsg::Data { ref data }) => {
-                            if output_exceeds_cap(output.len(), data.len()) {
-                                output_overflow = true;
-                                break;
-                            }
-                            output.push_str(&String::from_utf8_lossy(data));
-                        }
-                        Some(ChannelMsg::ExitStatus { exit_status }) => {
-                            code = Some(exit_status);
-                            if eof_received {
-                                break;
-                            }
-                        }
-                        Some(ChannelMsg::Eof) => {
-                            eof_received = true;
-                            if code.is_some() {
-                                break;
-                            }
-                        }
-                        Some(ChannelMsg::Close) => {
-                            server_closed = true;
+        // A command whose channel never reaches EOF (a non-POSIX `top`, a
+        // blocking script, an idle shell wrapper) must not park this call
+        // forever: monitoring polls run on this path while holding the
+        // connection's read guard, and `disconnect` needs the write lock,
+        // so an unbounded wait also makes the connection impossible to
+        // close. The same applies to the output buffer: an unbounded
+        // `cat` of a huge file used to grow it without limit.
+        let exchange = async {
+            loop {
+                let msg = channel.wait().await;
+                match msg {
+                    Some(ChannelMsg::Data { ref data }) => {
+                        if output_exceeds_cap(output.len(), data.len()) {
+                            output_overflow = true;
                             break;
                         }
-                        None => {
-                            server_closed = true;
-                            break;
-                        }
-                        _ => {}
+                        output.push_str(&String::from_utf8_lossy(data));
                     }
+                    Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
+                        // Keep a bounded diagnostic separate from successful stdout.
+                        let remaining = MAX_ERROR_BYTES - stderr.len();
+                        stderr.extend_from_slice(&data[..remaining.min(data.len())]);
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        code = Some(exit_status);
+                        if eof_received {
+                            break;
+                        }
+                    }
+                    Some(ChannelMsg::Eof) => {
+                        eof_received = true;
+                        if code.is_some() {
+                            break;
+                        }
+                    }
+                    Some(ChannelMsg::Close) => {
+                        server_closed = true;
+                        break;
+                    }
+                    None => {
+                        server_closed = true;
+                        break;
+                    }
+                    _ => {}
                 }
-            };
-
-            if tokio::time::timeout(deadline, exchange).await.is_err() {
-                bounded_channel_close(&channel).await;
-                return Err(anyhow::anyhow!(
-                    "Command timed out after {}s: {}",
-                    deadline.as_secs(),
-                    summarize_command(command)
-                ));
             }
+        };
 
-            if output_overflow {
-                bounded_channel_close(&channel).await;
-                return Err(anyhow::anyhow!(
-                    "Command output exceeded {} MiB; refusing to buffer more: {}",
-                    MAX_COMMAND_OUTPUT_BYTES / (1024 * 1024),
-                    summarize_command(command)
-                ));
-            }
+        if tokio::time::timeout(deadline, exchange).await.is_err() {
+            bounded_channel_close(&channel).await;
+            return Err(anyhow::anyhow!(
+                "Command timed out after {}s: {}",
+                deadline.as_secs(),
+                summarize_command(command)
+            ));
+        }
 
-            // Send SSH_MSG_CHANNEL_CLOSE if the server hasn't already closed the channel.
-            // Without this, russh's session keeps the channel in its internal map until
-            // the session is torn down, causing per-poll memory growth.
-            if !server_closed {
-                bounded_channel_close(&channel).await;
-            }
+        if output_overflow {
+            bounded_channel_close(&channel).await;
+            return Err(anyhow::anyhow!(
+                "Command output exceeded {} MiB; refusing to buffer more: {}",
+                MAX_COMMAND_OUTPUT_BYTES / (1024 * 1024),
+                summarize_command(command)
+            ));
+        }
 
-            // Consider success if we got output and no explicit error code, or code 0
-            match code {
-                Some(0) => Ok(output),
-                None if !output.is_empty() => Ok(output), // No exit code but got output = success
-                _ => Err(anyhow::anyhow!("Command failed with code: {:?}", code)),
+        // Send SSH_MSG_CHANNEL_CLOSE if the server hasn't already closed the channel.
+        // Without this, russh's session keeps the channel in its internal map until
+        // the session is torn down, causing per-poll memory growth.
+        if !server_closed {
+            bounded_channel_close(&channel).await;
+        }
+
+        // Consider success if we got output and no explicit error code, or code 0
+        match code {
+            Some(0) => Ok(output),
+            None if !output.is_empty() => Ok(output), // No exit code but got output = success
+            _ => {
+                let diagnostic = String::from_utf8_lossy(&stderr);
+                let diagnostic = diagnostic.trim();
+                if diagnostic.is_empty() {
+                    Err(anyhow::anyhow!("Command failed with code: {:?}", code))
+                } else {
+                    Err(anyhow::anyhow!("{diagnostic}"))
+                }
             }
-        } else {
-            Err(anyhow::anyhow!("Not connected"))
         }
     }
 
+    /// Release the closing logical owner's dispatcher even when another owner
+    /// retains this transport. Exclusive client access also orders this cleanup
+    /// after any in-progress PTY/X11 registration.
+    pub(crate) async fn close_x11_forwarding(&mut self, connection_id: &str) {
+        self.x11_registry
+            .senders
+            .write()
+            .await
+            .remove(connection_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn x11_registry_for_test(&self) -> Arc<crate::x11::X11DispatcherRegistry> {
+        self.x11_registry.clone()
+    }
+
     pub async fn disconnect(&mut self) -> Result<()> {
+        // Discard session-scoped unlock replies even if disconnecting fails.
+        self.config.take();
         // End this client's X11 dispatchers FIRST: each registry entry holds
         // the only sender its dispatcher's recv() waits on, so dropping the
         // entries lets those tasks observe the disconnect, exit, and release
@@ -1308,14 +1920,22 @@ impl SshClient {
         // token-checked (`remove_if_current`), so a stale task can never
         // unregister a successor's entry even if it lingers briefly.
         self.x11_registry.shutdown().await;
+        self.remote_forwards.shutdown().await;
 
         if let Some(session) = self.session.take() {
             // Try to unwrap Arc, if we're the only owner
             match Arc::try_unwrap(session) {
                 Ok(session) => {
-                    session
+                    // Abrupt loss closes russh's control queue first. There
+                    // is no peer left to notify, but the manager still needs
+                    // to finish local PTY and forwarding cleanup.
+                    match session
                         .disconnect(Disconnect::ByApplication, "", "English")
-                        .await?;
+                        .await
+                    {
+                        Ok(()) | Err(russh::Error::SendError) => {}
+                        Err(error) => return Err(error.into()),
+                    }
                 }
                 Err(arc_session) => {
                     // Other references exist, just drop our reference
@@ -1330,24 +1950,129 @@ impl SshClient {
         self.session.is_some()
     }
 
+    fn terminal_only(&self) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|config| config.terminal_only)
+    }
+
+    /// A menu gateway must get a fresh login for each terminal.
+    pub(crate) fn can_share_transport(&self) -> bool {
+        !self.terminal_only()
+    }
+
+    /// Non-PTY consumers must never open channels against a menu-only gateway.
+    pub(super) fn command_session(&self) -> Result<&Arc<client::Handle<Client>>> {
+        anyhow::ensure!(
+            !self.terminal_only(),
+            "This SSH connection is configured for terminal access only"
+        );
+        self.session
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Not connected"))
+    }
+
+    pub(crate) fn can_reuse(&self, key: &serde_json::Value) -> bool {
+        // The policy runs first: a gateway transport is refused before any
+        // session/config inspection.
+        self.can_share_transport()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| !session.is_closed())
+            && self
+                .config
+                .as_ref()
+                .is_some_and(|config| config.reuse_key().is_ok_and(|existing| existing == *key))
+    }
+
+    /// A refused exec need not be followed by EOF. Keep the channel outside
+    /// the timeout so even a silent probe releases its server session slot
+    /// before the next probe or the interactive PTY opens.
+    async fn pty_probe(&self, command: &str, deadline: tokio::time::Instant) -> Option<String> {
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        let session = self.command_session().ok()?;
+        let mut channel = tokio::time::timeout_at(deadline, session.channel_open_session())
+            .await
+            .ok()?
+            .ok()?;
+        let result = tokio::time::timeout_at(deadline, async {
+            channel.exec(true, command).await.ok()?;
+            let mut output = Vec::new();
+            let (mut success, mut eof) = (false, false);
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Data { data } => {
+                        // Only a short marker or shell version is expected.
+                        if output.len().saturating_add(data.len()) > 8192 {
+                            return None;
+                        }
+                        output.extend_from_slice(&data);
+                    }
+                    ChannelMsg::ExitStatus { exit_status: 0 } => success = true,
+                    ChannelMsg::Failure
+                    | ChannelMsg::ExitStatus { .. }
+                    | ChannelMsg::ExitSignal { .. } => return None,
+                    ChannelMsg::Eof => eof = true,
+                    ChannelMsg::Close => break,
+                    _ => {}
+                }
+                if success && eof {
+                    break;
+                }
+            }
+            Some(String::from_utf8_lossy(&output).into_owned())
+        })
+        .await;
+        bounded_channel_close(&channel).await;
+        result.ok().flatten()
+    }
+
     /// Create a persistent PTY shell session (like ttyd)
     /// This enables interactive commands like vim, less, more, top, etc.
-    pub async fn create_pty_session(&self, cols: u32, rows: u32, connection_id: &str) -> Result<PtySession> {
+    pub async fn create_pty_session(
+        &self,
+        cols: u32,
+        rows: u32,
+        connection_id: &str,
+        tmux_session: Option<&str>,
+    ) -> Result<PtySession> {
         if let Some(session) = &self.session {
-            let bash_version = tokio::time::timeout(
-                Duration::from_secs(2),
-                self.execute_command(BASH_VERSION_PROBE),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .and_then(|output| bash_version_from_probe(&output));
+            // A bastion menu answers `exec` by dropping the connection, so the
+            // shell-version probe only runs for ordinary shell logins.
+            let (shell, tmux) = if self.terminal_only() {
+                (None, None)
+            } else {
+                // Keep the sh probe independent of the login shell's syntax
+                // (fish and tcsh reject Bash expansions). Both probes share
+                // the original deadline. Never send OSC 7 to a running pane.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                let mut tmux = tmux_session.and_then(tmux_command);
+                if tmux.is_some()
+                    && !self
+                        .pty_probe(TMUX_PROBE, deadline)
+                        .await
+                        .is_some_and(|output| output.lines().any(|line| line == TMUX_MARKER))
+                {
+                    tmux = None;
+                }
+                let shell = if tmux.is_none() {
+                    self.pty_probe(SHELL_VERSION_PROBE, deadline)
+                        .await
+                        .and_then(|output| remote_shell_from_probe(&output))
+                } else {
+                    None
+                };
+                (shell, tmux)
+            };
 
             // Open a new SSH channel
             let mut channel = session.channel_open_session().await?;
-            let bash_terminal_modes = [(Pty::ECHO, 0), (Pty::ECHONL, 0)];
-            let terminal_modes = if bash_version.is_some() {
-                bash_terminal_modes.as_slice()
+            let shell_terminal_modes = [(Pty::ECHO, 0), (Pty::ECHONL, 0)];
+            let terminal_modes = if shell.is_some() {
+                shell_terminal_modes.as_slice()
             } else {
                 &[]
             };
@@ -1366,9 +2091,14 @@ impl SshClient {
                 )
                 .await?;
 
+            // SSH replies to want_reply requests arrive in order. Before
+            // exec we expect the PTY reply and possibly the X11 reply.
+            let mut setup_replies = 1;
             // --- X11 forwarding ---
             if let Some(cfg) = self.x11_config.as_ref().filter(|c| c.enabled) {
-                let display_str = cfg.display.clone()
+                let display_str = cfg
+                    .display
+                    .clone()
                     .or_else(|| std::env::var("DISPLAY").ok())
                     .unwrap_or_else(|| ":0".to_string());
 
@@ -1386,9 +2116,7 @@ impl SshClient {
                         // requires is rejected by standard local X servers.)
                         let real_cookie = crate::x11::read_local_cookie(&parsed)
                             .ok()
-                            .and_then(|hex| {
-                                crate::x11::cookie_hex_to_bytes(&hex)
-                            });
+                            .and_then(|hex| crate::x11::cookie_hex_to_bytes(&hex));
                         if real_cookie.is_none() {
                             tracing::warn!(
                                 "[X11] no local xauth cookie for this display; \
@@ -1419,7 +2147,8 @@ impl SshClient {
                         // we would otherwise have inserted the sender, and the
                         // Handler would drop it. We insert first, then deregister
                         // on request_x11 failure.
-                        let (x11_tx, mut x11_rx) = mpsc::unbounded_channel::<crate::x11::InboundX11Channel>();
+                        let (x11_tx, mut x11_rx) =
+                            mpsc::unbounded_channel::<crate::x11::InboundX11Channel>();
                         let dispatcher_token = crate::x11::next_dispatcher_token();
                         {
                             let mut senders = self.x11_registry.senders.write().await;
@@ -1432,14 +2161,18 @@ impl SshClient {
                             );
                         }
 
-                        match channel.request_x11(
-                            true,                       // want_reply
-                            false,                      // single_connection
-                            "MIT-MAGIC-COOKIE-1",
-                            &cookie,
-                            screen,
-                        ).await {
+                        match channel
+                            .request_x11(
+                                true,  // want_reply
+                                false, // single_connection
+                                "MIT-MAGIC-COOKIE-1",
+                                &cookie,
+                                screen,
+                            )
+                            .await
+                        {
                             Ok(()) => {
+                                setup_replies += 1;
                                 tracing::info!("[X11] forwarding requested (trusted)");
 
                                 // I2 / Lifetime note: this dispatcher lives until
@@ -1459,6 +2192,7 @@ impl SshClient {
                                     // Emit the macOS XQuartz hint at most once per
                                     // session: a flapping remote X app must not
                                     // spam toasts on every inbound channel.
+                                    #[cfg(target_os = "macos")]
                                     let mut hinted = false;
                                     while let Some(inbound) = x11_rx.recv().await {
                                         let crate::x11::InboundX11Channel {
@@ -1494,7 +2228,9 @@ impl SshClient {
                                                 #[cfg(target_os = "macos")]
                                                 if !hinted {
                                                     hinted = true;
-                                                    crate::connection_manager::emit_x11_unreachable(&cid);
+                                                    crate::connection_manager::emit_x11_unreachable(
+                                                        &cid,
+                                                    );
                                                 }
                                                 bounded_channel_close(&channel).await;
                                             }
@@ -1518,25 +2254,43 @@ impl SshClient {
                         }
                     }
                     Err(e) => {
-                        tracing::warn!("[X11] could not parse DISPLAY '{}': {}. Skipping X11.", display_str, e);
+                        tracing::warn!(
+                            "[X11] could not parse DISPLAY '{}': {}. Skipping X11.",
+                            display_str,
+                            e
+                        );
                     }
                 }
             }
 
-            // Start interactive shell
-            channel.request_shell(true).await?;
+            // Launch tmux as the PTY program, never by typing into a shell.
+            enum Startup {
+                Tmux,
+                FallbackShell,
+                Done,
+            }
+            let mut startup = Startup::Done;
+            let tmux_session = tmux_session.filter(|_| tmux.is_some()).map(str::to_owned);
+            let launch = if let Some(command) = tmux {
+                startup = Startup::Tmux;
+                channel.exec(true, command).await
+            } else {
+                channel.request_shell(true).await
+            };
+            if let Err(error) = launch {
+                bounded_channel_close(&channel).await;
+                return Err(error.into());
+            }
 
             // Create channels for bidirectional communication (like ttyd's pty_buf)
             // Increased capacity for better buffering during fast input
             let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(1000); // Increased from 100
             let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>(128); // Bounded: back-pressure to SSH window
 
-            let channel_id = channel.id();
-
             // Clone channel for input task
             let mut input_channel = channel.make_writer();
-            if let Some(version) = bash_version {
-                let integration_command = bash_shell_integration_command(version);
+            if let Some(shell) = shell {
+                let integration_command = shell_integration_command(shell);
                 input_channel.write_all(&integration_command).await?;
                 input_channel.flush().await?;
             }
@@ -1554,7 +2308,8 @@ impl SshClient {
             // Spawn task to handle input (frontend → SSH)
             // This is similar to ttyd's pty_write and INPUT command handling
             // Key: immediate write + flush for responsiveness
-            let input_cancel = cancel.clone();
+            let writer_cancel = cancel.child_token();
+            let input_cancel = writer_cancel.clone();
             tokio::spawn(async move {
                 let mut writer = input_channel;
                 loop {
@@ -1583,8 +2338,12 @@ impl SshClient {
             // but we also need `window_change()` which only requires `&self`.
             // We use `tokio::select!` to multiplex between output reading, resize,
             // and session cancellation.
+            let session_log = crate::session_logs::Output::for_ssh_pty();
             let output_cancel = cancel.clone();
+            let end = Arc::new(std::sync::OnceLock::new());
+            let output_end = end.clone();
             tokio::spawn(async move {
+                let mut exit = pty::PtyExitTracker::default();
                 loop {
                     tokio::select! {
                         _ = output_cancel.cancelled() => {
@@ -1593,25 +2352,42 @@ impl SshClient {
                         }
                         msg = channel.wait() => {
                             match msg {
-                                Some(ChannelMsg::Data { data }) => {
-                                    if output_tx.send(data.to_vec()).await.is_err() {
+                                // Only remote terminal output reaches the log. Input, authentication
+                                // and background commands use separate channels.
+                                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                                    if let Some(log) = &session_log {
+                                        log.record(&data);
+                                    }
+                                    tokio::select! {
+                                        _ = output_cancel.cancelled() => break,
+                                        sent = output_tx.send(data.to_vec()) => if sent.is_err() { break; },
+                                    }
+                                }
+                                Some(reply @ (ChannelMsg::Success | ChannelMsg::Failure)) if !matches!(startup, Startup::Done) => {
+                                    if setup_replies > 0 {
+                                        setup_replies -= 1;
+                                        continue;
+                                    }
+                                    // Fall back exactly once if a server refuses exec on a
+                                    // PTY. A refused shell may leave the channel open too.
+                                    if matches!(reply, ChannelMsg::Success) {
+                                        startup = Startup::Done;
+                                    } else if matches!(startup, Startup::Tmux) {
+                                        startup = Startup::FallbackShell;
+                                        if channel.request_shell(true).await.is_err() {
+                                            break;
+                                        }
+                                    } else {
+                                        let _ = output_end.set(pty::PtyEnd::Exited { exit_code: None });
                                         break;
                                     }
                                 }
-                                Some(ChannelMsg::ExtendedData { data, .. }) => {
-                                    // stderr data (also send to output)
-                                    if output_tx.send(data.to_vec()).await.is_err() {
+                                message => {
+                                    if let Some(reason) = exit.observe(message) {
+                                        let _ = output_end.set(reason);
                                         break;
                                     }
                                 }
-                                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
-                                    eprintln!("[PTY] Channel closed");
-                                    break;
-                                }
-                                Some(ChannelMsg::ExitStatus { exit_status }) => {
-                                    eprintln!("[PTY] Process exited with status: {}", exit_status);
-                                }
-                                _ => {}
                             }
                         }
                         resize = resize_rx.recv() => {
@@ -1632,19 +2408,25 @@ impl SshClient {
                     }
                 }
 
+                // Wake the reader as soon as the final bytes and outcome are ready.
+                drop(output_tx);
+                writer_cancel.cancel();
                 // Close the SSH channel on every exit path. Dropping the
                 // handle does not close a russh channel, so without this the
                 // remote shell kept running after the tab was closed.
                 bounded_channel_close(&channel).await;
+                if let Some(log) = session_log {
+                    log.finish().await;
+                }
             });
 
             Ok(PtySession {
+                tmux_session,
                 input_tx,
                 output_rx: Arc::new(tokio::sync::Mutex::new(output_rx)),
-                channel_id,
                 resize_tx,
                 cancel,
-                dead: Arc::new(AtomicBool::new(false)),
+                end,
             })
         } else {
             Err(anyhow::anyhow!("Not connected"))
@@ -1652,10 +2434,7 @@ impl SshClient {
     }
 
     pub(crate) async fn open_sftp_session(&self) -> Result<SftpSession> {
-        let session = self
-            .session
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Not connected"))?;
+        let session = self.command_session()?;
         let channel = session.channel_open_session().await?;
         channel.request_subsystem(true, "sftp").await?;
         Ok(SftpSession::new(channel.into_stream()).await?)
@@ -1675,9 +2454,7 @@ impl SshClient {
     /// read guard before starting a long transfer (the guard would otherwise
     /// block `disconnect()` for the whole transfer).
     pub fn transfer_session(&self) -> Result<Arc<client::Handle<Client>>> {
-        self.session
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("Not connected"))
+        self.command_session().cloned()
     }
 
     /// Download via the pipelined streaming engine (`sftp_transfer`), with
@@ -1827,10 +2604,7 @@ impl SshClient {
     /// reads, editor saves). Uses the transfer request timeout so a
     /// momentarily stalled server doesn't abort the read.
     async fn open_sftp_session_with_transfer_timeout(&self) -> Result<SftpSession> {
-        let session = self
-            .session
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Not connected"))?;
+        let session = self.command_session()?;
         let channel = session.channel_open_session().await?;
         channel.request_subsystem(true, "sftp").await?;
         let config = russh_sftp::client::Config {
@@ -1875,6 +2649,9 @@ impl SshClient {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod reuse_tests;
 
 #[cfg(test)]
 mod host_key_tests {
@@ -1995,8 +2772,14 @@ mod host_key_tests {
             HostKeyVerdict::Known
         );
         let rewritten = std::fs::read_to_string(&path).unwrap();
-        assert!(!rewritten.contains("example.test ssh-ed25519 "), "{rewritten:?}");
-        assert!(rewritten.contains("example.test ecdsa-sha2-nistp256 "), "{rewritten:?}");
+        assert!(
+            !rewritten.contains("example.test ssh-ed25519 "),
+            "{rewritten:?}"
+        );
+        assert!(
+            rewritten.contains("example.test ecdsa-sha2-nistp256 "),
+            "{rewritten:?}"
+        );
     }
 
     #[tokio::test]
@@ -2049,8 +2832,13 @@ mod host_key_tests {
         .unwrap());
 
         // A different key for the same host: refused, and connect() gets the reason.
-        let (mut handler, report) =
-            Client::with_known_hosts("example.test", 22, Some(path), HostKeyPolicy::Strict, fresh_x11_registry());
+        let (mut handler, report) = Client::with_known_hosts(
+            "example.test",
+            22,
+            Some(path),
+            HostKeyPolicy::Strict,
+            fresh_x11_registry(),
+        );
         assert!(!client::Handler::check_server_key(
             &mut handler,
             &russh::keys::PublicKeyOrCertificate::PublicKey {
@@ -2069,9 +2857,103 @@ mod host_key_tests {
     }
 
     #[tokio::test]
+    async fn known_hosts_only_refuses_unknown_and_changed_keys_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        let genuine = fresh_key();
+        let key = russh::keys::PublicKeyOrCertificate::PublicKey {
+            key: genuine.clone(),
+            hash_alg: None,
+        };
+        let (mut handler, report) = Client::with_known_hosts(
+            "example.test",
+            2222,
+            Some(path.clone()),
+            HostKeyPolicy::KnownHostsOnly,
+            fresh_x11_registry(),
+        );
+
+        assert!(!client::Handler::check_server_key(&mut handler, &key)
+            .await
+            .unwrap());
+        assert!(!path.exists());
+        assert!(report
+            .explain_or(anyhow::anyhow!("fallback"))
+            .to_string()
+            .contains("StrictHostKeyChecking yes requires an existing matching host key"));
+
+        russh::keys::known_hosts::learn_known_hosts_path("example.test", 2222, &genuine, &path)
+            .unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert!(client::Handler::check_server_key(&mut handler, &key)
+            .await
+            .unwrap());
+        let impostor = russh::keys::PublicKeyOrCertificate::PublicKey {
+            key: fresh_key(),
+            hash_alg: None,
+        };
+        assert!(!client::Handler::check_server_key(&mut handler, &impostor)
+            .await
+            .unwrap());
+        let error = report.explain_or(anyhow::anyhow!("fallback"));
+        assert!(error.to_string().contains("HOST KEY CHANGED"));
+        assert!(error.downcast_ref::<HostKeyChanged>().is_none());
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+    }
+
+    #[tokio::test]
+    async fn known_hosts_only_refuses_a_matching_key_marked_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        let genuine = fresh_key();
+        let openssh_key = genuine.to_openssh().unwrap();
+        let key = russh::keys::PublicKeyOrCertificate::PublicKey {
+            key: genuine,
+            hash_alg: None,
+        };
+        let (mut handler, report) = Client::with_known_hosts(
+            "example.test",
+            2222,
+            Some(path.clone()),
+            HostKeyPolicy::KnownHostsOnly,
+            fresh_x11_registry(),
+        );
+        // The hash corresponds to [example.test]:2222.
+        for (pattern, revoked) in [
+            ("[example.test]:2222", true),
+            ("[*.test]:2222", true),
+            (
+                "|1|AAECAwQFBgcICQoLDA0ODxAREhM=|/g38uz6gRmO/plWgFJRPmq0BgG8=",
+                true,
+            ),
+            ("[other.test]:2222", false),
+            ("[*.test]:2222,![example.test]:2222", false),
+        ] {
+            let saved =
+                format!("[example.test]:2222 {openssh_key}\n@revoked\t{pattern}\t{openssh_key}\n");
+            std::fs::write(&path, &saved).unwrap();
+            let accepted = client::Handler::check_server_key(&mut handler, &key)
+                .await
+                .unwrap();
+            assert_eq!(accepted, !revoked, "{pattern}");
+            if revoked {
+                let error = report.explain_or(anyhow::anyhow!("fallback"));
+                assert!(error.to_string().contains("HOST KEY REVOKED"));
+                assert!(error.downcast_ref::<HostKeyChanged>().is_none());
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        }
+    }
+
+    #[tokio::test]
     async fn handler_refuses_everything_without_a_home_directory() {
-        let (mut handler, report) =
-            Client::with_known_hosts("example.test", 22, None, HostKeyPolicy::Strict, fresh_x11_registry());
+        let (mut handler, report) = Client::with_known_hosts(
+            "example.test",
+            22,
+            None,
+            HostKeyPolicy::Strict,
+            fresh_x11_registry(),
+        );
         assert!(!client::Handler::check_server_key(
             &mut handler,
             &russh::keys::PublicKeyOrCertificate::PublicKey {
@@ -2139,7 +3021,8 @@ mod host_key_tests {
     }
 
     /// `example.test` as OpenSSH writes it with HashKnownHosts (`ssh-keygen -H`).
-    const HASHED_EXAMPLE_TEST: &str = "|1|+iII2LuUPiVKbyNv+IOwmC0V7HQ=|vKe8ayfdkEIz3MkpsWhUaTePqz4= \
+    const HASHED_EXAMPLE_TEST: &str =
+        "|1|+iII2LuUPiVKbyNv+IOwmC0V7HQ=|vKe8ayfdkEIz3MkpsWhUaTePqz4= \
         ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAVoXCkVWhZFUzEWkJx5xLDLToCzYXw3xWuSh1wsUmOI\n";
 
     #[test]
@@ -2183,8 +3066,13 @@ mod host_key_tests {
     async fn policy_off_accepts_without_touching_known_hosts() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("known_hosts");
-        let (mut handler, _) =
-            Client::with_known_hosts("example.test", 22, Some(path.clone()), HostKeyPolicy::Off, fresh_x11_registry());
+        let (mut handler, _) = Client::with_known_hosts(
+            "example.test",
+            22,
+            Some(path.clone()),
+            HostKeyPolicy::Off,
+            fresh_x11_registry(),
+        );
         assert!(client::Handler::check_server_key(
             &mut handler,
             &russh::keys::PublicKeyOrCertificate::PublicKey {

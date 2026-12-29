@@ -2,153 +2,116 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTerminalOutputBuffer } from '../terminal-output-buffer';
 
 describe('terminal output buffer', () => {
-  let frameId: number;
-  let frames: Map<number, FrameRequestCallback>;
+  const encode = (text: string) => new TextEncoder().encode(text);
+  const frames = new Map<number, FrameRequestCallback>();
+  const write = vi.fn<(data: string, parsed: () => void) => void>();
+  const grant = vi.fn<(count: number) => void>();
+  let buffer: ReturnType<typeof createTerminalOutputBuffer>;
 
   beforeEach(() => {
     vi.useFakeTimers();
-    frameId = 0;
-    frames = new Map();
-    vi.stubGlobal('requestAnimationFrame', vi.fn((callback: FrameRequestCallback) => {
-      frames.set(++frameId, callback);
+    let frameId = 0;
+    vi.stubGlobal('requestAnimationFrame', (paint: FrameRequestCallback) => {
+      frames.set(++frameId, paint);
       return frameId;
-    }));
-    vi.stubGlobal('cancelAnimationFrame', vi.fn((id: number) => frames.delete(id)));
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
+    buffer = createTerminalOutputBuffer(write);
+    buffer.setCreditHandler(grant);
   });
 
   afterEach(() => {
+    buffer.dispose();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    vi.resetAllMocks();
+    frames.clear();
   });
 
   const paint = () => {
-    const pending = [...frames.values()];
+    const pending = Array.from(frames.values());
     frames.clear();
     for (const callback of pending) callback(0);
   };
 
-  const setup = () => {
-    const callbacks: Array<() => void> = [];
-    const write = vi.fn((_data: string, callback: () => void) => callbacks.push(callback));
-    const acknowledge = vi.fn();
-    return { buffer: createTerminalOutputBuffer(write, acknowledge), write, acknowledge, callbacks };
-  };
-
-  it('batches frames in order and returns credits only after xterm processes the write', () => {
-    const { buffer, write, acknowledge, callbacks } = setup();
-    buffer.enqueue('hello');
-    buffer.enqueue(' 世界');
-    buffer.enqueue('\r\n');
-    expect(write).not.toHaveBeenCalled();
-    expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
-
-    paint();
-    expect(write).toHaveBeenCalledTimes(1);
-    expect(write.mock.calls[0][0]).toBe('hello 世界\r\n');
-    expect(acknowledge).not.toHaveBeenCalled();
-    callbacks[0]();
-    callbacks[0]();
-    expect(acknowledge.mock.calls).toEqual([[3]]);
-  });
-
-  it('flushes when animation frames are suspended and cancels the pending frame', () => {
-    const { buffer, write, acknowledge, callbacks } = setup();
-    buffer.enqueue('background output');
-    vi.advanceTimersByTime(99);
-    expect(write).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(1);
-    expect(write.mock.calls[0][0]).toBe('background output');
-    expect(frames.size).toBe(0);
-    expect(acknowledge).not.toHaveBeenCalled();
-    callbacks[0]();
-    expect(acknowledge).toHaveBeenCalledWith(1);
-  });
-
-  it('cancels the fallback after a paint so a batch is never written twice', () => {
-    const { buffer, write } = setup();
-    buffer.enqueue('first');
+  it('acknowledges one batch exactly once after parsing, even with a synchronous follow-up', () => {
+    grant.mockImplementationOnce(() => buffer.enqueue(encode('more')));
+    buffer.enqueue(encode('one'));
+    buffer.enqueue(encode('two'));
+    expect(frames.size).toBe(1);
     paint();
     expect(vi.getTimerCount()).toBe(0);
-    vi.advanceTimersByTime(100);
-    expect(write).toHaveBeenCalledTimes(1);
-  });
-
-  it('ignores a stale frame callback without flushing a newer batch', () => {
-    const { buffer, write } = setup();
-    buffer.enqueue('first');
-    const staleFrame = [...frames.values()][0];
-    vi.advanceTimersByTime(100);
-    buffer.enqueue('second');
-    staleFrame(0);
-    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0][0]).toBe('onetwo');
+    expect(grant).not.toHaveBeenCalled();
+    write.mock.calls[0][1]();
+    write.mock.calls[0][1]();
+    expect(grant.mock.calls).toEqual([[2]]);
     paint();
-    expect(write.mock.calls.map(([text]) => text)).toEqual(['first', 'second']);
+    expect(write.mock.calls[1][0]).toBe('more');
+    write.mock.calls[1][1]();
+    expect(grant.mock.calls).toEqual([[2], [1]]);
   });
 
-  it('acknowledges frames retained by the streaming decoder without scheduling an empty write', () => {
-    const { buffer, write, acknowledge } = setup();
-    buffer.enqueue('');
-    expect(acknowledge.mock.calls).toEqual([[1]]);
-    expect(write).not.toHaveBeenCalled();
-    expect(requestAnimationFrame).not.toHaveBeenCalled();
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it('flushes queued text synchronously before a following status write', () => {
-    const { buffer, write } = setup();
-    buffer.enqueue('last remote output');
+  it('keeps decoder state across a banner and drains an incomplete tail only at EOF', () => {
+    buffer.enqueue(new Uint8Array([65, 0xe4]));
     buffer.flush();
-    write('connection closed', () => {});
-    expect(write.mock.calls.map(([text]) => text)).toEqual(['last remote output', 'connection closed']);
+    const first = write.mock.calls[0];
+    expect(first[0]).toBe('A');
+    first[1]();
+    buffer.enqueue(new Uint8Array([0xb8, 0xad, 0xf0]));
+    buffer.finish();
+    expect(write.mock.calls[1][0]).toBe('中\ufffd');
     expect(frames.size).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
+    buffer.enqueue(encode('next stream'));
+    paint();
+    expect(write.mock.calls[2][0]).toBe('next stream');
+  });
+
+  it('drops queued and in-flight credits on reattachment but keeps the queued text', () => {
+    buffer.enqueue(encode('submitted'));
+    paint();
+    buffer.enqueue(encode('A'));
+    buffer.setCreditHandler(undefined);
+    const next = vi.fn();
+    buffer.setCreditHandler(next);
+    buffer.enqueue(encode('B'));
+    paint();
+    expect(write.mock.calls[1][0]).toBe('AB');
+    write.mock.calls[0][1]();
+    write.mock.calls[1][1]();
+    expect(grant).not.toHaveBeenCalled();
+    expect(next.mock.calls).toEqual([[1]]);
+  });
+
+  it('flushes on blur and ignores a cancelled frame when another batch is pending', () => {
+    buffer.enqueue(encode('a'));
+    const cancelled = Array.from(frames.values())[0];
     buffer.flush();
+    buffer.enqueue(encode('b'));
+    cancelled(0);
+    expect(write).toHaveBeenCalledTimes(1);
+    window.dispatchEvent(new Event('blur'));
+    vi.advanceTimersByTime(0);
+    expect(write.mock.calls[1][0]).toBe('b');
+    paint();
+    vi.advanceTimersByTime(1000);
     expect(write).toHaveBeenCalledTimes(2);
   });
 
-  it('disposes queued output and cancels both scheduled callbacks', () => {
-    const { buffer, write, acknowledge } = setup();
-    buffer.enqueue('discarded');
-    const staleFrame = [...frames.values()][0];
+  it('discards queued data, partial characters and late callbacks on disposal', () => {
+    buffer.enqueue(encode('submitted'));
+    paint();
+    buffer.enqueue(new Uint8Array([65, 0xe4]));
+    const staleFrame = Array.from(frames.values())[0];
     buffer.dispose();
     expect(frames.size).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
+    write.mock.calls[0][1]();
     staleFrame(0);
-    buffer.enqueue('late output');
-    buffer.enqueue('');
-    buffer.flush();
-    vi.advanceTimersByTime(100);
-    expect(write).not.toHaveBeenCalled();
-    expect(acknowledge).not.toHaveBeenCalled();
-  });
-
-  it('does not return stale credits after disposal of an in-flight batch', () => {
-    const { buffer, acknowledge, callbacks } = setup();
-    buffer.enqueue('submitted');
-    paint();
-    buffer.dispose();
-    callbacks[0]();
-    expect(acknowledge).not.toHaveBeenCalled();
-  });
-
-  it('handles synchronous write callbacks and output enqueued while acknowledging', () => {
-    const writes: string[] = [];
-    const acknowledge = vi.fn((count: number) => {
-      if (writes.length === 1) buffer.enqueue('second');
-      expect(count).toBe(1);
-    });
-    const buffer = createTerminalOutputBuffer((data, callback) => {
-      writes.push(data);
-      callback();
-    }, acknowledge);
-    buffer.enqueue('first');
-    paint();
-    expect(writes).toEqual(['first']);
-    expect(frames.size).toBe(1);
-    paint();
-    expect(writes).toEqual(['first', 'second']);
-    expect(acknowledge).toHaveBeenCalledTimes(2);
-    expect(frames.size).toBe(0);
-    expect(vi.getTimerCount()).toBe(0);
+    buffer.enqueue(encode('late'));
+    buffer.finish();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(grant).not.toHaveBeenCalled();
   });
 });

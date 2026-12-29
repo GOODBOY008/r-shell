@@ -1,39 +1,96 @@
 import React from 'react';
+import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
+import { Button } from './ui/button';
+import { openLocalShellSettings } from '../lib/app-events';
+import { LocalShellInput } from '../lib/local-shell-input';
+import { createTerminalOutputBuffer } from '../lib/terminal-output-buffer';
+import { startLocalShell } from '../lib/local-shell-runtime';
+import { sshSessionRoute, tmuxSessionForTab } from '@/lib/forwarding-storage';
+import { getStreamRunId, getStreamSource } from '../lib/terminal-stream';
+import { isStreamProtocol } from '../lib/protocol-config';
+import { useCommandShortcuts } from '@/lib/keyboard-shortcuts';
+import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { WebLinksAddon } from '@xterm/addon-web-links';
+import { registerTerminalLinks } from '@/lib/terminal-links';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { SearchAddon } from '@xterm/addon-search';
 import { ClipboardAddon } from '@xterm/addon-clipboard';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { readText as readClipboardText, writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-manager';
 import { getWebSocketUrl } from '@/lib/websocket-endpoint';
-import { loadAppearanceSettings, getThemeAwareTerminalOptions, getThemeAwareTerminalTheme, terminalThemes, defaultTerminalTheme } from '../lib/terminal-config';
+import { type TerminalAppearanceSettings, loadAppearanceSettings, getThemeAwareTerminalOptions, getThemeAwareTerminalTheme, terminalThemes, defaultTerminalTheme } from '../lib/terminal-config';
 import { TerminalContextMenu } from './terminal/terminal-context-menu';
+import { loadSettings } from './settings/shared';
 import { TerminalSearchBar, type TerminalSearchState } from './terminal/terminal-search-bar';
 import { notify } from '@/lib/notifications';
 import { signalReady } from '../lib/restoration-manager';
 import i18n from '../lib/i18n';
 import { useTerminalCallbacks } from '../lib/terminal-callbacks-context';
 import { registerTerminalWorkingDirectoryHandler } from '../lib/terminal-working-directory';
-import { createTerminalOutputBuffer } from '../lib/terminal-output-buffer';
+import { registerMacTerminalInput } from '@/lib/terminal-mac-input';
 import { TERMINAL_COMMAND_EVENT, type TerminalCommandDetail } from '../lib/terminal-commands';
+import { registerBroadcastTarget } from '@/lib/terminal-broadcast';
 import { registerDetachHandler } from '../lib/terminal-detach-registry';
 import { APP_SETTINGS_STORAGE_KEY } from '../lib/keyboard-shortcuts';
+import { ConnectionStorageManager } from '../lib/connection-storage';
+import { openSecret } from '../lib/credential-crypto';
+import { linkedCredential, getCredentials } from '../lib/credential-links';
 import '@xterm/xterm/css/xterm.css';
+
+const inputEncoder = new TextEncoder();
+
+function sendBinaryInput(ws: WebSocket, id: Uint8Array, payload: Uint8Array): void {
+  // [0x00][id length: u16 BE][UTF-8 session id][raw input bytes]
+  const frame = new Uint8Array(3 + id.length + payload.length);
+  frame[0] = 0x00;
+  frame[1] = id.length >> 8;
+  frame[2] = id.length & 0xff;
+  frame.set(id, 3);
+  frame.set(payload, 3 + id.length);
+  ws.send(frame);
+}
+
+type TerminalEnd =
+  | { kind: 'streamClosed'; error?: string }
+  | { kind: 'exited'; code: number | null }
+  | { kind: 'signalled'; signal: string }
+  | { kind: 'bridgeUnavailable' }
+  | { kind: 'startFailed' | 'attachFailed'; detail?: string };
+
+function terminalEndMessage(end: TerminalEnd, t: TFunction) {
+  switch (end.kind) {
+    case 'streamClosed':
+      return end.error ? t('terminalStream.ioError', { message: end.error }) : t('terminalStream.closed');
+    case 'exited':
+      return end.code === null ? t('localShell.exited') : t('localShell.exitedWithCode', { code: end.code });
+    case 'signalled':
+      return t('ptyTerminal.exitedWithSignal', { signal: end.signal });
+    case 'bridgeUnavailable':
+      return t('ptyTerminal.terminalNotConnected');
+    default:
+      return t(`localShell.${end.kind}`);
+  }
+}
 
 interface PtyTerminalProps {
   connectionId: string;
+  /** Saved connection this tab was opened from; differs from connectionId for duplicated tabs. */
+  savedConnectionId?: string;
+  protocol?: string;
+  localShell?: boolean;
+  onShellName?: (name: string) => void;
   connectionName: string;
   host?: string;
   username?: string;
-  appearanceKey?: number;
+  appearance?: TerminalAppearanceSettings;
   themeKey?: number;
   isActive?: boolean;
   /** Non-empty PTY output only, not local status banners or scrollback rendering. */
   onOutput?: (connectionId: string) => void;
   onConnectionStatusChange?: (connectionId: string, status: 'connected' | 'connecting' | 'disconnected' | 'pending') => void;
-  /** Xshell-style detach (Ctrl+A then D): keep the session alive in the background. */
+  /** Detach command: keep the session alive in the background. */
   onDetach?: (connectionId: string) => void;
 }
 
@@ -99,7 +156,10 @@ function claimSshDeadEscalation(connectionId: string): boolean {
  * switching free while long-hidden panes still let go of the GPU.
  */
 const HIDDEN_WEBGL_RELEASE_MS = 60_000;
-const inputEncoder = new TextEncoder();
+// The backend parks a local PTY for five minutes after a bridge disconnect.
+const LOCAL_ATTACH_GRACE_MS = 5 * 60_000;
+const LOCAL_INITIAL_RETRY_MS = 250;
+const LOCAL_MAX_RETRY_MS = 5_000;
 
 function isAutoReconnectEnabled(): boolean {
   try {
@@ -114,17 +174,32 @@ function isAutoReconnectEnabled(): boolean {
 
 export function PtyTerminal({
   connectionId,
+  savedConnectionId,
+  protocol,
+  localShell = false,
+  onShellName,
   connectionName,
   host = 'localhost', 
   username = 'user',
-  appearanceKey = 0,
+  appearance: suppliedAppearance,
   themeKey = 0,
   isActive = true,
   onOutput,
   onConnectionStatusChange,
   onDetach,
 }: PtyTerminalProps) {
-  const { onReconnectTab, onWorkingDirectoryChange } = useTerminalCallbacks();
+  const { t } = useTranslation();
+  // Stream runs are opened by App. They share the local shell's attachment,
+  // input acknowledgements and bridge recovery, but never spawn a shell.
+  const isStream = isStreamProtocol(protocol);
+  const usesNativeRun = localShell || isStream;
+  const [terminalEnd, setTerminalEnd] = React.useState<TerminalEnd | null>(null);
+  const { onShellExit, onReconnectTab, onWorkingDirectoryChange } = useTerminalCallbacks();
+  const shellExitRef = React.useRef(onShellExit);
+  React.useLayoutEffect(() => {
+    shellExitRef.current = onShellExit;
+    return () => { shellExitRef.current = undefined; };
+  }, [onShellExit]);
   const terminalRef = React.useRef<HTMLDivElement | null>(null);
   const xtermRef = React.useRef<XTerm | null>(null);
   const fitRef = React.useRef<FitAddon | null>(null);
@@ -139,18 +214,14 @@ export function PtyTerminal({
     // tab id may already have been reopened when an old socket event arrives.
     return () => { onOutputRef.current = undefined; };
   }, [onOutput]);
-  const rendererRef = React.useRef<'dom' | 'webgl'>('dom');
-  const webglAddonRef = React.useRef<WebglAddon | null>(null);
   // Lazy WebGL controls, populated by the terminal-creation effect so the
   // activation effect can load/release the renderer without re-running the
   // whole session setup.
   const webglControlsRef = React.useRef<{ ensure: () => void; release: () => void } | null>(null);
-  // Pending grace-period release of this pane's WebGL context (see
-  // HIDDEN_WEBGL_RELEASE_MS); cancelled when the pane becomes visible again.
-  const webglReleaseTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Mirrors the latest `isActive` prop for non-effect code paths (the
-  // ResizeObserver completing a pending activation).
-  const isActiveStateRef = React.useRef(isActive);
+  const isTerminalActive = React.useEffectEvent(() => isActive);
+  const reportWorkingDirectory = React.useEffectEvent((id: string, path: string) => {
+    onWorkingDirectoryChange?.(id, path);
+  });
   // Set by the activation effect while an activation is pending; lets the
   // ResizeObserver finish an activation on a 0×0 → non-zero transition.
   const activateTerminalRef = React.useRef<(() => void) | null>(null);
@@ -175,15 +246,22 @@ export function PtyTerminal({
 
   // Scrollbar visibility — only show when buffer overflows the visible rows
   const [hasScrollableContent, setHasScrollableContent] = React.useState(false);
-  const hasScrollableContentRef = React.useRef(false);
+  const scrollableRef = React.useRef(false);
+  const updateScrollability = React.useCallback((scrollable: boolean) => {
+    if (scrollableRef.current === scrollable) return;
+    scrollableRef.current = scrollable;
+    setHasScrollableContent(scrollable);
+  }, []);
+  const handleClear = React.useCallback(() => {
+    // xterm.clear() clears both the viewport and history without parsing a write.
+    xtermRef.current?.clear();
+    updateScrollability(false);
+  }, [updateScrollability]);
 
   // Unique CSS scoping class for this instance — prevents dynamic scrollbar rules
   // injected via <style> from bleeding across multiple mounted terminals on the page.
   const scopeId = React.useId().replace(/:/g, '');
   
-  // Transparent panes use the DOM renderer; changing appearance must not
-  // recreate the terminal buffer or disconnect the remote shell.
-  const requiresDomRendererRef = React.useRef(false);
   // Track connection status to avoid duplicate notifications
   const connectionStatusRef = React.useRef<'connected' | 'connecting' | 'disconnected'>('connecting');
   
@@ -213,12 +291,10 @@ export function PtyTerminal({
     [connectionId],
   );
 
-  // Xshell-style Ctrl+A prefix: after Ctrl+A, a following 'd' detaches the
-  // session into the background. Any other key flushes the buffered Ctrl+A
-  // (\x01) to the remote so tmux/screen users are unaffected.
-  const prefixArmedRef = React.useRef(false);
-  const prefixTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-  const PREFIX_TIMEOUT_MS = 1500;
+  // Filled only after the native handle is attached to this socket.
+  const localInputRef = React.useRef<LocalShellInput | null>(null);
+  const stagedPasteRef = React.useRef<{ data: string } | null>(null);
+
   // Set once a detach has been requested — the cleanup must skip sending Close
   // so the backend keeps the detached session alive.
   const detachedRef = React.useRef(false);
@@ -235,41 +311,40 @@ export function PtyTerminal({
       return false;
     }
 
-    // Binary fast path — frame format mirrors the backend's decoder:
-    //   [0x00][id_len: u16 BE][connection_id bytes][payload bytes]
-    // One TypedArray per keystroke instead of a boxed number array plus a
-    // JSON string; the backend skips JSON parsing entirely.
-    const payload = inputEncoder.encode(data);
-    const idBytes = connectionIdBytes;
-    const frame = new Uint8Array(3 + idBytes.length + payload.length);
-    frame[0] = 0x00;
-    frame[1] = idBytes.length >> 8;
-    frame[2] = idBytes.length & 0xff;
-    frame.set(idBytes, 3);
-    frame.set(payload, 3 + idBytes.length);
-    ws.send(frame);
-    return true;
-  }, [connectionIdBytes]);
-
-  const flushPrefixCtrlA = React.useCallback(() => {
-    if (prefixArmedRef.current) {
-      sendInputToPty('\x01');
+    if (usesNativeRun) {
+      return localInputRef.current?.enqueue(data) ?? false;
     }
+    sendBinaryInput(ws, connectionIdBytes, inputEncoder.encode(data));
+    return true;
+  }, [connectionIdBytes, usesNativeRun]);
+
+  // Quick Commands and confirmed broadcasts share the normal xterm input path. Use
+  // term.paste() so multi-line commands get the same newline normalization
+  // and bracketed-paste wrapping as a real clipboard paste; `execute`
+  // appends Enter so the command runs immediately.
+  const handleSendText = React.useCallback((text: string, execute: boolean) => {
+    if (!text) return false;
+    const term = xtermRef.current;
+    const ws = wsRef.current;
+    if (!term || term.options.disableStdin || !ws || ws.readyState !== WebSocket.OPEN) {
+      notify.error(i18n.t('ptyTerminal.terminalNotConnected'));
+      return false;
+    }
+    // xterm emits the normalized, bracketed paste synchronously. Queue the
+    // trailing Enter in the same write so it cannot overtake a delayed paste,
+    // be accepted on its own, or be lost at the native queue limit.
+    const paste = { data: '' };
+    stagedPasteRef.current = paste;
+    try {
+      term.paste(text);
+    } finally {
+      stagedPasteRef.current = null;
+    }
+    return !!paste.data && sendInputToPty(execute ? paste.data + '\r' : paste.data);
   }, [sendInputToPty]);
 
-  const armPrefix = React.useCallback(() => {
-    prefixArmedRef.current = true;
-    if (prefixTimerRef.current) clearTimeout(prefixTimerRef.current);
-    prefixTimerRef.current = setTimeout(() => {
-      // Timeout: forward the buffered Ctrl+A to the remote (no detach).
-      flushPrefixCtrlA();
-      prefixArmedRef.current = false;
-      prefixTimerRef.current = null;
-    }, PREFIX_TIMEOUT_MS);
-  }, [flushPrefixCtrlA]);
-
   const sendDetach = React.useCallback(() => {
-    if (detachedRef.current) return;
+    if (usesNativeRun || detachedRef.current) return;
     detachedRef.current = true;
 
     // Tell the backend to move this PTY session into the detached registry.
@@ -284,31 +359,41 @@ export function PtyTerminal({
       }
       ws.send(JSON.stringify(detachMsg));
     }
-  }, [connectionId]);
+  }, [connectionId, usesNativeRun]);
 
   const handleDetach = React.useCallback(() => {
-    if (detachedRef.current) return;
+    if (usesNativeRun || detachedRef.current) return;
     sendDetach();
     onDetachRef.current?.(connectionId);
-  }, [connectionId, sendDetach]);
+  }, [connectionId, usesNativeRun, sendDetach]);
+
+  useCommandShortcuts({
+    findInTerminal: () => { setSearchVisible(true); setSearchFocusTrigger(value => value + 1); },
+    clearTerminal: () => { handleClear(); xtermRef.current?.focus(); },
+    ...(usesNativeRun ? {} : { detachSession: handleDetach }),
+  }, { enabled: isActive, element: () => containerRef.current });
 
   // Let tab-bar context menus (outside the terminal tree) trigger a detach
   // through this component, which owns the WebSocket + PTY generation.
   // Note: only sends the WS handshake — App's handleDetachTab does the
   // tab-removal, so this must NOT call onDetach (would recurse).
   React.useEffect(() => {
-    return registerDetachHandler(connectionId, sendDetach);
-  }, [connectionId, sendDetach]);
+    if (!usesNativeRun) return registerDetachHandler(connectionId, sendDetach);
+  }, [connectionId, usesNativeRun, sendDetach]);
 
   const pasteClipboardIntoPty = React.useCallback(async () => {
+    const term = xtermRef.current;
+    const ws = wsRef.current;
+    const generation = ptyGenerationRef.current;
+    if (!term || term.options.disableStdin || ws?.readyState !== WebSocket.OPEN) {
+      notify.error(i18n.t('ptyTerminal.terminalNotConnected'));
+      return;
+    }
     try {
       const text = await readClipboardText();
-      if (!text) return;
-      const term = xtermRef.current;
-      if (!term) {
-        notify.error(i18n.t('ptyTerminal.terminalNotConnected'));
-        return;
-      }
+      // Never send clipboard data into a replacement session after a reconnect.
+      if (!text || term !== xtermRef.current || ws !== wsRef.current ||
+          generation !== ptyGenerationRef.current || detachedRef.current || term.options.disableStdin) return;
       // term.paste() routes through xterm's onData handler,
       // which calls sendInputToPty with proper bracketed paste wrapping
       term.paste(text);
@@ -317,94 +402,72 @@ export function PtyTerminal({
     }
   }, []);
 
-  // Get appearance settings - reloads when appearanceKey changes
-  const appearance = React.useMemo(() => loadAppearanceSettings(), [appearanceKey]);
-  
+  // The portal shares a snapshot across tabs. Standalone terminals load once.
+  const appearance = React.useMemo(() => suppliedAppearance ?? loadAppearanceSettings(), [suppliedAppearance]);
+  const needsDomRenderer = appearance.allowTransparency || !!appearance.backgroundImage;
+  const canUseWebgl = React.useEffectEvent(() => isActive && !needsDomRenderer);
+  const appliedAppearance = React.useRef({ appearance, themeKey, needsDomRenderer });
+
   React.useEffect(() => {
     if (!terminalRef.current) return;
 
-    // Load appearance settings
-    const appearance = loadAppearanceSettings();
     const termOptions = getThemeAwareTerminalOptions(appearance);
-    requiresDomRendererRef.current = !!termOptions.allowTransparency;
 
     // Create terminal with user's appearance settings
     const term = new XTerm(termOptions);
-    const workingDirectoryDisposable = registerTerminalWorkingDirectoryHandler(
+    appliedAppearance.current = { appearance, themeKey, needsDomRenderer };
+    const workingDirectoryDisposable = usesNativeRun ? undefined : registerTerminalWorkingDirectoryHandler(
       term.parser,
-      (path) => onWorkingDirectoryChange?.(connectionId, path),
+      (path) => reportWorkingDirectory(connectionId, path),
     );
 
     const fitAddon = new FitAddon();
-    const webLinks = new WebLinksAddon();
     const searchAddon = new SearchAddon();
     
     term.loadAddon(fitAddon);
-    term.loadAddon(webLinks);
+    registerTerminalLinks(term);
     term.loadAddon(searchAddon);
-    const clipboardAddon = new ClipboardAddon();
-    term.loadAddon(clipboardAddon);
-    
-    term.open(terminalRef.current);
+    term.loadAddon(new ClipboardAddon());
 
-    // --- Lazy WebGL renderer lifecycle ---
-    // Every mounted terminal used to create a WebGL context at mount and
-    // hold it for its whole life — including hidden panes. With many tabs
-    // the live contexts exceeded Chromium's budget and the oldest (hidden)
-    // ones were evicted overnight, leaving permanently black "input-dead"
-    // panes: under WebGL, text exists only as pixels on the GL canvas. The
-    // addon is now loaded only while the pane is visible; hidden panes use
-    // the DOM renderer (xterm v6 core's `_createRenderer()` builds
-    // `DomRenderer` — the same renderer the WebglAddon restores on dispose),
-    // whose text lives as DOM rows and survives the pane being hidden.
+    term.open(terminalRef.current);
+    const macInputDisposable = registerMacTerminalInput(term);
+
+    // A WebGL context belongs to a visible, opaque pane. Disposing the addon
+    // restores xterm's DOM renderer without touching the terminal or its PTY.
+    let webglAddon: WebglAddon | undefined;
     let webglUnavailable = false;
-    const ensureWebglRenderer = () => {
-      if (webglAddonRef.current || webglUnavailable || requiresDomRendererRef.current) return;
-      let webglAddon: WebglAddon | null = null;
+    const releaseWebglRenderer = () => {
+      const addon = webglAddon;
+      webglAddon = undefined;
       try {
-        webglAddon = new WebglAddon();
-        const addon = webglAddon;
-        webglAddon.onContextLoss(() => {
-          // Disposing restores xterm's DOM renderer, but that path is
-          // best-effort — force a full repaint so the pane can never stay
-          // black after losing its context.
-          if (webglAddonRef.current !== addon) return;
-          webglAddonRef.current = null;
-          try { addon.dispose(); } catch { /* already disposed */ }
-          rendererRef.current = 'dom';
-          console.warn('[PTY Terminal] WebGL context lost, fell back to DOM');
-          fitRef.current?.fit();
-          if (term.rows > 0) {
-            term.refresh(0, term.rows - 1);
-          }
-        });
-        term.loadAddon(webglAddon);
-        webglAddonRef.current = webglAddon;
-        rendererRef.current = 'webgl';
-        console.log('[PTY Terminal] WebGL renderer loaded');
-      } catch (e) {
-        // loadAddon registers the addon before activate(), which can throw.
-        // Dispose partial initialization and avoid repeated failed allocations.
-        try { webglAddon?.dispose(); } catch { /* activation failed */ }
-        webglUnavailable = true;
-        rendererRef.current = 'dom';
-        console.warn('[PTY Terminal] WebGL not supported, falling back to DOM:', e);
+        addon?.dispose();
+      } catch (error) {
+        console.warn('[PTY Terminal] WebGL cleanup failed', error);
       }
     };
-    const releaseWebglRenderer = () => {
-      const addon = webglAddonRef.current;
-      if (!addon) return;
-      webglAddonRef.current = null;
-      rendererRef.current = 'dom';
-      try { addon.dispose(); } catch { /* already disposed */ }
+    const ensureWebglRenderer = () => {
+      if (webglAddon || webglUnavailable || !canUseWebgl()) return;
+      try {
+        const addon = new WebglAddon();
+        webglAddon = addon;
+        addon.onContextLoss(() => {
+          // A late notification from an old canvas must not release its replacement.
+          if (webglAddon !== addon) return;
+          releaseWebglRenderer();
+          fitAddon.fit();
+          if (term.rows > 0) term.refresh(0, term.rows - 1);
+        });
+        term.loadAddon(addon);
+      } catch (error) {
+        // xterm registers an addon before activate() can throw. Unregister
+        // partially initialized addons and avoid retrying on every activation.
+        webglUnavailable = true;
+        releaseWebglRenderer();
+        console.warn('[PTY Terminal] WebGL unavailable, using DOM renderer', error);
+      }
     };
     webglControlsRef.current = { ensure: ensureWebglRenderer, release: releaseWebglRenderer };
-    if (isActiveStateRef.current) {
-      ensureWebglRenderer();
-    } else {
-      console.log('[PTY Terminal] Using DOM renderer (hidden tab; WebGL loads on activation)');
-    }
-
+    ensureWebglRenderer();
     fitAddon.fit();
 
     // Store refs
@@ -412,19 +475,16 @@ export function PtyTerminal({
     fitRef.current = fitAddon;
     searchRef.current = searchAddon;
 
-    // Scrollbar visibility: show only when content overflows the viewport.
+    // A single parsed batch can contain thousands of lines. Check once per
+    // batch, including soft wraps and alternate-screen switches without LF.
     const checkScrollability = () => {
-      const scrollable = term.buffer.active.length > term.rows;
-      if (scrollable !== hasScrollableContentRef.current) {
-        hasScrollableContentRef.current = scrollable;
-        setHasScrollableContent(scrollable);
-      }
+      updateScrollability(term.buffer.active.length > term.rows);
     };
+    const parsedDisposable = term.onWriteParsed(checkScrollability);
     checkScrollability();
-    const lineFeedDisposable = term.onLineFeed(checkScrollability);
 
     // Focus terminal to enable keyboard input when this tab is mounted active.
-    if (isActiveStateRef.current) {
+    if (isTerminalActive()) {
       term.focus();
     }
     
@@ -465,45 +525,9 @@ export function PtyTerminal({
         return true;
       }
 
-      const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
+      const isMac = currentPlatformIsMac();
       const modKey = isMac ? event.metaKey : event.ctrlKey;
       const key = event.key.toLowerCase();
-
-      // Xshell-style Ctrl+A prefix (Ctrl+A then D detaches; any other key
-      // forwards the buffered Ctrl+A to the remote so tmux/screen users are
-      // unaffected). Uses raw Ctrl (not Cmd on macOS) to match Xshell.
-      if (event.ctrlKey && !event.metaKey && key === 'a') {
-        event.preventDefault();
-        if (prefixArmedRef.current) {
-          // Ctrl+A twice sends a literal \x01 (readline: start-of-line) and
-          // re-arms the prefix.
-          flushPrefixCtrlA();
-        }
-        armPrefix();
-        return false;
-      }
-
-      if (prefixArmedRef.current && !event.metaKey) {
-        // A key was pressed after Ctrl+A within the timeout window.
-        if (prefixTimerRef.current) {
-          clearTimeout(prefixTimerRef.current);
-          prefixTimerRef.current = null;
-        }
-
-        if (key === 'd' && !event.altKey) {
-          // Ctrl+A then D → detach the session into the background.
-          prefixArmedRef.current = false;
-          event.preventDefault();
-          handleDetach();
-          return false;
-        }
-
-        // Any other key: forward the buffered Ctrl+A to the remote, then let
-        // xterm process this key normally (e.g. Ctrl+A then 'p' sends \x01p).
-        flushPrefixCtrlA();
-        prefixArmedRef.current = false;
-        // Fall through to the normal key handling below.
-      }
 
       // Handle copy shortcut
       if (modKey && key === 'c' && term.hasSelection()) {
@@ -529,15 +553,7 @@ export function PtyTerminal({
         return false;
       }
 
-      // Handle search shortcut
-      if (modKey && key === 'f') {
-        event.preventDefault();
-        setSearchVisible(true);
-        setSearchFocusTrigger(prev => prev + 1);
-        return false;
-      }
-
-      // Handle select all shortcut (Cmd+A on macOS — Ctrl+A is the prefix key)
+      // Handle select all shortcut (Cmd+A on macOS; physical Ctrl+A belongs to the shell)
       if (isMac && event.metaKey && key === 'a') {
         event.preventDefault();
         term.selectAll();
@@ -594,14 +610,36 @@ export function PtyTerminal({
     const selectionDoc = term.element?.ownerDocument;
     let selectionDragInProgress = false;
     const trackSelectionDragStart = (e: MouseEvent) => {
-      if (e.button === 0) selectionDragInProgress = true;
+      if (e.button !== 0) return;
+      // Match xterm's forced selection gesture when an application owns the mouse.
+      selectionDragInProgress = term.modes.mouseTrackingMode === 'none' ||
+        (currentPlatformIsMac() ? e.altKey && !!term.options.macOptionClickForcesSelection : e.shiftKey);
     };
-    const trackSelectionDragEnd = () => {
+    const trackSelectionDragEnd = (e: MouseEvent) => {
+      if (e.button !== 0 || !selectionDragInProgress) return;
       selectionDragInProgress = false;
+      // Search highlights and Select All also fire onSelectionChange. Only
+      // copy a completed mouse selection that began in this terminal.
+      if (!term.hasSelection() || !loadSettings().copyOnSelect) return;
+      const selection = term.getSelection();
+      if (selection) {
+        void writeClipboardText(selection).catch(() => notify.error(i18n.t('ptyTerminal.failedToCopyClipboard')));
+      }
+    };
+    const handleRightClick = (e: MouseEvent) => {
+      // Leave modified clicks (including Shift+right-click), keyboard menus
+      // and disconnected terminals to the regular context menu.
+      if (e.button !== 2 || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey ||
+          connectionStatusRef.current !== 'connected' || !loadSettings().rightClickPaste) return;
+      e.preventDefault();
+      e.stopPropagation();
+      // vim, tmux etc. already received the click via xterm's mouse protocol.
+      if (term.modes.mouseTrackingMode !== 'none') return;
+      term.focus();
+      void pasteClipboardIntoPty();
     };
     const detectStuckSelectionDrag = (e: MouseEvent) => {
       if (selectionDragInProgress && e.buttons === 0 && selectionDoc) {
-        selectionDragInProgress = false;
         selectionDoc.dispatchEvent(new MouseEvent('mouseup', {
           bubbles: true,
           cancelable: true,
@@ -615,22 +653,81 @@ export function PtyTerminal({
       }
     };
     if (selectionDoc) {
-      selectionDoc.addEventListener('mousedown', trackSelectionDragStart, true);
+      term.element?.addEventListener('mousedown', trackSelectionDragStart, true);
+      term.element?.addEventListener('contextmenu', handleRightClick, true);
       selectionDoc.addEventListener('mouseup', trackSelectionDragEnd, true);
       selectionDoc.addEventListener('mousemove', detectStuckSelectionDrag, true);
     }
 
-    // Welcome message
-    term.writeln('\x1b[1;32m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m');
-    term.writeln(`\x1b[1;36m  ${connectionName}\x1b[0m`);
-    term.writeln(`\x1b[90m  ${username}@${host}\x1b[0m`);
-    term.writeln(`\x1b[90m  ${i18n.t('ptyTerminal.renderer', { renderer: rendererRef.current.toUpperCase() })}\x1b[0m`);
-    term.writeln('\x1b[1;32m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m');
-    term.write('\r\n');
-    term.writeln(`\x1b[33m${i18n.t('ptyTerminal.startingShell')}\x1b[0m`);
-    term.write('\r\n');
+    if (!usesNativeRun) {
+      // Welcome message
+      term.writeln('\x1b[1;32m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m');
+      term.writeln(`\x1b[1;36m  ${connectionName}\x1b[0m`);
+      term.writeln(`\x1b[90m  ${username}@${host}\x1b[0m`);
+      term.writeln(`\x1b[90m  ${i18n.t('ptyTerminal.renderer', { renderer: webglAddon ? 'WEBGL' : 'DOM' })}\x1b[0m`);
+      term.writeln('\x1b[1;32m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m');
+      term.write('\r\n');
+      term.writeln(`\x1b[33m${i18n.t('ptyTerminal.startingShell')}\x1b[0m`);
+      term.write('\r\n');
+    }
 
     let isRunning = true;
+    let unregisterBroadcast: (() => void) | undefined;
+    const streamRunId = isStream ? getStreamRunId(connectionId) : undefined;
+    let transportId = streamRunId ?? connectionId;
+    let localRunReady = false;
+    let finished = false;
+    let localConnectStarted = false;
+    let socketAttempt = 0;
+    let localReconnectBy: number | undefined;
+    let localRetryDelay = LOCAL_INITIAL_RETRY_MS;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelSizeWait: (() => void) | undefined;
+    const outputBuffer = createTerminalOutputBuffer((text, parsed) => term.write(text, parsed));
+    const detachSocket = (socket: WebSocket) => {
+      socket.onmessage = null;
+      socket.onclose = null;
+      socket.onerror = null;
+      socket.onopen = null;
+      if (wsRef.current !== socket) return;
+      wsRef.current = null;
+      ptyGenerationRef.current = null;
+      outputBuffer.setCreditHandler(undefined);
+      unregisterBroadcast?.();
+      unregisterBroadcast = undefined;
+    };
+    const scheduleRetry = (delay: number) => {
+      retryTimer = setTimeout(() => {
+        if (isRunning && !finished) void connectWebSocket();
+      }, delay);
+    };
+    const finishSession = (end: TerminalEnd) => {
+      if (!isRunning || finished) return;
+      finished = true;
+      outputBuffer.finish();
+      clearTimeout(retryTimer);
+      if (startPtyWatchdog) clearTimeout(startPtyWatchdog);
+      term.options.disableStdin = true;
+      if ((end.kind === 'attachFailed' || end.kind === 'streamClosed') && localInputRef.current?.hasPending) {
+        notify.warning(i18n.t('localShell.inputInterrupted'));
+      }
+      localInputRef.current = null;
+      connectionStatusRef.current = 'disconnected';
+      onConnectionStatusChange?.(connectionId, 'disconnected');
+      const ws = wsRef.current;
+      if (!usesNativeRun && ws?.readyState === WebSocket.OPEN && ptyGenerationRef.current !== null) {
+        ws.send(JSON.stringify({ type: 'Close', connection_id: connectionId, generation: ptyGenerationRef.current }));
+      }
+      ws?.close();
+      const cleanExit = end.kind === 'exited' && (end.code === 0 || (!localShell && end.code === null));
+      if (cleanExit && shellExitRef.current) {
+        // xterm parses writes asynchronously. Wait for preceding output, even
+        // when its frame was already submitted before the exit arrived.
+        term.write('', () => { if (isRunning) shellExitRef.current?.(connectionId); });
+      } else {
+        setTerminalEnd(end);
+      }
+    };
     // Last dims known to have been delivered to the PTY. The onResize handler
     // only forwards actual changes, so a resize must always update this —
     // otherwise every subsequent fit would re-send the same size (issue #88).
@@ -654,11 +751,6 @@ export function PtyTerminal({
     // re-attached a parked session (reattached: true) or started fresh.
     let startedAfterReconnect = false;
 
-    let outputBuffer: ReturnType<typeof createTerminalOutputBuffer> | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let sizeWaitTimer: ReturnType<typeof setTimeout> | null = null;
-    let finishSizeWait: (() => void) | null = null;
-
     // StartPty handshake watchdog. If the backend never confirms the PTY
     // (Success/PtyStarted) within this window — e.g. the ssh_session_dead
     // error frame was lost, or the socket silently stalled — trigger the same
@@ -675,16 +767,14 @@ export function PtyTerminal({
       return new Promise<void>((resolve) => {
         const MAX_WAIT_MS = 10_000; // Give up after 10 seconds (tab is probably hidden)
         const startTime = Date.now();
-        const finish = () => {
-          if (sizeWaitTimer !== null) clearTimeout(sizeWaitTimer);
-          sizeWaitTimer = null;
-          finishSizeWait = null;
+        let timer: ReturnType<typeof setTimeout>;
+        cancelSizeWait = () => {
+          clearTimeout(timer);
           resolve();
         };
-        finishSizeWait = finish;
 
         const checkSize = () => {
-          if (!isRunning) { finish(); return; }
+          if (!isRunning) return;
 
           // Refit to get latest dimensions
           fitAddon.fit();
@@ -693,20 +783,20 @@ export function PtyTerminal({
           // Typical minimum: 80x24, but we'll accept 40x10 as minimum
           if (term.cols >= 40 && term.rows >= 10) {
             console.log(`[PTY Terminal] [${connectionId}] Terminal properly sized: ${term.cols}x${term.rows}`);
-            finish();
+            resolve();
           } else if (Date.now() - startTime > MAX_WAIT_MS) {
             // Tab is likely hidden (display: none). Proceed with fallback size;
             // the terminal will re-fit and send Resize when it becomes visible.
             console.log(`[PTY Terminal] [${connectionId}] Size wait timed out (${term.cols}x${term.rows}), proceeding with fallback`);
-            finish();
+            resolve();
           } else {
             // Terminal still too small (probably hidden), retry after 100ms
-            sizeWaitTimer = setTimeout(checkSize, 100);
+            timer = setTimeout(checkSize, 100);
           }
         };
         
         // Start checking after a brief delay
-        sizeWaitTimer = setTimeout(checkSize, 50);
+        timer = setTimeout(checkSize, 50);
       });
     };
 
@@ -717,8 +807,25 @@ export function PtyTerminal({
       // handshake and re-syncs the PTY (issue #88).
       let startPtyDims: { cols: number; rows: number } | null = null;
       // CRITICAL: Wait for terminal to be properly sized before starting PTY
-      await waitForProperSize();
-      // Cleanup resolves the size wait so its async continuation can be released.
+      if (localShell) {
+        if (!localRunReady) {
+          fitAddon.fit();
+          try {
+            const run = await startLocalShell(connectionId, term.cols, term.rows);
+            if (!isRunning) return;
+            transportId = run.runId;
+            localRunReady = true;
+            onShellName?.(run.shellName);
+          } catch (error) {
+            finishSession({ kind: 'startFailed', detail: String(error) });
+            return;
+          }
+        }
+      } else if (!isStream) {
+        await waitForProperSize();
+        cancelSizeWait = undefined;
+      }
+      // Both a normal size check and cancellation can resume after cleanup.
       if (!isRunning) return;
 
       // Notify parent that we're connecting
@@ -728,29 +835,76 @@ export function PtyTerminal({
       }
       
       // Port + per-launch bridge token from the backend (issue #138).
-      const wsUrl = await getWebSocketUrl();
-      // The endpoint IPC has no deadline, so this continuation can resume after
-      // cleanup (unmount or an effect re-run). Creating a socket now would leak
-      // it past cleanup: its onopen would send a phantom StartPty with a live
-      // handshake watchdog, and on an effect re-run it would overwrite the
-      // replacement socket in wsRef — whose output the identity check in
-      // onmessage would then silently drop.
-      if (!isRunning) return;
-      console.log(`[PTY Terminal] [${connectionId}] Connecting to WebSocket...`);
-      const ws = new WebSocket(wsUrl);
+      const login = usesNativeRun ? undefined : sshSessionRoute(connectionId);
+      const attempt = ++socketAttempt;
+      const attemptIsCurrent = () => isRunning && !finished && attempt === socketAttempt;
+      const retryLocalAttach = () => {
+        if (!attemptIsCurrent()) return;
+        // Invalidate the old endpoint lookup and socket handlers before closing.
+        // A delayed close/open must never affect a more recent attachment.
+        ++socketAttempt;
+        if (startPtyWatchdog) clearTimeout(startPtyWatchdog);
+        if (localInputRef.current?.hasPending) {
+          notify.warning(i18n.t('localShell.inputInterrupted'));
+        }
+        localInputRef.current = null;
+        const oldSocket = wsRef.current;
+        if (oldSocket) {
+          detachSocket(oldSocket);
+          oldSocket.close();
+        }
+        const now = Date.now();
+        localReconnectBy ??= now + LOCAL_ATTACH_GRACE_MS;
+        const remaining = localReconnectBy - now;
+        if (remaining <= 0) {
+          finishSession(isStream ? { kind: 'bridgeUnavailable' } : { kind: 'attachFailed' });
+          return;
+        }
+        if (connectionStatusRef.current !== 'connecting') {
+          connectionStatusRef.current = 'connecting';
+          onConnectionStatusChange?.(connectionId, 'connecting');
+        }
+        scheduleRetry(Math.min(localRetryDelay, remaining));
+        localRetryDelay = Math.min(localRetryDelay * 2, LOCAL_MAX_RETRY_MS);
+      };
+
+      let ws: WebSocket;
+      if (usesNativeRun) {
+        // Covers a hung endpoint IPC, socket still CONNECTING or a missing
+        // PtyStarted reply. Late continuations are invalidated by the attempt.
+        localReconnectBy ??= Date.now() + LOCAL_ATTACH_GRACE_MS;
+        startPtyWatchdog = setTimeout(retryLocalAttach,
+          Math.min(START_PTY_WATCHDOG_MS, Math.max(0, localReconnectBy - Date.now())));
+      }
+      try {
+        const wsUrl = await getWebSocketUrl();
+        if (!attemptIsCurrent()) return;
+        ws = new WebSocket(wsUrl);
+      } catch {
+        if (usesNativeRun) retryLocalAttach();
+        else if (attemptIsCurrent()) finishSession({ kind: 'bridgeUnavailable' });
+        return;
+      }
       // Receive PTY output as ArrayBuffer so we can avoid the JSON overhead of
       // encoding Vec<u8> as integer arrays.  The backend sends binary output
       // frames with the format: [0x01][id_len: u16 BE][connection_id][payload]
       ws.binaryType = 'arraybuffer';
-      // One streaming TextDecoder per WebSocket connection: preserves UTF-8
-      // multi-byte sequences that may be split across successive output frames.
-      const outputDecoder = new TextDecoder('utf-8');
       wsRef.current = ws;
+      ptyGenerationRef.current = null;
+      // A local shell or stream has a native run id distinct from the tab id.
+      const transportIdBytes = usesNativeRun ? inputEncoder.encode(transportId) : connectionIdBytes;
+      const resume = JSON.stringify({ type: 'Resume', connection_id: transportId });
+      const grantCredits = (count: number) => {
+        if (!attemptIsCurrent() || ws.readyState !== WebSocket.OPEN) return;
+        // The backend grants exactly one semaphore permit per Resume.
+        for (let i = 0; i < count; i++) ws.send(resume);
+      };
+      outputBuffer.setCreditHandler(grantCredits);
 
       ws.onopen = () => {
-        if (!isRunning || wsRef.current !== ws) return;
+        if (!attemptIsCurrent()) return;
         console.log(`[PTY Terminal] [${connectionId}] WebSocket connected`);
-        term.writeln(`\x1b[32m${i18n.t('ptyTerminal.webSocketConnected')}\x1b[0m`);
+        if (!usesNativeRun) term.writeln(`\x1b[32m${i18n.t('ptyTerminal.webSocketConnected')}\x1b[0m`);
 
         // Start PTY session.
         // Capture the dims the PTY is created with — PtyStarted compares them
@@ -760,8 +914,10 @@ export function PtyTerminal({
         const startRows = term.rows;
         startPtyDims = { cols: startCols, rows: startRows };
         const startMsg = {
-          type: 'StartPty',
-          connection_id: connectionId,
+          type: usesNativeRun ? 'AttachLocalPty' : 'StartPty',
+          connection_id: transportId,
+          tmux_session: !usesNativeRun && (protocol ?? 'SSH') === 'SSH' && savedConnectionId
+            ? tmuxSessionForTab(connectionId, savedConnectionId) : undefined,
           cols: startCols,
           rows: startRows,
         };
@@ -769,32 +925,35 @@ export function PtyTerminal({
         ws.send(JSON.stringify(startMsg));
 
         ptyHandshakeDone = false;
-        if (startPtyWatchdog) clearTimeout(startPtyWatchdog);
-        startPtyWatchdog = setTimeout(() => {
-          startPtyWatchdog = null;
-          if (ptyHandshakeDone) return;
-          console.warn(
-            `[PTY Terminal] [${connectionId}] StartPty handshake watchdog fired (no Success/PtyStarted within ${START_PTY_WATCHDOG_MS}ms) — escalating to full reconnect`,
-          );
-          reconnectAttemptsRef.current = MAX_RECONNECT_ATTEMPTS;
-          autoReconnectAfterDropRef.current = MAX_AUTO_RECONNECT_AFTER_DROP;
-          if (connectionStatusRef.current !== 'disconnected') {
-            connectionStatusRef.current = 'disconnected';
-            onConnectionStatusChange?.(connectionId, 'disconnected');
-          }
-          if (!sshDeadEscalatedRef.current) {
-            sshDeadEscalatedRef.current = true;
-            if (onReconnectTab && claimSshDeadEscalation(connectionId)) {
-              term.write(`\r\n\x1b[33m${i18n.t('ptyTerminal.sshSessionLost')}\x1b[0m\r\n`);
-              void onReconnectTab(connectionId);
-            } else {
-              term.write(`\r\n\x1b[31m${i18n.t('ptyTerminal.sshSessionDeadPermanent')}\x1b[0m\r\n`);
+        if (!usesNativeRun) {
+          if (startPtyWatchdog) clearTimeout(startPtyWatchdog);
+          startPtyWatchdog = setTimeout(() => {
+            startPtyWatchdog = null;
+            if (ptyHandshakeDone || !attemptIsCurrent()) return;
+            outputBuffer.finish();
+            console.warn(
+              `[PTY Terminal] [${connectionId}] StartPty handshake watchdog fired (no Success/PtyStarted within ${START_PTY_WATCHDOG_MS}ms) — escalating to full reconnect`,
+            );
+            reconnectAttemptsRef.current = MAX_RECONNECT_ATTEMPTS;
+            autoReconnectAfterDropRef.current = MAX_AUTO_RECONNECT_AFTER_DROP;
+            if (connectionStatusRef.current !== 'disconnected') {
+              connectionStatusRef.current = 'disconnected';
+              onConnectionStatusChange?.(connectionId, 'disconnected');
             }
-          }
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.close();
-          }
-        }, START_PTY_WATCHDOG_MS);
+            if (!sshDeadEscalatedRef.current) {
+              sshDeadEscalatedRef.current = true;
+              if (onReconnectTab && claimSshDeadEscalation(connectionId)) {
+                term.write(`\r\n\x1b[33m${i18n.t('ptyTerminal.sshSessionLost')}\x1b[0m\r\n`);
+                void onReconnectTab(connectionId, true);
+              } else {
+                term.write(`\r\n\x1b[31m${i18n.t('ptyTerminal.sshSessionDeadPermanent')}\x1b[0m\r\n`);
+              }
+            }
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.close();
+            }
+          }, START_PTY_WATCHDOG_MS);
+        }
 
         // Flush a resize that was observed while this socket was not OPEN yet
         // (issue #88): dropping it would leave the PTY at a stale size, and
@@ -807,29 +966,15 @@ export function PtyTerminal({
           const { cols, rows } = pendingResize;
           pendingResize = null;
           if (cols !== startCols || rows !== startRows) {
-            ws.send(JSON.stringify({ type: 'Resize', connection_id: connectionId, cols, rows }));
+            ws.send(JSON.stringify({ type: 'Resize', connection_id: transportId, cols, rows }));
           }
           lastSentCols = cols;
           lastSentRows = rows;
         }
       };
 
-      // The backend grants a two-frame window. Return a frame's credit only
-      // after xterm parses it; the timeout fallback keeps hidden windows moving.
-      const grantCredits = (count: number) => {
-        if (isRunning && wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
-          const msg = JSON.stringify({ type: 'Resume', connection_id: connectionId });
-          for (let i = 0; i < count; i++) ws.send(msg);
-        }
-      };
-      const socketOutput = createTerminalOutputBuffer(
-        (data, callback) => term.write(data, callback),
-        grantCredits,
-      );
-      outputBuffer = socketOutput;
-
       ws.onmessage = (event) => {
-        if (!isRunning || wsRef.current !== ws) return;
+        if (!isRunning || finished || wsRef.current !== ws) return;
         // Binary frames carry raw PTY output.
         // Format: [0x01][id_len: u16 BE][connection_id bytes][payload bytes]
         if (event.data instanceof ArrayBuffer) {
@@ -837,27 +982,49 @@ export function PtyTerminal({
           if (data.length < 3 || data[0] !== 0x01) return;
           const idLen = (data[1] << 8) | data[2];
           const payloadOffset = 3 + idLen;
-          if (data.length < payloadOffset) return;
-          // Compare the cached UTF-8 id bytes without allocating a decoder or
-          // a connection-id string for every output frame.
-          if (idLen !== connectionIdBytes.length) return;
+          if (idLen !== transportIdBytes.length || data.length <= payloadOffset) return;
           for (let i = 0; i < idLen; i++) {
-            if (data[3 + i] !== connectionIdBytes[i]) return;
+            if (data[3 + i] !== transportIdBytes[i]) return;
           }
-          const payload = data.subarray(payloadOffset);
-          if (payload.length === 0) return;
           onOutputRef.current?.(connectionId);
-          socketOutput.enqueue(outputDecoder.decode(payload, { stream: true }));
+          outputBuffer.enqueue(data.subarray(payloadOffset));
           return;
         }
 
         try {
-          const msg = JSON.parse(event.data);
-          // Preserve output ordering before status banners and control messages.
-          if (msg.type !== 'Output') socketOutput.flush();
-          
+          if (typeof event.data !== 'string') return;
+          const msg = JSON.parse(event.data) as Record<string, unknown>;
+
           switch (msg.type) {
+            case 'LocalPtyInputAck':
+              if (usesNativeRun && msg.connection_id === transportId && typeof msg.generation === 'number') {
+                localInputRef.current?.acknowledge(msg.generation);
+              }
+              break;
+            case 'PtyExited':
+            case 'LocalPtyExited': {
+              if (msg.connection_id !== transportId || detachedRef.current) break;
+              if (usesNativeRun !== (msg.type === 'LocalPtyExited')) break;
+              if (!usesNativeRun && (typeof msg.generation !== 'number' || msg.generation !== ptyGenerationRef.current)) break;
+
+              let end: TerminalEnd;
+              if (isStream) {
+                // EOF leaves the scrollback available for inspection and retry.
+                end = { kind: 'streamClosed' };
+              } else if (!localShell && msg.reason === 'signalled' && typeof msg.signal === 'string') {
+                end = { kind: 'signalled', signal: msg.signal };
+              } else if ((localShell || msg.reason === 'exited') &&
+                  (typeof msg.exit_code === 'number' || msg.exit_code === null)) {
+                end = { kind: 'exited', code: msg.exit_code };
+              } else {
+                break;
+              }
+              // Both bridges send the exit after the final output frame.
+              finishSession(end);
+              break;
+            }
             case 'Success':
+              if (usesNativeRun || typeof msg.message !== 'string') break;
               console.log(`[PTY Terminal] [${connectionId}]`, msg.message);
               if (msg.message.includes('PTY connection started')) {
                 ptyHandshakeDone = true;
@@ -872,6 +1039,7 @@ export function PtyTerminal({
                 startedAfterReconnect = hasEverConnected || isReconnectAfterDrop;
                 reconnectAttemptsRef.current = 0;
                 autoReconnectAfterDropRef.current = 0; // Reset drop-reconnect counter on success
+                outputBuffer.flush();
                 if (!startedAfterReconnect) {
                   term.writeln(`\x1b[32m${i18n.t('ptyTerminal.ptyStarted')}\x1b[0m`);
                   term.writeln(`\x1b[90m${i18n.t('ptyTerminal.interactiveHint')}\x1b[0m`);
@@ -887,18 +1055,49 @@ export function PtyTerminal({
               break;
 
             case 'PtyStarted': {
-              if (msg.connection_id === connectionId && typeof msg.generation === 'number') {
+              if (msg.connection_id === transportId && typeof msg.generation === 'number') {
                 ptyHandshakeDone = true;
                 if (startPtyWatchdog) {
                   clearTimeout(startPtyWatchdog);
                   startPtyWatchdog = null;
                 }
                 ptyGenerationRef.current = msg.generation;
+                setTerminalEnd(null);
                 console.log(`[PTY Terminal] [${connectionId}] PTY generation: ${msg.generation}`);
-                signalReady(connectionId);
+                if (usesNativeRun) {
+                  if (localInputRef.current?.generation === msg.generation) break;
+                  localInputRef.current = new LocalShellInput(
+                    msg.generation,
+                    bytes => sendBinaryInput(ws, transportIdBytes, bytes),
+                    () => notify.warning(i18n.t(isStream ? 'terminalStream.inputOverflow' : 'localShell.inputOverflow')),
+                  );
+                  localReconnectBy = undefined;
+                  localRetryDelay = LOCAL_INITIAL_RETRY_MS;
+                  connectionStatusRef.current = 'connected';
+                  onConnectionStatusChange?.(connectionId, 'connected');
+                }
+                const generation = msg.generation;
+                const stream = isStream ? getStreamSource(connectionId) : undefined;
+                const endpoint = stream
+                  ? stream.protocol === 'Serial' ? `Serial ${stream.serialDevice ?? stream.host}`
+                    : `${stream.protocol} ${stream.host}:${stream.port}`
+                  : login?.endpoint;
+                unregisterBroadcast?.();
+                unregisterBroadcast = registerBroadcastTarget({
+                  id: connectionId,
+                  endpoint,
+                  tmuxSession: !usesNativeRun && typeof msg.tmux_session === 'string' ? msg.tmux_session : undefined,
+                  ready: () => isRunning && !finished && !detachedRef.current && !term.options.disableStdin &&
+                    connectionStatusRef.current === 'connected' && wsRef.current === ws && ws.readyState === WebSocket.OPEN &&
+                    (usesNativeRun || sshSessionRoute(connectionId) === login) &&
+                    (!isStream || getStreamRunId(connectionId) === transportId) &&
+                    ptyGenerationRef.current === generation && (!usesNativeRun || localInputRef.current?.generation === generation),
+                  send: handleSendText,
+                });
+                if (!localShell) signalReady(connectionId);
                 // Credit-based flow control: seed the pipeline with initial
                 // credits so the PTY reader can start sending immediately.
-                // Ongoing credits are returned by the flush callback above.
+                // Ongoing credits are returned after xterm parses each batch.
                 const INITIAL_WINDOW = 2;
                 grantCredits(INITIAL_WINDOW);
                 // Issue #88 self-heal: if the terminal was refitted while the
@@ -919,7 +1118,7 @@ export function PtyTerminal({
                   if (ws && ws.readyState === WebSocket.OPEN) {
                     ws.send(JSON.stringify({
                       type: 'Resize',
-                      connection_id: connectionId,
+                      connection_id: transportId,
                       cols: term.cols,
                       rows: term.rows,
                     }));
@@ -928,7 +1127,8 @@ export function PtyTerminal({
                   }
                 }
                 startPtyDims = null;
-                if (msg.reattached) {
+                if (!usesNativeRun && (msg.reattached || startedAfterReconnect)) outputBuffer.flush();
+                if (!usesNativeRun && msg.reattached) {
                   // The backend re-attached a parked session — the same
                   // remote shell continues (transient WebSocket drop).
                   term.writeln(`\x1b[32m${i18n.t('ptyTerminal.sessionRestored')}\x1b[0m`);
@@ -945,17 +1145,30 @@ export function PtyTerminal({
               const output = msg as { connection_id?: string; data?: number[] };
               // Keep legacy connection-scoped JSON frames without an id working,
               // but never attribute an explicitly foreign session's bytes to this tab.
-              if ((output.connection_id === undefined || output.connection_id === connectionId) &&
+              if ((output.connection_id === undefined || output.connection_id === transportId) &&
                   Array.isArray(output.data) && output.data.length > 0) {
                 onOutputRef.current?.(connectionId);
-                socketOutput.enqueue(outputDecoder.decode(new Uint8Array(output.data), { stream: true }));
+                outputBuffer.enqueue(new Uint8Array(output.data));
               }
               break;
             }
               
             case 'Error': {
+              if (typeof msg.message !== 'string') break;
               console.error('[PTY Terminal] Error:', msg.message);
-              const errorCode: string | undefined = msg.code;
+              const errorCode = msg.code;
+              if (usesNativeRun) {
+                if (msg.connection_id !== undefined && msg.connection_id !== transportId) break;
+                if (isStream) {
+                  finishSession({ kind: 'streamClosed', error: msg.message });
+                } else if (errorCode === 'local_pty_input_failed' || errorCode === 'local_pty_unavailable' || (!ptyHandshakeDone && errorCode !== 'local_pty_io')) {
+                  finishSession({ kind: 'attachFailed', detail: msg.message });
+                } else {
+                  outputBuffer.flush();
+                  term.writeln(i18n.t('ptyTerminal.error', { message: msg.message }));
+                }
+                break;
+              }
 
               // The backend detected the SSH session itself is dead (stale
               // client already evicted server-side). Retrying the WebSocket
@@ -963,6 +1176,7 @@ export function PtyTerminal({
               // (disconnect + re-authenticate) via the App-level handler,
               // within the module-level budget.
               if (errorCode === 'ssh_session_dead') {
+                outputBuffer.finish();
                 // Stop both frontend retry loops; recovery is App-driven now.
                 reconnectAttemptsRef.current = MAX_RECONNECT_ATTEMPTS;
                 autoReconnectAfterDropRef.current = MAX_AUTO_RECONNECT_AFTER_DROP;
@@ -974,7 +1188,7 @@ export function PtyTerminal({
                   sshDeadEscalatedRef.current = true;
                   if (onReconnectTab && claimSshDeadEscalation(connectionId)) {
                     term.write(`\r\n\x1b[33m${i18n.t('ptyTerminal.sshSessionLost')}\x1b[0m\r\n`);
-                    void onReconnectTab(connectionId);
+                    void onReconnectTab(connectionId, true);
                   } else {
                     term.write(`\r\n\x1b[31m${i18n.t('ptyTerminal.sshSessionDeadPermanent')}\x1b[0m\r\n`);
                   }
@@ -985,6 +1199,7 @@ export function PtyTerminal({
                 break;
               }
 
+              outputBuffer.flush();
               term.write(`\r\n\x1b[31m${i18n.t('ptyTerminal.error', { message: msg.message })}\x1b[0m\r\n`);
               const errorMsgLower = msg.message.toLowerCase();
               // Permanent failures (SSH session gone on the backend) — stop the
@@ -1019,9 +1234,9 @@ export function PtyTerminal({
       };
 
       ws.onerror = (error) => {
-        if (!isRunning || wsRef.current !== ws) return;
-        socketOutput.flush();
+        if (!attemptIsCurrent() || usesNativeRun) return; // Socket close handles local transport recovery.
         console.error('[PTY Terminal] WebSocket error:', error);
+        outputBuffer.finish();
         term.write(`\r\n\x1b[31m${i18n.t('ptyTerminal.webSocketError')}\x1b[0m\r\n`);
         // Report disconnected status on WebSocket error
         if (connectionStatusRef.current !== 'disconnected') {
@@ -1031,14 +1246,20 @@ export function PtyTerminal({
       };
 
       ws.onclose = () => {
-        if (!isRunning || wsRef.current !== ws) return;
-        socketOutput.flush();
-        socketOutput.dispose();
-        ws.onmessage = ws.onclose = ws.onerror = ws.onopen = null;
-        if (startPtyWatchdog !== null) {
-          clearTimeout(startPtyWatchdog);
-          startPtyWatchdog = null;
+        if (wsRef.current !== ws) return;
+        if (finished) {
+          detachSocket(ws);
+          return;
         }
+        if (!attemptIsCurrent()) return;
+        if (usesNativeRun) {
+          retryLocalAttach();
+          return;
+        }
+        ++socketAttempt;
+        detachSocket(ws);
+        if (startPtyWatchdog) clearTimeout(startPtyWatchdog);
+        outputBuffer.finish();
         console.log('[PTY Terminal] WebSocket closed');
         // Closed as part of a ssh_session_dead escalation — App.tsx owns
         // recovery now. Don't print auto-reconnect banners on top of the
@@ -1046,7 +1267,7 @@ export function PtyTerminal({
         if (sshDeadEscalatedRef.current) {
           return;
         }
-        // If the session was detached (Ctrl+A+D), the backend now owns it —
+        // If the session was detached, the backend now owns it —
         // don't auto-reconnect. The tab is being removed by the App.
         if (detachedRef.current) {
           return;
@@ -1093,12 +1314,7 @@ export function PtyTerminal({
             hasEverConnected = false;
             reconnectAttemptsRef.current = 0;
 
-            reconnectTimer = setTimeout(() => {
-              reconnectTimer = null;
-              if (isRunning) {
-                connectWebSocket();
-              }
-            }, delay);
+            scheduleRetry(delay);
             return;
           }
 
@@ -1121,21 +1337,27 @@ export function PtyTerminal({
             onConnectionStatusChange?.(connectionId, 'connecting');
           }
           term.write(`\r\n\x1b[33m${i18n.t('ptyTerminal.reconnectingAfterClose', { seconds: Math.round(delay / 1000), attempt: attempts + 1, max: MAX_RECONNECT_ATTEMPTS })}\x1b[0m\r\n`);
-          reconnectTimer = setTimeout(() => {
-            reconnectTimer = null;
-            if (isRunning) {
-              connectWebSocket();
-            }
-          }, delay);
+          scheduleRetry(delay);
         }
       };
     };
 
-    connectWebSocket();
+    const startLocalWhenMeasured = () => {
+      if (!localShell || localConnectStarted) return;
+      const container = containerRef.current;
+      if (!container || container.offsetWidth <= 0 || container.offsetHeight <= 0) return;
+      localConnectStarted = true;
+      void connectWebSocket();
+    };
+    if (isStream && !streamRunId) finishSession({ kind: 'streamClosed' });
+    else if (localShell) startLocalWhenMeasured();
+    else void connectWebSocket();
 
     // Handle user input
     const inputDisposable = term.onData((data: string) => {
-      sendInputToPty(data);
+      const staged = stagedPasteRef.current;
+      if (staged) staged.data += data;
+      else sendInputToPty(data);
     });
 
     // Handle terminal resize — deduplicate to avoid flooding the PTY with
@@ -1143,11 +1365,11 @@ export function PtyTerminal({
     // an adjacent terminal group). Each redundant SIGWINCH causes the remote
     // shell to redraw its prompt, producing the repeated "root@host:~#" lines.
     const resizeDisposable = term.onResize(({ cols, rows }) => {
+      checkScrollability();
       if (cols === lastSentCols && rows === lastSentRows) return;
-      checkScrollability(); // row count changed — re-evaluate scrollability
 
       const ws = wsRef.current;
-      if (ws && ws.readyState === WebSocket.OPEN) {
+      if (ws && ws.readyState === WebSocket.OPEN && (!usesNativeRun || localInputRef.current)) {
         lastSentCols = cols;
         lastSentRows = rows;
         // A direct send supersedes anything stashed for the next open — the
@@ -1155,7 +1377,7 @@ export function PtyTerminal({
         pendingResize = null;
         const resizeMsg = {
           type: 'Resize',
-          connection_id: connectionId,
+          connection_id: transportId,
           cols,
           rows,
         };
@@ -1205,6 +1427,7 @@ export function PtyTerminal({
     // Handle tab visibility changes using ResizeObserver
     // When tab becomes visible again or panel is resized, fit the terminal
     const resizeObserver = new ResizeObserver((entries) => {
+      startLocalWhenMeasured();
       for (const entry of entries) {
         // Only refit if the container has a reasonable size
         if (entry.contentRect.width > 100 && entry.contentRect.height > 100) {
@@ -1217,7 +1440,7 @@ export function PtyTerminal({
         // panes can legitimately be narrower than debouncedFit's 100px
         // threshold, and activation must not inherit it.
         if (
-          isActiveStateRef.current &&
+          isTerminalActive() &&
           !wasActiveRef.current &&
           entry.contentRect.width > 0 &&
           entry.contentRect.height > 0
@@ -1239,24 +1462,17 @@ export function PtyTerminal({
     return () => {
       console.log(`[PTY Terminal] [${connectionId}] Cleaning up`);
       isRunning = false;
-
-      // Cancel the pending StartPty handshake watchdog, if any.
-      if (startPtyWatchdog) {
-        clearTimeout(startPtyWatchdog);
-        startPtyWatchdog = null;
-      }
-
-      outputBuffer?.dispose();
-      outputBuffer = null;
-      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
-      finishSizeWait?.();
+      clearTimeout(retryTimer);
+      cancelSizeWait?.();
+      if (startPtyWatchdog) clearTimeout(startPtyWatchdog);
+      localInputRef.current = null;
 
       // Close PTY connection via WebSocket — include generation so the
       // backend can ignore this close if a newer session already exists.
-      // If the session was detached (Ctrl+A+D), skip the Close message so the
+      // If the session was detached, skip the Close message so the
       // backend keeps the PTY + SSH connection alive in the background.
       const ws = wsRef.current;
-      if (ws && ws.readyState === WebSocket.OPEN && !detachedRef.current) {
+      if (ws && ws.readyState === WebSocket.OPEN && !detachedRef.current && !usesNativeRun) {
         const closeMsg: Record<string, unknown> = {
           type: 'Close',
           connection_id: connectionId,
@@ -1265,63 +1481,41 @@ export function PtyTerminal({
           closeMsg.generation = ptyGenerationRef.current;
         }
         ws.send(JSON.stringify(closeMsg));
-        ws.close();
-      } else if (ws) {
-        // Detached (or already-closed) — just tear down the WebSocket without
-        // sending Close; the backend owns the detached session now.
-        ws.close();
       }
-      ptyGenerationRef.current = null;
-
-      // CRITICAL: Null out WebSocket handlers to break closure reference chains.
-      // The handlers capture the terminal, decoder and output queue. Detach
-      // them explicitly so a retained socket cannot keep those objects alive.
       if (ws) {
-        ws.onmessage = null;
-        ws.onclose = null;
-        ws.onerror = null;
-        ws.onopen = null;
+        detachSocket(ws);
+        ws.close();
       }
-      wsRef.current = null;
-      
-      selectionDisposable.dispose();
+      outputBuffer.dispose();
+
       inputDisposable.dispose();
+      macInputDisposable?.dispose();
       resizeDisposable.dispose();
-      lineFeedDisposable.dispose();
-      workingDirectoryDisposable.dispose();
+      parsedDisposable.dispose();
+      selectionDisposable.dispose();
+      workingDirectoryDisposable?.dispose();
       window.removeEventListener('resize', handleWindowResize);
       resizeObserver.disconnect();
       if (selectionDoc) {
-        selectionDoc.removeEventListener('mousedown', trackSelectionDragStart, true);
+        term.element?.removeEventListener('mousedown', trackSelectionDragStart, true);
+        term.element?.removeEventListener('contextmenu', handleRightClick, true);
         selectionDoc.removeEventListener('mouseup', trackSelectionDragEnd, true);
         selectionDoc.removeEventListener('mousemove', detectStuckSelectionDrag, true);
       }
       if (fitTimer) clearTimeout(fitTimer);
-      if (prefixTimerRef.current) {
-        clearTimeout(prefixTimerRef.current);
-        prefixTimerRef.current = null;
-      }
-      prefixArmedRef.current = false;
-      
-      // Dispose WebGL addon FIRST so GPU textures are released before the
-      // terminal canvas is removed from the DOM.
-      if (webglReleaseTimerRef.current) {
-        clearTimeout(webglReleaseTimerRef.current);
-        webglReleaseTimerRef.current = null;
-      }
-      webglControlsRef.current?.release();
+      // xterm owns loaded addons. Disposing WebGL separately here would
+      // create a fresh DOM renderer just before the terminal is destroyed.
+      webglAddon = undefined;
       webglControlsRef.current = null;
-      // Terminal.dispose owns the remaining addons. reset() would allocate a
-      // fresh screen buffer immediately before throwing the terminal away.
-      term.dispose();
+      wasActiveRef.current = false;
       xtermRef.current = null;
       fitRef.current = null;
       searchRef.current = null;
-      wasActiveRef.current = false;
+      term.dispose();
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connectionId, host, username, reconnectKey, sendInputToPty, onWorkingDirectoryChange]);
-  // NOTE: themeKey, appearanceKey, and connectionName are intentionally NOT
+  }, [connectionId, localShell, isStream, usesNativeRun, host, username, reconnectKey, connectionIdBytes, sendInputToPty, handleSendText, updateScrollability]);
+  // NOTE: themeKey, appearance, and connectionName are intentionally NOT
   // in the deps above. Including them would tear down the WebSocket + PTY
   // session on every theme change (e.g. macOS auto Dark/Light switch), killing
   // any running remote processes. Including connectionName would do the same
@@ -1332,34 +1526,43 @@ export function PtyTerminal({
   React.useEffect(() => {
     const term = xtermRef.current;
     if (!term) return;
-    const currentAppearance = loadAppearanceSettings();
-    const opts = getThemeAwareTerminalOptions(currentAppearance);
-    requiresDomRendererRef.current = !!opts.allowTransparency;
-    if (requiresDomRendererRef.current) webglControlsRef.current?.release();
-    term.options.allowTransparency = opts.allowTransparency;
-    term.options.theme = opts.theme;
-    term.options.fontSize = opts.fontSize;
-    term.options.fontFamily = opts.fontFamily;
-    term.options.lineHeight = opts.lineHeight;
-    term.options.letterSpacing = opts.letterSpacing;
+    const previous = appliedAppearance.current;
+    if (previous.appearance === appearance && previous.themeKey === themeKey) return;
+    appliedAppearance.current = { appearance, themeKey, needsDomRenderer };
+
+    // All settings saves publish a fresh object. Replacing an identical theme
+    // makes xterm refresh its glyph atlas in every mounted pane.
+    const rendererChanged = previous.needsDomRenderer !== needsDomRenderer;
+    const themeChanged = previous.themeKey !== themeKey || previous.appearance.theme !== appearance.theme;
+    const opts = getThemeAwareTerminalOptions(appearance);
+    if (rendererChanged || themeChanged) {
+      // allowTransparency is an open-time option. xterm 6's DOM renderer
+      // takes the live alpha from the theme. Switch away from WebGL first.
+      if (needsDomRenderer) webglControlsRef.current?.release();
+      term.options.theme = opts.theme;
+    }
+    const fontChanged = term.options.fontSize !== opts.fontSize || term.options.fontFamily !== opts.fontFamily ||
+      term.options.lineHeight !== opts.lineHeight || term.options.letterSpacing !== opts.letterSpacing;
+    if (fontChanged) {
+      term.options.fontSize = opts.fontSize;
+      term.options.fontFamily = opts.fontFamily;
+      term.options.lineHeight = opts.lineHeight;
+      term.options.letterSpacing = opts.letterSpacing;
+    }
     term.options.cursorStyle = opts.cursorStyle;
     term.options.cursorBlink = opts.cursorBlink;
     term.options.scrollback = opts.scrollback;
-    if (!requiresDomRendererRef.current && isActiveStateRef.current) {
-      webglControlsRef.current?.ensure();
-    }
-    const scrollable = term.buffer.active.length > term.rows;
-    hasScrollableContentRef.current = scrollable;
-    setHasScrollableContent(scrollable);
-    // Refit so any font-size change propagates as a PTY resize.
-    fitRef.current?.fit();
-  }, [themeKey, appearanceKey]);
+    if (rendererChanged && !needsDomRenderer) webglControlsRef.current?.ensure();
+    if (fontChanged || rendererChanged) fitRef.current?.fit();
+    updateScrollability(term.buffer.active.length > term.rows);
+  }, [themeKey, appearance, needsDomRenderer, updateScrollability]);
 
   // X11 failure UX (spec §4.5): when the Rust dispatcher cannot reach the local
   // X server while X11 forwarding is enabled, it emits this event (macOS only).
   // Surface a single actionable toast guiding the user to install XQuartz.
   // The terminal itself keeps working — X11 is best-effort.
   React.useEffect(() => {
+    if (usesNativeRun) return;
     let unlisten: UnlistenFn | undefined;
     let active = true;
     listen<string>('x11-local-server-unreachable', (event) => {
@@ -1384,37 +1587,20 @@ export function PtyTerminal({
       active = false;
       unlisten?.();
     };
-  }, [connectionId]);
+  }, [connectionId, usesNativeRun]);
 
   React.useEffect(() => {
     if (!isActive) {
       wasActiveRef.current = false;
-      isActiveStateRef.current = false;
-      // Release this pane's WebGL context only once it has stayed hidden for
-      // the grace period — visible panes get the GPU; long-hidden panes keep
-      // their text via the DOM renderer (xterm v6 core's `_createRenderer()`
-      // → `DomRenderer`, restored on dispose). Releasing immediately on every
-      // hide was what made tab switching slow (issue #134).
-      if (webglReleaseTimerRef.current) clearTimeout(webglReleaseTimerRef.current);
-      webglReleaseTimerRef.current = setTimeout(() => {
-        webglReleaseTimerRef.current = null;
+      // Keep the context across quick tab switches (#134). For long-hidden
+      // panes, return the context to the browser's shared budget (#87).
+      const releaseTimer = setTimeout(() => {
         webglControlsRef.current?.release();
       }, HIDDEN_WEBGL_RELEASE_MS);
-      return;
+      return () => clearTimeout(releaseTimer);
     }
 
-    // Visible again before the grace period elapsed: keep the live renderer,
-    // so the switch costs neither a dispose nor a rebuild.
-    if (webglReleaseTimerRef.current) {
-      clearTimeout(webglReleaseTimerRef.current);
-      webglReleaseTimerRef.current = null;
-    }
-
-    if (wasActiveRef.current) {
-      isActiveStateRef.current = true;
-      return;
-    }
-    isActiveStateRef.current = true;
+    if (wasActiveRef.current) return;
 
     // Retry until the container has a real size, then fit + full refresh +
     // focus — and only then consume the activation latch. A single rAF was
@@ -1455,7 +1641,7 @@ export function PtyTerminal({
       window.cancelAnimationFrame(rafId);
       activateTerminalRef.current = null;
     };
-  }, [isActive, connectionId, host, username, reconnectKey, sendInputToPty, onWorkingDirectoryChange]);
+  }, [isActive, connectionId, localShell, isStream, host, username, reconnectKey]);
 
   // Context menu handlers
   const handleCopy = React.useCallback(() => {
@@ -1473,23 +1659,6 @@ export function PtyTerminal({
   const handlePaste = React.useCallback(async () => {
     await pasteClipboardIntoPty();
   }, [pasteClipboardIntoPty]);
-
-  const handleClear = React.useCallback(() => {
-    xtermRef.current?.clear();
-    hasScrollableContentRef.current = false;
-    setHasScrollableContent(false);
-  }, []);
-
-  const handleClearScrollback = React.useCallback(() => {
-    const term = xtermRef.current;
-    if (term) {
-      term.clear();
-      // Note: clearScrollback method doesn't exist in newer xterm versions
-      // clear() already clears both viewport and scrollback
-      hasScrollableContentRef.current = false;
-      setHasScrollableContent(false);
-    }
-  }, []);
 
   const handleSearch = React.useCallback(() => {
     setSearchVisible(true);
@@ -1524,26 +1693,30 @@ export function PtyTerminal({
     searchStateRef.current = state;
   }, []);
 
-  // Quick Commands panel: type snippet text into this terminal. Uses
-  // term.paste() so multi-line commands get the same newline normalization
-  // and bracketed-paste wrapping as a real clipboard paste; `execute`
-  // appends Enter so the command runs immediately.
-  const handleSendText = React.useCallback((text: string, execute: boolean) => {
-    if (!text) return;
-    const term = xtermRef.current;
-    const ws = wsRef.current;
-    if (!term || !ws || ws.readyState !== WebSocket.OPEN) {
-      notify.error(i18n.t('ptyTerminal.terminalNotConnected'));
+  // Right-click → Type sudo password: the stored secret goes straight to the
+  // PTY, then Enter — no paste normalization, exactly like typing it blind.
+  const handleSendSudoPassword = React.useCallback(async () => {
+    if (usesNativeRun) return;
+    const saved = ConnectionStorageManager.getConnection(savedConnectionId ?? connectionId);
+    let password: string;
+    try {
+      const sealed = saved?.sudoCredentialId
+        ? linkedCredential(saved, 'sudoCredentialId', getCredentials()).password
+        : saved?.sudoPassword;
+      if (!sealed) {
+        notify.info(i18n.t('ptyTerminal.noSudoPassword'));
+        return;
+      }
+      password = await openSecret(sealed);
+    } catch (error) {
+      console.error('[Credential] Failed to decrypt the sudo password:', error);
+      notify.error(i18n.t('ptyTerminal.sudoPasswordUnavailable'));
       return;
     }
-    // Flush a pending Xshell-style Ctrl+A prefix so the buffered \x01 reaches
-    // the remote instead of being swallowed by (or merged into) the snippet.
-    flushPrefixCtrlA();
-    term.paste(text);
-    if (execute) {
-      sendInputToPty('\r');
+    if (!sendInputToPty(`${password}\r`)) {
+      notify.error(i18n.t('ptyTerminal.terminalNotConnected'));
     }
-  }, [flushPrefixCtrlA, sendInputToPty]);
+  }, [connectionId, usesNativeRun, savedConnectionId, sendInputToPty]);
 
   React.useEffect(() => {
     const handleTerminalCommand = (event: Event) => {
@@ -1559,16 +1732,17 @@ export function PtyTerminal({
         case 'find-previous': handleFindPrevious(); break;
         case 'clear-screen': handleClear(); break;
         case 'send-text': handleSendText(text ?? '', execute !== false); break;
+        case 'send-sudo-password': void handleSendSudoPassword(); break;
       }
     };
 
     window.addEventListener(TERMINAL_COMMAND_EVENT, handleTerminalCommand);
     return () => window.removeEventListener(TERMINAL_COMMAND_EVENT, handleTerminalCommand);
-  }, [connectionId, handleClear, handleCopy, handleFindNext, handleFindPrevious, handlePaste, handleSearch, handleSelectAll, handleSendText]);
+  }, [connectionId, handleClear, handleCopy, handleFindNext, handleFindPrevious, handlePaste, handleSearch, handleSelectAll, handleSendSudoPassword, handleSendText]);
 
   const handleReconnect = React.useCallback(() => {
     if (onReconnectTab) {
-      // Delegate to App.tsx which re-establishes the SSH session before
+      // Delegate to App.tsx which re-establishes the session before
       // remounting this component via the RECONNECT_TAB reducer action.
       void onReconnectTab(connectionId);
     } else {
@@ -1619,25 +1793,27 @@ export function PtyTerminal({
     <TerminalContextMenu
       onCopy={handleCopy}
       onPaste={handlePaste}
+      onSendSudoPassword={usesNativeRun ? undefined : handleSendSudoPassword}
       onClear={handleClear}
-      onClearScrollback={handleClearScrollback}
+      onClearScrollback={handleClear}
       onSearch={handleSearch}
       onFindNext={handleFindNext}
       onFindPrevious={handleFindPrevious}
       onSelectAll={handleSelectAll}
       onSaveToFile={handleSaveToFile}
-      onReconnect={handleReconnect}
-      onDetach={handleDetach}
+      onReconnect={localShell ? undefined : handleReconnect}
+      onDetach={usesNativeRun ? undefined : handleDetach}
       hasSelection={hasSelection}
       searchActive={searchVisible}
     >
     <div 
       ref={containerRef}
+      data-shortcut-scope="terminal"
       className={`relative h-full w-full pty-terminal-container pty-term-${scopeId} overflow-hidden`}
       onClick={(e) => {
         // Don't refocus terminal if clicking on search bar or other interactive elements
         const target = e.target as HTMLElement;
-        if (target.closest('[data-search-bar]')) {
+        if (target.closest('[data-search-bar], button')) {
           return;
         }
         xtermRef.current?.focus();
@@ -1648,41 +1824,68 @@ export function PtyTerminal({
         // xterm theme exactly. The raw terminalThemes[appearance.theme] lookup
         // skips light-mode auto-switching, which left a mismatched dark strip at
         // the bottom of a light terminal (and vice versa).
-        backgroundColor: getThemeAwareTerminalTheme(appearance).background || (terminalThemes[appearance.theme] || defaultTerminalTheme).background || '#1e1e1e',
+        // With a background image, the workspace renders a single continuous
+        // layer behind the app shell (AppBackground) — an opaque container here
+        // would cover it.
+        backgroundColor: appearance.backgroundImage
+          ? 'transparent'
+          : (getThemeAwareTerminalTheme(appearance).background || (terminalThemes[appearance.theme] || defaultTerminalTheme).background || '#1e1e1e'),
       }}
     >
-      {/* Background image layer */}
+      {/* Keep the selected terminal palette readable over either app theme.
+          This tint preserves the single shared image without drawing another
+          copy in each pane. */}
       {appearance.backgroundImage && (
-        <div 
+        <div
+          data-testid="terminal-wallpaper-tint"
+          aria-hidden="true"
           className="absolute inset-0 pointer-events-none"
           style={{
-            backgroundImage: `url(${appearance.backgroundImage})`,
-            backgroundSize: appearance.backgroundImagePosition === 'tile' ? 'auto' : appearance.backgroundImagePosition,
-            backgroundPosition: 'center',
-            backgroundRepeat: appearance.backgroundImagePosition === 'tile' ? 'repeat' : 'no-repeat',
-            opacity: appearance.backgroundImageOpacity / 100,
-            filter: appearance.backgroundImageBlur > 0 ? `blur(${appearance.backgroundImageBlur}px)` : 'none',
-            zIndex: 0,
+            backgroundColor: getThemeAwareTerminalTheme(appearance).background || '#1e1e1e',
+            opacity: 0.85,
           }}
         />
       )}
-      
       {/* Search bar */}
-      {searchRef.current && (
-        <TerminalSearchBar
-          searchAddon={searchRef.current}
-          visible={searchVisible}
-          focusTrigger={searchFocusTrigger}
-          onClose={() => setSearchVisible(false)}
-          onSearchStateChange={handleSearchStateChange}
-        />
-      )}
+      <TerminalSearchBar
+        searchAddonRef={searchRef}
+        visible={searchVisible}
+        focusTrigger={searchFocusTrigger}
+        onClose={() => setSearchVisible(false)}
+        onSearchStateChange={handleSearchStateChange}
+      />
       
-      {/* Terminal wrapper — inset-0 fills the entire container so the terminal
-           occupies all available space. The container background matches the
-           terminal theme so any partial-row gap at the bottom is invisible. */}
-      <div className="absolute inset-0 z-10">
-        <div ref={terminalRef} className="h-full w-full" />
+      {/* Terminal wrapper — inset-0 fills the container; p-2 keeps the
+           terminal content from sitting flush against the group edges. The
+           container background matches the terminal theme so any partial-row
+           gap at the bottom is invisible. */}
+      <div className="absolute inset-0 z-10 flex flex-col p-2">
+        <div ref={terminalRef} className="min-h-0 w-full flex-1" />
+        {!terminalEnd && (protocol === 'Telnet' || protocol === 'Raw') && (
+          <div className="shrink-0 border-t bg-background px-3 py-1 text-xs text-amber-700 dark:text-amber-400">
+            {protocol} · {t('terminalStream.plaintext')}
+          </div>
+        )}
+        {(usesNativeRun || terminalEnd) && (
+          <div className={terminalEnd ? 'flex shrink-0 flex-wrap items-center gap-2 border-t bg-background px-3 py-2 text-sm text-foreground' : 'sr-only'}>
+            <div role="status" className="min-w-0 flex-[1_1_14rem]">
+              {terminalEnd && (
+                <>
+                  {terminalEndMessage(terminalEnd, t)}
+                  {'detail' in terminalEnd && terminalEnd.detail && <p className="break-words text-muted-foreground">{terminalEnd.detail}</p>}
+                </>
+              )}
+            </div>
+            {terminalEnd && (
+              <div className="flex flex-wrap gap-1">
+                <Button size="sm" className="h-auto min-h-8 max-w-full whitespace-normal" onClick={handleReconnect}>{t(localShell ? 'localShell.restart' : 'common.reconnect')}</Button>
+                {terminalEnd.kind === 'startFailed' && (
+                  <Button size="sm" variant="secondary" className="h-auto min-h-8 max-w-full whitespace-normal" onClick={openLocalShellSettings}>{t('localShell.openSettings')}</Button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
       <style>{`
         /* Scrollbar appearance — scoped to this terminal instance */
@@ -1712,8 +1915,8 @@ export function PtyTerminal({
           border-radius: 999px;
           margin: 4px 0;
         }` : ''}
-        /* Make xterm background transparent when background image is set */
-        ${appearance.backgroundImage ? `
+        /* The DOM renderer sits over the wallpaper or translucent pane. */
+        ${needsDomRenderer ? `
         .pty-term-${scopeId} .xterm {
           background-color: transparent !important;
           background: transparent !important;

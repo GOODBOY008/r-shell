@@ -1,10 +1,13 @@
-import React, { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowRight, ArrowUpRight, FolderTree, History, Keyboard, LayoutGrid, MonitorDot, Plus, Server, Settings, Terminal } from 'lucide-react';
 import { Button } from './ui/button';
+import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { formatKeyboardShortcut } from '@/lib/keyboard-shortcuts';
 import { useShortcutBindings } from '@/lib/shortcut-registry';
-import { ConnectionStorageManager } from '@/lib/connection-storage';
+import { useRecentConnections } from '@/lib/use-recent-connections';
+import { connectionProtocolLabel } from '@/lib/protocol-config';
+import { ConnectionProtocolIcon } from './connection-protocol-icon';
 import { quickConnectConnection } from '@/lib/app-events';
 import { useLayout } from '@/lib/layout-context';
 import { version as appVersion } from '../../package.json';
@@ -12,16 +15,17 @@ import rShellIcon from '@/assets/r-shell-icon.svg';
 
 interface WelcomeScreenProps {
   onNewConnection: () => void;
+  onNewLocalTerminal?: () => void;
   onOpenSettings: () => void;
 }
 
-export function WelcomeScreen({ onNewConnection, onOpenSettings }: WelcomeScreenProps) {
+export function WelcomeScreen({ onNewConnection, onNewLocalTerminal, onOpenSettings }: WelcomeScreenProps) {
   const { t } = useTranslation();
   const { layout, toggleLeftSidebar } = useLayout();
   const shortcuts = useShortcutBindings();
-  const isMac = navigator.platform.toUpperCase().includes('MAC');
+  const isMac = currentPlatformIsMac();
   const shortcut = (value: string) => formatKeyboardShortcut(value, isMac);
-  const recentConnections = useMemo(() => ConnectionStorageManager.getRecentConnections(5), []);
+  const recentConnections = useRecentConnections(5);
   const [openedAt] = useState(() => Date.now());
 
   const openConnectionManager = () => {
@@ -46,6 +50,8 @@ export function WelcomeScreen({ onNewConnection, onOpenSettings }: WelcomeScreen
     { icon: Settings, title: t('welcome.preferences'), binding: shortcuts.openSettings, action: onOpenSettings },
   ];
 
+  // The wallpaper CSS makes bg-background translucent while retaining enough
+  // of the app theme behind the welcome text and controls for contrast.
   return (
     <main className="workspace-home h-full overflow-auto bg-background">
       <div className="workspace-home-inner">
@@ -72,6 +78,12 @@ export function WelcomeScreen({ onNewConnection, onOpenSettings }: WelcomeScreen
               {t('welcome.newConnection')}
               <kbd aria-hidden="true" className="ml-2 rounded border border-current/20 px-1.5 py-0.5 font-mono text-[10px] opacity-75">{shortcut(shortcuts.newSession)}</kbd>
             </Button>
+            {onNewLocalTerminal && (
+              <Button variant="outline" onClick={onNewLocalTerminal} className="h-10 gap-2 px-4">
+                <Terminal className="size-4" aria-hidden="true" />
+                {t('localShell.open')}
+              </Button>
+            )}
             <Button variant="ghost" onClick={openConnectionManager} className="h-10 text-muted-foreground">
               {t('welcome.browseConnections')}
               <ArrowRight className="size-4" aria-hidden="true" />
@@ -93,20 +105,24 @@ export function WelcomeScreen({ onNewConnection, onOpenSettings }: WelcomeScreen
                 <button
                   key={connection.id}
                   type="button"
-                  onClick={() => quickConnectConnection(connection.id)}
-                  aria-label={t('welcome.connectTo', { name: connection.name })}
+                  onClick={(event) => {
+                    if (event.detail <= 1) quickConnectConnection(connection.id);
+                  }}
+                  aria-label={t(connection.protocol === 'WEB' ? 'webConnection.tree.openNamed' : 'welcome.connectTo', { name: connection.name })}
                   className="group flex w-full items-center gap-3 border-b border-border/70 px-4 py-4 text-left transition-colors last:border-b-0 hover:bg-accent/50 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 >
                   <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border bg-background text-muted-foreground transition-colors group-hover:border-primary/30 group-hover:text-primary">
-                    <Server className="size-4" aria-hidden="true" />
+                    <ConnectionProtocolIcon connection={connection} />
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="flex items-center gap-2">
                       <span className="truncate text-sm font-medium">{connection.name}</span>
-                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[9px] text-muted-foreground">{connection.protocol}</span>
+                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[9px] text-muted-foreground whitespace-nowrap">{connectionProtocolLabel(connection)}</span>
                     </span>
-                    <span className="mt-1 block truncate font-mono text-[11px] text-muted-foreground">
-                      {connection.username}@{connection.host}{connection.port && connection.port !== 22 ? `:${connection.port}` : ''}
+                    <span className="mt-1 block truncate font-mono text-[11px] text-muted-foreground" dir="ltr">
+                      {connection.protocol === 'WEB' ? connection.webOrigin : (
+                        <>{connection.username ? `${connection.username}@` : ''}{connection.host}{connection.port && connection.port !== 22 ? `:${connection.port}` : ''}</>
+                      )}
                     </span>
                   </span>
                   <span className="workspace-recent-time shrink-0 text-[11px] text-muted-foreground">{formatLastConnected(connection.lastConnected)}</span>
@@ -159,7 +175,7 @@ export function WelcomeScreen({ onNewConnection, onOpenSettings }: WelcomeScreen
         <footer className="mt-10 flex flex-wrap items-center justify-between gap-4 border-t border-border pt-5 text-[11px] text-muted-foreground">
           <div className="flex flex-wrap items-center gap-3" aria-label={t('welcome.supportedProtocols')}>
             <span className="size-1.5 rounded-full bg-primary" aria-hidden="true" />
-            {['SSH', 'SFTP', 'FTP', 'FTPS', 'RDP', 'VNC'].map(protocol => <span key={protocol} className="font-mono">{protocol}</span>)}
+            {['SSH', 'SFTP', 'FTP', 'FTPS', 'RDP', 'VNC', 'Telnet', 'Raw', 'Serial', 'WEB'].map(protocol => <span key={protocol} className="font-mono">{protocol}</span>)}
           </div>
           <button type="button" onClick={onOpenSettings} className="flex items-center gap-1.5 rounded text-xs transition-colors hover:text-foreground">
             <LayoutGrid className="size-3.5" aria-hidden="true" />{t('welcome.makeItYours')}<ArrowRight className="size-3" aria-hidden="true" />

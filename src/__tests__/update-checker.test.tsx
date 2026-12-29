@@ -89,13 +89,17 @@ function makeUpdateMeta(version = '9.9.9', body?: string) {
 }
 
 /** Captured updater://progress listener, if the component subscribed one. */
-let progressListener: ((event: { payload: { downloaded: number; total: number | null } }) => void) | null = null;
+let progressListener: ((event: { payload: { downloaded: number; total: number | null; fallbackSource?: string } }) => void) | null = null;
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 describe('UpdateChecker', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // clearAllMocks only drops call history; restore the clipboard default so
+    // the rejection set by the "write fails" test cannot leak into later tests
+    // when Vitest shuffles tests within this file.
+    mockWriteText.mockResolvedValue(undefined);
     localStorage.clear();
     progressListener = null;
     mockGetVersion.mockResolvedValue('2.9.3');
@@ -108,7 +112,7 @@ describe('UpdateChecker', () => {
       return Promise.reject(new Error(`unexpected command: ${cmd}`));
     });
     mockListen.mockImplementation(
-      async (_event: string, handler: (e: { payload: { downloaded: number; total: number | null } }) => void) => {
+      async (_event: string, handler: (e: { payload: { downloaded: number; total: number | null; fallbackSource?: string } }) => void) => {
         progressListener = handler;
         return () => {};
       }
@@ -132,6 +136,13 @@ describe('UpdateChecker', () => {
       expect(mockInvoke).not.toHaveBeenCalledWith('updater_check', expect.anything());
       await act(async () => { await vi.advanceTimersByTimeAsync(FIRST_CHECK_DELAY_MS); });
       expect(mockInvoke).toHaveBeenCalledWith('updater_check', expect.anything());
+    });
+
+    it.each(['null', 'not json', '{"updateProxy":false}'])('falls back to defaults for invalid settings %s', async raw => {
+      localStorage.setItem(APP_SETTINGS_STORAGE_KEY, raw);
+      render(<UpdateChecker />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(FIRST_CHECK_DELAY_MS); });
+      expect(mockInvoke).toHaveBeenCalledWith('updater_check', { channel: 'stable', proxy: null });
     });
 
     it('runs updater_check when checkUpdates is true in localStorage', async () => {
@@ -454,9 +465,13 @@ describe('UpdateChecker', () => {
       render(<>{description}</>);
       expect(screen.getByText('brew upgrade --cask r-shell')).toBeTruthy();
       fireEvent.click(screen.getByRole('button', { name: 'Copy update command' }));
-      await act(async () => { await Promise.resolve(); });
-      expect(mockWriteText).toHaveBeenCalledWith('brew upgrade --cask r-shell');
-      expect(mockToast.success).toHaveBeenCalledWith('Upgrade command copied — run it in your terminal.');
+      // The click handler chains clipboard write → success toast; under a
+      // shared worker the promise continuation can land after one microtask,
+      // so wait for the observable result instead of assuming a single tick.
+      await waitFor(() => expect(mockWriteText).toHaveBeenCalledWith('brew upgrade --cask r-shell'));
+      await waitFor(() =>
+        expect(mockToast.success).toHaveBeenCalledWith('Upgrade command copied — run it in your terminal.'),
+      );
     });
 
     it('stays quiet when the guidance-toast clipboard write fails', async () => {
@@ -478,9 +493,9 @@ describe('UpdateChecker', () => {
       const { description } = mockToast.info.mock.calls[0][1];
       render(<>{description}</>);
       fireEvent.click(screen.getByRole('button', { name: 'Copy update command' }));
+      await waitFor(() => expect(mockWriteText).toHaveBeenCalledWith('brew upgrade --cask r-shell'));
+      // Let the rejection handler drain before asserting no success feedback.
       await act(async () => { await Promise.resolve(); });
-      expect(mockWriteText).toHaveBeenCalledWith('brew upgrade --cask r-shell');
-      // No false success feedback when the clipboard write failed
       expect(mockToast.success).not.toHaveBeenCalled();
     });
   });
@@ -660,6 +675,12 @@ describe('UpdateChecker', () => {
         await new Promise(r => setTimeout(r, 10));
       });
       expect(screen.getByTestId('progress').getAttribute('data-value')).toBe('50');
+      await act(async () => {
+        progressListener!({ payload: { downloaded: 0, total: null, fallbackSource: 'Cloudflare' } });
+      });
+      expect(screen.getByTestId('progress').getAttribute('data-value')).toBe('0');
+      expect(screen.getByText(/Retrying download from Cloudflare/)).toBeTruthy();
+
 
       // Finish the install → ready state
       await act(async () => {

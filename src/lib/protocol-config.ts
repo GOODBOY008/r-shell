@@ -5,9 +5,34 @@
  * and field visibility rules.
  */
 
-export type Protocol = 'SSH' | 'Telnet' | 'Raw' | 'Serial' | 'SFTP' | 'FTP' | 'RDP' | 'VNC';
+const STREAM_PROTOCOLS = ['Telnet', 'Raw', 'Serial'] as const;
+export const TERMINAL_PROTOCOLS = ['SSH', ...STREAM_PROTOCOLS] as const;
+export const SUPPORTED_PROTOCOLS = ['SSH', 'SFTP', 'FTP', 'RDP', 'VNC', ...STREAM_PROTOCOLS] as const;
+export const DEFAULT_BAUD_RATE = 9600;
+export const MAX_BAUD_RATE = 0xffff_ffff;
 
-export type AuthMethod = 'password' | 'publickey' | 'keyboard-interactive' | 'anonymous';
+export type StreamProtocol = (typeof STREAM_PROTOCOLS)[number];
+export type Protocol = (typeof SUPPORTED_PROTOCOLS)[number];
+export type ConnectionProtocolInfo = { protocol?: string; ftpsEnabled?: boolean };
+
+/** FTPS is stored as FTP with TLS enabled, not as a separate transport. */
+export function connectionProtocolLabel({ protocol, ftpsEnabled }: ConnectionProtocolInfo) {
+  return protocol === 'FTP' && ftpsEnabled ? 'FTPS' : protocol;
+}
+
+export function connectionProtocolHint(connection: ConnectionProtocolInfo) {
+  return connection.protocol === 'Raw' ? 'Raw TCP' : connectionProtocolLabel(connection);
+}
+
+export function isStreamProtocol(value: unknown): value is StreamProtocol {
+  return STREAM_PROTOCOLS.some(protocol => protocol === value);
+}
+
+export function isSupportedProtocol(value: unknown): value is Protocol {
+  return SUPPORTED_PROTOCOLS.some(protocol => protocol === value);
+}
+
+export type AuthMethod = 'password' | 'publickey' | 'auto' | 'keyboard-interactive' | 'anonymous';
 
 const DEFAULT_PORTS: Record<Protocol, number> = {
   SSH: 22,
@@ -21,10 +46,10 @@ const DEFAULT_PORTS: Record<Protocol, number> = {
 };
 
 const AUTH_METHODS: Record<Protocol, AuthMethod[]> = {
-  SSH: ['password', 'publickey', 'keyboard-interactive'],
-  SFTP: ['password', 'publickey'],
+  SSH: ['password', 'publickey', 'auto', 'keyboard-interactive'],
+  SFTP: ['password', 'publickey', 'auto'],
   FTP: ['password', 'anonymous'],
-  Telnet: ['password'],
+  Telnet: [],
   Raw: [],
   Serial: [],
   RDP: ['password'],
@@ -65,6 +90,6 @@ export function getHiddenFields(protocol: Protocol): SshSpecificField[] {
 /**
  * Returns true if the protocol is a remote desktop protocol (RDP or VNC).
  */
-export function isDesktopProtocol(protocol: Protocol): boolean {
+export function isDesktopProtocol(protocol: string): protocol is 'RDP' | 'VNC' {
   return protocol === 'RDP' || protocol === 'VNC';
 }

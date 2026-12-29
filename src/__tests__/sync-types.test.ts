@@ -5,6 +5,7 @@ import { describe, it, expect } from "vitest";
 import {
   matchesExcludePattern,
   compareDirectories,
+  toggleSyncEntry,
   computeSyncSummary,
   DEFAULT_SYNC_CONFIG,
   type SyncConfig,
@@ -117,6 +118,63 @@ describe("compareDirectories", () => {
 
     expect(results).toHaveLength(1);
     expect(results[0].action).toBe("download");
+  });
+
+  it("downloads remote-only files and creates local directories without deleting either side", () => {
+    const results = compareDirectories(
+      [mkFile("keep.txt", 700), mkFile("changed.txt", 1)],
+      [mkFile("changed.txt", 42), mkFile(".env", 0), mkDir("empty"), mkFile("omit.log", 7)],
+      "src",
+      { ...baseConfig, direction: "remote-to-local", deleteOrphaned: true, excludePatterns: ["*.log"] },
+    );
+    expect(results.map(e => [e.relativePath, e.action, e.checked])).toEqual([
+      ["src/empty", "create-dir", true],
+      ["src/.env", "download", true],
+      ["src/changed.txt", "download", true],
+    ]);
+    expect(computeSyncSummary(results)).toMatchObject({ toCreateDir: 1, toDownload: 2, totalBytes: 42 });
+  });
+
+  it.each(["local-to-remote", "remote-to-local"] as const)("uses full paths and keeps required parents selected (%s)", direction => {
+    const source = [
+      { ...mkFile("a", 5), relative_path: "dir/sub/a" },
+      { ...mkFile("a", 3), relative_path: "dir2/a" },
+      { ...mkDir("sub"), relative_path: "dir/sub" },
+      { ...mkFile("a", 6), relative_path: ".git/a" },
+      mkDir("dir"),
+    ];
+    const upload = direction === "local-to-remote";
+    const entries = compareDirectories(upload ? source : [], upload ? [] : source, "", { ...DEFAULT_SYNC_CONFIG, direction });
+    expect(entries.map(e => e.relativePath)).toEqual(["dir", "dir/sub", "dir/sub/a", "dir2/a"]);
+    expect(entries[2].action).toBe(upload ? "upload" : "download");
+    const partial = toggleSyncEntry(entries, entries[0]);
+    expect(partial.map(e => e.checked)).toEqual([false, false, false, true]);
+    expect(toggleSyncEntry(partial, partial[2])).toEqual(entries);
+  });
+
+  it.each(["local-to-remote", "remote-to-local"] as const)("does not write or delete through conflicts (%s)", direction => {
+    const entries = compareDirectories(
+      [mkFile("blocked", 2), { ...mkFile("link", 0), file_type: "Symlink" }],
+      [mkDir("blocked"), mkDir("link"), { ...mkFile("secret", 5), relative_path: "link/secret" },
+        { ...mkFile("other", 2), relative_path: "blocked/other" }],
+      "", { ...baseConfig, direction, deleteOrphaned: true },
+    );
+    expect(entries.map(e => [e.relativePath, e.action, e.checked])).toEqual([
+      ["blocked", "conflict", false], ["link", "conflict", false],
+    ]);
+  });
+
+  it("never treats malformed remote names as deletable orphan files", () => {
+    const entries = compareDirectories([], ["..", "other/file", "../outside", "a\\b"].map(name => mkFile(name, 1)),
+      "", { ...baseConfig, recursive: false, deleteOrphaned: true });
+    expect(entries.every(e => e.action === "conflict" && !e.checked)).toBe(true);
+  });
+
+  it("plans remote orphan removals child first and unchecked", () => {
+    const entries = compareDirectories([], [mkDir("old"), { ...mkFile("a", 1), relative_path: "old/a" }],
+      "", { ...baseConfig, deleteOrphaned: true });
+    expect(entries.map(e => e.relativePath)).toEqual(["old/a", "old"]);
+    expect(entries.every(e => e.action === "delete-remote" && !e.checked)).toBe(true);
   });
 
   it("detects orphaned remote files when deleteOrphaned is true", () => {

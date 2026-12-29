@@ -1,5 +1,7 @@
 // Terminal configuration and utilities
 import { ITerminalOptions, ITheme } from '@xterm/xterm';
+import { normalizeFontFamily, TERMINAL_FONT_FAMILIES } from './font-families';
+import { enumSetting, numberSetting, withSettingDefaults } from './settings-validation';
 
 export interface TerminalConfig {
   rendererType: 'webgl' | 'canvas' | 'dom';
@@ -32,21 +34,16 @@ export interface TerminalAppearanceSettings {
 }
 
 export const DEFAULT_TERMINAL_SCROLLBACK = 10000;
-export const MIN_TERMINAL_SCROLLBACK = 0;
+export const MIN_TERMINAL_SCROLLBACK = 1000;
 export const MAX_TERMINAL_SCROLLBACK = 50000;
 
 export function normalizeScrollbackLines(value: unknown): number {
-  // Zero disables history. Do not coerce missing settings, booleans or empty
-  // strings to zero: those indicate invalid persisted/imported configuration.
-  if (
-    (typeof value !== 'number' && typeof value !== 'string') ||
-    (typeof value === 'string' && value.trim() === '')
-  ) {
-    return DEFAULT_TERMINAL_SCROLLBACK;
-  }
-  const numericValue = typeof value === 'number' ? value : Number(value);
+  // Only an explicit zero disables history. Keep migrating the old 500-line
+  // default (#34) and never coerce malformed settings such as null to zero.
+  if (value === 0 || value === '0') return 0;
+  const numericValue = typeof value === 'string' ? Number(value) : value;
 
-  if (!Number.isFinite(numericValue) || numericValue < MIN_TERMINAL_SCROLLBACK) {
+  if (typeof numericValue !== 'number' || !Number.isFinite(numericValue) || numericValue < MIN_TERMINAL_SCROLLBACK) {
     return DEFAULT_TERMINAL_SCROLLBACK;
   }
 
@@ -54,11 +51,22 @@ export function normalizeScrollbackLines(value: unknown): number {
 }
 
 export function normalizeAppearanceSettings(
-  settings: TerminalAppearanceSettings,
+  value: unknown,
 ): TerminalAppearanceSettings {
+  const settings = withSettingDefaults(value, defaultAppearanceSettings);
   return {
     ...settings,
+    fontFamily: normalizeFontFamily(settings.fontFamily, TERMINAL_FONT_FAMILIES),
+    fontSize: numberSetting(settings.fontSize, defaultAppearanceSettings.fontSize, 8, 32, true),
+    lineHeight: numberSetting(settings.lineHeight, defaultAppearanceSettings.lineHeight, 1, 2),
+    letterSpacing: numberSetting(settings.letterSpacing, defaultAppearanceSettings.letterSpacing, -2, 5),
+    cursorStyle: enumSetting(settings.cursorStyle, ['block', 'underline', 'bar'], defaultAppearanceSettings.cursorStyle),
+    theme: enumSetting(settings.theme, Object.keys(terminalThemes), defaultAppearanceSettings.theme),
     scrollback: normalizeScrollbackLines(settings.scrollback),
+    opacity: numberSetting(settings.opacity, defaultAppearanceSettings.opacity, 10, 100),
+    backgroundImageOpacity: numberSetting(settings.backgroundImageOpacity, defaultAppearanceSettings.backgroundImageOpacity, 5, 100),
+    backgroundImageBlur: numberSetting(settings.backgroundImageBlur, defaultAppearanceSettings.backgroundImageBlur, 0, 20),
+    backgroundImagePosition: enumSetting(settings.backgroundImagePosition, ['cover', 'contain', 'center', 'tile'], defaultAppearanceSettings.backgroundImagePosition),
   };
 }
 
@@ -318,7 +326,7 @@ export const terminalThemes: Record<string, ITheme> = {
 
 export const defaultAppearanceSettings: TerminalAppearanceSettings = {
   fontSize: 14,
-  fontFamily: 'Menlo, Monaco, "Courier New", monospace',
+  fontFamily: TERMINAL_FONT_FAMILIES[0].value,
   lineHeight: 1.2,
   letterSpacing: 0,
   cursorStyle: 'block',
@@ -360,6 +368,8 @@ export function getTerminalOptions(appearance: TerminalAppearanceSettings): ITer
   
   return {
     ...defaultTerminalOptions,
+    // The command-output view receives plain LF-delimited text.
+    convertEol: true,
     fontSize: appearance.fontSize,
     fontFamily: appearance.fontFamily,
     lineHeight: appearance.lineHeight,
@@ -375,50 +385,44 @@ export function getTerminalOptions(appearance: TerminalAppearanceSettings): ITer
   };
 }
 
-// Keep one shared parsed snapshot. Each terminal otherwise parses and retains
-// its own potentially multi-megabyte background image. Comparing the stored
-// source also catches imports and changes made by another window.
-let cachedAppearanceSource: string | null | undefined;
-let cachedAppearanceSettings: TerminalAppearanceSettings = defaultAppearanceSettings;
+// The portal, workspace and settings dialog may read the same large wallpaper.
+// Compare with storage on every read to pick up imports and other windows.
+let cachedAppearance: { source: string; settings: TerminalAppearanceSettings } | undefined;
+
+function cacheAppearance(source: string, settings: TerminalAppearanceSettings) {
+  // Known fields are primitives. Preserve unknown imported fields without
+  // sharing a nested object between callers that edit their own copy.
+  cachedAppearance = Object.keys(settings).length === Object.keys(defaultAppearanceSettings).length
+    ? { source, settings }
+    : undefined;
+}
 
 export function loadAppearanceSettings(): TerminalAppearanceSettings {
   try {
     const saved = localStorage.getItem('terminalAppearance');
-    if (saved === cachedAppearanceSource) {
-      return { ...cachedAppearanceSettings };
-    }
-    let settings = defaultAppearanceSettings;
+    if (saved && cachedAppearance?.source === saved) return { ...cachedAppearance.settings };
     if (saved) {
-      const parsed = JSON.parse(saved) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        settings = normalizeAppearanceSettings({
-          ...defaultAppearanceSettings,
-          ...(parsed as Partial<TerminalAppearanceSettings>),
-        });
-      }
+      const settings = normalizeAppearanceSettings(JSON.parse(saved));
+      cacheAppearance(saved, settings);
+      return { ...settings };
     }
-    cachedAppearanceSource = saved;
-    cachedAppearanceSettings = settings;
-    // Callers edit settings in forms; sharing the parsed strings is safe,
-    // sharing a mutable settings object would leak unsaved changes to tabs.
-    return { ...settings };
   } catch (e) {
-    cachedAppearanceSource = undefined;
-    cachedAppearanceSettings = defaultAppearanceSettings;
     console.error('Failed to load terminal appearance settings:', e);
   }
+  cachedAppearance = undefined;
   return { ...defaultAppearanceSettings };
 }
 
-export function saveAppearanceSettings(settings: TerminalAppearanceSettings): void {
+export function saveAppearanceSettings(settings: TerminalAppearanceSettings): boolean {
   try {
     const normalized = normalizeAppearanceSettings(settings);
     const saved = JSON.stringify(normalized);
     localStorage.setItem('terminalAppearance', saved);
-    cachedAppearanceSource = saved;
-    cachedAppearanceSettings = normalized;
+    cacheAppearance(saved, normalized);
+    return true;
   } catch (e) {
     console.error('Failed to save terminal appearance settings:', e);
+    return false;
   }
 }
 

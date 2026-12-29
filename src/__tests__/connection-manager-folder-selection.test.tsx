@@ -8,7 +8,7 @@
  * 4. Clicking a connection row still selects it (regression)
  * 5. Visual selection highlight is applied to folders when selectedConnectionId matches
  */
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ConnectionManager } from "../components/connection-manager";
@@ -77,6 +77,20 @@ describe("ConnectionManager folder selection", () => {
 
   afterEach(() => {
     cleanup();
+  });
+
+  it("updates the last-connected time while the same connection stays selected", () => {
+    vi.useFakeTimers();
+    try {
+      ConnectionStorageManager.updateConnection(connServerId, { lastConnected: new Date().toISOString() });
+      render(<ConnectionManager onConnectionSelect={vi.fn()} selectedConnectionId={connServerId} />);
+      expect(screen.getByText("just now")).toBeTruthy();
+      act(() => { vi.advanceTimersByTime(60_000); });
+      expect(screen.getByText("1 min ago")).toBeTruthy();
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
   });
 
   // ── Issue 1: Click a folder row → it gets selected ──

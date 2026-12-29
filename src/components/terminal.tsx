@@ -2,7 +2,7 @@ import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { WebLinksAddon } from '@xterm/addon-web-links';
+import { registerTerminalLinks } from '@/lib/terminal-links';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { invoke } from '@tauri-apps/api/core';
@@ -12,6 +12,12 @@ import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { loadAppearanceSettings, getTerminalOptions } from '../lib/terminal-config';
 import 'xterm/css/xterm.css';
+
+interface CommandResponse {
+  success: boolean;
+  output: string | null;
+  error: string | null;
+}
 
 interface TerminalProps {
   connectionId: string;
@@ -42,20 +48,17 @@ export function Terminal({ connectionId, connectionName, host = 'localhost', use
 
     const term = new XTerm({
       ...termOptions,
-      // This legacy command-output view receives LF-only text, not PTY data.
-      convertEol: true,
       rows: 24,
       cols: 80,
       allowProposedApi: true,
     });
 
     const fitAddon = new FitAddon();
-    const webLinks = new WebLinksAddon();
     const search = new SearchAddon();
     const webgl = new WebglAddon();
 
     term.loadAddon(fitAddon);
-    term.loadAddon(webLinks);
+    registerTerminalLinks(term);
     term.loadAddon(search);
 
     term.open(terminalRef.current);
@@ -123,10 +126,8 @@ export function Terminal({ connectionId, connectionName, host = 'localhost', use
           historyIndexRef.current = -1;
           
           try {
-            const res = await invoke('ssh_execute_command', { connection_id: connectionId, command });
-            // @ts-expect-error untyped response
-            if (res && res.success && res.output) {
-              // @ts-expect-error untyped response
+            const res = await invoke<CommandResponse>('ssh_execute_command', { connection_id: connectionId, command });
+            if (res.success && res.output) {
               const output = res.output;
               // Write output directly - xterm handles ANSI codes and convertEol handles newlines
               term.write(output);
@@ -135,10 +136,9 @@ export function Terminal({ connectionId, connectionName, host = 'localhost', use
                 term.write('\r\n');
               }
             } else {
-              // @ts-expect-error untyped response
               term.writeln(res.error ? `Error: ${res.error}` : 'No output');
             }
-          } catch (e: any) {
+          } catch (e) {
             term.writeln(`Invoke error: ${String(e)}`);
           }
           term.write('$ ');

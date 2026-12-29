@@ -1,6 +1,9 @@
 import i18n from '@/lib/i18n';
 import type { ThemeMode } from '@/lib/utils';
-import { DEFAULT_CONNECTION_LIST_APPEARANCE, type ConnectionListAppearance } from '@/lib/connection-list-appearance';
+import { DEFAULT_CONNECTION_LIST_APPEARANCE, normalizeConnectionListAppearance, type ConnectionListAppearance } from '@/lib/connection-list-appearance';
+import { APP_SETTINGS_STORAGE_KEY, stripRemovedSettingsKeys } from '@/lib/keyboard-shortcuts';
+import { enumSetting, numberSetting, withSettingDefaults } from '@/lib/settings-validation';
+import { TERMINAL_PROTOCOLS } from '@/lib/protocol-config';
 
 /**
  * Shared shape of the Settings modal's persisted app-settings state
@@ -9,6 +12,10 @@ import { DEFAULT_CONNECTION_LIST_APPEARANCE, type ConnectionListAppearance } fro
  * `shortcutBindings` map — none of them are part of this object.
  */
 export interface SettingsState extends ConnectionListAppearance {
+  // Terminal mouse gestures are opt-in on each device.
+  copyOnSelect: boolean;
+  rightClickPaste: boolean;
+
   // Connection settings
   defaultProtocol: string;
   connectionTimeout: number;
@@ -38,6 +45,8 @@ export interface SettingsState extends ConnectionListAppearance {
 /** Single source of the defaults (also what Reset restores). */
 export const DEFAULT_SETTINGS: SettingsState = {
   ...DEFAULT_CONNECTION_LIST_APPEARANCE,
+  copyOnSelect: false,
+  rightClickPaste: false,
   defaultProtocol: 'SSH',
   connectionTimeout: 30,
   keepAliveInterval: 60,
@@ -52,6 +61,28 @@ export const DEFAULT_SETTINGS: SettingsState = {
   updateProxy: '',
   autostart: false,
 };
+
+export function normalizeSettings(value: unknown): SettingsState {
+  const settings = { ...withSettingDefaults(value, DEFAULT_SETTINGS) };
+  stripRemovedSettingsKeys(settings);
+  return {
+    ...settings,
+    ...normalizeConnectionListAppearance(settings),
+    defaultProtocol: enumSetting(settings.defaultProtocol, TERMINAL_PROTOCOLS, DEFAULT_SETTINGS.defaultProtocol),
+    connectionTimeout: numberSetting(settings.connectionTimeout, DEFAULT_SETTINGS.connectionTimeout, 5, 120, true),
+    keepAliveInterval: numberSetting(settings.keepAliveInterval, DEFAULT_SETTINGS.keepAliveInterval, 30, 300, true),
+    theme: enumSetting(settings.theme, ['auto', 'dark', 'light'], DEFAULT_SETTINGS.theme),
+    updateChannel: enumSetting(settings.updateChannel, ['stable', 'current'], DEFAULT_SETTINGS.updateChannel),
+  };
+}
+
+export function loadSettings(): SettingsState {
+  try {
+    return normalizeSettings(JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY) ?? '{}'));
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
 
 /**
  * Case-insensitive substring match for the Settings global search. A row
@@ -71,7 +102,7 @@ export function settingMatchesQuery(query: string, keywords: Array<string | unde
 /**
  * English text of an i18n key regardless of the active UI language, so the
  * global search finds rows by their English name too (typing "theme" finds
- * 主题 rows in zh-CN). All three locales ship in the bundle.
+ * 主题 rows in zh-CN).
  */
 export function englishText(key: string): string {
   // Widen the strictly-keyed TFunction once at this boundary (callers pass
@@ -88,6 +119,7 @@ export const SETTINGS_SECTION_IDS = [
   'security',
   'interface',
   'keyboard',
+  'cloudSync',
   'advanced',
 ] as const;
 

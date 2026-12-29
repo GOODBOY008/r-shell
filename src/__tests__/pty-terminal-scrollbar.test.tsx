@@ -5,7 +5,7 @@ import { PtyTerminal } from '../components/pty-terminal';
 
 const mocks = vi.hoisted(() => {
   const terminals: Array<any> = [];
-  let capturedLineFeedCallback: (() => void) | null = null;
+  let capturedWriteParsedCallback: (() => void) | null = null;
 
   class MockTerminal {
     cols = 80;
@@ -31,8 +31,8 @@ const mocks = vi.hoisted(() => {
     attachCustomKeyEventHandler = vi.fn();
     onData = vi.fn(() => ({ dispose: vi.fn() }));
     onResize = vi.fn(() => ({ dispose: vi.fn() }));
-    onLineFeed = vi.fn((callback: () => void) => {
-      capturedLineFeedCallback = callback;
+    onWriteParsed = vi.fn((callback: () => void) => {
+      capturedWriteParsedCallback = callback;
       return { dispose: vi.fn() };
     });
     hasSelection = vi.fn(() => false);
@@ -64,7 +64,7 @@ const mocks = vi.hoisted(() => {
     return terminal;
   });
 
-  return { terminals, Terminal, MockWebSocket, getLineFeedCallback: () => capturedLineFeedCallback };
+  return { terminals, Terminal, MockWebSocket, getWriteParsedCallback: () => capturedWriteParsedCallback };
 });
 
 vi.mock('@xterm/xterm', () => ({
@@ -225,13 +225,13 @@ describe('PtyTerminal scrollbar visibility', () => {
   it('shows the xterm viewport scrollbar when content overflows the viewport', () => {
     const { container } = renderTerminal();
     const terminal = mocks.terminals[0];
-    const lineFeedCallback = mocks.getLineFeedCallback();
+    const writeParsedCallback = mocks.getWriteParsedCallback();
 
     // Simulate more lines than the 24-row viewport
     terminal.buffer.active.length = 30;
 
     act(() => {
-      lineFeedCallback?.();
+      writeParsedCallback?.();
     });
 
     const styles = Array.from(container.querySelectorAll('style'))
@@ -242,17 +242,20 @@ describe('PtyTerminal scrollbar visibility', () => {
     expect(styles).toContain('scrollbar-gutter: stable');
     expect(styles).toContain('::-webkit-scrollbar');
     expect(styles).toContain('scrollbar-width: thin');
-  });
 
-  it('hides the old scrollbar when the terminal session is rebuilt', () => {
-    const view = renderTerminal();
-    mocks.terminals[0].buffer.active.length = 100;
-    act(() => mocks.getLineFeedCallback()?.());
-    expect(view.container.textContent).toContain('overflow-y: auto');
+    // A resize back to the last PTY dimensions still affects local overflow.
+    terminal.buffer.active.length = terminal.rows;
+    act(() => {
+      terminal.onResize.mock.calls[0][0]({ cols: terminal.cols, rows: terminal.rows });
+    });
+    expect(container.querySelector('style')?.textContent).toContain('scrollbar-width: none');
 
-    view.rerender(<PtyTerminal connectionId="replacement" connectionName="Replacement" />);
-    expect(mocks.terminals).toHaveLength(2);
-    expect(view.container.textContent).toContain('overflow-y: hidden');
-    expect(view.container.textContent).not.toContain('overflow-y: auto');
+    // Switching to and from the alternate screen can happen without an LF.
+    terminal.buffer.active.length = 30;
+    act(() => writeParsedCallback?.());
+    expect(container.querySelector('style')?.textContent).toContain('scrollbar-width: thin');
+    terminal.buffer.active.length = terminal.rows;
+    act(() => writeParsedCallback?.());
+    expect(container.querySelector('style')?.textContent).toContain('scrollbar-width: none');
   });
 });

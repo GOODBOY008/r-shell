@@ -1,11 +1,16 @@
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import { useCommandShortcuts } from '@/lib/keyboard-shortcuts';
+import { useState, useEffect, useEffectEvent, useLayoutEffect, useCallback, useRef } from "react";
 import { useTranslation } from 'react-i18next';
+import { emit, listen } from "@tauri-apps/api/event";
+import { EDITOR_FILE_SAVED_EVENT, EDITOR_FILE_STATE_EVENT, EDITOR_FILE_STATE_REQUEST_EVENT, type EditorFileSavedEvent, type EditorFileStateEvent } from "@/lib/editor-windows-store";
 import { invoke } from "@tauri-apps/api/core";
 import { notify } from '@/lib/notifications';
 import {
   WifiOff,
   RotateCcw,
   ArrowRightLeft,
+  Laptop,
+  Server,
 } from "lucide-react";
 import { SyncDialog } from "./sync-dialog";
 import { DirectoryTransferDialog } from "./directory-transfer-dialog";
@@ -16,22 +21,18 @@ import {
   ResizableHandle,
 } from "./ui/resizable";
 import { FilePanel } from "./file-panel";
-import type { FilePanelRef } from "./file-panel";
-import { TransferControls } from "./transfer-controls";
-import { TransferQueue } from "./transfer-queue";
+import '@/styles/file-browser.css';
+import type { FilePanelDrag, FilePanelRef } from "./file-panel";
+import { FileWorkspaceQueue } from "./transfer-queue";
 import type { FileEntry } from "@/lib/file-entry-types";
-import { pathJoin } from "@/lib/file-entry-types";
+import { localParentPath, pathJoin } from "@/lib/file-entry-types";
 import { confinedFileDownload } from "@/lib/confined-download";
+import { resolveRemoteHome } from "@/lib/remote-home";
 import {
-  useTransferQueue,
+  enqueue,
   onItemSettled,
 } from "@/lib/transfer-queue-service";
-import {
-  buildMixedDropUploadPlan,
-  type DroppedPathStat,
-  type LocalPathStat,
-  type LocalRecursiveUploadEntry,
-} from "@/lib/upload-paths";
+import { directoryUploadItem, planDroppedUploads } from "@/lib/upload-paths";
 
 // ---------- Types ----------
 
@@ -41,25 +42,29 @@ export interface FileBrowserViewProps {
   host?: string;
   protocol?: string;
   isConnected: boolean;
+  isActive?: boolean;
   onReconnect?: () => void;
+  onOpenInEditor?: (path: string, name: string) => void | Promise<void>;
 }
 
 // ---------- Component ----------
 
-export function FileBrowserView({
+export function FileBrowserView(props: FileBrowserViewProps) {
+  return <FileBrowserSession key={props.connectionId} {...props} />;
+}
+
+function FileBrowserSession({
   connectionId,
   connectionName,
   host,
-  protocol: _protocol,
+  protocol = "SFTP",
   isConnected,
+  isActive = true,
   onReconnect,
+  onOpenInEditor,
 }: FileBrowserViewProps) {
   const { t } = useTranslation();
-  const [activePanel, setActivePanel] = useState<"local" | "remote">("local");
-  // Global transfer queue — the transfer-queue-service owns the execution
-  // loop; this component only enqueues and reacts to settled items.
-  const { transfers, dispatch: dispatchTransfer } = useTransferQueue();
-  const [queueExpanded, setQueueExpanded] = useState(false);
+  const [activePanel, setActivePanel] = useState<"local" | "remote">(isConnected ? "remote" : "local");
   const [syncDialogOpen, setSyncDialogOpen] = useState(false);
   const [dirTransfer, setDirTransfer] = useState<{
     open: boolean;
@@ -72,12 +77,52 @@ export function FileBrowserView({
     undefined,
   );
 
+  const [sftpHome, setSftpHome] = useState<{ initialPath: string; resolvedPath?: string }>();
+  const resolvedHome = sftpHome?.resolvedPath;
+
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [localPath, setLocalPath] = useState<string>();
+  const [remotePath, setRemotePath] = useState<string>();
   const localPanelRef = useRef<FilePanelRef>(null);
   const remotePanelRef = useRef<FilePanelRef>(null);
+  const [wasActive, setWasActive] = useState(isActive);
+  if (isActive !== wasActive) {
+    setWasActive(isActive);
+    // On narrow screens the other pane is hidden and cannot receive focus.
+    if (isActive && !isConnected) setActivePanel("local");
+  }
 
-  // Selection counts for transfer controls
-  const [localSelCount, setLocalSelCount] = useState(0);
-  const [remoteSelCount, setRemoteSelCount] = useState(0);
+  const drag = useRef<FilePanelDrag | null>(null);
+  const focusAfterSwitch = useRef(false);
+  const canTransfer = isConnected && localPath !== undefined && remotePath !== undefined;
+
+  const switchPane = (mode: "local" | "remote") => {
+    if (mode === activePanel) {
+      (mode === 'local' ? localPanelRef : remotePanelRef).current?.focus();
+    } else {
+      focusAfterSwitch.current = true;
+      setActivePanel(mode);
+    }
+  };
+
+  useLayoutEffect(() => {
+    if (!focusAfterSwitch.current) return;
+    focusAfterSwitch.current = false;
+    if (isActive) (activePanel === 'local' ? localPanelRef : remotePanelRef).current?.focus();
+  }, [activePanel, isActive]);
+
+  // Tab contents stay mounted. Restore the chosen pane when its tab becomes
+  // active, without moving focus away from an input the user just clicked.
+  const focusActivePane = useEffectEvent(() => {
+    if (!rootRef.current?.contains(document.activeElement)) {
+      (activePanel === 'local' ? localPanelRef : remotePanelRef).current?.focus();
+    }
+  });
+  useEffect(() => {
+    if (isActive) focusActivePane();
+  }, [isActive]);
+
+  const [editorStates, setEditorStates] = useState<Record<string, EditorFileStateEvent['state']>>({});
 
   // Fetch local home directory on mount
   useEffect(() => {
@@ -85,6 +130,23 @@ export function FileBrowserView({
       .then((home) => setLocalHomePath(home))
       .catch(() => setLocalHomePath("/"));
   }, []);
+
+  useEffect(() => {
+    if (!isConnected || protocol !== 'SFTP' || resolvedHome !== undefined) return;
+    let cancelled = false;
+    async function resolveHome() {
+      // Undefined means "not resolved"; a reconnect retries the lookup.
+      const resolvedPath = (await resolveRemoteHome(connectionId)) ?? undefined;
+      if (cancelled) return;
+      // A retry updates Home without restarting the pane at a new initial path.
+      setSftpHome(previous => ({
+        initialPath: previous?.initialPath ?? resolvedPath ?? '/',
+        resolvedPath,
+      }));
+    }
+    void resolveHome();
+    return () => { cancelled = true; };
+  }, [connectionId, isConnected, protocol, resolvedHome]);
 
   // ------ Local panel callbacks ------
   const loadLocalDirectory = useCallback(async (path: string) => {
@@ -127,9 +189,9 @@ export function FileBrowserView({
         "delete_remote_item",
         { connectionId, path, isDirectory },
       );
-      if (!result.success) throw new Error(result.error ?? "Delete failed");
+      if (!result.success) throw new Error(result.error ?? t('filePanel.toast.deleteFailed'));
     },
-    [connectionId],
+    [connectionId, t],
   );
 
   const renameRemoteItem = useCallback(
@@ -138,9 +200,9 @@ export function FileBrowserView({
         "rename_remote_item",
         { connectionId, oldPath, newPath },
       );
-      if (!result.success) throw new Error(result.error ?? "Rename failed");
+      if (!result.success) throw new Error(result.error ?? t('filePanel.toast.renameFailed'));
     },
-    [connectionId],
+    [connectionId, t],
   );
 
   const createRemoteDirectory = useCallback(
@@ -150,9 +212,9 @@ export function FileBrowserView({
         { connectionId, path },
       );
       if (!result.success)
-        throw new Error(result.error ?? "Create directory failed");
+        throw new Error(result.error ?? t('filePanel.toast.createDirectoryFailed'));
     },
-    [connectionId],
+    [connectionId, t],
   );
 
   // ------ Transfer completion reactions ------
@@ -168,11 +230,11 @@ export function FileBrowserView({
         localPanelRef.current?.refresh();
         // Show success toast with quick-open actions
         const destPath = item.destinationPath;
-        const destDir = destPath.substring(0, destPath.lastIndexOf("/")) || "/";
+        const destDir = localParentPath(destPath);
         notify.success(t('fileBrowser.toast.downloaded', { name: item.fileName }), {
           duration: 5000,
           action: {
-            label: t('fileBrowser.transfer.openFile'),
+            label: t(item.directory ? 'fileBrowser.contextMenu.openFolder' : 'fileBrowser.transfer.openFile'),
             onClick: () => { void invoke("open_in_os", { path: destPath }).catch(() => {}); },
           },
           cancel: {
@@ -185,128 +247,53 @@ export function FileBrowserView({
   }, [connectionId, t]);
 
   // ------ Transfer initiation helpers ------
-  const enqueueUpload = useCallback(
-    (files: FileEntry[], localDir: string) => {
-      const remotePath = remotePanelRef.current?.getCurrentPath() ?? "/";
-      const fileItems = files.filter((f) => f.file_type === "File");
-      if (fileItems.length === 0) return;
-      dispatchTransfer({
-        type: "ENQUEUE",
-        items: fileItems.map((f) => ({
-          connectionId,
-          fileName: f.name,
-          direction: "upload" as const,
-          sourcePath: pathJoin(localDir, f.name),
-          destinationPath: pathJoin(remotePath, f.name),
-          totalBytes: f.size,
-        })),
+  const transferSelection = (direction: "upload" | "download", files: FileEntry[], source: string) => {
+    const target = direction === "upload" ? remotePath : localPath;
+    if (!canTransfer || target === undefined || !files.length) return;
+
+    const [first] = files;
+    if (files.length === 1 && first.file_type === "Directory") {
+      setDirTransfer({
+        open: true, direction, sourcePath: pathJoin(source, first.name),
+        destPath: direction === "upload" ? pathJoin(target, first.name) : target,
+        destinationDirectoryName: direction === "download" ? first.name : undefined,
       });
-      notify.info(t('fileBrowser.toast.queuedUpload', { count: fileItems.length }));
-    },
-    [connectionId],
-  );
+      return;
+    }
+    if (files.some(file => file.file_type === "Symlink")) {
+      notify.info(t('fileBrowser.directorySelectionHint'));
+      return;
+    }
+
+    enqueue(files.map(file => {
+      if (direction === "upload") {
+        const path = pathJoin(source, file.name);
+        return file.file_type === "Directory"
+          ? { ...directoryUploadItem(path, target), connectionId, connectionName }
+          : { connectionId, connectionName, fileName: file.name, direction, sourcePath: path,
+              destinationPath: pathJoin(target, file.name), totalBytes: file.size };
+      }
+      const download = confinedFileDownload(connectionId, source, target, file.name, file.size);
+      return { ...download, connectionName,
+        ...(file.file_type === "Directory" ? { directory: { localPath: target, directoryName: file.name } } : {}) };
+    }));
+    notify.info(t('transferQueue.queuedCount', { count: files.length }));
+  };
 
   // ------ OS-native file drop onto the remote panel ------
-  // Stat each path in parallel, recurse each dropped directory, build a single
-  // upload plan, create remote directories depth-first, then enqueue files.
   const handleOsFilesDropped = useCallback(
     async (paths: string[]) => {
-      if (!isConnected || paths.length === 0) return;
-      const remotePath = remotePanelRef.current?.getCurrentPath() ?? "/";
+      if (!isConnected || remotePath === undefined || paths.length === 0) return;
       try {
-        const stats = await Promise.all(
-          paths.map((p) =>
-            invoke<LocalPathStat>("stat_local_path", { path: p }),
-          ),
-        );
-        const directoryEntries = await Promise.all(
-          stats.map(async (s, idx) => {
-            if (!s.is_directory) return undefined;
-            try {
-              return await invoke<LocalRecursiveUploadEntry[]>(
-                "list_local_files_recursive",
-                { path: paths[idx], excludePatterns: [] },
-              );
-            } catch (err) {
-              console.error(
-                `list_local_files_recursive(${paths[idx]}) failed:`,
-                err,
-              );
-              return [];
-            }
-          }),
-        );
-
-        const dropped: DroppedPathStat[] = paths.map((p, i) => ({
-          path: p,
-          stat: stats[i],
-          entries: directoryEntries[i] ?? undefined,
-        }));
-        const plan = buildMixedDropUploadPlan(dropped, remotePath);
-
-        // Create remote directories depth-first. `create_remote_directory`
-        // returns { success, error? } rather than throwing, so we accumulate
-        // failures into a single warning toast.
-        let createdDirectoryCount = 0;
-        const dirErrors: string[] = [];
-        for (const remoteDirectory of plan.directories) {
-          try {
-            const result = await invoke<{
-              success: boolean;
-              error?: string;
-            }>("create_remote_directory", {
-              connectionId,
-              path: remoteDirectory,
-            });
-            if (result.success) {
-              createdDirectoryCount += 1;
-            } else {
-              dirErrors.push(
-                `${remoteDirectory}: ${result.error ?? "create failed"}`,
-              );
-            }
-          } catch (err) {
-            dirErrors.push(
-              `${remoteDirectory}: ${err instanceof Error ? err.message : String(err)}`,
-            );
-          }
+        const { items, skipped } = await planDroppedUploads(paths, remotePath);
+        if (items.length) {
+          enqueue(items.map(item => ({ ...item, connectionId, connectionName })));
+          notify.info(t('transferQueue.queuedCount', { count: items.length }));
         }
-
-        if (dirErrors.length > 0) {
-          notify.warning(t('fileBrowser.toast.dirCreationFailed', { count: dirErrors.length }), {
-            description: dirErrors.slice(0, 3).join("\n"),
+        if (skipped.length) {
+          notify.warning(t('fileBrowser.toast.droppedPathsSkipped', { count: skipped.length }), {
+            description: skipped.slice(0, 3).join("\n"),
           });
-        }
-
-        if (plan.items.length > 0) {
-          dispatchTransfer({
-            type: "ENQUEUE",
-            items: plan.items.map((item) => ({ ...item, connectionId })),
-          });
-          notify.info(
-            t('fileBrowser.toast.queuedUploadToPath', { count: plan.items.length, path: remotePath }) +
-              (createdDirectoryCount > 0
-                ? "; " + t('fileBrowser.toast.createdRemoteFolders', { count: createdDirectoryCount })
-                : ""),
-          );
-        } else if (dirErrors.length === 0 && plan.skipped.length === 0) {
-          // Folder(s) were empty — refresh listing.
-          remotePanelRef.current?.refresh();
-          if (createdDirectoryCount > 0) {
-            notify.info(t('fileBrowser.toast.createdRemoteFolders', { count: createdDirectoryCount }));
-          }
-        }
-
-        if (plan.skipped.length > 0) {
-          notify.warning(
-            t('fileBrowser.toast.droppedPathsSkipped', { count: plan.skipped.length }),
-            {
-              description: plan.skipped
-                .slice(0, 3)
-                .map((s) => s.path)
-                .join("\n"),
-            },
-          );
         }
       } catch (err) {
         console.error("OS drop handler error:", err);
@@ -316,195 +303,75 @@ export function FileBrowserView({
         });
       }
     },
-    [connectionId, isConnected],
+    [connectionId, connectionName, isConnected, remotePath, t],
   );
 
-  const enqueueDownload = useCallback(
-    (files: FileEntry[], remoteDir: string) => {
-      const localPath = localPanelRef.current?.getCurrentPath() ?? "/";
-      const fileItems = files.filter((f) => f.file_type === "File");
-      if (fileItems.length === 0) return;
-      dispatchTransfer({
-        type: "ENQUEUE",
-        items: fileItems.map((f) =>
-          confinedFileDownload(connectionId, remoteDir, localPath, f.name, f.size),
-        ),
-      });
-      notify.info(t('fileBrowser.toast.queuedDownload', { count: fileItems.length }));
-    },
-    [connectionId],
-  );
+  const refreshBothPanels = useCallback(() => {
+    localPanelRef.current?.refresh();
+    remotePanelRef.current?.refresh();
+  }, []);
 
-  const handleUploadButton = useCallback(() => {
-    const selected = localPanelRef.current?.getSelectedEntries() ?? [];
-    const localDir = localPanelRef.current?.getCurrentPath() ?? "/";
-    if (selected.length > 0) {
-      enqueueUpload(selected, localDir);
-    }
-  }, [enqueueUpload]);
-
-  const handleDownloadButton = useCallback(() => {
-    const selected = remotePanelRef.current?.getSelectedEntries() ?? [];
-    const remoteDir = remotePanelRef.current?.getCurrentPath() ?? "/";
-    if (selected.length > 0) {
-      enqueueDownload(selected, remoteDir);
-    }
-  }, [enqueueDownload]);
-
-  // ------ Drop transfer handler ------
   useEffect(() => {
-    const handler = (e: Event) => {
-      const detail = (e as CustomEvent).detail;
-      if (!detail) return;
-      const { targetMode, targetPath, sourcePath, files } = detail;
-
-      if (targetMode === "remote") {
-        // Files dropped onto remote panel → upload
-        dispatchTransfer({
-          type: "ENQUEUE",
-          items: files
-            .filter((f: { file_type: string }) => f.file_type === "File")
-            .map((f: { name: string; size: number }) => ({
-              connectionId,
-              fileName: f.name,
-              direction: "upload" as const,
-              sourcePath: pathJoin(sourcePath, f.name),
-              destinationPath: pathJoin(targetPath, f.name),
-              totalBytes: f.size,
-            })),
-        });
-      } else {
-        // Files dropped onto local panel → download
-        dispatchTransfer({
-          type: "ENQUEUE",
-          items: files
-            .filter((f: { file_type: string }) => f.file_type === "File")
-            .map((f: { name: string; size: number }) =>
-              confinedFileDownload(connectionId, sourcePath, targetPath, f.name, f.size),
-            ),
-        });
-      }
+    let disposed = false;
+    const unlistenState = listen<EditorFileStateEvent>(EDITOR_FILE_STATE_EVENT, ({ payload }) => {
+      if (!disposed && payload.connectionId === connectionId) setEditorStates(previous => ({ ...previous, [payload.filePath]: payload.state }));
+    });
+    void unlistenState.then(() => { if (!disposed) return emit(EDITOR_FILE_STATE_REQUEST_EVENT, { connectionId }); }).catch(() => {});
+    const unlisten = listen<EditorFileSavedEvent>(EDITOR_FILE_SAVED_EVENT, ({ payload }) => {
+      if (disposed || payload.connectionId !== connectionId) return;
+      const parent = payload.filePath.slice(0, payload.filePath.lastIndexOf('/')) || '/';
+      if (remotePanelRef.current?.getCurrentPath() === parent) remotePanelRef.current.refresh();
+    });
+    return () => {
+      disposed = true;
+      void unlisten.then(fn => fn()).catch(() => {});
+      void unlistenState.then(fn => fn()).catch(() => {});
     };
-
-    document.addEventListener("rshell-drop-transfer", handler);
-    return () => document.removeEventListener("rshell-drop-transfer", handler);
   }, [connectionId]);
 
-  // ------ Directory transfer callbacks ------
-  const handleUploadDirectory = useCallback(
-    (dirName: string, sourceDirPath: string) => {
-      const remotePath = remotePanelRef.current?.getCurrentPath() ?? "/";
-      setDirTransfer({
-        open: true,
-        direction: "upload",
-        sourcePath: pathJoin(sourceDirPath, dirName),
-        destPath: pathJoin(remotePath, dirName),
-      });
-    },
-    [],
-  );
-
-  const handleDownloadDirectory = useCallback(
-    (dirName: string, sourceDirPath: string) => {
-      const localPath = localPanelRef.current?.getCurrentPath() ?? "/";
-      setDirTransfer({
-        open: true,
-        direction: "download",
-        sourcePath: pathJoin(sourceDirPath, dirName),
-        destPath: localPath,
-        destinationDirectoryName: dirName,
-      });
-    },
-    [],
-  );
-
-  const handleDirTransferComplete = useCallback(() => {
-    localPanelRef.current?.refresh();
-    remotePanelRef.current?.refresh();
-  }, []);
-
-  // ------ Keyboard shortcuts ------
-  // ------ Sync dialog callbacks ------
-  const handleSyncComplete = useCallback(() => {
-    localPanelRef.current?.refresh();
-    remotePanelRef.current?.refresh();
-  }, []);
-
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
-      if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        setActivePanel((prev) => (prev === "local" ? "remote" : "local"));
-      }
-      if (e.key === "F5") {
-        e.preventDefault();
-        if (activePanel === "local") {
-          handleUploadButton();
-        } else {
-          handleDownloadButton();
-        }
-      }
-      if (e.key === "a" && (e.ctrlKey || e.metaKey)) {
-        e.preventDefault();
-        if (activePanel === "local") {
-          localPanelRef.current?.selectAll();
-        } else {
-          remotePanelRef.current?.selectAll();
-        }
-      }
-      // Ctrl+Shift+S to open sync dialog
-      if (e.key === "S" && (e.ctrlKey || e.metaKey) && e.shiftKey) {
-        e.preventDefault();
-        setSyncDialogOpen(true);
-      }
-    },
-    [activePanel, handleUploadButton, handleDownloadButton],
-  );
-
-  // ------ Selection tracking ------
-  // Update selection counts periodically (via a simple interval)
-  useEffect(() => {
-    const interval = setInterval(() => {
-      setLocalSelCount(
-        localPanelRef.current?.getSelectedEntries().length ?? 0,
-      );
-      setRemoteSelCount(
-        remotePanelRef.current?.getSelectedEntries().length ?? 0,
-      );
-    }, 200);
-    return () => clearInterval(interval);
-  }, []);
-
-  // ------ Disconnected overlay ------
-  if (!isConnected) {
-    return (
-      <div className="h-full w-full flex flex-col items-center justify-center bg-muted/30 gap-3">
-        <WifiOff className="h-10 w-10 text-muted-foreground" />
-        <p className="text-sm text-muted-foreground">
-          {t('fileBrowser.disconnected', { name: connectionName })}
-        </p>
-        {onReconnect && (
-          <Button variant="outline" size="sm" onClick={onReconnect}>
-            <RotateCcw className="h-4 w-4 mr-1" /> {t('common.reconnect')}
-          </Button>
-        )}
-      </div>
-    );
-  }
+  useCommandShortcuts({
+    switchFilePane: () => switchPane(activePanel === 'local' ? 'remote' : 'local'),
+    syncFiles: canTransfer ? () => setSyncDialogOpen(true) : undefined,
+    transferFiles: canTransfer ? () => (activePanel === 'local' ? localPanelRef : remotePanelRef).current?.transferSelected() : undefined,
+  }, { enabled: isActive, element: () => rootRef.current });
 
   // ------ Render ------
   return (
     <div
-      className="h-full w-full flex flex-col bg-background text-foreground"
-      onKeyDown={handleKeyDown}
+      ref={rootRef}
+      data-shortcut-scope="files"
+      className="file-workspace h-full w-full min-w-0 flex flex-col bg-background text-foreground"
       tabIndex={-1}
     >
+      <header className="file-workspace-header flex shrink-0 flex-wrap items-center gap-2 px-3 py-2 border-b border-border bg-muted/20">
+        <Server className="size-4 text-muted-foreground" />
+        <span className="text-sm font-medium truncate">{connectionName}</span>
+        <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground">{protocol}</span>
+        <span className="text-xs text-muted-foreground truncate mr-auto">{host}</span>
+        <span className={`inline-flex items-center gap-1.5 text-xs ${isConnected ? 'text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'}`}>
+          <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
+          {t(isConnected ? 'fileBrowser.workspace.connected' : 'fileBrowser.notConnected')}
+        </span>
+        <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setSyncDialogOpen(true)} disabled={!canTransfer}
+          title={t('fileBrowser.toolbar.syncDirectories')}><ArrowRightLeft className="size-3.5" />{t('fileBrowser.workspace.compareSync')}</Button>
+      </header>
+      {!isConnected && <div role="status" className="flex shrink-0 items-center gap-2 px-3 py-2 text-xs bg-muted/50 border-b border-border">
+        <WifiOff className="size-3.5" /><span className="flex-1">{t('fileBrowser.disconnected', { name: connectionName })}</span>
+        {onReconnect && <Button variant="outline" size="sm" className="h-7" onClick={onReconnect}><RotateCcw className="size-3.5" />{t('common.reconnect')}</Button>}
+      </div>}
+      <div className="file-workspace-switcher" role="group" aria-label={t('fileBrowser.workspace.switchPane')}>
+        {(['local', 'remote'] as const).map(mode => <Button key={mode} variant="ghost" size="sm"
+          aria-pressed={activePanel === mode} onClick={() => switchPane(mode)}>
+          {mode === 'local' ? <Laptop className="size-3.5" /> : <Server className="size-3.5" />}{t(`fileBrowser.${mode}`)}
+        </Button>)}
+      </div>
       {/* Dual-pane layout */}
       <div className="flex-1 flex flex-col min-h-0">
         <ResizablePanelGroup
           direction="horizontal"
           autoSaveId="file-browser-split"
-          className="flex-1"
+          className="file-workspace-panes flex-1"
+          data-active-pane={activePanel}
         >
           {/* Local Panel */}
           <ResizablePanel
@@ -512,46 +379,30 @@ export function FileBrowserView({
             order={1}
             defaultSize={50}
             minSize={20}
+            data-file-side="local"
           >
             <FilePanel
               ref={localPanelRef}
               mode="local"
               label={t('fileBrowser.local')}
-              isActive={activePanel === "local"}
+              isActive={isActive && activePanel === "local"}
               initialPath={localHomePath}
               onLoadDirectory={loadLocalDirectory}
               onDelete={deleteLocalItem}
               onRename={renameLocalItem}
               onCreateDirectory={createLocalDirectory}
               onOpenInOS={openInOS}
-              onTransferToOther={enqueueUpload}
-              onTransferDirectoryToOther={handleUploadDirectory}
+              onPathChange={setLocalPath}
+              transferTarget={{ label: connectionName, path: remotePath }}
+              drag={drag}
+              onTransferToOther={canTransfer ? (files, source) => transferSelection('upload', files, source) : undefined}
+              onReceiveFiles={canTransfer ? (files, source) => transferSelection('download', files, source) : undefined}
               onFocus={() => setActivePanel("local")}
               showPermissions={false}
             />
           </ResizablePanel>
 
-          {/* Transfer Controls */}
-          <TransferControls
-            localSelectionCount={localSelCount}
-            remoteSelectionCount={remoteSelCount}
-            onUpload={handleUploadButton}
-            onDownload={handleDownloadButton}
-            disabled={!isConnected}
-          >
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-7 w-7"
-              title={t('fileBrowser.toolbar.syncDirectories')}
-              onClick={() => setSyncDialogOpen(true)}
-              disabled={!isConnected}
-            >
-              <ArrowRightLeft className="h-4 w-4" />
-            </Button>
-          </TransferControls>
-
-          <ResizableHandle />
+          <ResizableHandle className="file-workspace-divider" />
 
           {/* Remote Panel */}
           <ResizablePanel
@@ -559,49 +410,51 @@ export function FileBrowserView({
             order={2}
             defaultSize={50}
             minSize={20}
+            data-file-side="remote"
           >
             <FilePanel
               ref={remotePanelRef}
               mode="remote"
               label={host ?? connectionName}
-              isActive={activePanel === "remote"}
-              initialPath="/"
+              isActive={isActive && activePanel === "remote"}
+              initialPath={protocol === 'SFTP' ? sftpHome?.initialPath : '/'}
+              homePath={protocol === 'SFTP' ? resolvedHome : undefined}
               onLoadDirectory={loadRemoteDirectory}
+              onOpenFile={onOpenInEditor}
+              editorStates={editorStates}
+              onPathChange={setRemotePath}
+              transferTarget={{ label: t('fileBrowser.local'), path: localPath }}
               onDelete={deleteRemoteItem}
               onRename={renameRemoteItem}
               onCreateDirectory={createRemoteDirectory}
-              onTransferToOther={enqueueDownload}
-              onTransferDirectoryToOther={handleDownloadDirectory}
+              drag={drag}
+              onTransferToOther={canTransfer ? (files, source) => transferSelection('download', files, source) : undefined}
+              onReceiveFiles={canTransfer ? (files, source) => transferSelection('upload', files, source) : undefined}
               onFocus={() => setActivePanel("remote")}
               showPermissions={true}
               disabled={!isConnected}
-              onOsFilesDropped={handleOsFilesDropped}
+              onOsFilesDropped={isActive && remotePath !== undefined ? handleOsFilesDropped : undefined}
             />
           </ResizablePanel>
         </ResizablePanelGroup>
 
         {/* Transfer Queue */}
-        <TransferQueue
-          transfers={transfers}
-          dispatch={dispatchTransfer}
-          expanded={queueExpanded}
-          onToggleExpanded={() => setQueueExpanded((p) => !p)}
-        />
+        <FileWorkspaceQueue connectionId={connectionId} connectionName={connectionName} isConnected={isConnected} />
       </div>
 
       {/* Sync Dialog */}
-      <SyncDialog
+      {localPath !== undefined && remotePath !== undefined && <SyncDialog
         open={syncDialogOpen}
         onOpenChange={setSyncDialogOpen}
         connectionId={connectionId}
-        localPath={localPanelRef.current?.getCurrentPath() ?? localHomePath ?? "/"}
-        remotePath={remotePanelRef.current?.getCurrentPath() ?? "/"}
-        onLoadLocalDir={loadLocalDirectory}
-        onLoadRemoteDir={loadRemoteDirectory}
+        localPath={localPath}
+        remotePath={remotePath}
+        onLoadLocalDir={(path) => invoke<FileEntry[]>("list_local_files", { path, forSync: true })}
+        onLoadRemoteDir={(path) => invoke<FileEntry[]>("list_remote_files", { connectionId, path, forSync: true })}
         onCreateRemoteDir={createRemoteDirectory}
         onDeleteRemoteItem={deleteRemoteItem}
-        onSyncComplete={handleSyncComplete}
-      />
+        onSyncComplete={refreshBothPanels}
+      />}
 
       {/* Directory Transfer Dialog */}
       {dirTransfer && (
@@ -612,10 +465,11 @@ export function FileBrowserView({
           }}
           direction={dirTransfer.direction}
           connectionId={connectionId}
+          connectionName={connectionName}
           sourcePath={dirTransfer.sourcePath}
           destPath={dirTransfer.destPath}
           destinationDirectoryName={dirTransfer.destinationDirectoryName}
-          onComplete={handleDirTransferComplete}
+          onComplete={refreshBothPanels}
         />
       )}
     </div>

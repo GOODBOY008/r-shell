@@ -10,6 +10,19 @@ export type TransferStatus =
 
 export type TransferDirection = "upload" | "download";
 
+export interface DirectoryTransferPaths {
+  /** Selected local source folder for upload, or trusted destination parent for download. */
+  localPath: string;
+  directoryName?: string;
+}
+
+export interface DirectoryProgress {
+  method: "tarGzip" | "ftpZlib" | "plain";
+  phase: "packing" | "transferring" | "unpacking";
+  files: number;
+  dirs: number;
+}
+
 /**
  * Parameters for the confined download command
  * (`download_remote_file_confined`) — the path-validated variant the dialogs
@@ -27,6 +40,7 @@ export interface TransferItem {
   id: string;
   /** Owning connection — the global queue interleaves connections. */
   connectionId: string;
+  connectionName?: string;
   fileName: string;
   direction: TransferDirection;
   sourcePath: string;
@@ -41,18 +55,22 @@ export interface TransferItem {
   completedAt?: number;
   /** Confined-download variant parameters (see ConfinedDownloadPaths). */
   confined?: ConfinedDownloadPaths;
+  directory?: DirectoryTransferPaths;
+  directoryProgress?: DirectoryProgress;
 }
 
 export type EnqueueTransferInput = {
   /** Pre-allocated id (used by submit()); generated when omitted. */
   id?: string;
   connectionId: string;
+  connectionName?: string;
   fileName: string;
   direction: TransferDirection;
   sourcePath: string;
   destinationPath: string;
   totalBytes: number;
   confined?: ConfinedDownloadPaths;
+  directory?: DirectoryTransferPaths;
 };
 
 export type TransferAction =
@@ -66,12 +84,14 @@ export type TransferAction =
       speed: number;
       /** Authoritative total from the backend (overrides the enqueued size). */
       totalBytes?: number;
+      directoryProgress?: DirectoryProgress;
     }
   | { type: "COMPLETE"; id: string }
   | { type: "FAIL"; id: string; error: string }
   | { type: "CANCEL"; id: string }
   | { type: "RETRY"; id: string }
   | { type: "CLEAR_COMPLETED" }
+  | { type: "CLEAR_SUCCEEDED"; connectionId?: string }
   | { type: "CLEAR_ALL" };
 
 let nextId = 1;
@@ -95,6 +115,7 @@ export function transferQueueReducer(
       const newItems: TransferItem[] = action.items.map((item) => ({
         id: item.id ?? generateTransferId(),
         connectionId: item.connectionId,
+        ...(item.connectionName ? { connectionName: item.connectionName } : {}),
         fileName: item.fileName,
         direction: item.direction,
         sourcePath: item.sourcePath,
@@ -105,6 +126,7 @@ export function transferQueueReducer(
         totalBytes: item.totalBytes,
         speed: 0,
         ...(item.confined ? { confined: item.confined } : {}),
+        ...(item.directory ? { directory: item.directory } : {}),
       }));
       return [...state, ...newItems];
     }
@@ -128,6 +150,7 @@ export function transferQueueReducer(
               progress: action.progress,
               bytesTransferred: action.bytesTransferred,
               speed: action.speed,
+              ...(action.directoryProgress ? { directoryProgress: action.directoryProgress } : {}),
               ...(action.totalBytes !== undefined
                 ? { totalBytes: action.totalBytes }
                 : {}),
@@ -190,12 +213,17 @@ export function transferQueueReducer(
               progress: 0,
               bytesTransferred: 0,
               speed: 0,
+              ...(item.directory ? { directoryProgress: undefined, totalBytes: 0 } : {}),
               error: undefined,
               startedAt: undefined,
               completedAt: undefined,
             }
           : item,
       );
+    }
+
+    case "CLEAR_SUCCEEDED": {
+      return state.filter(item => item.status !== 'completed' || (action.connectionId !== undefined && item.connectionId !== action.connectionId));
     }
 
     case "CLEAR_COMPLETED": {

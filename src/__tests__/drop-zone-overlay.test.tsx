@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, fireEvent, act } from '@testing-library/react';
-import { DropZoneOverlay, getZoneFromPosition } from '../components/terminal/drop-zone-overlay';
+import { getZoneFromPosition } from '../components/terminal/drop-zone';
+import { DropZoneOverlay } from '../components/terminal/drop-zone-overlay';
 
 const makeRect = (left: number, top: number, width: number, height: number): DOMRect => ({
   left, top, width, height,

@@ -18,22 +18,31 @@ fn manifest_dir() -> PathBuf {
 
 /// Commands registered in the `invoke_handler!` block of `src/lib.rs`.
 ///
-/// Only `commands::<name>,` entries count — `commands::SomeType::default()`
-/// is a type reference, not a command.
+/// Both app command modules count; `SomeType::default()` is a type reference,
+/// not a registered command.
 fn registered_commands() -> BTreeSet<String> {
     let lib =
         fs::read_to_string(manifest_dir().join("src/lib.rs")).expect("src/lib.rs must be readable");
     let mut commands = BTreeSet::new();
-    let mut rest = lib.as_str();
-    while let Some(idx) = rest.find("commands::") {
-        rest = &rest[idx + "commands::".len()..];
-        let name: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        let after = rest[name.len()..].trim_start();
-        if !name.is_empty() && after.starts_with(',') {
-            commands.insert(name);
+    for prefix in [
+        "managed_keys::",
+        "managed_backup::",
+        "commands::",
+        "config_sync::",
+        "local_shell::",
+        "session_logs::",
+    ] {
+        let mut rest = lib.as_str();
+        while let Some(idx) = rest.find(prefix) {
+            rest = &rest[idx + prefix.len()..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let after = rest[name.len()..].trim_start();
+            if !name.is_empty() && after.starts_with(',') {
+                commands.insert(name);
+            }
         }
     }
     commands
@@ -101,6 +110,9 @@ const FILE_VIEWER_REQUIRED: &[&str] = &[
     "cancel_app_quit",
     "cancel_transfer",
     "create_file",
+    "custom_font_list",
+    "custom_font_migration_complete",
+    "custom_font_read",
     "download_remote_file",
     "editor_dirty_changed",
     "get_home_directory",
@@ -168,11 +180,22 @@ fn file_viewer_permissions_are_a_subset_of_the_main_window() {
 }
 
 #[test]
-fn file_viewer_does_not_grant_connection_or_credential_commands() {
+fn file_viewer_does_not_grant_sensitive_or_font_mutation_commands() {
     let permissions = capability_permissions("file-viewer.json");
+    assert!(!permissions
+        .iter()
+        .any(|permission| permission.starts_with("allow-config-sync-")
+            || permission.starts_with("allow-managed-")));
     for forbidden in [
+        "allow-local-shell-start",
+        "allow-local-shell-close",
         "allow-ssh-connect",
+        "allow-ssh-session-log-settings",
+        "allow-open-ssh-session-logs",
         "allow-credential-open",
+        "allow-custom-font-delete",
+        "allow-custom-font-migrate",
+        "allow-custom-font-store",
         "allow-get-websocket-endpoint",
         "allow-desktop-connect",
         "allow-delete-local-item",

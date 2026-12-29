@@ -15,7 +15,7 @@
  * lingered until its own timeout.
  *
  * Fix: closing a pending terminal tab invokes `ssh_cancel_connect`, and the
- * post-await success/failure branches check a live-tab-ids ref — a connect
+ * post-await branches check the exact attempt — a connect
  * that settles for a removed tab stays silent (failure) or tears the
  * orphaned backend session back down (success racing the cancel).
  *
@@ -27,7 +27,7 @@ import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, act } from '@testing-library/react';
 import type { TerminalCallbacks } from '../lib/terminal-callbacks-context';
-import type { TerminalGroupState } from '../lib/terminal-group-types';
+import type { TerminalGroupState, TerminalTab } from '../lib/terminal-group-types';
 import App from '../App';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -161,20 +161,21 @@ vi.mock('../components/pty-terminal', async () => {
 });
 
 // Keep the real ConnectionStorageManager (seeded via localStorage) but neuter
-// ActiveConnectionsManager so the mount-time restore effect stays a no-op.
+// ActiveConnectionsManager writes so only explicit fixtures trigger restore.
 vi.mock('../lib/connection-storage', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../lib/connection-storage')>();
   return {
     ...actual,
     ActiveConnectionsManager: {
-      getActiveConnections: () => [],
+      getActiveConnections: () => actual.ActiveConnectionsManager.getActiveConnections(),
       saveActiveConnections: () => {},
       clearActiveConnections: () => {},
     },
   };
 });
 
-vi.mock('@tauri-apps/api/core', () => ({
+vi.mock('@tauri-apps/api/core', async () => ({
+  Channel: (await import('./helpers/tauri-channel-stub')).ChannelStub,
   invoke: (...args: unknown[]) => lifecycle.invoke(...args),
   isTauri: () => false,
 }));
@@ -201,7 +202,10 @@ vi.mock('../components/menu-bar', () => ({ MenuBar: () => null }));
 vi.mock('../components/status-bar', () => ({ StatusBar: () => null }));
 vi.mock('../components/integrated-file-browser', () => ({ IntegratedFileBrowser: () => null }));
 vi.mock('../components/update-checker', () => ({ UpdateChecker: () => null }));
-vi.mock('../components/welcome-screen', () => ({ WelcomeScreen: () => null }));
+vi.mock('../components/welcome-screen', () => ({
+  WelcomeScreen: ({ onNewLocalTerminal }: { onNewLocalTerminal: () => void }) =>
+    <button onClick={onNewLocalTerminal}>Open local terminal</button>,
+}));
 vi.mock('../components/ui/sonner', () => ({ Toaster: () => null }));
 vi.mock('../components/desktop-viewer', () => ({ DesktopViewer: () => null }));
 vi.mock('../components/file-browser-view', () => ({ FileBrowserView: () => null }));
@@ -309,6 +313,142 @@ describe('closing a pending tab while its connect is in flight', () => {
     localStorage.clear();
   });
 
+  function enableForwarding() {
+    const [saved] = JSON.parse(localStorage.getItem('r-shell-connections')!);
+    const rule = { ruleId: 'proxy', name: 'Browser', kind: 'dynamic', bindAddress: '127.0.0.1', bindPort: 1080, startOnConnect: true };
+    localStorage.setItem('r-shell-connections', JSON.stringify([{
+      ...saved, password: '', forwardRules: [rule, { ...rule, ruleId: 'manual', bindPort: 1081, startOnConnect: false }],
+    }]));
+    return rule;
+  }
+
+  it('starts opted-in rules only after successful sidebar, duplicate and reconnect logins', async () => {
+    const rule = enableForwarding();
+    const { sessionId, settle } = await startSidebarConnect();
+    const starts = () => lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'start_forward').map(([, args]) => args);
+    expect(starts()).toEqual([]);
+    await act(async () => { settle.resolve({ success: true }); });
+    const first = { sessionId, savedConnectionId: 'conn-x', rule };
+    expect(starts()).toEqual([first]);
+    await act(async () => { await lifecycle.callbacks.onDuplicateTab?.(sessionId); });
+    const duplicate = lifecycle.stateHistory.at(-1)!.groups['group-1'].activeTabId;
+    expect(duplicate).not.toBe(sessionId);
+    expect(starts()).toEqual([first, { ...first, sessionId: duplicate }]);
+    await act(async () => { await lifecycle.callbacks.onReconnectTab?.(sessionId); });
+    expect(starts()).toEqual([first, { ...first, sessionId: duplicate }, first]);
+  });
+
+  it('keeps automatic reconnect on its original permissions and stops on a challenge', async () => {
+    enableForwarding();
+    const { sessionId, settle } = await startSidebarConnect();
+    await act(async () => { settle.resolve({ success: true }); });
+    let count = 0;
+    lifecycle.invoke.mockImplementation(async command => command === 'ssh_connect'
+      ? ++count === 1 ? { success: false, error: 'Network unavailable' }
+        : { success: false, needs_input: true } : {});
+    vi.useFakeTimers();
+    try {
+      let reconnect: void | Promise<void>;
+      await act(async () => { reconnect = lifecycle.callbacks.onReconnectTab?.(sessionId, true); });
+      expect(count).toBe(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); await reconnect; });
+      expect(count).toBe(2);
+      const calls = lifecycle.invoke.mock.calls.filter(([command]) => command === 'ssh_connect');
+      expect(calls.slice(1).map(([, args]) => args.request.login_origin)).toEqual(['background', 'background']);
+      expect(lifecycle.callbacks.sshLogin?.displays.get(sessionId)).toMatchObject({ phase: 'waiting', reconnect: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels an automatic retry if the saved route switches to manual during backoff', async () => {
+    enableForwarding();
+    const { sessionId, settle } = await startSidebarConnect();
+    await act(async () => { settle.resolve({ success: true }); });
+    let dials = 0;
+    lifecycle.invoke.mockImplementation(async command => {
+      if (command !== 'ssh_connect') return {};
+      dials++;
+      return { success: false, error: 'Connection refused' };
+    });
+    vi.useFakeTimers();
+    try {
+      let reconnect: void | Promise<void>;
+      await act(async () => { reconnect = lifecycle.callbacks.onReconnectTab?.(sessionId, true); });
+      expect(dials).toBe(1);
+      const [saved] = JSON.parse(localStorage.getItem('r-shell-connections')!);
+      localStorage.setItem('r-shell-connections', JSON.stringify([{ ...saved, loginPolicy: 'manual' }]));
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); await reconnect; });
+      expect(dials).toBe(1);
+      expect(lifecycle.callbacks.sshLogin?.displays.get(sessionId)?.phase).toBe('waiting');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('disconnects a slow duplicate without opening listeners when its own pending tab was closed', async () => {
+    enableForwarding();
+    const { sessionId, settle } = await startSidebarConnect();
+    await act(async () => { settle.resolve({ success: true }); });
+    const login = deferred<{ success: boolean }>();
+    let duplicateId = '';
+    lifecycle.invoke.mockImplementation(async (command, args) => {
+      if (command === 'ssh_connect') {
+        duplicateId = args.request.connection_id;
+        return login.promise;
+      }
+      return [];
+    });
+    const pending = lifecycle.callbacks.onDuplicateTab?.(sessionId);
+    await vi.waitFor(() => expect(duplicateId).not.toBe(''));
+    expect(lifecycle.stateHistory.at(-1)!.groups['group-1'].tabs).toContainEqual(
+      expect.objectContaining({ id: duplicateId, originalConnectionId: 'conn-x', connectionStatus: 'pending' }));
+    await act(async () => { await lifecycle.callbacks.onCloseTab?.(duplicateId); });
+    await act(async () => { login.resolve({ success: true }); await pending; });
+    expect(lifecycle.invoke).toHaveBeenCalledWith('ssh_disconnect', { connection_id: duplicateId });
+    expect(lifecycle.invoke.mock.calls.some(([cmd, args]) => cmd === 'start_forward' && args.sessionId === duplicateId)).toBe(false);
+  });
+
+  it('starts forwarding on lazy SSH login only when activated, ignoring prior live SOCKS snapshots', async () => {
+    enableForwarding();
+    const tabs: TerminalTab[] = ['session-a', 'session-b'].map(id => ({
+      id, originalConnectionId: 'conn-x', name: 'SSH', protocol: 'SSH', connectionStatus: 'pending', reconnectCount: 0,
+    }));
+    mockState.groups['group-1'] = { id: 'group-1', tabs, activeTabId: tabs[0].id };
+    mockState.tabToGroupMap = Object.fromEntries(tabs.map(tab => [tab.id, 'group-1']));
+    localStorage.setItem('r-shell-active-connections', JSON.stringify(tabs.map(({ id }, order) => ({
+      tabId: id, connectionId: id, originalConnectionId: 'conn-x', order,
+    }))));
+    localStorage.setItem('r-shell-socks-proxy-state', JSON.stringify([
+      { connection_id: tabs[0].id, bind_address: '127.0.0.1', bind_port: 8080 },
+    ]));
+    lifecycle.invoke.mockImplementation(async command => command === 'ssh_connect' ? { success: true } : []);
+    const starts = () => lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'start_forward').map(([, args]) => args.sessionId);
+    await act(async () => { render(<App />); });
+    expect(starts()).toEqual(['session-a']);
+    expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'start_socks_proxy')).toBe(false);
+    await act(async () => { await lifecycle.callbacks.onCloseTab?.(tabs[0].id); });
+    expect(starts()).toEqual(['session-a', 'session-b']);
+  });
+
+  it('opens and duplicates independent local tabs and closes them without SSH teardown', async () => {
+    lifecycle.invoke.mockResolvedValue({});
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Open local terminal' }));
+    const tabs = () => lifecycle.stateHistory.at(-1)!.groups['group-1'].tabs;
+    const first = tabs()[0];
+    expect(first.tabType).toBe('local-terminal');
+    await act(async () => { await lifecycle.callbacks.onDuplicateTab?.(first.id); });
+    const second = tabs()[1];
+    expect(second.tabType).toBe('local-terminal');
+    expect(second.id).not.toBe(first.id);
+
+    await act(async () => { await lifecycle.callbacks.onCloseTab?.(first.id); });
+    expect(tabs().map(tab => tab.id)).toEqual([second.id]);
+    expect(lifecycle.invoke.mock.calls.some(([command]) => String(command).startsWith('ssh_'))).toBe(false);
+    expect(lifecycle.dialogOpenLog).not.toContain(true);
+  });
+
   it('cancels the backend connect and stays silent when the late failure settles', async () => {
     const handle = await startSidebarConnect();
 
@@ -326,7 +466,7 @@ describe('closing a pending tab while its connect is in flight', () => {
 
     // The in-flight backend connect was cancelled — the lingering attempt
     // (30 s against a down host) must not be left running.
-    expect(handle.cancels).toContainEqual({ connection_id: handle.sessionId });
+    expect(handle.cancels).toContainEqual({ connection_id: handle.sessionId, attempt_id: expect.any(String) });
 
     // The connect now settles as a failure (cancelled or timed out). With the
     // tab gone this must stay silent: no error toast, no reopened dialog.
@@ -337,22 +477,21 @@ describe('closing a pending tab while its connect is in flight', () => {
     expect(lifecycle.dialogOpenLog).not.toContain(true);
   });
 
-  it('still surfaces the failure (toast + dialog) when the tab remains open', async () => {
+  it('keeps a failed login on its pending tab without opening the settings dialog', async () => {
     const handle = await startSidebarConnect();
 
-    // No close — the failure arrives while the user is still looking at the
-    // pending tab, so the toast and the credentials dialog are wanted.
     await act(async () => {
       handle.settle.resolve({ success: false, error: 'Connection timed out after 3 seconds' });
     });
 
-    expect(lifecycle.toast.error).toHaveBeenCalledTimes(1);
-    expect(lifecycle.dialogOpenLog).toContain(true);
+    expect(lifecycle.toast.error).not.toHaveBeenCalled();
+    expect(lifecycle.dialogOpenLog).not.toContain(true);
     const lastState = lifecycle.stateHistory[lifecycle.stateHistory.length - 1];
-    expect(lastState.groups['group-1'].tabs[0]?.connectionStatus).toBe('disconnected');
+    expect(lastState.groups['group-1'].tabs[0]?.connectionStatus).toBe('pending');
   });
 
   it('tears down the orphaned backend session when a success races the close', async () => {
+    enableForwarding();
     const handle = await startSidebarConnect();
 
     await act(async () => {
@@ -366,6 +505,7 @@ describe('closing a pending tab while its connect is in flight', () => {
     });
 
     expect(handle.disconnects).toContainEqual({ connection_id: handle.sessionId });
+    expect(lifecycle.invoke.mock.calls.some(([cmd]) => cmd === 'start_forward')).toBe(false);
     // And no 'connecting' transition for the removed tab (no terminal mount).
     expect(lifecycle.toast.success).not.toHaveBeenCalled();
   });
@@ -385,9 +525,8 @@ describe('closing a pending tab while its connect is in flight', () => {
     // Closing the tab used to remove only the PTY; the authenticated SSH
     // connection stayed in the backend until the app exited.
     expect(handle.disconnects).toContainEqual({ connection_id: handle.sessionId });
-    // The post-connect tab is 'connecting', not 'pending' — the close must
-    // still cancel any in-flight work on it.
-    expect(handle.cancels).toContainEqual({ connection_id: handle.sessionId });
+    // A published session has no live authentication attempt left to cancel.
+    expect(handle.cancels).toHaveLength(0);
   });
 
   it('disconnects an SFTP session when its file-browser tab is closed', async () => {
@@ -508,7 +647,12 @@ describe('closing a pending tab while its connect is in flight', () => {
     expect(desktopDisconnects).toContainEqual({ connectionId: 'rdp-1' });
   });
 
-  it('does not disconnect the borrowed connection when an editor tab closes', async () => {
+  it.each(['none', 'terminal', 'editor'] as const)('releases a borrowed session only when no %s user remains', async (remainingKind) => {
+    const remainingTab: TerminalTab[] = remainingKind === 'none' ? [] : [{
+      id: remainingKind === 'terminal' ? 'ssh-owner' : 'editor-2', name: 'Remaining',
+      tabType: remainingKind, connectionStatus: 'connected', reconnectCount: 0,
+      ...(remainingKind === 'editor' ? { editorConnectionId: 'ssh-owner', editorFilePath: '/etc/other' } : {}),
+    }];
     mockState = {
       groups: {
         'group-1': {
@@ -521,14 +665,14 @@ describe('closing a pending tab while its connect is in flight', () => {
             reconnectCount: 0,
             editorConnectionId: 'ssh-owner',
             editorFilePath: '/etc/hosts',
-          }],
+          }, ...remainingTab],
           activeTabId: 'editor-1',
         },
       },
       activeGroupId: 'group-1',
       gridLayout: { type: 'leaf', groupId: 'group-1' },
       nextGroupId: 2,
-      tabToGroupMap: { 'editor-1': 'group-1' },
+      tabToGroupMap: { 'editor-1': 'group-1', ...Object.fromEntries(remainingTab.map(tab => [tab.id, 'group-1'])) },
     };
     const disconnects: Record<string, unknown>[] = [];
     lifecycle.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
@@ -544,10 +688,10 @@ describe('closing a pending tab while its connect is in flight', () => {
       await lifecycle.callbacks.onCloseTab?.('editor-1');
     });
 
-    expect(disconnects).toHaveLength(0);
+    expect(disconnects).toEqual(remainingKind === 'none' ? [{ connection_id: 'ssh-owner' }] : []);
   });
 
-  it('keeps the SSH session alive while a file-editor window depends on it', async () => {
+  it('migrates legacy windows into tabs and keeps SSH alive until the last editor closes', async () => {
     localStorage.setItem(
       'r-shell-open-editors',
       JSON.stringify([
@@ -589,9 +733,16 @@ describe('closing a pending tab while its connect is in flight', () => {
     });
 
     expect(disconnects).toHaveLength(0);
+    expect(lifecycle.invoke).toHaveBeenCalledWith('stop_forwards_for_session', { sessionId: 'ssh-1' });
+    const tabs = Object.values(lifecycle.stateHistory.at(-1)!.groups).flatMap(group => group.tabs);
+    expect(tabs).toHaveLength(1);
+    expect(tabs[0].tabType).toBe('editor');
+    expect(localStorage.getItem('r-shell-open-editors')).toBe('[]');
+    await act(async () => { await lifecycle.callbacks.onCloseTab?.(tabs[0].id); });
+    expect(disconnects).toEqual([{ connection_id: 'ssh-1' }]);
   });
 
-  it('disconnects an FTP session when its file-browser tab is closed', async () => {
+  it.each(['SFTP', 'FTP'])('keeps a %s connection until its file browser and last editor close', async (protocol) => {
     mockState = {
       groups: {
         'group-1': {
@@ -600,9 +751,13 @@ describe('closing a pending tab while its connect is in flight', () => {
             id: 'ftp-1',
             name: 'Files',
             tabType: 'file-browser',
-            protocol: 'FTP',
+            protocol,
             connectionStatus: 'connected',
             reconnectCount: 0,
+          }, {
+            id: 'file-editor', name: 'app.conf', tabType: 'editor', protocol,
+            editorConnectionId: 'ftp-1', editorFilePath: '/app.conf',
+            connectionStatus: 'connected', reconnectCount: 0,
           }],
           activeTabId: 'ftp-1',
         },
@@ -610,11 +765,11 @@ describe('closing a pending tab while its connect is in flight', () => {
       activeGroupId: 'group-1',
       gridLayout: { type: 'leaf', groupId: 'group-1' },
       nextGroupId: 2,
-      tabToGroupMap: { 'ftp-1': 'group-1' },
+      tabToGroupMap: { 'ftp-1': 'group-1', 'file-editor': 'group-1' },
     };
     const ftpDisconnects: Record<string, unknown>[] = [];
     lifecycle.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
-      if (command === 'ftp_disconnect') {
+      if (command === (protocol === 'FTP' ? 'ftp_disconnect' : 'sftp_standalone_disconnect')) {
         ftpDisconnects.push((args ?? {}) as Record<string, unknown>);
       }
       if (command === 'get_system_locale') return 'en-US';
@@ -626,7 +781,9 @@ describe('closing a pending tab while its connect is in flight', () => {
       await lifecycle.callbacks.onCloseTab?.('ftp-1');
     });
 
-    expect(ftpDisconnects).toContainEqual({ connection_id: 'ftp-1' });
+    expect(ftpDisconnects).toEqual([]);
+    await act(async () => { await lifecycle.callbacks.onCloseTab?.('file-editor'); });
+    expect(ftpDisconnects).toEqual([{ connection_id: 'ftp-1' }]);
   });
 
   it('disconnects the SSH session when the last editor window using it closes', async () => {

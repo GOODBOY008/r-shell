@@ -27,18 +27,14 @@ const mocks = vi.hoisted(() => {
       registerOscHandler: vi.fn(() => ({ dispose: vi.fn() })),
     };
 
-    loadAddon = vi.fn((addon) => {
-      if (webglInstances.includes(addon) && rendererFailure.enabled) {
-        throw new Error('WebGL unavailable');
-      }
-    });
+    loadAddon = vi.fn();
     open = vi.fn();
     focus = vi.fn();
     refresh = vi.fn();
     writeln = vi.fn();
     write = vi.fn((_data: string, callback?: () => void) => callback?.());
     onSelectionChange = vi.fn(() => ({ dispose: vi.fn() }));
-    onLineFeed = vi.fn(() => ({ dispose: vi.fn() }));
+    onWriteParsed = vi.fn(() => ({ dispose: vi.fn() }));
     attachCustomKeyEventHandler = vi.fn();
     onData = vi.fn(() => ({ dispose: vi.fn() }));
     onResize = vi.fn(() => ({ dispose: vi.fn() }));
@@ -72,9 +68,9 @@ const mocks = vi.hoisted(() => {
     }
   }
 
-  const rendererFailure = { enabled: false };
-  const Terminal = vi.fn(function Terminal() {
+  const Terminal = vi.fn(function Terminal(options: Record<string, unknown>) {
     const terminal = new MockTerminal();
+    terminal.options = { ...options };
     terminals.push(terminal);
     return terminal;
   });
@@ -96,7 +92,7 @@ const mocks = vi.hoisted(() => {
     callback: (entries: Array<{ contentRect: { width: number; height: number } }>) => void;
   }> = [];
 
-  return { terminals, webSockets, webglInstances, resizeObservers, terminalCallbacks, rendererFailure, Terminal, FitAddon, WebglAddon, MockWebSocket };
+  return { terminals, webSockets, webglInstances, resizeObservers, terminalCallbacks, Terminal, FitAddon, WebglAddon, MockWebSocket };
 });
 
 vi.mock('@xterm/xterm', () => ({
@@ -143,35 +139,6 @@ vi.mock('@tauri-apps/api/core', () => ({
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({
   readText: vi.fn().mockResolvedValue(''),
   writeText: vi.fn().mockResolvedValue(undefined),
-}));
-
-vi.mock('../lib/terminal-config', () => ({
-  defaultTerminalTheme: {
-    background: '#000000',
-  },
-  terminalThemes: {
-    'vs-code-dark': {
-      background: '#000000',
-    },
-  },
-  loadAppearanceSettings: vi.fn(() => ({
-    allowTransparency: false,
-    backgroundImage: '',
-    opacity: 100,
-    theme: 'vs-code-dark',
-  })),
-  getThemeAwareTerminalOptions: vi.fn((appearance) => ({
-    allowTransparency: appearance.allowTransparency || !!appearance.backgroundImage,
-    cursorBlink: true,
-    cursorStyle: 'block',
-    fontFamily: 'monospace',
-    fontSize: 14,
-    scrollback: 10000,
-    theme: {},
-  })),
-  getThemeAwareTerminalTheme: vi.fn(() => ({
-    background: '#000000',
-  })),
 }));
 
 vi.mock('../components/terminal/terminal-context-menu', () => ({
@@ -224,13 +191,6 @@ describe('PtyTerminal renderer lifecycle (issue #87)', () => {
     mocks.webSockets.length = 0;
     mocks.webglInstances.length = 0;
     mocks.resizeObservers.length = 0;
-    mocks.rendererFailure.enabled = false;
-    vi.mocked(loadAppearanceSettings).mockReturnValue({
-      allowTransparency: false,
-      backgroundImage: '',
-      opacity: 100,
-      theme: 'vs-code-dark',
-    } as ReturnType<typeof loadAppearanceSettings>);
     containerSize = 800;
     stubContainerSize();
 
@@ -262,6 +222,117 @@ describe('PtyTerminal renderer lifecycle (issue #87)', () => {
     vi.unstubAllGlobals();
   });
 
+  it('refreshes wallpaper settings in place without creating a WebGL context or reconnecting', async () => {
+    const props = { connectionId: 'wallpaper', connectionName: 'Wallpaper' };
+    const initial = { ...loadAppearanceSettings(), backgroundImage: 'data:image/png;base64,AAAA' };
+    const view = render(<PtyTerminal {...props} appearance={initial} />);
+    await flushFrames(2);
+    const changed = { ...initial, backgroundImage: 'data:image/png;base64,BBBB', allowTransparency: true, opacity: 75 };
+    view.rerender(<PtyTerminal {...props} appearance={changed} />);
+    await flushFrames(2);
+    expect(view.container.querySelector<HTMLElement>('.pty-terminal-container')?.style.opacity).toBe('0.75');
+    expect(mocks.terminals).toHaveLength(1);
+    expect(mocks.webSockets).toHaveLength(1);
+    expect(mocks.WebglAddon).not.toHaveBeenCalled();
+  });
+
+  it('keeps the existing theme and geometry on unrelated settings saves', async () => {
+    const props = { connectionId: 'settings', connectionName: 'Settings' };
+    const appearance = loadAppearanceSettings();
+    const view = render(<PtyTerminal {...props} appearance={appearance} />);
+    await flushFrames(5);
+    const term = mocks.terminals[0];
+    const fit = term.loadAddon.mock.calls[0][0].fit;
+    const original = term.options.theme;
+    fit.mockClear();
+    view.rerender(<PtyTerminal {...props} appearance={{ ...appearance, backgroundImageBlur: 4 }} />);
+    expect(term.options.theme).toBe(original);
+    expect(fit).not.toHaveBeenCalled();
+
+    view.rerender(<PtyTerminal {...props} appearance={{ ...appearance, fontSize: 18 }} />);
+    expect(term.options.fontSize).toBe(18);
+    expect(term.options.theme).toBe(original);
+    expect(fit).toHaveBeenCalledOnce();
+
+    view.rerender(<PtyTerminal {...props} appearance={appearance} themeKey={1} />);
+    expect(term.options.theme).not.toBe(original);
+    expect(mocks.webglInstances).toHaveLength(1);
+    expect(mocks.webSockets).toHaveLength(1);
+  });
+
+  it('switches between opaque, wallpaper and transparent modes on one live terminal', async () => {
+    const props = { connectionId: 'live', connectionName: 'Live' };
+    const opaque = loadAppearanceSettings();
+    const view = render(<PtyTerminal {...props} appearance={opaque} />);
+    await flushFrames(5);
+    const term = mocks.terminals[0];
+    const ws = mocks.webSockets[0];
+    const first = mocks.webglInstances[0];
+    const lateLoss = first.onContextLoss.mock.calls[0][0];
+    const wallpaper = { ...opaque, backgroundImage: 'data:image/png;base64,AAAA' };
+
+    view.rerender(<PtyTerminal {...props} appearance={wallpaper} />);
+    expect(first.dispose).toHaveBeenCalledTimes(1);
+    expect(term.options.theme.background).toBe('#00000000');
+    view.rerender(<PtyTerminal {...props} appearance={{ ...opaque, allowTransparency: true }} />);
+    expect(mocks.webglInstances).toHaveLength(1);
+    expect(term.options.theme.background).toBe('#00000000');
+
+    view.rerender(<PtyTerminal {...props} appearance={opaque} />);
+    await flushFrames(5);
+    expect(mocks.webglInstances).toHaveLength(2);
+    expect(term.options.theme.background).not.toBe('#00000000');
+    term.refresh.mockClear();
+    lateLoss();
+    expect(term.refresh).not.toHaveBeenCalled();
+    expect(mocks.webglInstances[1].dispose).not.toHaveBeenCalled();
+    expect(mocks.terminals).toEqual([term]);
+    expect(mocks.webSockets).toEqual([ws]);
+    expect(ws.close).not.toHaveBeenCalled();
+    expect(term.dispose).not.toHaveBeenCalled();
+    expect(term.clear).not.toHaveBeenCalled();
+
+    view.unmount();
+    expect(term.reset).not.toHaveBeenCalled();
+    expect(term.dispose).toHaveBeenCalledTimes(1);
+    expect(term.onSelectionChange.mock.results[0].value.dispose).toHaveBeenCalledOnce();
+    expect(term.onWriteParsed.mock.results[0].value.dispose).toHaveBeenCalledOnce();
+  });
+
+  it('defers loading WebGL when a background is removed in a hidden pane', async () => {
+    const props = { connectionId: 'hidden-bg', connectionName: 'Hidden' };
+    const opaque = loadAppearanceSettings();
+    const wallpaper = { ...opaque, backgroundImage: 'data:image/png;base64,AAAA' };
+    const view = render(<PtyTerminal {...props} appearance={wallpaper} />);
+    await flushFrames(5);
+    view.rerender(<PtyTerminal {...props} appearance={opaque} isActive={false} />);
+    await flushFrames(2);
+    expect(mocks.WebglAddon).not.toHaveBeenCalled();
+    view.rerender(<PtyTerminal {...props} appearance={opaque} isActive />);
+    await flushFrames(2);
+    expect(mocks.webglInstances).toHaveLength(1);
+    expect(mocks.terminals).toHaveLength(1);
+    expect(mocks.webSockets).toHaveLength(1);
+  });
+
+  it('disposes a failed WebGL activation once and keeps rendering with DOM', async () => {
+    const props = { connectionId: 'no-gpu', connectionName: 'No GPU' };
+    const view = render(<PtyTerminal {...props} isActive={false} />);
+    await flushFrames(5);
+    const term = mocks.terminals[0];
+    term.loadAddon.mockImplementationOnce(() => { throw new Error('No WebGL2'); });
+    view.rerender(<PtyTerminal {...props} isActive />);
+    await flushFrames(2);
+    expect(mocks.webglInstances[0].dispose).toHaveBeenCalledOnce();
+    view.rerender(<PtyTerminal {...props} isActive={false} />);
+    term.refresh.mockClear();
+    view.rerender(<PtyTerminal {...props} isActive />);
+    await flushFrames(2);
+    expect(mocks.webglInstances).toHaveLength(1);
+    expect(term.refresh).toHaveBeenCalled();
+    expect(mocks.terminals).toHaveLength(1);
+  });
+
   it('does not create a WebGL context for a terminal that mounts inactive', async () => {
     render(
       <PtyTerminal
@@ -277,72 +348,6 @@ describe('PtyTerminal renderer lifecycle (issue #87)', () => {
     // Hidden panes must stay on the DOM renderer so many mounted tabs cannot
     // exhaust Chromium's WebGL context budget.
     expect(mocks.WebglAddon).not.toHaveBeenCalled();
-  });
-
-  it('changes background and transparency without rebuilding the terminal or PTY', async () => {
-    const props = { connectionId: 'appearance-1', connectionName: 'Appearance', isActive: true };
-    const view = render(<PtyTerminal {...props} />);
-    await flushFrames(5);
-    const terminal = mocks.terminals[0];
-    const socket = mocks.webSockets[0];
-    expect(socket).toBeDefined();
-    const originalAppearance = loadAppearanceSettings();
-
-    vi.mocked(loadAppearanceSettings).mockReturnValue({
-      ...originalAppearance, backgroundImage: 'data:image/png;base64,background',
-    });
-    view.rerender(<PtyTerminal {...props} appearanceKey={1} />);
-    expect(terminal.options.allowTransparency).toBe(true);
-    expect(mocks.webglInstances[0].dispose).toHaveBeenCalledTimes(1);
-
-    vi.mocked(loadAppearanceSettings).mockReturnValue({
-      ...originalAppearance, allowTransparency: true,
-    });
-    view.rerender(<PtyTerminal {...props} appearanceKey={2} />);
-    expect(mocks.webglInstances).toHaveLength(1);
-    expect(terminal.options.allowTransparency).toBe(true);
-
-    vi.mocked(loadAppearanceSettings).mockReturnValue(originalAppearance);
-    view.rerender(<PtyTerminal {...props} appearanceKey={3} />);
-    expect(terminal.options.allowTransparency).toBe(false);
-    expect(mocks.webglInstances).toHaveLength(2);
-    expect(mocks.terminals).toHaveLength(1);
-    expect(mocks.webSockets).toHaveLength(1);
-    expect(socket.close).not.toHaveBeenCalled();
-    expect(terminal.dispose).not.toHaveBeenCalled();
-    expect(terminal.reset).not.toHaveBeenCalled();
-  });
-
-  it('disposes failed WebGL initialization and does not retry on every activation', async () => {
-    mocks.rendererFailure.enabled = true;
-    const props = { connectionId: 'failed-renderer', connectionName: 'Fallback' };
-    const view = render(<PtyTerminal {...props} isActive />);
-    await flushFrames(5);
-    expect(mocks.webglInstances).toHaveLength(1);
-    expect(mocks.webglInstances[0].dispose).toHaveBeenCalledTimes(1);
-
-    view.rerender(<PtyTerminal {...props} isActive={false} />);
-    view.rerender(<PtyTerminal {...props} isActive />);
-    await flushFrames(3);
-    expect(mocks.webglInstances).toHaveLength(1);
-    expect(mocks.terminals[0].refresh).toHaveBeenCalled();
-    expect(mocks.terminals).toHaveLength(1);
-  });
-
-  it('releases resources without allocating a replacement buffer on unmount', async () => {
-    const view = render(<PtyTerminal connectionId="dispose-1" connectionName="Dispose" />);
-    await flushFrames(5);
-    const terminal = mocks.terminals[0];
-    const socket = mocks.webSockets[0];
-    view.unmount();
-    expect(terminal.dispose).toHaveBeenCalledTimes(1);
-    expect(terminal.reset).not.toHaveBeenCalled();
-    expect(mocks.webglInstances[0].dispose).toHaveBeenCalledTimes(1);
-    expect(terminal.onSelectionChange.mock.results[0].value.dispose).toHaveBeenCalledOnce();
-    expect(socket.onmessage).toBeNull();
-    expect(socket.onclose).toBeNull();
-    expect(socket.onerror).toBeNull();
-    expect(socket.onopen).toBeNull();
   });
 
   it('loads WebGL when the terminal becomes active and releases it when hidden again', async () => {

@@ -14,10 +14,15 @@ const baseSource: SshConnectRequestSource = {
 };
 
 describe('buildSshConnectRequest', () => {
+  it.each(['Telnet', 'Raw', 'Serial', 'SFTP', 'FTP', 'RDP', 'VNC'])('rejects %s before building an SSH request', protocol => {
+    expect(() => buildSshConnectRequest('conn-1', { ...baseSource, protocol })).toThrow(protocol);
+  });
+
   it('sends basic credentials with connection defaults', () => {
     const req = buildSshConnectRequest('conn-1', baseSource);
 
     expect(req.connection_id).toBe('conn-1');
+    expect(req.terminal_only).toBe(false);
     expect(req.host).toBe('example.com');
     expect(req.port).toBe(22);
     expect(req.username).toBe('alice');
@@ -25,6 +30,15 @@ describe('buildSshConnectRequest', () => {
     expect(req.password).toBe('secret');
     expect(req.key_path).toBeNull();
     expect(req.passphrase).toBeNull();
+  });
+
+  it('uses terminal-only mode independently of the authentication method', () => {
+    expect(buildSshConnectRequest('menu', { ...baseSource, terminalOnly: true })).toMatchObject({
+      terminal_only: true, auth_method: 'password', password: 'secret',
+    });
+    expect(buildSshConnectRequest('mfa', { ...baseSource, authMethod: 'keyboard-interactive' })).toMatchObject({
+      terminal_only: false, auth_method: 'keyboard-interactive', password: null,
+    });
   });
 
   it('keeps an intentionally empty password instead of sending null', () => {
@@ -169,6 +183,15 @@ describe('buildSshConnectRequest tunnel fields', () => {
     expect(req.tunnel_passphrase).toBeNull();
   });
 
+  it('omits a retained password on an interactive tunnel without changing the target login', () => {
+    const req = buildSshConnectRequest('session', {
+      ...baseSource, tunnelEnabled: true, tunnelHost: 'jump', tunnelUsername: 'operator',
+      tunnelAuthMethod: 'keyboard-interactive', tunnelPassword: 'stale',
+    });
+
+    expect(req).toMatchObject({ password: 'secret', tunnel_auth_method: 'keyboard-interactive', tunnel_password: null });
+  });
+
   it('sends key-path tunnel fields for publickey auth', () => {
     const req = buildSshConnectRequest('conn-1', {
       ...baseSource,
@@ -308,5 +331,20 @@ describe('buildSshConnectRequest x11 fields', () => {
       x11: { enabled: true },
     });
     expect(req.x11).toEqual({ enabled: true, display: undefined });
+  });
+});
+
+describe.each([buildSshConnectRequest, buildSftpConnectRequest])('managed SSH identities', build => {
+  it('keeps the target, tunnel and each hop independent and omits stale file credentials', () => {
+    const payload = build('session', {
+      ...baseSource, authMethod: 'publickey', managedKeyId: 'target', privateKeyPath: '/old', passphrase: 'old',
+      tunnelEnabled: true, tunnelAuthMethod: 'publickey', tunnelManagedKeyId: 'tunnel', tunnelKeyPath: '/old-tunnel',
+      tunnelPassphrase: 'old phrase', jumpHosts: [{ host: 'via', port: 22, username: 'j', authMethod: 'publickey', managedKeyId: 'hop' }],
+    });
+    expect(payload.managed_key_id).toBe('target');
+    expect(payload.tunnel_managed_key_id).toBe('tunnel');
+    expect(payload.jump_hosts?.[0].managedKeyId).toBe('hop');
+    expect([payload.key_path, payload.passphrase, payload.tunnel_key_path, payload.tunnel_passphrase]).toEqual([null, null, null, null]);
+    expect(build('session', { ...baseSource, tunnelEnabled: false, tunnelManagedKeyId: 'unused' })).not.toHaveProperty('tunnel_managed_key_id');
   });
 });

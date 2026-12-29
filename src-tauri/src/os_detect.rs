@@ -4,6 +4,24 @@ use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell};
 
+// BusyBox ps has no pcpu/pmem columns. Match procps' lifetime CPU percentage
+// using CPU time / elapsed time, and resident-memory percentage using MemTotal.
+// Emit the same headerless USER PID CPU MEM COMMAND columns as the other hosts.
+const BUSYBOX_PROCESS_COMMAND: &str = r#"ps -o user,pid,time,etime,rss,args 2>/dev/null | awk -v mem_total="$(awk '/^MemTotal:/{print $2}' /proc/meminfo)" '
+function seconds(value, days, parts, n, i, total) {
+    days = 0
+    if (index(value, "-")) { split(value, parts, "-"); days = parts[1]; value = parts[2] }
+    n = split(value, parts, ":"); total = 0
+    for (i = 1; i <= n; i++) total = total * 60 + parts[i]
+    return days * 86400 + total
+}
+NR > 1 && $2 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+$/ {
+    user = $1; pid = $2; cpu_time = seconds($3); elapsed = seconds($4); rss = $5
+    for (i = 1; i <= 5; i++) $i = ""
+    sub(/^[[:space:]]+/, "")
+    printf "%s %s %.1f %.1f %s\n", user, pid, (elapsed > 0 ? 100 * cpu_time / elapsed : 0), (mem_total > 0 ? 100 * rss / mem_total : 0), $0
+}'"#;
+
 /// Detected OS family of a remote host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OsFamily {
@@ -97,52 +115,17 @@ impl OsInfoCache {
     }
 }
 
-/// The single round-trip OS/tool probe run by [`detect_os`]. A const (not a
-/// local) so tests can pin its shape — see `test_os_probe_scans_all_top_output`.
-const OS_PROBE_COMMAND: &str = r#"
-(
-  # 1. /etc/os-release (present on all modern distros)
-  if [ -f /etc/os-release ]; then
-    . /etc/os-release
-    echo "ID=${ID:-unknown}"
-    echo "PRETTY_NAME=${PRETTY_NAME:-unknown}"
-    echo "ID_LIKE=${ID_LIKE:-}"
-  else
-    echo "ID=unknown"
-    echo "PRETTY_NAME=unknown"
-    echo "ID_LIKE="
-  fi
-
-  # 2. Kernel name
-  echo "UNAME=$(uname -s 2>/dev/null || echo unknown)"
-
-  # 3. Tool probes
-  command -v ss >/dev/null 2>&1 && echo "HAS_SS=1" || echo "HAS_SS=0"
-
-  # procps-ng top prints "top -"/"procps-ng" in its version line; BusyBox
-  # prints "BusyBox" — but since BusyBox ~1.31 `top -v` prints its
-  # option-error line FIRST and the banner second, so the whole output is
-  # scanned, never just the first line (#244: head -1 made every modern
-  # Alpine host read as procps, emptying the process panel). Scanning to
-  # EOF is deliberate: every real top (procps, BusyBox, toybox, macOS/BSD)
-  # exits on -v, and a hypothetical non-terminating one is bounded by the
-  # command timeout anyway.
-  if top -v 2>&1 | grep -qi busybox; then
-    echo "HAS_PROCPS_TOP=0"
-  else
-    echo "HAS_PROCPS_TOP=1"
-  fi
-
-  # GNU ls supports --version; BusyBox does not. (GNU's banner IS the first
-  # line, so head -1 is fine here — and a BusyBox miss lands on the correct
-  # side of the default either way.)
-  if ls --version 2>&1 | head -1 | grep -qi 'GNU\|coreutils'; then
-    echo "HAS_GNU_COREUTILS=1"
-  else
-    echo "HAS_GNU_COREUTILS=0"
-  fi
-)
-"#;
+/// The single round-trip OS/tool probe run by [`detect_os`].
+const OS_PROBE_SCRIPT: &str = concat!(
+    r#"if [ -f /etc/os-release ]; then . /etc/os-release; fi; "#,
+    r#"echo "ID=${ID:-unknown}"; echo "PRETTY_NAME=${PRETTY_NAME:-unknown}"; echo "ID_LIKE=${ID_LIKE:-}"; "#,
+    r#"echo "UNAME=$(uname -s 2>/dev/null || echo unknown)"; "#,
+    r#"command -v ss >/dev/null 2>&1 && echo "HAS_SS=1" || echo "HAS_SS=0"; "#,
+    // BusyBox top prints the banner after the option-error line (#244).
+    r#"if top -v 2>&1 | grep -qi busybox; then echo "HAS_PROCPS_TOP=0"; else echo "HAS_PROCPS_TOP=1"; fi; "#,
+    // GNU ls prints its banner on the first line; BusyBox does not support --version.
+    r#"if ls --version 2>&1 | head -1 | grep -Eqi "GNU|coreutils"; then echo "HAS_GNU_COREUTILS=1"; else echo "HAS_GNU_COREUTILS=0"; fi"#,
+);
 
 /// Detect the remote OS by running a lightweight probe command over SSH.
 ///
@@ -150,7 +133,8 @@ const OS_PROBE_COMMAND: &str = r#"
 /// falls back to uname, and probes for tool availability — all in one
 /// round-trip to minimise latency.
 pub async fn detect_os(client: &crate::ssh::SshClient) -> OsInfo {
-    let output = match client.execute_command(OS_PROBE_COMMAND).await {
+    let command = crate::ssh::remote_shell::sh_with_args(OS_PROBE_SCRIPT, &[]);
+    let output = match client.execute_command(&command).await {
         Ok(o) => o,
         Err(_) => return OsInfo::default(),
     };
@@ -225,7 +209,7 @@ fn classify_family(id: &str, id_like: &str, uname: &str) -> OsFamily {
     }
 
     // Fallback to uname
-    match uname.as_ref() {
+    match uname {
         "darwin" => OsFamily::MacOS,
         "freebsd" | "openbsd" | "netbsd" => OsFamily::Bsd,
         "linux" => OsFamily::GenericLinux,
@@ -236,7 +220,7 @@ fn classify_family(id: &str, id_like: &str, uname: &str) -> OsFamily {
 // ─── Distro-aware command builders ───────────────────────────────────────────
 
 impl OsInfo {
-    /// CPU usage percentage command.
+    /// CPU sampling command, decoded by `cpu_stats::parse_cpu_stats`.
     ///
     /// Linux: two `/proc/stat` reads with a short gap between them; usage is
     /// computed from the delta, so the reading tracks the current load. The
@@ -247,27 +231,12 @@ impl OsInfo {
     /// internal second sample, but the command still depended on top's
     /// output wording, and its `|| cat /proc/stat` fallback was a single
     /// read — a since-boot average by construction on every host that hit it.
-    /// macOS uses `top -l2` with a different format.
+    /// Linux returns aggregate and per-CPU counters, with sysfs topology when
+    /// available. macOS uses `top -l2` for usage and sysctl for core counts.
     pub fn cpu_cmd(&self) -> &'static str {
         match self.family {
-            // `top -l1`'s only sample is an average since the previous
-            // snapshot rather than an instantaneous reading, so idle sits at
-            // ~0% and the result pins to 100%. `-l2 -s1` yields a second sample
-            // measured over a real one-second window; the awk rule overwrites
-            // `c` per line so the last one survives into END.
-            OsFamily::MacOS => {
-                "top -l2 -s1 -n0 | awk '/CPU usage/{gsub(/%/,\"\"); c=$7} END{print 100-c}'"
-            }
-            _ => {
-                // The trailing space in `/^cpu /` matches only the aggregate
-                // line, never the per-core `cpu0`… entries. t sums the same
-                // tick columns procps top counts (user..softirq + steal;
-                // missing trailing columns read as 0 on old kernels), i is
-                // idle, and usage is 1 - idle% — the same definition as the
-                // macOS branch. If the second read failed or no ticks elapsed
-                // between the samples, emit 0.0 instead of dividing by zero.
-                "( cat /proc/stat; sleep 0.5; cat /proc/stat ) | awk '/^cpu /{t=$2+$3+$4+$5+$6+$7+$8+$9; i=$5; if(!s){t1=t;i1=i;s=1} else {t2=t;i2=i}} END{if(t2>t1) printf \"%.1f\\n\", (t2-t1-i2+i1)*100/(t2-t1); else print \"0.0\"}'"
-            }
+            OsFamily::MacOS => crate::cpu_stats::MACOS_CPU_COMMAND,
+            _ => crate::cpu_stats::LINUX_CPU_COMMAND,
         }
     }
 
@@ -348,37 +317,37 @@ impl OsInfo {
         }
     }
 
-    /// Load average command — works everywhere.
+    /// Load averages for the last 1, 5, and 15 minutes.
     pub fn load_average_cmd(&self) -> &'static str {
-        "uptime | awk -F'load average:' '{print $2}' | xargs"
+        match self.family {
+            OsFamily::MacOS => "LC_ALL=C sysctl -n vm.loadavg | awk 'NF == 5 {print $2, $3, $4}'",
+            _ => "awk 'NF >= 3 {print $1, $2, $3}' /proc/loadavg",
+        }
     }
 
-    /// Process list command.
+    /// Process list command: headerless USER PID CPU MEM COMMAND columns.
     ///
-    /// `ps aux --sort` is a GNU/procps extension.
-    /// BusyBox `ps` has a completely different output format.
+    /// BusyBox `ps` needs percentage calculation instead of pcpu/pmem columns.
     /// macOS `ps` supports `-r` (sort by CPU) and `-m` (sort by memory).
     pub fn process_cmd(&self, sort_by: &str) -> String {
+        let sort_col = if sort_by == "mem" { "4" } else { "3" };
         match self.family {
             OsFamily::MacOS => {
                 let flag = if sort_by == "mem" { "-amx" } else { "-arx" };
                 format!("ps {} -o user=,pid=,pcpu=,pmem=,command= | head -50", flag)
             }
             OsFamily::Alpine if !self.has_procps_top => {
-                // BusyBox ps doesn't support --sort. Use ps + sort pipeline.
-                let sort_col = if sort_by == "mem" { "4" } else { "3" };
                 format!(
-                    "ps aux 2>/dev/null | head -1; ps aux 2>/dev/null | tail -n +2 | sort -k{} -rn | head -49",
-                    sort_col
+                    "{} | sort -k{},{}nr | head -50",
+                    BUSYBOX_PROCESS_COMMAND, sort_col, sort_col
                 )
             }
             _ => {
-                // procps ps with --sort (Debian, RHEL, Arch, SUSE, generic Linux)
-                let sort_option = if sort_by == "mem" { "-%mem" } else { "-%cpu" };
+                // Test ps itself before piping: head succeeds on empty input,
+                // which otherwise prevents the BusyBox fallback from running.
                 format!(
-                    "ps aux --sort={} 2>/dev/null | head -50 || {{ ps aux 2>/dev/null | head -1; ps aux 2>/dev/null | tail -n +2 | sort -k{} -rn | head -49; }}",
-                    sort_option,
-                    if sort_by == "mem" { "4" } else { "3" }
+                    "{{ ps -eo user=,pid=,pcpu=,pmem=,args= 2>/dev/null || {}; }} | sort -k{},{}nr | head -50",
+                    BUSYBOX_PROCESS_COMMAND, sort_col, sort_col
                 )
             }
         }
@@ -487,17 +456,13 @@ done
     /// List files command.
     /// GNU ls supports `--time-style=long-iso`; BusyBox and macOS do not.
     pub fn list_files_cmd(&self, path: &str) -> String {
-        fn shell_quote(value: &str) -> String {
-            format!("'{}'", value.replace('\'', "'\"'\"'"))
-        }
-
-        let quoted_path = shell_quote(path);
-        if self.has_gnu_coreutils {
-            format!("ls -la --time-style=long-iso {}", quoted_path)
+        let script = if self.has_gnu_coreutils {
+            r#"LC_ALL=C ls -laN --color=never --time-style=long-iso -- "$1""#
         } else {
-            // BusyBox / macOS ls — no --time-style, but -la still works
-            format!("ls -la {}", quoted_path)
-        }
+            // BusyBox replaces Unicode filenames with '?' in the C locale.
+            r#"LC_ALL=C.UTF-8 ls -la -- "$1""#
+        };
+        crate::ssh::remote_shell::sh_with_args(script, &[path])
     }
 }
 
@@ -514,11 +479,11 @@ mod tests {
     #[test]
     fn test_os_probe_scans_all_top_output() {
         assert!(
-            OS_PROBE_COMMAND.contains("top -v 2>&1 | grep -qi busybox"),
+            OS_PROBE_SCRIPT.contains("top -v 2>&1 | grep -qi busybox"),
             "the busybox probe must scan the whole top -v output"
         );
         assert!(
-            !OS_PROBE_COMMAND.contains("head -1 | grep -qi busybox"),
+            !OS_PROBE_SCRIPT.contains("head -1 | grep -qi busybox"),
             "head -1 misses the banner on BusyBox >= 1.31 (option-error line first)"
         );
     }
@@ -695,19 +660,6 @@ mod tests {
         assert!(!info.list_files_cmd("/tmp").contains("--time-style"));
     }
 
-    #[test]
-    fn test_list_files_quotes_apostrophes() {
-        let info = OsInfo {
-            has_gnu_coreutils: true,
-            ..Default::default()
-        };
-
-        assert_eq!(
-            info.list_files_cmd("/tmp/dir's folder"),
-            "ls -la --time-style=long-iso '/tmp/dir'\"'\"'s folder'"
-        );
-    }
-
     // Regression for #188: the macOS memory command parsed vm_stat with the
     // page size hardcoded to 4096 (Apple Silicon uses 16384), counted the
     // `Pages free` bucket as used, and ignored the compressor. It now reads
@@ -772,17 +724,13 @@ mod tests {
                 ..Default::default()
             };
             let cmd = info.cpu_cmd();
-            // Two reads with a gap, diffed by awk — the shape of a correct
-            // instantaneous reading.
-            let read_count = cmd.matches("cat /proc/stat").count();
+            // Two reads with a gap, diffed by parse_cpu_stats rather than
+            // reporting a since-boot average.
+            let read_count = cmd.matches("/proc/stat").count();
             assert_eq!(read_count, 2, "{family:?} must read /proc/stat twice");
             assert!(
                 cmd.contains("sleep"),
                 "{family:?} needs a gap between reads"
-            );
-            assert!(
-                cmd.contains("t2>t1"),
-                "{family:?} must guard against a zero-tick delta"
             );
             // No dependency on top's wording — the reason the old command
             // broke between procps and BusyBox phrasings in the first place.

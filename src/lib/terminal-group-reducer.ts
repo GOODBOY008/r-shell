@@ -1,3 +1,4 @@
+import { isInteractiveTerminalTab } from './terminal-group-types';
 import type {
   GridNode,
   SplitDirection,
@@ -5,6 +6,7 @@ import type {
   TerminalGroupAction,
   TerminalGroupState,
   TerminalTab,
+  WorkspaceLayout,
 } from './terminal-group-types';
 
 // ── Grid tree helpers ──
@@ -101,7 +103,7 @@ function normalizeSizes(sizes: number[]): number[] {
 }
 
 /** Collect all leaf groupIds from the tree */
-function collectLeafIds(node: GridNode): string[] {
+export function collectLeafIds(node: GridNode): string[] {
   if (node.type === 'leaf') return [node.groupId];
   return node.children.flatMap(collectLeafIds);
 }
@@ -250,6 +252,31 @@ export function terminalGroupReducer(
     case 'ACTIVATE_GROUP': {
       if (!state.groups[action.groupId]) return state;
       return { ...state, activeGroupId: action.groupId };
+    }
+
+    case 'OPEN_EDITOR_TAB': {
+      // Resolve against the latest reducer state: two rapid opens must still
+      // share one buffer, even when React has not rendered the first add yet.
+      for (const group of Object.values(state.groups)) {
+        const existing = group.tabs.find(tab => tab.tabType === 'editor'
+          && tab.editorConnectionId === action.tab.editorConnectionId
+          && tab.editorFilePath === action.tab.editorFilePath);
+        if (existing) {
+          if (action.activate === false) return state;
+          return {
+            ...state,
+            activeGroupId: group.id,
+            groups: { ...state.groups, [group.id]: { ...group, activeTabId: existing.id } },
+          };
+        }
+      }
+      const groupId = action.groupId ?? state.activeGroupId;
+      const group = state.groups[groupId];
+      if (!group) return state;
+      const next = terminalGroupReducer(state, { type: 'ADD_TAB', groupId, tab: action.tab });
+      return action.activate === false
+        ? { ...next, groups: { ...next.groups, [groupId]: { ...next.groups[groupId], activeTabId: group.activeTabId } } }
+        : { ...next, activeGroupId: groupId };
     }
 
     case 'ADD_TAB': {
@@ -544,7 +571,7 @@ export function terminalGroupReducer(
       if (!group) return state;
       const index = group.tabs.findIndex((tab) => tab.id === tabId);
       const tab = group.tabs[index];
-      if (!tab || (tab.tabType !== undefined && tab.tabType !== 'terminal')) return state;
+      if (!tab || !isInteractiveTerminalTab(tab)) return state;
 
       const visible = isTerminalTabVisible(state, tabId);
       const hasUnreadOutput = action.type === 'MARK_TAB_UNREAD_OUTPUT';
@@ -577,7 +604,10 @@ export function terminalGroupReducer(
       newTabs[tabIndex] = {
         ...newTabs[tabIndex],
         connectionStatus: status,
+        ...(status === 'connected' && newTabs[tabIndex].workspacePending ? { workspacePending: undefined } : {}),
+        ...(action.terminalOnly !== undefined ? { terminalOnly: action.terminalOnly } : {}),
         ...(action.rdpResolution !== undefined ? { rdpResolution: action.rdpResolution } : {}),
+        ...(action.rdpScalingMode !== undefined ? { rdpScalingMode: action.rdpScalingMode } : {}),
       };
 
       return {
@@ -589,8 +619,9 @@ export function terminalGroupReducer(
       };
     }
 
+    case 'UPDATE_TAB_CONNECTION':
     case 'UPDATE_TAB_NAME': {
-      const { tabId, name } = action;
+      const { tabId } = action;
       const groupId = state.tabToGroupMap[tabId];
       if (!groupId) return state;
 
@@ -601,7 +632,8 @@ export function terminalGroupReducer(
       if (tabIndex === -1) return state;
 
       const newTabs = [...group.tabs];
-      newTabs[tabIndex] = { ...newTabs[tabIndex], name };
+      const updates = action.type === 'UPDATE_TAB_NAME' ? { name: action.name } : action.connection;
+      newTabs[tabIndex] = { ...newTabs[tabIndex], ...updates };
 
       return {
         ...state,
@@ -627,6 +659,7 @@ export function terminalGroupReducer(
       newTabs[tabIndex] = {
         ...newTabs[tabIndex],
         reconnectCount: (newTabs[tabIndex].reconnectCount ?? 0) + 1,
+        ...(action.terminalOnly !== undefined ? { terminalOnly: action.terminalOnly } : {}),
         connectionStatus: 'connecting',
       };
 
@@ -644,6 +677,35 @@ export function terminalGroupReducer(
         ...state,
         gridLayout: updateSizes(state.gridLayout, action.path, action.sizes),
       };
+    }
+
+    case 'OPEN_WORKSPACE': {
+      // Allocate group IDs against the latest state. Keeping the old tree
+      // intact preserves live PTYs, unsaved editor buffers and unread flags.
+      const occupied = Object.values(state.groups).some(group => group.tabs.length);
+      const groups = occupied ? { ...state.groups } : {};
+      const tabToGroupMap = occupied ? { ...state.tabToGroupMap } : {};
+      let nextGroupId = state.nextGroupId;
+      let focused: string | undefined;
+      let duplicate = false;
+      function insert(node: WorkspaceLayout<TerminalTab>): GridNode {
+        if (node.type === 'branch') return { ...node, children: node.children.map(insert) };
+        const groupId = String(nextGroupId++);
+        if (!focused || node.focused) focused = groupId;
+        const tabs = node.tabs;
+        groups[groupId] = { id: groupId, tabs, activeTabId: tabs[node.active].id };
+        for (const tab of tabs) {
+          if (tabToGroupMap[tab.id]) duplicate = true;
+          tabToGroupMap[tab.id] = groupId;
+        }
+        return { type: 'leaf', groupId };
+      }
+      const added = insert(action.layout);
+      if (!focused || duplicate) return state;
+      const gridLayout: GridNode = occupied
+        ? { type: 'branch', direction: 'horizontal', children: [state.gridLayout, added], sizes: [50, 50] }
+        : added;
+      return { groups, gridLayout, activeGroupId: focused, nextGroupId, tabToGroupMap };
     }
 
     case 'RESET_LAYOUT': {

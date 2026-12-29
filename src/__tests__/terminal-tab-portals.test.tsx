@@ -2,6 +2,9 @@ import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { TerminalGroupState } from '../lib/terminal-group-types';
+import { defaultAppearanceSettings, saveAppearanceSettings, type TerminalAppearanceSettings } from '../lib/terminal-config';
+import type { DesktopScalingMode } from '../lib/desktop-utils';
+import { ConnectionStorageManager } from '../lib/connection-storage';
 import { APP_SETTINGS_CHANGED_EVENT } from '../lib/keyboard-shortcuts';
 import {
   TerminalTabPortalHost,
@@ -15,6 +18,7 @@ const lifecycle = vi.hoisted(() => ({
   reconnect: vi.fn(),
   ptyProps: vi.fn(),
   desktopProps: vi.fn(),
+  fileBrowserProps: vi.fn(),
 }));
 
 let mockState: TerminalGroupState;
@@ -34,20 +38,20 @@ vi.mock('../components/pty-terminal', async () => {
   const ReactModule = await import('react');
 
   return {
-    PtyTerminal: ({ connectionId, appearanceKey }: { connectionId: string; appearanceKey?: number }) => {
+    PtyTerminal: ({ connectionId, appearance, protocol }: { connectionId: string; appearance: TerminalAppearanceSettings; protocol?: string }) => {
       ReactModule.useEffect(() => {
         lifecycle.mounted(connectionId);
         return () => lifecycle.unmounted(connectionId);
       }, [connectionId]);
-      lifecycle.ptyProps(connectionId, appearanceKey);
+      lifecycle.ptyProps(connectionId, appearance);
 
-      return <div data-testid={`pty-${connectionId}`} />;
+      return <div data-testid={`pty-${connectionId}`} data-protocol={protocol} />;
     },
   };
 });
 
 vi.mock('../components/file-browser-view', () => ({
-  FileBrowserView: () => <div />,
+  FileBrowserView: (props: unknown) => { lifecycle.fileBrowserProps(props); return <div />; },
 }));
 
 vi.mock('../components/desktop-viewer', () => ({
@@ -137,11 +141,48 @@ describe('TerminalTabPortalProvider', () => {
     lifecycle.reconnect.mockClear();
     lifecycle.ptyProps.mockClear();
     lifecycle.desktopProps.mockClear();
+    lifecycle.fileBrowserProps.mockClear();
     localStorage.clear();
     mockState = singleGroupState();
   });
 
   afterEach(() => { cleanup(); localStorage.clear(); });
+
+  it('activates file commands only in the focused split group', () => {
+    mockState = splitGroupState();
+    mockState.groups['1'].tabs = [{ ...tabB, tabType: 'file-browser' }];
+    mockState.groups['2'].tabs = [{ ...tabA, tabType: 'file-browser' }];
+    const view = render(<PortalHosts split />);
+    expect(lifecycle.fileBrowserProps).toHaveBeenCalledWith(expect.objectContaining({ connectionId: tabA.id, isActive: true }));
+    expect(lifecycle.fileBrowserProps).toHaveBeenCalledWith(expect.objectContaining({ connectionId: tabB.id, isActive: false }));
+
+    lifecycle.fileBrowserProps.mockClear();
+    mockState = { ...mockState, activeGroupId: '1' };
+    view.rerender(<PortalHosts split />);
+    expect(lifecycle.fileBrowserProps).toHaveBeenCalledWith(expect.objectContaining({ connectionId: tabA.id, isActive: false }));
+    expect(lifecycle.fileBrowserProps).toHaveBeenCalledWith(expect.objectContaining({ connectionId: tabB.id, isActive: true }));
+  });
+
+  it('marks unattended desktop retries so they cannot open a Mac password prompt', () => {
+    mockState.groups['1'].tabs[0] = { ...tabA, tabType: 'desktop', protocol: 'VNC' };
+    render(<PortalHosts split={false} />);
+    const { onReconnect } = lifecycle.desktopProps.mock.calls[0][0];
+    onReconnect(true);
+    expect(lifecycle.reconnect).toHaveBeenLastCalledWith(tabA.id, true);
+    onReconnect();
+    expect(lifecycle.reconnect).toHaveBeenLastCalledWith(tabA.id, undefined);
+  });
+
+  it.each(['SFTP', 'FTP'])('preserves the saved connection when opening a file from a duplicate %s session', (protocol) => {
+    mockState.groups['1'].tabs = [{ ...tabA, tabType: 'file-browser', protocol, originalConnectionId: 'saved-files' }];
+    render(<PortalHosts split={false} />);
+    const { onOpenInEditor } = lifecycle.fileBrowserProps.mock.lastCall![0];
+    act(() => onOpenInEditor('/notes.txt', 'notes.txt'));
+    expect(lifecycle.dispatch).toHaveBeenCalledWith({
+      type: 'OPEN_EDITOR_TAB',
+      tab: expect.objectContaining({ editorConnectionId: tabA.id, originalConnectionId: 'saved-files' }),
+    });
+  });
 
   it.each([undefined, 'saved-rdp'])('passes the saved RDP resolution using the original connection id: %s', (originalConnectionId) => {
     localStorage.setItem('r-shell-connections', JSON.stringify([
@@ -165,6 +206,60 @@ describe('TerminalTabPortalProvider', () => {
     expect(lifecycle.desktopProps).toHaveBeenCalledWith(expect.objectContaining({
       connectionId: tabA.id, rdpResolution,
     }));
+  });
+
+  it('remembers scaling for the saved RDP profile shared by its session tabs', () => {
+    const profile = { name: 'Windows', host: 'rdp.example.test', port: 3389, username: 'user', protocol: 'RDP' };
+    ConnectionStorageManager.saveConnectionWithId('saved-rdp', profile);
+    ConnectionStorageManager.saveConnectionWithId('other-rdp', { ...profile, rdpScalingMode: 'fit' });
+    mockState.groups['1'].tabs = [
+      { ...tabA, tabType: 'desktop', protocol: 'RDP', originalConnectionId: 'saved-rdp' },
+      { ...tabB, tabType: 'desktop', protocol: 'RDP', originalConnectionId: 'other-rdp' },
+    ];
+    const viewer = (id: string) => lifecycle.desktopProps.mock.calls
+      .findLast(([props]) => props.connectionId === id)?.[0] as {
+        rdpScalingMode: DesktopScalingMode;
+        onScalingChange: (mode: DesktopScalingMode) => void;
+      };
+    const view = render(<PortalHosts split={false} />);
+    expect(viewer(tabA.id).rdpScalingMode).toBe('fit');
+    viewer(tabA.id).onScalingChange('native');
+    viewer(tabB.id).onScalingChange('native');
+    expect(ConnectionStorageManager.getConnection('saved-rdp')?.rdpLastScalingMode).toBe('native');
+    expect(ConnectionStorageManager.getConnection('other-rdp')?.rdpLastScalingMode).toBeUndefined();
+
+    view.unmount();
+    render(<PortalHosts split={false} />);
+    expect(viewer(tabA.id).rdpScalingMode).toBe('native');
+    expect(viewer(tabB.id).rdpScalingMode).toBe('fit');
+    expect(ConnectionStorageManager.getConnection(tabA.id)).toBeUndefined();
+  });
+
+  it('waits for a native stream before mounting its terminal with the selected protocol', () => {
+    mockState.groups['1'].tabs[0] = { ...tabA, protocol: 'Telnet', connectionStatus: 'pending' };
+    const view = render(<PortalHosts split={false} />);
+    expect(screen.getByText('Opening connection…')).toBeTruthy();
+    expect(lifecycle.mounted).not.toHaveBeenCalledWith(tabA.id);
+    mockState.groups['1'].tabs[0] = { ...tabA, protocol: 'Telnet', connectionStatus: 'connecting' };
+    mockState = { ...mockState, groups: { ...mockState.groups } };
+    view.rerender(<PortalHosts split={false} />);
+    expect(screen.getByTestId('pty-tab-a').dataset.protocol).toBe('Telnet');
+  });
+
+  it('starts a pending local tab only when visible and keeps it mounted after switching away', () => {
+    mockState.groups['1'].tabs = [
+      tabA,
+      { ...tabB, tabType: 'local-terminal', connectionStatus: 'pending' },
+    ];
+    const view = render(<PortalHosts split={false} />);
+    expect(lifecycle.mounted).not.toHaveBeenCalledWith(tabB.id);
+    mockState = { ...mockState, groups: { '1': { ...mockState.groups['1'], activeTabId: tabB.id } } };
+    view.rerender(<PortalHosts split={false} />);
+    expect(lifecycle.mounted).toHaveBeenCalledWith(tabB.id);
+
+    mockState = { ...mockState, groups: { '1': { ...mockState.groups['1'], activeTabId: tabA.id } } };
+    view.rerender(<PortalHosts split={false} />);
+    expect(lifecycle.unmounted).not.toHaveBeenCalledWith(tabB.id);
   });
 
   it('keeps live terminal components mounted when a tab moves to a new group', () => {
@@ -222,17 +317,23 @@ describe('TerminalTabPortalProvider', () => {
     expect(lifecycle.reconnect).toHaveBeenCalledWith(tabA.id);
   });
 
-  it('bumps the terminals\' appearanceKey when settings change, without remounting', () => {
+  it('updates the shared terminal appearance after saving settings without remounting', async () => {
     render(<PortalHosts split={false} />);
-    expect(lifecycle.ptyProps).toHaveBeenCalledWith(tabA.id, 0);
+    expect(lifecycle.ptyProps).toHaveBeenCalledWith(tabA.id, defaultAppearanceSettings);
     const mountsBefore = lifecycle.mounted.mock.calls.length;
+    lifecycle.ptyProps.mockClear();
 
-    act(() => {
+    const next = { ...defaultAppearanceSettings, fontSize: 19, backgroundImage: 'data:image/png;base64,AAAA' };
+    saveAppearanceSettings(next);
+    await act(async () => {
       window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
     });
 
-    expect(lifecycle.ptyProps).toHaveBeenCalledWith(tabA.id, 1);
-    // Hot update only — no terminal remount (the WS/PTY session must live on).
+    expect(lifecycle.ptyProps).toHaveBeenCalledWith(tabA.id, next);
+    expect(lifecycle.ptyProps).toHaveBeenCalledWith(tabB.id, next);
+    const appearanceA = lifecycle.ptyProps.mock.calls.find(([id]) => id === tabA.id)?.[1];
+    const appearanceB = lifecycle.ptyProps.mock.calls.find(([id]) => id === tabB.id)?.[1];
+    expect(appearanceA).toBe(appearanceB);
     expect(lifecycle.mounted.mock.calls.length).toBe(mountsBefore);
   });
 });

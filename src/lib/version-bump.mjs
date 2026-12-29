@@ -15,6 +15,9 @@
  * Tested by src/__tests__/bump-version.test.ts.
  */
 
+/** @typedef {'stable' | 'current'} Channel */
+/** @typedef {{ packageJson: string, cargoToml: string, cargoLock: string, tauriConf: string }} VersionFiles */
+
 /** Bump types that always land on a stable (non-prerelease) version. */
 export const STABLE_BUMP_TYPES = ['major', 'minor', 'patch'];
 
@@ -32,7 +35,10 @@ export const DEFAULT_PRERELEASE_IDENTIFIER = 'beta';
 export const CHANNELS = ['stable', 'current'];
 export const DEFAULT_CHANNEL = 'stable';
 
-/** True for evolution-line versions like "3.0.0-current.2". */
+/**
+ * True for evolution-line versions like "3.0.0-current.2".
+ * @param {string} version
+ */
 export function isCurrentLineVersion(version) {
   const parsed = parseVersion(version);
   return parsed.prerelease !== null && /^current\.\d+$/.test(parsed.prerelease);
@@ -50,6 +56,8 @@ const SEMVER_IDENTIFIER = '(?:[0-9A-Za-z-]+)(?:\\.[0-9A-Za-z-]+)*';
  * The prerelease component (everything after the first `-`) and the build
  * metadata (everything after the first `+`) are kept verbatim. Build metadata
  * is never carried over by a bump, per the SemVer spec.
+ * @param {string} version
+ * @returns {{ major: number, minor: number, patch: number, prerelease: string | null, build: string | null }}
  */
 export function parseVersion(version) {
   const match = new RegExp(
@@ -67,12 +75,18 @@ export function parseVersion(version) {
   };
 }
 
-/** True when the version has a prerelease suffix ("2.8.0-beta.1" -> true). */
+/**
+ * True when the version has a prerelease suffix ("2.8.0-beta.1" -> true).
+ * @param {string} version
+ */
 export function isPrereleaseVersion(version) {
   return parseVersion(version).prerelease !== null;
 }
 
-/** The core release line without any prerelease suffix: "2.8.0-beta.1" -> "2.8.0". */
+/**
+ * The core release line without any prerelease suffix: "2.8.0-beta.1" -> "2.8.0".
+ * @param {ReturnType<typeof parseVersion>} parsed
+ */
 export function baseVersion(parsed) {
   return `${parsed.major}.${parsed.minor}.${parsed.patch}`;
 }
@@ -81,13 +95,15 @@ export function baseVersion(parsed) {
  * Advance a prerelease suffix within a line. Same identifier increments the
  * number ("beta.1" -> "beta.2"); a different identifier (or a fresh line)
  * starts at `.1` ("beta.3" + "rc" -> "rc.1").
+ * @param {string | null} current
+ * @param {string} [identifier]
  */
 export function nextPrereleaseTag(current, identifier) {
   const id = identifier || DEFAULT_PRERELEASE_IDENTIFIER;
   if (current) {
     const dot = current.lastIndexOf('.');
     const curId = dot === -1 ? current : current.slice(0, dot);
-    const num = dot === -1 ? null : Number(current.slice(dot + 1));
+    const num = dot === -1 ? 0 : Number(current.slice(dot + 1));
     if (curId === id && Number.isInteger(num) && num > 0) {
       return `${id}.${num + 1}`;
     }
@@ -109,6 +125,10 @@ export function nextPrereleaseTag(current, identifier) {
  *     and the bump type is ignored - only the counter moves, and `N` is
  *     `currentTagCount + 1` (the caller counts the existing `v<base>-current.*`
  *     git tags; counting lives in the CLI because this module stays pure).
+ * @param {string} currentVersion
+ * @param {string} bumpType
+ * @param {string} [identifier]
+ * @param {{ channel?: Channel, currentTagCount?: number }} [options]
  */
 export function computeNextVersion(currentVersion, bumpType, identifier, { channel = DEFAULT_CHANNEL, currentTagCount = 0 } = {}) {
   if (channel === 'current' && !STABLE_BUMP_TYPES.includes(bumpType)) {
@@ -170,16 +190,34 @@ export function computeNextVersion(currentVersion, bumpType, identifier, { chann
 // Version file readers (pure; take raw file content, return the version)
 // ---------------------------------------------------------------------------
 
-/** package.json -> "2.7.0" (throws on invalid JSON or missing version). */
-export function parsePackageJsonVersion(content) {
-  const pkg = JSON.parse(content);
-  if (typeof pkg.version !== 'string' || pkg.version === '') {
-    throw new Error('package.json has no valid "version" field');
+/**
+ * @param {string} content
+ * @param {string} file
+ */
+function parseJsonVersion(content, file) {
+  /** @type {unknown} */
+  const data = JSON.parse(content);
+  if (
+    typeof data !== 'object' || data === null || !('version' in data) ||
+    typeof data.version !== 'string' || data.version === ''
+  ) {
+    throw new Error(`${file} has no valid "version" field`);
   }
-  return pkg.version;
+  return data.version;
 }
 
-/** Cargo.toml -> "2.7.0" (first `version = "..."` line). */
+/**
+ * package.json -> "2.7.0" (throws on invalid JSON or missing version).
+ * @param {string} content
+ */
+export function parsePackageJsonVersion(content) {
+  return parseJsonVersion(content, 'package.json');
+}
+
+/**
+ * Cargo.toml -> "2.7.0" (first `version = "..."` line).
+ * @param {string} content
+ */
 export function parseCargoTomlVersion(content) {
   const match = /^version\s*=\s*"([^"]+)"/m.exec(content);
   if (!match) {
@@ -188,7 +226,10 @@ export function parseCargoTomlVersion(content) {
   return match[1];
 }
 
-/** Cargo.lock -> version of the root package (the "r-shell" [[package]] entry). */
+/**
+ * Cargo.lock -> version of the root package (the "r-shell" [[package]] entry).
+ * @param {string} content
+ */
 export function parseCargoLockVersion(content) {
   const match = /^name = "r-shell"\nversion = "([^"]+)"/m.exec(content);
   if (!match) {
@@ -197,18 +238,18 @@ export function parseCargoLockVersion(content) {
   return match[1];
 }
 
-/** tauri.conf.json -> "2.7.0". */
+/**
+ * tauri.conf.json -> "2.7.0".
+ * @param {string} content
+ */
 export function parseTauriConfVersion(content) {
-  const conf = JSON.parse(content);
-  if (typeof conf.version !== 'string' || conf.version === '') {
-    throw new Error('tauri.conf.json has no valid "version" field');
-  }
-  return conf.version;
+  return parseJsonVersion(content, 'tauri.conf.json');
 }
 
 /**
  * Collect the versions declared by every version file. Keys are the file
  * names; the package.json version is the source of truth.
+ * @param {VersionFiles} contents
  */
 export function collectFileVersions({ packageJson, cargoToml, cargoLock, tauriConf }) {
   return {
@@ -222,6 +263,7 @@ export function collectFileVersions({ packageJson, cargoToml, cargoLock, tauriCo
 /**
  * Return the files whose version differs from package.json, e.g.
  * [{ file: 'src-tauri/Cargo.toml', version: '2.7.1' }]. Empty when in sync.
+ * @param {ReturnType<typeof collectFileVersions>} versions
  */
 export function findVersionDrift(versions) {
   const reference = versions['package.json'];
@@ -239,6 +281,8 @@ export function findVersionDrift(versions) {
  * Editing the root package entry directly is what `cargo set-version` does
  * and avoids a full `cargo build` just to refresh a lockfile. Throws when the
  * root package entry cannot be found (the CLI falls back to `cargo build`).
+ * @param {string} content
+ * @param {string} newVersion
  */
 export function updateCargoLock(content, newVersion) {
   const pattern = /^(name = "r-shell"\nversion = ")[^"]*(")/m;
@@ -252,15 +296,28 @@ export function updateCargoLock(content, newVersion) {
 // CHANGELOG helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * @param {string} str
+ */
 function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** True when the changelog has a "## [version]" heading. */
+/**
+ * True when the changelog has a "## [version]" heading.
+ * @param {string} changelog
+ * @param {string} version
+ */
 export function sectionExists(changelog, version) {
   return new RegExp(`^## \\[${escapeRegex(version)}\\]`, 'm').test(changelog);
 }
 
+/**
+ * @param {string} changelog
+ * @param {string} fromVersion
+ * @param {string} toVersion
+ * @param {string} date
+ */
 function renameSection(changelog, fromVersion, toVersion, date) {
   // Replace the whole heading line (including any existing " - YYYY-MM-DD"
   // date suffix) so a rename never leaves a duplicated date behind.
@@ -270,6 +327,10 @@ function renameSection(changelog, fromVersion, toVersion, date) {
   );
 }
 
+/**
+ * @param {string} version
+ * @param {string} date
+ */
 function buildSection(version, date) {
   return `## [${version}] - ${date}
 
@@ -293,6 +354,9 @@ function buildSection(version, date) {
  * exists. Falls back to inserting before the first released section (or
  * appending to the title block) when there is no Unreleased section, so the
  * insertion never silently no-ops - the caller asserts the section exists.
+ * @param {string} changelog
+ * @param {string} version
+ * @param {string} date
  */
 export function insertSection(changelog, version, date) {
   const newSection = buildSection(version, date);
@@ -315,7 +379,12 @@ export function insertSection(changelog, version, date) {
   return `${changelog.replace(/\s+$/, '')}\n\n${newSection}`;
 }
 
-/** Join `before` and `after` around a section with exactly one blank line each side. */
+/**
+ * Join `before` and `after` around a section with exactly one blank line each side.
+ * @param {string} changelog
+ * @param {number} insertAt
+ * @param {string} section
+ */
 function spliceSection(changelog, insertAt, section) {
   const before = changelog.slice(0, insertAt).replace(/\s+$/, '');
   const after = changelog.slice(insertAt).replace(/^\n+/, '');
@@ -335,6 +404,13 @@ function spliceSection(changelog, insertAt, section) {
  *
  * Throws when the new version's section is missing afterwards, so a broken
  * changelog format fails the bump instead of silently skipping the update.
+ * @param {string} changelog
+ * @param {string} currentVersion
+ * @param {string} newVersion
+ * @param {string} date
+ * @param {string} bumpType
+ * @param {boolean} skipChangelog
+ * @param {{ channel?: Channel }} [options]
  */
 export function updateChangelog(changelog, currentVersion, newVersion, date, bumpType, skipChangelog, { channel = DEFAULT_CHANNEL } = {}) {
   if (skipChangelog) {
@@ -382,6 +458,8 @@ export function updateChangelog(changelog, currentVersion, newVersion, date, bum
  * Pure tag validation. Returns { ok, version?, error? }. Accepts any semver
  * `vX.Y.Z` or `vX.Y.Z-<prerelease>` tag (stable and tagged prereleases);
  * rejects build metadata and non-semver shapes.
+ * @param {string} tag
+ * @returns {{ ok: true, tag: string, version: string } | { ok: false, error: string }}
  */
 export function parseReleaseTag(tag) {
   const trimmed = String(tag || '').trim();
@@ -398,6 +476,8 @@ export function parseReleaseTag(tag) {
 /**
  * Pure sync check: does the tag version match every version file?
  * Returns { ok, mismatches: [{file, expectedTagVersion, fileVersion}], error? }.
+ * @param {string} tag
+ * @param {VersionFiles} fileContents
  */
 export function verifyTagAgainstFiles(tag, fileContents) {
   const parsed = parseReleaseTag(tag);

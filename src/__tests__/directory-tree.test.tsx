@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { DirectoryTree } from "../components/directory-tree";
 
 vi.mock("sonner", () => ({
@@ -69,6 +69,48 @@ describe("DirectoryTree", () => {
     } finally {
       HTMLElement.prototype.scrollIntoView = original;
     }
+  });
+
+  it("keeps the latest refresh when earlier listings finish after a switch", async () => {
+    let finishOld!: (names: string[]) => void;
+    let finishFirst!: (names: string[]) => void;
+    const old = new Promise<string[]>(resolve => { finishOld = resolve; });
+    const first = new Promise<string[]>(resolve => { finishFirst = resolve; });
+    const loader = vi.fn<() => Promise<string[]>>()
+      .mockReturnValueOnce(first)
+      .mockResolvedValue(["current"]);
+    const props = { currentPath: "/", onNavigate: vi.fn() };
+    const view = render(<DirectoryTree {...props} loadDirectory={() => old} />, { reactStrictMode: true });
+    view.rerender(<DirectoryTree {...props} loadDirectory={loader} />);
+    view.rerender(<DirectoryTree {...props} loadDirectory={loader} refreshPaths={["/"]} />);
+    await screen.findByLabelText("Navigate to /current");
+    await act(async () => {
+      finishFirst(["superseded"]);
+      finishOld(["other-host"]);
+    });
+    expect(loader).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText("Navigate to /current")).toBeTruthy();
+    expect(screen.queryByLabelText("Navigate to /superseded")).toBeNull();
+    expect(screen.queryByLabelText("Navigate to /other-host")).toBeNull();
+  });
+
+  it("restores cached expansion in Strict Mode and keeps it through ordinary rerenders", async () => {
+    const initialNodes = new Map([
+      ["/", [{ path: "/home", name: "home" }]],
+      ["/home", [{ path: "/home/user", name: "user" }]],
+    ]);
+    const loader = vi.fn(defaultLoader);
+    const props = { currentPath: "/", onNavigate: vi.fn() };
+    const cached = { initialNodes, initialExpanded: new Set(["/", "/home"]), loadDirectory: loader };
+    const view = render(<DirectoryTree {...props} loadDirectory={defaultLoader} />, { reactStrictMode: true });
+    await screen.findByLabelText("Navigate to /tmp");
+    view.rerender(<DirectoryTree {...props} {...cached} />);
+    expect(screen.getByLabelText("Navigate to /home/user")).toBeTruthy();
+    expect(screen.queryByLabelText("Navigate to /tmp")).toBeNull();
+    fireEvent.click(screen.getByLabelText("Collapse home"));
+    view.rerender(<DirectoryTree {...props} {...cached} onNavigate={vi.fn()} />);
+    expect(screen.queryByLabelText("Navigate to /home/user")).toBeNull();
+    expect(loader).not.toHaveBeenCalled();
   });
 
   it("lazy-loads and caches directory children on expand", async () => {

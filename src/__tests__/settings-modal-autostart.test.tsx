@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
 // ── Hoisted mocks (must exist before vi.mock factories run) ─────────────────
 
@@ -167,6 +167,20 @@ describe('SettingsModal launch-at-login', () => {
     expect(mockDisable).not.toHaveBeenCalled();
     expect(mockEnable).not.toHaveBeenCalled();
     expect(mockToast.error).not.toHaveBeenCalled();
+  });
+
+  it('ignores a late launch-at-login reply from a previous opening', async () => {
+    let finish!: (enabled: boolean) => void;
+    mockIsEnabled.mockReturnValueOnce(new Promise<boolean>(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(true);
+    const props = { onOpenChange: vi.fn() };
+    const view = render(<SettingsModal {...props} open />);
+    fireEvent.click(screen.getByRole('button', { name: 'Interface' }));
+    view.rerender(<SettingsModal {...props} open={false} />);
+    view.rerender(<SettingsModal {...props} open />);
+    await waitFor(() => expect(getAutostartSwitch().getAttribute('aria-checked')).toBe('true'));
+    await act(async () => finish(false));
+    expect(getAutostartSwitch().getAttribute('aria-checked')).toBe('true');
   });
 
   it('keeps a manual toggle made while the OS state is still loading', async () => {

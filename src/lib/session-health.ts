@@ -9,10 +9,14 @@
  * for per-subsystem health and downgrading mismatched tabs is the backstop.
  */
 
+import type { TerminalTab } from './terminal-group-types';
+
 /** Mirrors `SessionHealth` in `src-tauri/src/connection_manager.rs`. */
 export interface SessionHealth {
   /** The SSH connection exists in the backend's connection map. */
   sshConnected: boolean;
+  /** SSH, standalone SFTP or FTP session available for file operations. */
+  fileConnected?: boolean;
   /** An interactive PTY session is currently attached to a WebSocket. */
   hasPty: boolean;
   /** Current PTY generation counter, if any session was ever started. */
@@ -27,7 +31,7 @@ export interface SessionHealth {
 /** Minimal tab shape needed for health checks. */
 export interface HealthCheckedTab {
   id: string;
-  tabType?: 'terminal' | 'file-browser' | 'desktop' | 'editor';
+  tabType?: TerminalTab['tabType'];
   protocol?: string;
   connectionStatus: 'connected' | 'connecting' | 'disconnected' | 'pending';
 }

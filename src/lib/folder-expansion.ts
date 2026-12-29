@@ -16,6 +16,19 @@ export interface ExpandableNode {
   children?: ExpandableNode[];
 }
 
+/** All folders enclosing a saved connection, or null if it isn't in the tree. */
+export function connectionAncestorIds(nodes: ExpandableNode[], connectionId: string): Set<string> | null {
+  for (const node of nodes) {
+    if (node.type === 'connection') {
+      if (node.id === connectionId) return new Set();
+    } else if (node.children) {
+      const ancestors = connectionAncestorIds(node.children, connectionId);
+      if (ancestors) return ancestors.add(node.id);
+    }
+  }
+  return null;
+}
+
 export function loadCollapsedFolderIds(): Set<string> {
   try {
     const raw = localStorage.getItem(COLLAPSED_FOLDERS_STORAGE_KEY);

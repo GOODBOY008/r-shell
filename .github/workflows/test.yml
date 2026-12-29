@@ -29,11 +29,15 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
+          cache-directories: ${{ runner.os == 'Linux' && format('{0}/rshell-test-minio', runner.temp) || '' }}
+          key: ${{ runner.os == 'Linux' && hashFiles('scripts/test-s3-minio.sh') || '' }}
 
       - name: Install dependencies (macOS)
         if: matrix.platform == 'macos-latest'
@@ -43,8 +47,15 @@ jobs:
       - name: Install dependencies (Linux)
         if: matrix.platform == 'ubuntu-latest'
         run: |
+          # Avoid very slow WebKit downloads from the runner's Azure mirror.
+          for source in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+            if [ -f "$source" ]; then
+              sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' "$source"
+            fi
+          done
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev \
+            libasound2-dev \
             build-essential \
             curl \
             wget \
@@ -53,9 +64,14 @@ jobs:
             libssl-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev
+          # Login shells the remote command quoting test runs against.
+          sudo apt-get install -y -o Acquire::Retries=3 fish tcsh
 
       - name: Install frontend dependencies
         run: pnpm install
+
+      - name: Lint frontend
+        run: pnpm lint
 
       - name: Run frontend tests
         run: pnpm test
@@ -68,7 +84,20 @@ jobs:
 
       - name: Run Rust tests
         working-directory: src-tauri
+        env:
+          # The remote command quoting test (Linux only) must not skip fish and tcsh.
+          RSHELL_TEST_REQUIRE_LOGIN_SHELLS: '1'
         run: cargo test
+
+      - name: Verify SSH authentication and jump hosts with OpenSSH
+        if: matrix.platform == 'ubuntu-latest'
+        run: bash scripts/test-ssh-import.sh
+
+      - name: Verify two-device S3 sync with MinIO
+        if: matrix.platform == 'ubuntu-latest'
+        env:
+          RSHELL_TEST_MINIO_CACHE_DIR: ${{ runner.temp }}/rshell-test-minio
+        run: bash scripts/test-s3-minio.sh
 
       - name: Build and verify macOS app bundle
         if: matrix.platform == 'macos-latest'
@@ -86,9 +115,11 @@ jobs:
         shell: pwsh
         run: |
           Write-Host "::group::Test binary DLL dependencies"
-          $exe = Get-ChildItem -Path "target\debug\deps\r_shell_lib-*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          # Cargo can place the test runner in deps or build\r-shell\<hash>\out.
+          $exe = Get-ChildItem -Path "target\debug" -Filter "r_shell_lib-*.exe" -File -Recurse -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if (-not $exe) {
-            Write-Host "No r_shell_lib-*.exe found in target\debug\deps — build may not have produced a binary."
+            Write-Host "No r_shell_lib-*.exe found under target\debug — build may not have produced a binary."
             Write-Host "::endgroup::"
             return
           }
@@ -129,13 +160,11 @@ jobs:
 
       - name: Run Rust clippy
         working-directory: src-tauri
-        run: cargo clippy -- -D warnings
-        continue-on-error: true
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Check Rust formatting
         working-directory: src-tauri
         run: cargo fmt --check
-        continue-on-error: true
 
   # Lightweight i18n key-parity check. Pure Node.js — no Rust/Tauri deps needed,
   # so it runs on a single platform and fails fast independently of the matrix.

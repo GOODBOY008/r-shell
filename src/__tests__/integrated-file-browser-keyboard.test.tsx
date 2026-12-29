@@ -1,5 +1,5 @@
 import React from 'react';
-import { cleanup, configure, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, configure, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IntegratedFileBrowser } from '../components/integrated-file-browser';
 
@@ -12,11 +12,19 @@ vi.setConfig({ testTimeout: 15000 });
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   open: vi.fn(),
+  error: vi.fn(),
   warning: vi.fn(),
+  events: new Map<string, (event: {payload: unknown}) => void>(),
 }));
 
-vi.mock('@tauri-apps/api/core', () => ({
+vi.mock('@tauri-apps/api/event', () => ({
+  emit: vi.fn(async () => {}),
+  listen: vi.fn(async (name: string, handler: (event: {payload: unknown}) => void) => { mocks.events.set(name,handler); return () => mocks.events.delete(name); }),
+}));
+
+vi.mock('@tauri-apps/api/core', async () => ({
   invoke: mocks.invoke,
+  Channel: (await import('./helpers/tauri-channel-stub')).ChannelStub,
 }));
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({
@@ -26,7 +34,7 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 
 vi.mock('sonner', () => ({
   toast: {
-    error: vi.fn(),
+    error: mocks.error,
     info: vi.fn(),
     success: vi.fn(),
     warning: mocks.warning,
@@ -38,8 +46,8 @@ vi.mock('../lib/async-retry', () => ({
   withRetry: (operation: () => Promise<unknown>) => operation(),
 }));
 
-vi.mock('../components/directory-tree', () => ({
-  DirectoryTree: () => <div data-testid="directory-tree" />,
+vi.mock('../lib/use-webview-file-drop', () => ({
+  useWebviewFileDrop: () => ({ isDragOver: false, clearDragOver: () => {} }),
 }));
 
 vi.mock('../components/transfer-queue', () => ({
@@ -58,33 +66,101 @@ vi.mock('../components/directory-transfer-dialog', () => ({
   }) => <div data-testid="directory-transfer">{sourcePath} → {destPath}/{destinationDirectoryName}</div>,
 }));
 
-vi.mock('../components/ui/context-menu', () => ({
-  ContextMenu: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
-  ContextMenuContent: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
-  ContextMenuItem: ({ children, onClick }: { children: React.ReactNode; onClick?: () => void }) => (
-    <button onClick={onClick}>{children}</button>
-  ),
-  ContextMenuTrigger: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
-  ContextMenuSeparator: () => <hr />,
-}));
-
 vi.mock('../components/ui/resizable', () => ({
   ResizableHandle: () => <div data-testid="resize-handle" />,
   ResizablePanel: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
   ResizablePanelGroup: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
 
+// Most tests exercise keyboard/file behavior from the login directory. Keep
+// the resolved home stable unless a test opts into the raw invoke mock.
+function mockInvoke(impl: (command: string, args: any) => unknown) {
+  mocks.invoke.mockImplementation((command: string, args: any) =>
+    command === 'get_remote_home_dir' ? Promise.resolve('/home') : impl(command, args));
+}
+
 beforeEach(() => {
   localStorage.clear();
   mocks.invoke.mockReset();
-  mocks.invoke.mockResolvedValue([]);
+  mocks.invoke.mockImplementation(async (command: string) =>
+    command === 'get_remote_home_dir' ? '/home' : []);
   mocks.open.mockReset();
+  mocks.error.mockReset();
   mocks.warning.mockReset();
 });
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+describe('IntegratedFileBrowser loading cleanup', () => {
+  it.each([false, true])('leaves no overlay timer after unmount (load completed: %s)', async completed => {
+    vi.useFakeTimers();
+    let finish!: (entries: unknown[]) => void;
+    mockInvoke(command => command === 'list_files' ? new Promise(resolve => { finish = resolve; }) : Promise.resolve([]));
+    const view = render(<IntegratedFileBrowser connectionId={`cleanup-${completed}`} isConnected onClose={vi.fn()} />);
+    if (completed) await act(async () => { finish([]); });
+    view.unmount();
+    if (!completed) await act(async () => { finish([]); });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('IntegratedFileBrowser remote home and session restore', () => {
+  it('restores the directory of the selected host when switching back to a cached tab', async () => {
+    mockInvoke(async (command, { connectionId, path }) => {
+      if (command === 'get_remote_home_dir') return '/home';
+      if (command !== 'list_files') return [];
+      const name = connectionId + path.split('/').join('-') + '.txt';
+      return [{ name, file_type: 'File', size: 1 }];
+    });
+    const panel = (id: string) => <IntegratedFileBrowser connectionId={id} isConnected onClose={vi.fn()} />;
+    const visit = (path: string) => {
+      fireEvent.click(screen.getByTitle('Edit path'));
+      const input = screen.getByRole('textbox', { name: 'Edit path' });
+      fireEvent.change(input, { target: { value: path } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+    };
+
+    const view = render(panel('cache-a'));
+    await screen.findByTitle('cache-a-home.txt');
+    visit('/srv/first');
+    await screen.findByTitle('cache-a-srv-first.txt');
+    view.rerender(panel('cache-b'));
+    await screen.findByTitle('cache-b-home.txt');
+    visit('/opt/second');
+    await screen.findByTitle('cache-b-opt-second.txt');
+
+    mocks.invoke.mockClear();
+    view.rerender(panel('cache-a'));
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('list_files', {
+      connectionId: 'cache-a', path: '/srv/first',
+    }));
+    expect(screen.getByTitle('/srv/first')).toBeTruthy();
+    expect(screen.getByTitle('cache-a-srv-first.txt')).toBeTruthy();
+    expect(mocks.invoke).not.toHaveBeenCalledWith('list_files', { connectionId: 'cache-a', path: '/opt/second' });
+  });
+
+  it('resolves the initial home again after the panel closes during lookup', async () => {
+    let resolveFirstLookup!: (home: string) => void;
+    const firstLookup = new Promise<string>(resolve => { resolveFirstLookup = resolve; });
+    const getHome = vi.fn().mockReturnValueOnce(firstLookup).mockResolvedValue('/Users/remote');
+    mocks.invoke.mockImplementation(async command => command === 'get_remote_home_dir' ? getHome() : []);
+    const panel = <IntegratedFileBrowser connectionId="pending-lookup" isConnected onClose={vi.fn()} />;
+
+    const first = render(panel);
+    expect(getHome).toHaveBeenCalledTimes(1);
+    first.unmount();
+    render(panel);
+    await screen.findByTitle('/Users/remote');
+    await act(async () => resolveFirstLookup('/Users/stale'));
+
+    expect(mocks.invoke).toHaveBeenCalledWith('list_files', { connectionId: 'pending-lookup', path: '/Users/remote' });
+    expect(mocks.invoke).not.toHaveBeenCalledWith('list_files', { connectionId: 'pending-lookup', path: '/home' });
+    expect(screen.queryByTitle('/Users/stale')).toBeNull();
+  });
 });
 
 describe('IntegratedFileBrowser keyboard shortcuts', () => {
@@ -201,9 +277,7 @@ describe('IntegratedFileBrowser terminal directory following', () => {
     // out under CI timing jitter (pre-existing flake, seen on Windows + macOS).
     await screen.findByTitle('/srv/app');
     fireEvent.click(screen.getByTitle('Home'));
-    // Require the Home click to trigger its own load (1 mount safety-net call
-    // + 1 navigation call) — a bare "called with" can be satisfied by the
-    // mount's safety-net loadFiles('/home') and masks a no-op navigation.
+    // Expect both the initial listing and the Home click's navigation request.
     await waitFor(() => {
       expect(
         mocks.invoke.mock.calls.filter(([, args]) => args.path === '/home'),
@@ -233,7 +307,7 @@ describe('IntegratedFileBrowser terminal directory following', () => {
   });
 
   it('keeps the last good directory and warns once when a terminal path is inaccessible', async () => {
-    mocks.invoke.mockImplementation(async (_command: string, args: { path: string }) => {
+    mockInvoke(async (_command: string, args: { path: string }) => {
       if (args.path === '/root/private') throw new Error('permission denied');
       return [];
     });
@@ -270,7 +344,7 @@ describe('IntegratedFileBrowser terminal directory following', () => {
 
 describe('IntegratedFileBrowser directory download', () => {
   it('opens the recursive transfer dialog for a remote directory', async () => {
-    mocks.invoke.mockImplementation(async (command: string) => {
+    mockInvoke(async (command: string) => {
       if (command === 'list_files') {
         return [{
           name: 'release files',
@@ -292,12 +366,191 @@ describe('IntegratedFileBrowser directory download', () => {
       />,
     );
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Download directory' }));
+    fireEvent.contextMenu(await within(screen.getByRole('region', { name: 'Remote files' })).findByText('release files'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Download directory' }));
 
     expect(mocks.open).toHaveBeenCalledWith({ directory: true });
     expect((await screen.findByTestId('directory-transfer')).textContent).toBe(
       '/home/release files → C:/Downloads/release files',
     );
+  });
+});
+
+describe('IntegratedFileBrowser folder upload', () => {
+  it('refreshes the visible destination after a queued folder finishes', async () => {
+    const parent = '/home/work';
+    let uploaded = false;
+    mockInvoke(async (cmd, args) => {
+      if (cmd === 'transfer_directory') {
+        uploaded = true;
+        return { success: true };
+      }
+      if (cmd === 'list_files' && args.path === parent && uploaded) {
+        return [{ name: '发布', file_type: 'Directory', size: 0 }];
+      }
+      return [];
+    });
+    mocks.open.mockResolvedValue(['/local/发布']);
+    render(<IntegratedFileBrowser connectionId="ssh-upload" isConnected onClose={vi.fn()}
+      terminalWorkingDirectory={{ path: parent, sequence: 1 }} />);
+    await screen.findByTitle(parent);
+    fireEvent.click(screen.getByTitle('Upload folder'));
+    expect(await within(screen.getByRole('region', { name: 'Remote files' })).findByText('发布')).toBeTruthy();
+    expect(mocks.invoke).toHaveBeenCalledWith('transfer_directory', expect.objectContaining({
+      connectionId: 'ssh-upload', upload: true, localPath: '/local/发布', remotePath: '/home/work/发布',
+    }));
+  });
+});
+
+describe('IntegratedFileBrowser copy and paste menus', () => {
+  const source = { name: 'release.txt', file_type: 'File', size: 10 };
+  const dist = { name: 'dist', file_type: 'Directory', size: 0 };
+
+  beforeEach(() => {
+    mockInvoke(async (command: string, { path }: { path?: string }) => {
+      if (command !== 'list_files') return true;
+      if (path === '/') return [{ name: 'home', file_type: 'Directory', size: 0 }];
+      if (path === '/home') return [source, dist];
+      return [];
+    });
+  });
+
+  async function chooseMenuItem(target: HTMLElement, name: string) {
+    fireEvent.contextMenu(target);
+    const menu = await screen.findByRole('menu');
+    fireEvent.click(within(menu).getByRole('menuitem', { name }));
+  }
+
+  it('keeps the PDF extension, avoids an existing copy, and shows the server error', async () => {
+    const connectionId = 'duplicate-pdf';
+    const name = "O'Brien  采购.pdf";
+    const diagnostic = 'cp: Permission denied';
+    mockInvoke(async (command: string, { path }: { path?: string }) => {
+      if (command === 'copy_file') throw diagnostic;
+      return command === 'list_files' && path === '/home'
+        ? [{ ...source, name }, { ...source, name: "O'Brien  采购_copy.pdf" }]
+        : [];
+    });
+    render(<IntegratedFileBrowser connectionId={connectionId} isConnected onClose={() => {}} />);
+    const list = within(screen.getByRole('region', { name: 'Remote files' }));
+    await chooseMenuItem(await list.findByText(name, { normalizer: text => text }), 'Duplicate Here');
+
+    expect(mocks.invoke).toHaveBeenCalledWith('copy_file', {
+      connectionId, sourcePath: `/home/${name}`, destPath: "/home/O'Brien  采购_copy_2.pdf",
+    });
+    await waitFor(() => expect(mocks.error).toHaveBeenCalledWith('Failed to Duplicate File', { description: diagnostic }));
+  });
+
+  it('pastes from blank space in an empty directory and keeps the copy available', async () => {
+    const connectionId = 'paste-blank';
+    render(<IntegratedFileBrowser connectionId={connectionId} isConnected onClose={() => {}} />);
+    const list = within(screen.getByRole('region', { name: 'Remote files' }));
+    await chooseMenuItem(await list.findByText('release.txt'), 'Copy');
+    expect(screen.getByRole('button', { name: 'Paste 1 item' })).toHaveProperty('disabled', true);
+
+    fireEvent.doubleClick(list.getByText('dist'));
+    await list.findByText('This folder is empty');
+    await chooseMenuItem(screen.getByRole('region', { name: 'Remote files' }), 'Paste 1 item');
+    const args = { connectionId, sourcePath: '/home/release.txt', destPath: '/home/dist/release.txt' };
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('copy_file', args));
+
+    const toolbarPaste = await screen.findByRole('button', { name: 'Paste 1 item' });
+    await waitFor(() => expect(toolbarPaste).toHaveProperty('disabled', false));
+    fireEvent.click(toolbarPaste);
+    await waitFor(() => expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === 'copy_file')).toEqual([
+      ['copy_file', args], ['copy_file', args],
+    ]));
+  });
+
+  it.each(['row', 'tree'])('pastes directly into a folder in the %s without navigating', async target => {
+    const connectionId = `paste-${target}`;
+    render(<IntegratedFileBrowser connectionId={connectionId} isConnected onClose={() => {}} />);
+    const list = within(screen.getByRole('region', { name: 'Remote files' }));
+    await chooseMenuItem(await list.findByText('release.txt'), 'Copy');
+    let folder = list.getByText('dist');
+    if (target === 'tree') {
+      fireEvent.click(await screen.findByRole('button', { name: 'Expand home' }));
+      folder = await screen.findByRole('button', { name: 'Navigate to /home/dist' });
+    }
+
+    await chooseMenuItem(folder, 'Paste into Folder');
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('copy_file', {
+      connectionId, sourcePath: '/home/release.txt', destPath: '/home/dist/release.txt',
+    }));
+    expect(list.getByText('release.txt')).toBeTruthy();
+  });
+
+  it('refreshes the source and destination branches after moving a folder from the tree menu', async () => {
+    const folder = { ...dist, name: 'release' };
+    const existing = { ...dist, name: 'existing' };
+    let moved = false;
+    mockInvoke(async (command: string, { path }: { path?: string }) => {
+      if (command === 'rename_file') {
+        moved = true;
+        return true;
+      }
+      if (path === '/') return [{ ...dist, name: 'home' }];
+      if (path === '/home') return moved ? [dist] : [dist, folder];
+      if (path === '/home/dist') return moved ? [existing, folder] : [existing];
+      return [];
+    });
+    render(<IntegratedFileBrowser connectionId="tree-move-folder" isConnected onClose={() => {}} />);
+    const list = within(screen.getByRole('region', { name: 'Remote files' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Expand home' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Expand dist' }));
+    expect(await screen.findByRole('button', { name: 'Navigate to /home/dist/existing' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Navigate to /home/release' })).toBeTruthy();
+
+    await chooseMenuItem(await list.findByText('release'), 'Cut');
+    await chooseMenuItem(screen.getByRole('button', { name: 'Navigate to /home/dist' }), 'Paste into Folder');
+
+    expect(await screen.findByRole('button', { name: 'Navigate to /home/dist/release' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Navigate to /home/release' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Navigate to /home/dist/existing' })).toBeTruthy();
+  });
+
+  it.each(['/home/dist', '/home//dist/'])('refreshes %s when it is opened before a paste completes', async destination => {
+    let completeCopy!: () => void;
+    let copied = false;
+    mockInvoke(async (command: string, { path }: { path?: string }) => {
+      if (command === 'copy_file') {
+        return new Promise<boolean>(resolve => {
+          completeCopy = () => { copied = true; resolve(true); };
+        });
+      }
+      if (command === 'list_files' && path === '/home') return [source, dist];
+      return command === 'list_files' && path === destination && copied ? [source] : [];
+    });
+    render(<IntegratedFileBrowser connectionId={`paste-while-navigating:${destination}`} isConnected onClose={() => {}} />);
+    const list = within(screen.getByRole('region', { name: 'Remote files' }));
+    await chooseMenuItem(await list.findByText('release.txt'), 'Copy');
+    await chooseMenuItem(list.getByText('dist'), 'Paste into Folder');
+    fireEvent.click(screen.getByRole('button', { name: 'Edit path' }));
+    const path = screen.getByRole('textbox', { name: 'Edit path' });
+    fireEvent.change(path, { target: { value: destination } });
+    fireEvent.keyDown(path, { key: 'Enter' });
+    await list.findByText('This folder is empty');
+
+    await act(async () => { completeCopy(); });
+    expect(await list.findByText('release.txt')).toBeTruthy();
+  });
+
+  it('keeps a cut scoped to its SSH session and consumes it after a successful paste', async () => {
+    const view = render(<IntegratedFileBrowser connectionId="paste-source" isConnected onClose={() => {}} />);
+    const list = within(screen.getByRole('region', { name: 'Remote files' }));
+    await chooseMenuItem(await list.findByText('release.txt'), 'Cut');
+    view.rerender(<IntegratedFileBrowser connectionId="paste-other-host" isConnected onClose={() => {}} />);
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('list_files', { connectionId: 'paste-other-host', path: '/home' }));
+    fireEvent.contextMenu(await list.findByText('dist'));
+    expect((await screen.findByRole('menuitem', { name: 'Paste into Folder' })).getAttribute('aria-disabled')).toBe('true');
+    fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
+
+    view.rerender(<IntegratedFileBrowser connectionId="paste-source" isConnected onClose={() => {}} />);
+    await chooseMenuItem(await list.findByText('dist'), 'Paste into Folder');
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('rename_file', {
+      connectionId: 'paste-source', oldPath: '/home/release.txt', newPath: '/home/dist/release.txt',
+    }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Paste' })).toHaveProperty('disabled', true));
   });
 });
 
@@ -309,7 +562,7 @@ describe('IntegratedFileBrowser multi-select and batch delete', () => {
   ];
 
   beforeEach(() => {
-    mocks.invoke.mockImplementation(async (command: string) => {
+    mockInvoke(async (command: string) => {
       if (command === 'list_files') return listFilesResponse;
       if (command === 'delete_file') return true;
       return undefined;
@@ -353,6 +606,31 @@ describe('IntegratedFileBrowser multi-select and batch delete', () => {
     expect(await screen.findByText('3 selected')).toBeTruthy();
   });
 
+  it('keeps an anchor selected as soon as the loaded rows commit', async () => {
+    let clicked = false;
+    render(
+      <React.Profiler id="file-list" onRender={() => {
+        const first = screen.queryByText('a.txt');
+        if (first && !clicked) {
+          clicked = true;
+          // Deliver the first click after the DOM commit, before passive
+          // effects. A delayed list-reset effect must not erase this anchor.
+          queueMicrotask(() => fireEvent.click(first));
+        }
+      }}>
+        <IntegratedFileBrowser
+          connectionId="conn-range-commit"
+          isConnected
+          onClose={() => {}}
+        />
+      </React.Profiler>,
+    );
+
+    expect(await screen.findByText('1 selected')).toBeTruthy();
+    fireEvent.click(screen.getByText('c.txt'), { shiftKey: true });
+    expect(screen.getByText('3 selected')).toBeTruthy();
+  });
+
   it('Delete key with multiple selections opens batch confirm and deletes all', async () => {
     render(
       <IntegratedFileBrowser
@@ -367,7 +645,7 @@ describe('IntegratedFileBrowser multi-select and batch delete', () => {
     fireEvent.click(screen.getByText('b.txt'), { ctrlKey: true });
     expect(await screen.findByText('2 selected')).toBeTruthy();
 
-    fireEvent.keyDown(document, { key: 'Delete' });
+    fireEvent.keyDown(document.querySelector('[data-shortcut-scope="files"]')!, { key: 'Delete' });
 
     expect(await screen.findByText('Delete 2 Items?')).toBeTruthy();
     const confirmButton = screen.getByRole('button', { name: 'Delete' });
@@ -395,14 +673,8 @@ describe('IntegratedFileBrowser multi-select and batch delete', () => {
     fireEvent.click(screen.getByText('b.txt'), { ctrlKey: true });
     expect(await screen.findByText('2 selected')).toBeTruthy();
 
-    // Right-click a row that is part of the selection. The context-menu mock
-    // renders every row's menu (unlike real Radix, which renders only the open
-    // one), so multiple Delete buttons are expected — clicking any of them
-    // triggers the batch delete for the whole selection.
     fireEvent.contextMenu(screen.getByText('a.txt'));
-
-    const deleteItems = await screen.findAllByText('Delete');
-    fireEvent.click(deleteItems[0]);
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete' }));
 
     expect(await screen.findByText('Delete 2 Items?')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
@@ -417,20 +689,25 @@ describe('IntegratedFileBrowser multi-select and batch delete', () => {
     // list_files returns 3 real entries; the component prepends a ".." row,
     // which sits at the top of the sorted list (index 0). Ctrl+A must exclude
     // it (the only path where the exclusion is actually exercised).
-    render(
-      <IntegratedFileBrowser
-        connectionId="conn-paren"
-        isConnected
-        onClose={() => {}}
-      />,
-    );
+    // Flush the resolved directory request and its passive keyboard-listener
+    // effect before dispatching a native document event. A visible row alone
+    // does not guarantee that the listener has the loaded files on slow CI.
+    await act(async () => {
+      render(
+        <IntegratedFileBrowser
+          connectionId="conn-paren"
+          isConnected
+          onClose={() => {}}
+        />,
+      );
+    });
 
     await screen.findByText('a.txt');
-    fireEvent.keyDown(document, { key: 'a', ctrlKey: true });
+    fireEvent.keyDown(document.querySelector('[data-shortcut-scope="files"]')!, { key: 'a', ctrlKey: true });
     expect(await screen.findByText('3 selected')).toBeTruthy();
 
     // Delete via the selection: only a/b/c are deleted, never "..".
-    fireEvent.keyDown(document, { key: 'Delete' });
+    fireEvent.keyDown(document.querySelector('[data-shortcut-scope="files"]')!, { key: 'Delete' });
     expect(await screen.findByText('Delete 3 Items?')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
 
@@ -442,4 +719,63 @@ describe('IntegratedFileBrowser multi-select and batch delete', () => {
       expect(paths).not.toContain('/home/..');
     });
   });
+});
+
+
+describe('file list to editor workflow', () => {
+  const entry = {name:'app.conf',size:12,modified:'2026-11-04 10:00',permissions:'-rw-r--r--',file_type:'File',owner:'app',group:'app'};
+  it('opens from the row action and Enter, and prevents duplicate pending requests', async () => {
+    mockInvoke(async command => command === 'list_files' ? [entry] : []);
+    let finish!: () => void;
+    const open = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    const {container} = render(<IntegratedFileBrowser connectionId="flow-entry" isConnected onClose={() => {}} onOpenInEditor={open} />);
+    fireEvent.click(await screen.findByRole('button',{name:'Edit: app.conf'}));
+    const row = container.querySelector('[data-file-path="/home/app.conf"]')!;
+    fireEvent.doubleClick(row);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(row.getAttribute('aria-busy')).toBe('true');
+    await act(async () => { finish(); });
+    fireEvent.keyDown(row,{key:'Enter'});
+    expect(open).toHaveBeenCalledTimes(2);
+    await act(async () => { finish(); });
+    expect(open).toHaveBeenLastCalledWith('/home/app.conf','app.conf');
+  });
+  it('shows editor changes and refreshes saved metadata for the matching session', async () => {
+    mockInvoke(async command => command === 'list_files' ? [entry] : []);
+    render(<IntegratedFileBrowser connectionId="flow-save" isConnected onClose={() => {}} />);
+    await screen.findByRole('button',{name:'Edit: app.conf'});
+    await act(async () => { mocks.events.get('editor-file-state')!({payload:{connectionId:'flow-save',filePath:'/home/app.conf',state:'modified'}}); });
+    expect(screen.getByLabelText('Unsaved changes')).toBeDefined();
+    mocks.invoke.mockClear();
+    await act(async () => { mocks.events.get('editor-file-saved')!({payload:{connectionId:'other',filePath:'/home/app.conf',fileName:'app.conf'}}); });
+    expect(mocks.invoke).not.toHaveBeenCalledWith('list_files',expect.anything());
+    await act(async () => { mocks.events.get('editor-file-saved')!({payload:{connectionId:'flow-save',filePath:'/home/app.conf',fileName:'app.conf'}}); });
+    expect(mocks.invoke).toHaveBeenCalledWith('list_files',{connectionId:'flow-save',path:'/home'});
+    expect(screen.getByText('Saved to server: app.conf')).toBeDefined();
+  });
+  it('keeps the directory and selection when metadata refresh fails after a save', async () => {
+    mockInvoke(async command => command === 'list_files' ? [entry] : []);
+    const {container} = render(<IntegratedFileBrowser connectionId="flow-refresh-error" isConnected onClose={() => {}} terminalWorkingDirectory={{path:'/etc/app',sequence:1}} />);
+    await screen.findByRole('button',{name:'Edit: app.conf'});
+    const row = container.querySelector('[data-file-path="/etc/app/app.conf"]')!;
+    fireEvent.click(row);
+    mockInvoke(async command => { if (command === 'list_files') throw new Error('temporarily unavailable'); return []; });
+    await act(async () => { mocks.events.get('editor-file-saved')!({payload:{connectionId:'flow-refresh-error',filePath:'/etc/app/app.conf',fileName:'app.conf'}}); });
+    expect(container.querySelector('[data-file-path="/etc/app/app.conf"]')).toBe(row);
+    expect(row.className).toContain('bg-accent/80');
+    expect(screen.getByTitle('/etc/app')).toBeDefined();
+    expect(mocks.warning).toHaveBeenCalled();
+  });
+
+  it('does not delete a directory containing an open editor buffer', async () => {
+    mockInvoke(async command => command === 'list_files' ? [{...entry, name:'config', file_type:'Directory'}] : []);
+    render(<IntegratedFileBrowser connectionId="flow-protect" isConnected onClose={() => {}} />);
+    fireEvent.click(await within(screen.getByRole('region', { name: 'Remote files' })).findByText('config'));
+    await act(async () => { mocks.events.get('editor-file-state')!({payload:{connectionId:'flow-protect',filePath:'/home/config/app.conf',state:'modified'}}); });
+    fireEvent.keyDown(document.querySelector('[data-shortcut-scope="files"]')!, {key:'Delete'});
+    fireEvent.click(screen.getByRole('button', { name: 'Delete', exact: true }));
+    expect(mocks.invoke).not.toHaveBeenCalledWith('delete_file', expect.anything());
+    expect(mocks.warning).toHaveBeenCalledWith('Close the editor tab for this file before renaming or deleting it.');
+  });
+
 });

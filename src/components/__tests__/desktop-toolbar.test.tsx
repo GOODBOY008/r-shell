@@ -13,6 +13,7 @@ function toolbarProps() {
     onToggleFullScreen: vi.fn(),
     onDisconnect: vi.fn(),
     onPopOut: vi.fn(),
+    audio: { muted: false, pending: false, onToggle: vi.fn() },
   };
 }
 
@@ -99,6 +100,7 @@ describe('DesktopToolbar auto-hide', () => {
     const actions = [
       ['Fit', props.onToggleScalingMode],
       ['Ctrl+Alt+Del', props.onSendCtrlAltDel],
+      ['Mute remote audio', props.audio.onToggle],
       ['Full Screen', props.onToggleFullScreen],
       ['Open in Separate Window', props.onPopOut],
       ['Disconnect', props.onDisconnect],
@@ -123,6 +125,7 @@ describe('DesktopToolbar auto-hide', () => {
     fireEvent.pointerEnter(handle());
     expect(controls()).not.toBeNull();
     expect(screen.queryByRole('button', { name: 'Ctrl+Alt+Del' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /remote audio/i })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Open in Separate Window' })).toBeNull();
   });
 

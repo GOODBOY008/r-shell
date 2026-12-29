@@ -58,10 +58,16 @@ describe('protocol-config property tests', () => {
 
   // Property 2: Protocol auth methods mapping
   describe('Property 2 — getAuthMethods', () => {
-    it('always returns a non-empty array for SSH, SFTP, FTP, Telnet', () => {
+    it('does not request credentials for terminal streams', () => {
+      for (const protocol of ['Telnet', 'Raw', 'Serial'] as const) {
+        expect(getAuthMethods(protocol)).toEqual([]);
+      }
+    });
+
+    it('always returns a non-empty array for SSH, SFTP and FTP', () => {
       fc.assert(
         fc.property(
-          fc.constantFrom<Protocol>('SSH', 'SFTP', 'FTP', 'Telnet'),
+          fc.constantFrom<Protocol>('SSH', 'SFTP', 'FTP'),
           (protocol) => {
             const methods = getAuthMethods(protocol);
             expect(methods.length).toBeGreaterThan(0);
@@ -93,7 +99,7 @@ describe('protocol-config property tests', () => {
     });
 
     it('every returned method is a valid AuthMethod', () => {
-      const validMethods: AuthMethod[] = ['password', 'publickey', 'keyboard-interactive', 'anonymous'];
+      const validMethods: AuthMethod[] = ['password', 'publickey', 'auto', 'keyboard-interactive', 'anonymous'];
       fc.assert(
         fc.property(arbitraryProtocol, (protocol) => {
           const methods = getAuthMethods(protocol);

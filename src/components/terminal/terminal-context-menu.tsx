@@ -1,3 +1,5 @@
+import { useShortcutBindings } from '@/lib/shortcut-registry';
+import { currentPlatformIsMac, formatKeyboardShortcut } from '@/lib/keyboard-shortcut-model';
 import React from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -11,6 +13,7 @@ import {
 import {
   Copy,
   Clipboard,
+  Key,
   Search,
   Trash2,
   FileText,
@@ -22,6 +25,8 @@ interface TerminalContextMenuProps {
   children: React.ReactNode;
   onCopy: () => void;
   onPaste: () => void;
+  /** Type the connection's stored sudo password into the PTY. */
+  onSendSudoPassword?: () => void;
   onClear: () => void;
   onClearScrollback: () => void;
   onSearch: () => void;
@@ -35,21 +40,14 @@ interface TerminalContextMenuProps {
   searchActive?: boolean;
 }
 
-// Detect platform for keyboard shortcuts (using modern userAgentData with fallback)
-const isMac = typeof navigator !== 'undefined' && (
-  // Modern API (Chromium-based browsers)
-  (navigator as Navigator & { userAgentData?: { platform: string } }).userAgentData?.platform === 'macOS' ||
-  // Fallback for other browsers
-  navigator.platform?.toUpperCase().indexOf('MAC') >= 0 ||
-  // Additional fallback using userAgent
-  /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent)
-);
+const isMac = currentPlatformIsMac();
 const modKey = isMac ? '⌘' : 'Ctrl';
 
 export function TerminalContextMenu({
   children,
   onCopy,
   onPaste,
+  onSendSudoPassword,
   onClear,
   onClearScrollback,
   onSearch,
@@ -63,6 +61,7 @@ export function TerminalContextMenu({
   searchActive = false,
 }: TerminalContextMenuProps) {
   const { t } = useTranslation();
+  const bindings = useShortcutBindings();
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>
@@ -79,13 +78,19 @@ export function TerminalContextMenu({
           <span>{t('contextMenu.paste')}</span>
           <ContextMenuShortcut>{modKey}+V</ContextMenuShortcut>
         </ContextMenuItem>
+        {onSendSudoPassword && (
+          <ContextMenuItem onClick={onSendSudoPassword}>
+            <Key className="mr-2 h-4 w-4" />
+            <span>{t('contextMenu.sendSudoPassword')}</span>
+          </ContextMenuItem>
+        )}
         
         <ContextMenuSeparator />
         
         <ContextMenuItem onClick={onSearch}>
           <Search className="mr-2 h-4 w-4" />
           <span>{t('contextMenu.search')}</span>
-          <ContextMenuShortcut>{modKey}+F</ContextMenuShortcut>
+          <ContextMenuShortcut>{formatKeyboardShortcut(bindings.findInTerminal, isMac)}</ContextMenuShortcut>
         </ContextMenuItem>
         
         {searchActive && onFindNext && (
@@ -143,7 +148,7 @@ export function TerminalContextMenu({
             <ContextMenuItem onClick={onDetach}>
               <MonitorOff className="mr-2 h-4 w-4" />
               <span>{t('contextMenu.detach')}</span>
-              <ContextMenuShortcut>Ctrl+A D</ContextMenuShortcut>
+              <ContextMenuShortcut>{formatKeyboardShortcut(bindings.detachSession, isMac)}</ContextMenuShortcut>
             </ContextMenuItem>
           </>
         )}

@@ -1,80 +1,118 @@
+const BACKGROUND_FLUSH_MS = 1000;
+
+type GrantCredits = (count: number) => void;
+
 /**
- * Batch one WebSocket's decoded output without tying progress to painting.
- * The backend's credit window bounds pending data; credits are returned only
- * after xterm has parsed each batch. The timeout also runs when rAF is paused
- * for a hidden/minimized window.
+ * Buffer one terminal's output, including UTF-8 split over a native bridge
+ * reattachment. The backend's credit window bounds the amount queued here.
  */
-export function createTerminalOutputBuffer(
-  write: (data: string, callback: () => void) => void,
-  acknowledge: (count: number) => void,
-): { enqueue: (text: string) => void; flush: () => void; dispose: () => void } {
-  const chunks: string[] = [];
-  let frameCount = 0;
-  let animationFrame: number | null = null;
-  let timeout: ReturnType<typeof setTimeout> | null = null;
-  let scheduleVersion = 0;
+export function createTerminalOutputBuffer(write: (text: string, parsed: () => void) => void) {
+  const decoder = new TextDecoder();
   let disposed = false;
+  let pending = '';
+  let grant: GrantCredits | undefined;
+  let credits = 0;
+  let frame: number | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
-  const cancelScheduledFlush = () => {
-    scheduleVersion += 1;
-    if (animationFrame !== null) {
-      cancelAnimationFrame(animationFrame);
-      animationFrame = null;
-    }
-    if (timeout !== null) {
-      clearTimeout(timeout);
-      timeout = null;
-    }
-  };
-
-  const flush = () => {
-    cancelScheduledFlush();
-    if (disposed || frameCount === 0) return;
-
-    const data = chunks.join('');
-    const count = frameCount;
-    chunks.length = 0;
-    frameCount = 0;
-
-    // Clear the pending batch first: write callbacks may run synchronously.
-    let acknowledged = false;
-    write(data, () => {
-      if (disposed || acknowledged) return;
-      acknowledged = true;
-      acknowledge(count);
+  const submit = () => {
+    if (!pending) return;
+    const text = pending;
+    const acknowledge = grant;
+    let count = credits;
+    pending = '';
+    credits = 0;
+    write(text, () => {
+      if (count && acknowledge && acknowledge === grant) {
+        const consumed = count;
+        count = 0;
+        acknowledge(consumed);
+      }
     });
   };
 
-  const enqueue = (text: string) => {
-    if (disposed) return;
-    if (!text) {
-      // A streaming decoder can consume a frame but retain its incomplete
-      // UTF-8 sequence. Return its credit so the next bytes can arrive.
-      acknowledge(1);
-      return;
-    }
+  const onTimeout = () => {
+    timer = undefined;
+    // Leave the frame pending. Its eventual arrival restores normal batching.
+    submit();
+  };
 
-    chunks.push(text);
-    frameCount += 1;
-    if (animationFrame !== null || timeout !== null) return;
+  const flushSoon = () => {
+    if (!pending) return;
+    clearTimeout(timer);
+    timer = setTimeout(onTimeout, 0);
+  };
+  const onVisibilityChange = () => {
+    if (document.hidden) flushSoon();
+  };
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  window.addEventListener('blur', flushSoon);
 
-    const version = scheduleVersion;
-    const scheduledFlush = () => {
-      // Ignore an already-queued callback from a cancelled, older batch.
-      if (version === scheduleVersion) flush();
-    };
-    animationFrame = requestAnimationFrame(scheduledFlush);
-    timeout = setTimeout(scheduledFlush, 100);
+  const cancelFlush = () => {
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    frame = undefined;
+    clearTimeout(timer);
+    timer = undefined;
+  };
+
+  const flush = () => {
+    cancelFlush();
+    submit();
   };
 
   return {
-    enqueue,
+    // Only the current attachment can receive credits. On a transport change,
+    // keep queued text and the decoder but discard the previous socket's debt.
+    setCreditHandler(handler: GrantCredits | undefined) {
+      if (disposed) return;
+      grant = handler;
+      credits = 0;
+    },
+
+    enqueue(bytes: Uint8Array) {
+      if (!grant) return;
+      const text = decoder.decode(bytes, { stream: true });
+      if (!text) {
+        // A partial UTF-8 character needs more bytes to make progress.
+        grant(1);
+        return;
+      }
+      pending += text;
+      credits++;
+      if (timer !== undefined) return;
+      // WKWebView can pause painting even when the page still reports visible.
+      // After one timeout, drain each new window without another second's wait.
+      if (document.hidden || frame !== undefined) {
+        flushSoon();
+        return;
+      }
+      const id = requestAnimationFrame(() => {
+        if (frame !== id) return;
+        frame = undefined;
+        clearTimeout(timer);
+        timer = undefined;
+        submit();
+      });
+      frame = id;
+      timer = setTimeout(onTimeout, BACKGROUND_FLUSH_MS);
+    },
+
+    // Submit received text before local status banners. Only finish the
+    // decoder at a real stream boundary, never during native reattachment.
     flush,
-    dispose: () => {
+    finish() {
+      if (disposed) return;
+      pending += decoder.decode();
+      flush();
+    },
+
+    dispose() {
       disposed = true;
-      cancelScheduledFlush();
-      chunks.length = 0;
-      frameCount = 0;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('blur', flushSoon);
+      cancelFlush();
+      pending = '';
+      grant = undefined;
     },
   };
 }

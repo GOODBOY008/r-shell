@@ -16,22 +16,24 @@
  *
  * This test renders the real App shell (mocked providers like the reconnect
  * test) with a mocked ActiveConnectionsManager returning 5 connections and a
- * hung `ssh_connect`. It runs on shortened REAL timers via
- * `setRestoreTimingForTests` (per-connect 100 ms, overall 350 ms) instead of
- * fake timers, which avoids fighting fake-timer/React-scheduler interplay.
+ * hung `ssh_connect`. Control the connection deadlines independently of
+ * React scheduling so we can settle a login just after the overall timeout.
  */
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { TerminalGroupState } from '../lib/terminal-group-types';
 import App from '../App';
 import { setRestoreTimingForTests } from '../lib/restore-timing';
+import * as restoreTiming from '../lib/restore-timing';
+import { cancelSshConnect } from '../lib/ssh-auth-flow';
 
 const lifecycle = vi.hoisted(() => ({
   invoke: vi.fn(),
   activeConnections: [] as Array<{ tabId: string; connectionId: string; order: number; tabType: string; protocol: string }>,
   toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() },
   clearActiveConnectionsCalls: 0,
+  pendingConnections: new Map<string, (success?: boolean) => void>(),
 }));
 
 let mockState: TerminalGroupState;
@@ -112,8 +114,16 @@ vi.mock('@/lib/connection-storage', async (importOriginal) => {
   };
 });
 
-vi.mock('@tauri-apps/api/core', () => ({
-  invoke: (...args: unknown[]) => lifecycle.invoke(...args),
+vi.mock('@tauri-apps/api/core', async () => ({
+  Channel: (await import('./helpers/tauri-channel-stub')).ChannelStub,
+  invoke: (...args: unknown[]) => {
+    if (args[0] === 'ssh_cancel_connect') {
+      const id = (args[1] as { connection_id: string }).connection_id;
+      lifecycle.pendingConnections.get(id)?.();
+      lifecycle.pendingConnections.delete(id);
+    }
+    return lifecycle.invoke(...args);
+  },
   // App's keyboard-shortcut hook branches on this; the restore path runs in
   // browser mode where there is no Tauri backend.
   isTauri: () => false,
@@ -237,49 +247,58 @@ describe('session restore overall-timeout cancellation', () => {
     lifecycle.clearActiveConnectionsCalls = 0;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     cleanup();
+    vi.useRealTimers();
+    for (const active of lifecycle.activeConnections) cancelSshConnect(active.connectionId);
+    for (const finish of lifecycle.pendingConnections.values()) finish();
+    lifecycle.pendingConnections.clear();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    vi.restoreAllMocks();
     // Restore production timing defaults for other tests.
     setRestoreTimingForTests({ connectTimeoutMs: 15_000, overallTimeoutMs: 60_000 });
   });
 
-  it('stops initiating new connections after the overall timeout fires', async () => {
-    // Shrink the timeouts so the test runs on real timers in milliseconds:
-    // per-connect 100 ms, overall 350 ms — far below the 500 ms that 5 serial
-    // connections would need, so the overall budget fires mid-restore.
+  it.each(['timeout', 'success'])('stops initiating new connections after the overall timeout fires (late %s)', async outcome => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    // Render the pane that will be skipped, with the fourth login in flight.
+    mockState.activeGroupId = 'group-5';
+    mockState.gridLayout = { type: 'leaf', groupId: 'group-5' };
     setRestoreTimingForTests({ connectTimeoutMs: 100, overallTimeoutMs: 350 });
+    // Force an early outer timeout to exercise cancellation independently of
+    // the production route-budget calculation (which now covers all routes).
+    vi.spyOn(restoreTiming, 'effectiveOverallTimeoutMs').mockReturnValue(350);
 
-    // Every ssh_connect hangs forever (never resolves).
-    lifecycle.invoke.mockImplementation((command: string) => {
+    // Hold each login until cancellation or explicit completion.
+    lifecycle.invoke.mockImplementation((command: string, args: { request: { connection_id: string } }) => {
       if (command === 'ssh_connect') {
-        return new Promise(() => {});
+        return new Promise(resolve => {
+          lifecycle.pendingConnections.set(args.request.connection_id, (success = false) => resolve({ success }));
+        });
       }
+      if (command === 'credential_seal') return Promise.resolve('v1:test:sealed');
+      if (command === 'credential_open') return Promise.resolve('secret');
       if (command === 'get_system_locale') return Promise.resolve('en-US');
       return Promise.resolve({});
     });
 
     render(<App />);
 
-    // Wait for the overall-timeout toast (fires at ~350 ms of real time).
-    // Generous timeout: slow CI runners occasionally exceed the default 1000 ms.
-    await vi.waitFor(
-      () => {
-        expect(lifecycle.toast.error).toHaveBeenCalled();
-      },
-      { timeout: 5000, interval: 50 },
-    );
+    const sshCalls = () => lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'ssh_connect').length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+    expect(lifecycle.toast.error).toHaveBeenCalledWith('Restore Timed Out', expect.anything());
+    expect(sshCalls()).toBe(4);
 
-    // Snapshot how many connections were initiated by the time the budget
-    // fired; then wait well past the point where any remaining connection
-    // would have started (500 ms serial). The count must NOT grow — the cancel
-    // flag stopped the loop from initiating the rest.
-    const sshCallsAtTimeout = lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'ssh_connect').length;
-    expect(sshCallsAtTimeout).toBeGreaterThan(0);
-    expect(sshCallsAtTimeout).toBeLessThan(5);
-
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    const sshCallsAfter = lifecycle.invoke.mock.calls.filter(([cmd]) => cmd === 'ssh_connect').length;
-    expect(sshCallsAfter).toBe(sshCallsAtTimeout);
+    // A late success updates the groups and reruns the lazy restore effect.
+    // Neither that update nor the fourth login's own timeout may start #5.
+    if (outcome === 'success') {
+      await act(async () => { lifecycle.pendingConnections.get('conn-4')!(true); });
+    }
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    expect(sshCalls()).toBe(4);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Connect' })); });
+    expect(sshCalls()).toBe(5);
+    expect(lifecycle.pendingConnections.has('conn-5')).toBe(true);
   });
 
   it('suppresses the summary toast and keeps the active list when the overall timeout lands during the final in-flight connection', async () => {
@@ -288,6 +307,7 @@ describe('session restore overall-timeout cancellation', () => {
     // 350 ms (a per-connect 100 ms budget would reject it first, which is not
     // the reported worst case).
     setRestoreTimingForTests({ connectTimeoutMs: 10_000, overallTimeoutMs: 350 });
+    vi.spyOn(restoreTiming, 'effectiveOverallTimeoutMs').mockReturnValue(350);
 
     // First 4 connections succeed immediately; the 5th hangs until we settle
     // it AFTER the overall timeout has already fired.
@@ -296,18 +316,22 @@ describe('session restore overall-timeout cancellation', () => {
       settleFinal = () => resolve({ success: true });
     });
     let sshCalls = 0;
-    lifecycle.invoke.mockImplementation((command: string) => {
+    lifecycle.invoke.mockImplementation((command: string, args: { request: { connection_id: string } }) => {
       if (command === 'ssh_connect') {
         sshCalls++;
         if (sshCalls < 5) return Promise.resolve({ success: true });
+        lifecycle.pendingConnections.set(args.request.connection_id, settleFinal!);
         return finalInvoke;
       }
+      if (command === 'credential_seal') return Promise.resolve('v1:test:sealed');
+      if (command === 'credential_open') return Promise.resolve('secret');
       if (command === 'get_system_locale') return Promise.resolve('en-US');
       return Promise.resolve({});
     });
 
     render(<App />);
 
+    await vi.waitFor(() => expect(sshCalls).toBe(5));
     // Wait for the overall-timeout toast (fires at ~350 ms of real time).
     await vi.waitFor(
       () => {
@@ -338,5 +362,33 @@ describe('session restore overall-timeout cancellation', () => {
     expect(lifecycle.toast.error.mock.calls.length).toBe(errorCallsAtSettle);
     expect(lifecycle.clearActiveConnectionsCalls).toBe(clearCallsAtTimeout);
     expect(lifecycle.activeConnections).toHaveLength(5);
+  });
+
+  it.each([
+    { connectTimeout: 120 },
+    { jumpHosts: [{ host: 'bastion', port: 22, username: 'jump', authMethod: 'auto', connectTimeout: 120 }] },
+  ])('restores later active tabs after a slow imported route: %j', async (route) => {
+    setRestoreTimingForTests({ connectTimeoutMs: 250, overallTimeoutMs: 200 });
+    const saved = JSON.parse(localStorage.getItem('r-shell-connections')!);
+    Object.assign(saved[0], route);
+    localStorage.setItem('r-shell-connections', JSON.stringify(saved));
+    let connects = 0;
+    lifecycle.invoke.mockImplementation((command: string) => {
+      if (command === 'ssh_connect') {
+        connects++;
+        return connects === 1
+          ? new Promise(resolve => setTimeout(() => resolve({ success: true }), 350))
+          : Promise.resolve({ success: true });
+      }
+      if (command === 'credential_seal') return Promise.resolve('v1:test:sealed');
+      if (command === 'credential_open') return Promise.resolve('secret');
+      if (command === 'get_system_locale') return Promise.resolve('en-US');
+      return Promise.resolve({});
+    });
+
+    render(<App />);
+    await vi.waitFor(() => expect(connects).toBe(5), { timeout: 5_000 });
+    await vi.waitFor(() => expect(lifecycle.toast.success).toHaveBeenCalled());
+    expect(lifecycle.toast.error).not.toHaveBeenCalled();
   });
 });

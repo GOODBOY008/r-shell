@@ -10,16 +10,16 @@
 //! and may differ in both scale and aspect.
 
 use crate::desktop_protocol::FrameUpdate;
-use raw_window_handle::{
-    HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
-};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::num::NonZeroU32;
 
 /// Wrapper that implements `HasDisplayHandle` for a `RawDisplayHandle`.
 struct DisplayHandleWrapper(RawDisplayHandle);
 
 impl HasDisplayHandle for DisplayHandleWrapper {
-    fn display_handle(&self) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
         Ok(unsafe { raw_window_handle::DisplayHandle::borrow_raw(self.0) })
     }
 }
@@ -28,7 +28,9 @@ impl HasDisplayHandle for DisplayHandleWrapper {
 struct WindowHandleWrapper(RawWindowHandle);
 
 impl HasWindowHandle for WindowHandleWrapper {
-    fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
         Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(self.0) })
     }
 }
@@ -61,8 +63,8 @@ fn map_rect(
 
     let x0 = (fx * sw / rw) as usize;
     let y0 = (fy * sh / rh) as usize;
-    let x1 = (((fx + fw) * sw + rw - 1) / rw) as usize;
-    let y1 = (((fy + fh) * sh + rh - 1) / rh) as usize;
+    let x1 = ((fx + fw) * sw).div_ceil(rw) as usize;
+    let y1 = ((fy + fh) * sh).div_ceil(rh) as usize;
 
     let x1 = x1.min(surface_w as usize);
     let y1 = y1.min(surface_h as usize);
@@ -136,6 +138,7 @@ impl NativeRenderer {
     /// The `RawDisplayHandle` and `RawWindowHandle` must remain valid for the
     /// lifetime of this renderer. The caller (RDP dedicated thread) ensures the
     /// Tauri window outlives the renderer via the cancellation token.
+    #[cfg(target_os = "macos")]
     pub fn new(
         display_handle: RawDisplayHandle,
         window_handle: RawWindowHandle,
@@ -173,16 +176,6 @@ impl NativeRenderer {
             remote_h,
             framebuffer: vec![0; (surface_w as usize) * (surface_h as usize)],
         })
-    }
-
-    /// Current surface (window pixel) dimensions.
-    pub fn size(&self) -> (u32, u32) {
-        (self.surface_w, self.surface_h)
-    }
-
-    /// Current remote desktop dimensions.
-    pub fn remote_size(&self) -> (u16, u16) {
-        (self.remote_w, self.remote_h)
     }
 
     /// Track a remote desktop size change (reactivation / Display Control
@@ -256,13 +249,15 @@ impl NativeRenderer {
         ) else {
             return;
         };
-        composite_scaled_into(&mut self.framebuffer, self.surface_w as usize, frame, dx0, dy0, dw, dh);
-        self.present();
-    }
-
-    /// Present the full framebuffer without compositing anything new
-    /// (e.g. right after a surface resize that preserved the composite).
-    pub fn present_full(&mut self) {
+        composite_scaled_into(
+            &mut self.framebuffer,
+            self.surface_w as usize,
+            frame,
+            dx0,
+            dy0,
+            dw,
+            dh,
+        );
         self.present();
     }
 
@@ -337,16 +332,11 @@ mod tests {
         // 2x2 remote upscaled into a 4x4 surface: each remote pixel becomes
         // a 2x2 block.
         let mut f = frame(0, 0, 2, 2);
-        for px in f.rgba_data.chunks_exact_mut(4) {
-            px.copy_from_slice(&[255, 0, 0, 255]);
-        }
+        let (pixels, _) = f.rgba_data.as_chunks_mut::<4>();
+        pixels.fill([255, 0, 0, 255]);
         // Right column (row 0 col 1 + row 1 col 1) → green
-        for px in f.rgba_data[4..8].chunks_exact_mut(4) {
-            px.copy_from_slice(&[0, 255, 0, 255]);
-        }
-        for px in f.rgba_data[12..16].chunks_exact_mut(4) {
-            px.copy_from_slice(&[0, 255, 0, 255]);
-        }
+        pixels[1] = [0, 255, 0, 255];
+        pixels[3] = [0, 255, 0, 255];
 
         let mut dst = vec![0u32; 16];
         composite_scaled_into(&mut dst, 4, &f, 0, 0, 4, 4);
@@ -363,15 +353,13 @@ mod tests {
         // Remote 100x100 into surface 50x50 (0.5x): remote dirty rect
         // (50,0,50,50) maps to surface (25,0,25,25).
         let mut f = frame(50, 0, 50, 50);
-        for px in f.rgba_data.chunks_exact_mut(4) {
-            px.copy_from_slice(&[10, 20, 30, 255]);
-        }
+        f.rgba_data.as_chunks_mut::<4>().0.fill([10, 20, 30, 255]);
         let mut dst = vec![0u32; 50 * 50];
         let (dx0, dy0, dw, dh) = map_rect(&f, 100, 100, 50, 50).unwrap();
         assert_eq!((dx0, dy0, dw, dh), (25, 0, 25, 25));
         composite_scaled_into(&mut dst, 50, &f, dx0, dy0, dw, dh);
         // Sampled points inside the mapped rect carry the frame's color.
-        assert_eq!(dst[0 * 50 + 25], ((10 << 16) | (20 << 8) | 30));
+        assert_eq!(dst[25], ((10 << 16) | (20 << 8) | 30));
         assert_eq!(dst[24 * 50 + 49], ((10 << 16) | (20 << 8) | 30));
         // Outside stays untouched.
         assert_eq!(dst[0], 0);

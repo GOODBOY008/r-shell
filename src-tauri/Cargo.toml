@@ -1,6 +1,6 @@
 [package]
 name = "r-shell"
-version = "3.1.1"
+version = "3.7.2"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -26,14 +26,14 @@ tauri-plugin-fs = "2"
 tauri-plugin-process = "2"
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-autostart = "2"
-tauri-plugin-global-shortcut = "2"
 tauri-plugin-positioner = "2"
 tauri-plugin-window-state = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
-russh = "0.64"
+russh = "0.65"
 russh-sftp = "3"
 anyhow = "1"
 thiserror = "2"
@@ -41,44 +41,71 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 tokio-tungstenite = "0.30"
 futures = "0.3"
-tokio-util = "0.7"
-suppaftp = { version = "12.1", features = ["tokio-async-native-tls"] }
+tokio-util = { version = "0.7", features = ["io"] }
+async-compression = { version = "0.4", features = ["tokio", "zlib"] }
+flate2 = "1"
+tar = "0.4"
+suppaftp = { version = "13.0", features = ["tokio-async-native-tls"] }
 async-native-tls = { version = "0.6", default-features = false, features = ["runtime-tokio"] }
 futures-lite = "2"
 dirs = "7"
+glob = "0.3"
 open = "5"
 base64 = "0.23"
+minisign-verify = "0.3"
 sys-locale = "0.3"
 keyring = "4"
 aes-gcm = "0.11"
+# Passphrase-protected credential backups (already a transitive dependency via ssh-key).
+argon2 = "0.6"
+# Honor the OS trust store for managed WebDAV/NAS certificates.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+aws-credential-types = "1"
+aws-sigv4 = { version = "1", default-features = false, features = ["sign-http", "http1"] }
+percent-encoding = "2"
+quick-xml = { version = "0.42", features = ["serialize"] }
+tempfile = "3"
 rand = "0.10"
 socket2 = "0.6"
-# Direct subcrate deps: the `ironrdp` meta crate (0.17.0) still re-exports the
-# previous generation (^0.10 connector / ^0.9 pdu), so using the new generation
-# means depending on the subcrates directly.
+des = "0.9"
+# Keep the IronRDP subcrates on one release generation: their PDU, graphics,
+# connector and virtual-channel types cross crate boundaries.
 ironrdp-core = "0.3"
-ironrdp-pdu = "0.10"
-ironrdp-connector = "0.11"
-ironrdp-session = "0.12"
-ironrdp-graphics = "0.10"
-ironrdp-input = "0.8"
-ironrdp-displaycontrol = "0.9"
-ironrdp-dvc = "0.9"
-ironrdp-tokio = { version = "0.11", features = ["reqwest"] }
+ironrdp-pdu = "0.11.1"
+ironrdp-connector = "0.13"
+ironrdp-session = "0.14.1"
+ironrdp-graphics = "0.11.2"
+ironrdp-input = "0.9"
+ironrdp-displaycontrol = "0.11"
+ironrdp-dvc = "0.10.1"
+ironrdp-svc = "0.10.1"
+ironrdp-cliprdr = "0.9.1"
+ironrdp-cliprdr-native = "0.9.1"
+ironrdp-rdpsnd = "0.11.1"
+# Use the built-in codecs. Restarting Opus mid-stream can spike on unmute,
+# and AAC adds a load-time Media Foundation dependency on Windows.
+ironrdp-rdpsnd-native = { version = "0.9", default-features = false }
+ironrdp-tokio = { version = "0.13", features = ["reqwest-rustls-ring"] }
 tokio-native-tls = "0.3"
 native-tls = "0.2"
-x509-cert = "0.2"
+x509-cert = "0.3"
 openssl = { version = "0.10", features = ["vendored"] }
+zeroize = "1"
 tokio-openssl = "0.6"
 smallvec = "1"
 softbuffer = "0.4"
 raw-window-handle = "0.6"
+portable-pty = "0.9.0"
+serial2 = "0.2.39"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSEvent"] }
 objc2-foundation = "0.3"
 block2 = "0.6"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 default = []
@@ -87,11 +114,15 @@ default = []
 #   cargo test --features x11-e2e -- --ignored --nocapture x11_e2e
 x11-e2e = []
 
+# The Tauri mock runtime cannot load in Windows test executables. Exercise its
+# end-to-end transport on Unix and test the shared manifest validation on all hosts.
+[target.'cfg(unix)'.dev-dependencies]
+tauri = { version = "2.1", features = ["test"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
-tempfile = "3"
 env_logger = "0.11"
-png = "0.17"
+png = "0.18"
 rand = "0.10"
 
 

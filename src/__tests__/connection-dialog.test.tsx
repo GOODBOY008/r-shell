@@ -21,12 +21,12 @@ describe('Connection Dialog protocol-specific behavior', () => {
   describe('auth method options per protocol', () => {
     it('SSH has password, publickey, keyboard-interactive', () => {
       const methods = getAuthMethods('SSH');
-      expect(methods).toEqual(['password', 'publickey', 'keyboard-interactive']);
+      expect(methods).toEqual(['password', 'publickey', 'auto', 'keyboard-interactive']);
     });
 
     it('SFTP has password and publickey', () => {
       const methods = getAuthMethods('SFTP');
-      expect(methods).toEqual(['password', 'publickey']);
+      expect(methods).toEqual(['password', 'publickey', 'auto']);
     });
 
     it('FTP has password and anonymous', () => {
@@ -34,17 +34,8 @@ describe('Connection Dialog protocol-specific behavior', () => {
       expect(methods).toEqual(['password', 'anonymous']);
     });
 
-    it('Telnet has only password', () => {
-      const methods = getAuthMethods('Telnet');
-      expect(methods).toEqual(['password']);
-    });
-
-    it('Raw has no auth methods', () => {
-      expect(getAuthMethods('Raw')).toEqual([]);
-    });
-
-    it('Serial has no auth methods', () => {
-      expect(getAuthMethods('Serial')).toEqual([]);
+    it.each(['Telnet', 'Raw', 'Serial'] as const)('%s handles authentication in the terminal', protocol => {
+      expect(getAuthMethods(protocol)).toEqual([]);
     });
   });
 

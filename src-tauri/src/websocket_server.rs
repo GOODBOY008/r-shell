@@ -1,4 +1,6 @@
-use crate::connection_manager::ConnectionManager;
+use crate::connection_manager::{ConnectionManager, DesktopClient, StartedPty};
+use crate::local_shell::{LocalAttachment, LocalShells};
+use crate::ssh::{PtyEnd, PtyRead};
 use crate::{WEBSOCKET_PORT, WEBSOCKET_TOKEN};
 use anyhow::Result;
 use futures::{SinkExt, StreamExt};
@@ -6,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Mutex, Semaphore};
@@ -15,14 +17,44 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::{accept_hdr_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
+mod local;
+
+#[cfg(test)]
+mod desktop_reconnect_tests;
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum WsMessage {
     /// Start a new PTY connection
     StartPty {
         connection_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tmux_session: Option<String>,
         cols: u32,
         rows: u32,
+    },
+    /// Attach only to a run already created by the main-window command.
+    AttachLocalPty {
+        connection_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// The local shell exited after all of its output was delivered.
+    LocalPtyExited {
+        connection_id: String,
+        exit_code: Option<u32>,
+    },
+    /// The remote shell ended after its final output. Scoped to one attachment.
+    PtyExited {
+        connection_id: String,
+        generation: u64,
+        #[serde(flatten)]
+        exit: PtyEnd,
+    },
+    /// The previous binary input frame has been written to the native PTY.
+    LocalPtyInputAck {
+        connection_id: String,
+        generation: u64,
     },
     /// Terminal input (user typing)
     Input {
@@ -78,6 +110,8 @@ pub enum WsMessage {
     /// can send it back in Close to avoid stale-close races.
     PtyStarted {
         connection_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tmux_session: Option<String>,
         generation: u64,
         /// True when an existing parked/detached session was re-attached
         /// (same remote shell continues) rather than a fresh shell started.
@@ -100,15 +134,26 @@ pub enum WsMessage {
         width: u16,
         height: u16,
         stream_id: u32,
+        /// Restore session mute on reattach. Absent for VNC and audio-off profiles.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        audio_muted: Option<bool>,
     },
     /// Sent only after the canvas has painted this frame. At most one frame
     /// per stream is in flight; stale acknowledgements cannot unlock a new stream.
-    DesktopFrameAck { connection_id: String, stream_id: u32, frame_id: u32 },
+    DesktopFrameAck {
+        connection_id: String,
+        stream_id: u32,
+        frame_id: u32,
+    },
     /// Remote desktop size changed (reactivation or resize took effect)
     DesktopResized {
         connection_id: String,
         width: u16,
         height: u16,
+    },
+    DesktopSessionInfo {
+        connection_id: String,
+        info: crate::rdp::diagnostics::SessionInfo,
     },
     /// Desktop keyboard event from frontend
     DesktopKeyEvent {
@@ -146,6 +191,7 @@ pub enum WsMessage {
 /// Handles bidirectional communication between frontend and PTY connections
 pub struct WebSocketServer {
     connection_manager: Arc<ConnectionManager>,
+    local_shells: Arc<LocalShells>,
 }
 
 // ---------------------------------------------------------------------------
@@ -197,13 +243,15 @@ type OutputControls = Arc<Mutex<HashMap<String, OutputCredits>>>;
 /// Per-connection reader-cancellation tokens. Cancelling a token stops the
 /// PTY reader task without killing the underlying SSH/PTY session — this is
 /// what makes Xshell-style Detach possible.
-type ReaderTokens = Arc<Mutex<HashMap<String, CancellationToken>>>;
+type ReaderTokens = Arc<Mutex<HashMap<String, (u64, CancellationToken)>>>;
 
 /// Desktop (RDP/VNC) frame streams this WebSocket connection started:
 /// connection id → the token that cancels the session-side frame loop.
 /// Cancelled when the transport dies, so a dropped socket cannot leave an
 /// unwatched session running forever (native pop-out sessions are spared).
 struct DesktopStream {
+    // Tab IDs survive reconnects. Do not keep a replaced client alive.
+    client: Weak<DesktopClient>,
     session_cancel: CancellationToken,
     forward_cancel: CancellationToken,
     stream_id: u32,
@@ -211,6 +259,12 @@ struct DesktopStream {
 }
 type DesktopStreams = Arc<Mutex<HashMap<String, DesktopStream>>>;
 static NEXT_DESKTOP_STREAM: AtomicU32 = AtomicU32::new(1);
+
+// The old viewer also releases held keys before CloseDesktop. Deliver these
+// events only to the session that received the original presses.
+async fn attached_desktop(streams: &DesktopStreams, id: &str) -> Option<Arc<DesktopClient>> {
+    streams.lock().await.get(id)?.client.upgrade()
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum SendOutcome {
@@ -332,6 +386,7 @@ fn decode_input_frame(data: &[u8]) -> Option<(String, &[u8])> {
 ///   [0x02][id_len: u16 BE][connection_id bytes]
 ///   [stream_id: u32 BE][frame_id: u32 BE]
 ///   [x: u16 BE][y: u16 BE][w: u16 BE][h: u16 BE][rgba bytes]
+#[allow(clippy::too_many_arguments)]
 fn encode_desktop_frame(
     connection_id: &str,
     stream_id: u32,
@@ -371,37 +426,92 @@ async fn forward_desktop_frames(
 ) {
     use crate::desktop_protocol::DesktopEvent;
     let mut frame_id = 0u32;
-    loop {
+    'stream: loop {
         let ev = tokio::select! {
             biased;
             _ = forward_cancel.cancelled() => return,
             event = event_rx.recv() => event,
         };
-        let Some(ev) = ev else { break; };
+        let Some(ev) = ev else {
+            break;
+        };
         match ev {
+            DesktopEvent::Clipboard(text) => {
+                let msg = WsMessage::ClipboardUpdate {
+                    connection_id: cid.clone(),
+                    text,
+                };
+                let message = Message::Text(serde_json::to_string(&msg).unwrap().into());
+                tokio::select! {
+                    biased;
+                    _ = forward_cancel.cancelled() => return,
+                    result = tx_clone.send(message) => { if result.is_err() { return; } }
+                }
+            }
+            DesktopEvent::SessionInfo(info) => {
+                let msg = WsMessage::DesktopSessionInfo {
+                    connection_id: cid.clone(),
+                    info,
+                };
+                let message = Message::Text(serde_json::to_string(&msg).unwrap().into());
+                tokio::select! {
+                    biased;
+                    _ = forward_cancel.cancelled() => return,
+                    result = tx_clone.send(message) => { if result.is_err() { return; } }
+                }
+            }
             DesktopEvent::Frame(frame) => {
                 frame_id = frame_id.wrapping_add(1);
-                let binary = encode_desktop_frame(&cid, stream_id, frame_id,
-                    frame.x, frame.y, frame.width, frame.height, &frame.rgba_data);
+                let binary = encode_desktop_frame(
+                    &cid,
+                    stream_id,
+                    frame_id,
+                    frame.x,
+                    frame.y,
+                    frame.width,
+                    frame.height,
+                    &frame.rgba_data,
+                );
                 let delivered = tokio::select! {
                     biased;
                     _ = forward_cancel.cancelled() => return,
                     result = tx_clone.send(Message::Binary(binary.into())) => result.is_ok(),
                 };
-                if !delivered { return; }
+                if !delivered {
+                    return;
+                }
                 drop(frame);
                 // Never queue another image until the browser has painted.
                 // Meanwhile the producer composites into its bounded mailbox.
-                tokio::select! {
-                    biased;
-                    _ = forward_cancel.cancelled() => return,
-                    result = ack_rx.wait_for(|ack| *ack == frame_id) => {
-                        if result.is_err() { return; }
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = forward_cancel.cancelled() => return,
+                        acknowledged = async { ack_rx.wait_for(|ack| *ack == frame_id).await.is_ok() } => {
+                            if !acknowledged { return; }
+                            break;
+                        }
+                        info = event_rx.recv_session_info() => {
+                            // Session death must be visible even if the canvas
+                            // is suspended and will never acknowledge this frame.
+                            let Some(info) = info else { break 'stream; };
+                            let msg = WsMessage::DesktopSessionInfo { connection_id: cid.clone(), info };
+                            let message = Message::Text(serde_json::to_string(&msg).unwrap().into());
+                            tokio::select! {
+                                biased;
+                                _ = forward_cancel.cancelled() => return,
+                                result = tx_clone.send(message) => { if result.is_err() { return; } }
+                            }
+                        }
                     }
                 }
             }
             DesktopEvent::Resized { width, height } => {
-                let msg = WsMessage::DesktopResized { connection_id: cid.clone(), width, height };
+                let msg = WsMessage::DesktopResized {
+                    connection_id: cid.clone(),
+                    width,
+                    height,
+                };
                 // Resize ordering is essential: never drop this control message.
                 let message = Message::Text(serde_json::to_string(&msg).unwrap().into());
                 tokio::select! {
@@ -413,7 +523,8 @@ async fn forward_desktop_frames(
         }
     }
     let ended = WsMessage::Error {
-        message: format!("desktop_session_ended: {cid}"), code: None,
+        message: format!("desktop_session_ended: {cid}"),
+        code: None,
     };
     let _ = send_control(&tx_clone, &ended).await;
 }
@@ -461,6 +572,74 @@ async fn flush_output(
     }
 }
 
+/// Drain one specific PTY generation. A queued exit follows its last binary
+/// frame even under backpressure; only losing the transport triggers recovery.
+async fn forward_ssh_output(
+    connection_id: String,
+    started: StartedPty,
+    cancel: CancellationToken,
+    credits: OutputCredits,
+    tx: WsTx,
+) {
+    let mut accumulated = Vec::with_capacity(OUTPUT_FLUSH_BYTES);
+    loop {
+        let deadline = (!accumulated.is_empty())
+            .then(|| Duration::from_millis(OUTPUT_FLUSH_INTERVAL_MS as u64));
+        let end = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            read = started.session.read_output(deadline) => match read {
+                PtyRead::Data(bytes) => {
+                    accumulated.extend_from_slice(&bytes);
+                    if accumulated.len() < OUTPUT_FLUSH_BYTES { continue; }
+                    None
+                }
+                PtyRead::Flush => None,
+                PtyRead::Ended(end) => Some(end),
+            },
+        };
+        if !accumulated.is_empty() {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                permit = credits.acquire() => match permit {
+                    Ok(permit) => permit.forget(),
+                    Err(_) => return,
+                },
+            }
+            if flush_output(&tx, &connection_id, &mut accumulated, &cancel).await
+                == SendOutcome::Closed
+            {
+                return;
+            }
+        }
+        if let Some(end) = end {
+            let message = match end {
+                PtyEnd::TransportLost => WsMessage::Error {
+                    message: "Connection lost: PTY connection closed".into(),
+                    code: None,
+                },
+                exit => WsMessage::PtyExited {
+                    connection_id,
+                    generation: started.generation,
+                    exit,
+                },
+            };
+            let frame = Message::Text(
+                serde_json::to_string(&message)
+                    .expect("serialize PTY end")
+                    .into(),
+            );
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {},
+                _ = tx.send(frame) => {},
+            }
+            return;
+        }
+    }
+}
+
 fn should_remove_pty_state(active_gen: Option<u64>, closed_gen: Option<u64>) -> bool {
     match (active_gen, closed_gen) {
         (Some(a), Some(c)) => a == c,
@@ -470,8 +649,14 @@ fn should_remove_pty_state(active_gen: Option<u64>, closed_gen: Option<u64>) -> 
 }
 
 impl WebSocketServer {
-    pub fn new(connection_manager: Arc<ConnectionManager>) -> Self {
-        Self { connection_manager }
+    pub(crate) fn new(
+        connection_manager: Arc<ConnectionManager>,
+        local_shells: Arc<LocalShells>,
+    ) -> Self {
+        Self {
+            connection_manager,
+            local_shells,
+        }
     }
 
     /// Start the WebSocket server, trying ports 9001-9010 to find an available one
@@ -523,6 +708,9 @@ impl WebSocketServer {
     }
 
     /// Handle a single WebSocket connection
+    // tungstenite's `accept_hdr_async` callback must return its own large
+    // `ErrorResponse` type, so the Err variant cannot be boxed here.
+    #[allow(clippy::result_large_err)]
     async fn handle_connection(&self, stream: TcpStream) -> Result<()> {
         // Authenticate the handshake before any protocol message is read: the
         // listener is on loopback, but loopback is reachable by every local
@@ -555,6 +743,7 @@ impl WebSocketServer {
         let output_controls: OutputControls = Arc::new(Mutex::new(HashMap::new()));
         let reader_tokens: ReaderTokens = Arc::new(Mutex::new(HashMap::new()));
         let desktop_streams: DesktopStreams = Arc::new(Mutex::new(HashMap::new()));
+        let mut local_attachments = HashMap::new();
         let mut active_pty_generations: HashMap<String, u64> = HashMap::new();
 
         // Forward messages from the bounded channel to the WebSocket.
@@ -571,7 +760,7 @@ impl WebSocketServer {
             match msg {
                 Ok(Message::Binary(data)) => {
                     // Binary INPUT command from frontend (fast path, no JSON).
-                    // Format: [0x00][connection_id: 36 bytes][data bytes]
+                    // Format: [0x00][id length: u16 BE][connection_id][data bytes]
                     if data.is_empty() {
                         continue;
                     }
@@ -579,11 +768,24 @@ impl WebSocketServer {
                         0x00 => match decode_input_frame(&data) {
                             Some((connection_id, payload)) => {
                                 if let Err(e) = self
-                                    .connection_manager
-                                    .write_to_pty(&connection_id, payload.to_vec())
+                                    .write_terminal_input(
+                                        &local_attachments,
+                                        &tx,
+                                        &connection_id,
+                                        active_pty_generations.get(&connection_id).copied(),
+                                        payload.to_vec(),
+                                    )
                                     .await
                                 {
-                                    tracing::error!("Failed to write to PTY: {}", e);
+                                    if local_attachments.contains_key(&connection_id) {
+                                        let error = WsMessage::Error {
+                                            code: Some("local_pty_input_failed".into()),
+                                            message: e.to_string(),
+                                        };
+                                        let _ = send_control(&tx, &error).await;
+                                    } else {
+                                        tracing::error!("Failed to write to PTY: {}", e);
+                                    }
                                 }
                             }
                             None => {
@@ -596,7 +798,7 @@ impl WebSocketServer {
                     }
                 }
                 Ok(Message::Text(text)) => {
-                    tracing::debug!("Received text message: {}", text);
+                    tracing::trace!("Received terminal bridge message ({} bytes)", text.len());
                     let ws_msg: WsMessage = match serde_json::from_str(&text) {
                         Ok(msg) => msg,
                         Err(e) => {
@@ -615,6 +817,7 @@ impl WebSocketServer {
                             output_controls.clone(),
                             reader_tokens.clone(),
                             desktop_streams.clone(),
+                            &mut local_attachments,
                         )
                         .await
                     {
@@ -659,6 +862,11 @@ impl WebSocketServer {
             }
         }
 
+        for (id, attachment) in local_attachments {
+            self.local_shells
+                .release_attachment(id, attachment.generation);
+        }
+
         // A WebSocket drop is usually transient (the frontend reconnects and
         // re-issues StartPty), so park each PTY in the detached registry
         // instead of killing it: the remote shell keeps running and a
@@ -669,7 +877,7 @@ impl WebSocketServer {
         for (connection_id, generation) in active_pty_generations {
             // Stop this socket's streaming reader without killing the
             // underlying SSH/PTY session.
-            if let Some(reader_cancel) = reader_tokens.lock().await.get(&connection_id) {
+            if let Some((_, reader_cancel)) = reader_tokens.lock().await.get(&connection_id) {
                 reader_cancel.cancel();
             }
             if let Err(e) = self
@@ -710,11 +918,11 @@ impl WebSocketServer {
         };
         for (connection_id, stream) in orphaned {
             stream.forward_cancel.cancel();
-            if self
-                .connection_manager
-                .is_desktop_native_rendering(&connection_id)
-                .await
-            {
+            let native = match stream.client.upgrade() {
+                Some(client) => client.read().await.is_native_rendering(),
+                None => false,
+            };
+            if native {
                 tracing::info!(
                     "Transport closed but {} renders in a native window — stream kept alive",
                     connection_id
@@ -732,6 +940,24 @@ impl WebSocketServer {
         Ok(())
     }
 
+    async fn write_terminal_input(
+        &self,
+        local: &HashMap<String, LocalAttachment>,
+        tx: &WsTx,
+        id: &str,
+        generation: Option<u64>,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        if let Some(attachment) = local.get(id) {
+            local::write(attachment, id, data, tx)
+        } else {
+            let generation = generation.ok_or_else(|| anyhow::anyhow!("No PTY on this socket"))?;
+            self.connection_manager
+                .write_to_pty(id, generation, data)
+                .await
+        }
+    }
+
     /// Handle a WebSocket message
     async fn handle_message(
         &self,
@@ -740,10 +966,29 @@ impl WebSocketServer {
         output_controls: OutputControls,
         reader_tokens: ReaderTokens,
         desktop_streams: DesktopStreams,
+        local_attachments: &mut HashMap<String, LocalAttachment>,
     ) -> Result<PtyLifecycleEvent, WsError> {
         match msg {
+            WsMessage::AttachLocalPty {
+                connection_id,
+                cols,
+                rows,
+            } => {
+                local::attach(
+                    &self.local_shells,
+                    connection_id,
+                    cols,
+                    rows,
+                    local_attachments,
+                    output_controls,
+                    tx,
+                )
+                .await?;
+                Ok(PtyLifecycleEvent::None)
+            }
             WsMessage::StartPty {
                 connection_id,
+                tmux_session,
                 cols,
                 rows,
             } => {
@@ -754,36 +999,17 @@ impl WebSocketServer {
                     rows
                 );
 
-                let (generation, reattached) = self
+                let started = self
                     .connection_manager
-                    .start_pty_connection(&connection_id, cols, rows)
+                    .start_pty_connection(&connection_id, cols, rows, tmux_session.as_deref())
                     .await?;
-
-                let cancel_token = self
-                    .connection_manager
-                    .get_pty_cancel_token(&connection_id)
-                    .await
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("PTY session disappeared immediately after creation")
-                    })?;
-
-                // Per-reader cancellation token. The PTY reader task selects on
-                // this token so it can be stopped without killing the SSH/PTY
-                // session — required for Xshell-style Detach (Ctrl+A+D).
-                let reader_cancel = CancellationToken::new();
+                let generation = started.generation;
+                // Detach stops only this reader; closing the PTY stops its children.
+                let reader_cancel = started.session.cancel.child_token();
                 reader_tokens
                     .lock()
                     .await
-                    .insert(connection_id.clone(), reader_cancel.clone());
-
-                // When the *session* is cancelled (normal close), also cancel
-                // the reader so the task stops promptly.
-                let session_cancel = cancel_token.clone();
-                let reader_cancel_link = reader_cancel.clone();
-                tokio::spawn(async move {
-                    session_cancel.cancelled().await;
-                    reader_cancel_link.cancel();
-                });
+                    .insert(connection_id.clone(), (generation, reader_cancel.clone()));
 
                 // Credit semaphore: 0 initial permits.  The PTY reader acquires
                 // 1 permit before each flush; the frontend grants permits via
@@ -799,124 +1025,24 @@ impl WebSocketServer {
                 };
                 send_control(&tx, &response).await?;
 
-                let started = WsMessage::PtyStarted {
+                let handshake = WsMessage::PtyStarted {
                     connection_id: connection_id.clone(),
                     generation,
-                    reattached,
+                    reattached: started.reattached,
+                    tmux_session: started.session.tmux_session.clone(),
                 };
-                send_control(&tx, &started).await?;
-
-                // Spawn the PTY reader task.
-                // `flush_output` blocks when the WS channel is full — this
-                // propagates back-pressure through output_tx to the SSH window.
-                let connection_manager = self.connection_manager.clone();
-                let connection_id_clone = connection_id.clone();
-                let tx_clone = tx.clone();
-
-                tokio::spawn(async move {
-                    let mut accumulated = Vec::with_capacity(OUTPUT_FLUSH_BYTES);
-
-                    loop {
-                        // --- Read from PTY (event-driven) ---
-                        // With nothing pending, block until data arrives — an
-                        // idle terminal consumes zero wakeups (this used to be
-                        // a 1 ms poll, ~1000 wakeups/s per PTY). While data
-                        // is pending unflushed, arm the flush-interval
-                        // deadline so small chunks still ship within 10 ms.
-                        let read_result = tokio::select! {
-                            biased;
-                            _ = reader_cancel.cancelled() => {
-                                tracing::info!(
-                                    "PTY reader task cancelled for {}",
-                                    connection_id_clone
-                                );
-                                // Flush any remaining data before exiting.
-                                let _ = flush_output(
-                                    &tx_clone,
-                                    &connection_id_clone,
-                                    &mut accumulated,
-                                    &reader_cancel,
-                                ).await;
-                                return;
-                            }
-                            result = connection_manager.read_from_pty(
-                                &connection_id_clone,
-                                if accumulated.is_empty() {
-                                    None
-                                } else {
-                                    Some(Duration::from_millis(OUTPUT_FLUSH_INTERVAL_MS as u64))
-                                },
-                            ) => result,
-                        };
-
-                        match read_result {
-                            // Deadline elapsed with pending data — time to flush.
-                            Ok(None) => {
-                                // Wait for 1 frontend ACK before sending.
-                                let ok = tokio::select! {
-                                    biased;
-                                    _ = reader_cancel.cancelled() => false,
-                                    r = credits.acquire() => r.map(|p| { p.forget(); true }).unwrap_or(false),
-                                };
-                                if !ok {
-                                    break;
-                                }
-                                if flush_output(
-                                    &tx_clone,
-                                    &connection_id_clone,
-                                    &mut accumulated,
-                                    &reader_cancel,
-                                )
-                                .await
-                                    == SendOutcome::Closed
-                                {
-                                    break;
-                                }
-                            }
-                            Ok(Some(data)) => {
-                                accumulated.extend_from_slice(&data);
-                                if accumulated.len() < OUTPUT_FLUSH_BYTES {
-                                    continue; // keep batching until size or deadline
-                                }
-                                // Wait for 1 frontend ACK before sending.
-                                let ok = tokio::select! {
-                                    biased;
-                                    _ = reader_cancel.cancelled() => false,
-                                    r = credits.acquire() => r.map(|p| { p.forget(); true }).unwrap_or(false),
-                                };
-                                if !ok {
-                                    break;
-                                }
-                                if flush_output(
-                                    &tx_clone,
-                                    &connection_id_clone,
-                                    &mut accumulated,
-                                    &reader_cancel,
-                                )
-                                .await
-                                    == SendOutcome::Closed
-                                {
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    "Error reading from PTY {}: {}",
-                                    connection_id_clone,
-                                    e
-                                );
-                                let error_msg = WsMessage::Error {
-                                    message: format!("Connection lost: {}", e),
-                                    code: None,
-                                };
-                                let _ = send_control(&tx_clone, &error_msg).await;
-                                break;
-                            }
-                        }
-                    }
-
-                    tracing::info!("PTY reader task exiting for {}", connection_id_clone);
-                });
+                let frame = serde_json::to_string(&handshake).map_err(anyhow::Error::from)?;
+                if tx.send(Message::Text(frame.into())).await.is_ok() {
+                    tokio::spawn(forward_ssh_output(
+                        connection_id.clone(),
+                        started,
+                        reader_cancel,
+                        credits,
+                        tx,
+                    ));
+                }
+                // Even if the socket just dropped, register this attachment so
+                // transport cleanup can park it for its next reader.
 
                 Ok(PtyLifecycleEvent::Started {
                     connection_id,
@@ -932,9 +1058,20 @@ impl WebSocketServer {
                     connection_id,
                     data.len()
                 );
-                self.connection_manager
-                    .write_to_pty(&connection_id, data)
-                    .await?;
+                let generation = reader_tokens
+                    .lock()
+                    .await
+                    .get(&connection_id)
+                    .map(|(generation, _)| *generation);
+                self.write_terminal_input(local_attachments, &tx, &connection_id, generation, data)
+                    .await
+                    .map_err(|e| {
+                        if local_attachments.contains_key(&connection_id) {
+                            WsError::coded("local_pty_input_failed", e.to_string())
+                        } else {
+                            e.into()
+                        }
+                    })?;
                 Ok(PtyLifecycleEvent::None)
             }
             WsMessage::Resize {
@@ -942,6 +1079,10 @@ impl WebSocketServer {
                 cols,
                 rows,
             } => {
+                if let Some(attachment) = local_attachments.get(&connection_id) {
+                    local::resize(attachment, cols, rows).await?;
+                    return Ok(PtyLifecycleEvent::None);
+                }
                 tracing::info!("Resizing terminal {}: {}x{}", connection_id, cols, rows);
                 // Retry while the session is still being (re)started — a resize
                 // racing StartPty's channel setup must not be lost, or the
@@ -977,6 +1118,9 @@ impl WebSocketServer {
                 connection_id,
                 generation,
             } => {
+                if local_attachments.contains_key(&connection_id) {
+                    return Err(WsError::new("Close local shells through the app command"));
+                }
                 tracing::info!(
                     "Closing PTY connection: {} (gen: {:?})",
                     connection_id,
@@ -999,6 +1143,9 @@ impl WebSocketServer {
                 connection_id,
                 generation,
             } => {
+                if local_attachments.contains_key(&connection_id) {
+                    return Err(WsError::new("Local shell detach is unavailable"));
+                }
                 tracing::info!(
                     "Detaching PTY connection: {} (gen: {:?})",
                     connection_id,
@@ -1007,8 +1154,12 @@ impl WebSocketServer {
                 // Stop the reader task so it no longer streams to this WS.
                 // The session itself is NOT cancelled — it stays alive in the
                 // backend so a later StartPty can re-attach to it.
-                if let Some(reader_cancel) = reader_tokens.lock().await.get(&connection_id) {
-                    reader_cancel.cancel();
+                if let Some((current, reader_cancel)) =
+                    reader_tokens.lock().await.get(&connection_id)
+                {
+                    if generation.is_none_or(|expected| expected == *current) {
+                        reader_cancel.cancel();
+                    }
                 }
                 self.connection_manager
                     .detach_pty_connection(&connection_id, generation)
@@ -1038,9 +1189,12 @@ impl WebSocketServer {
                     .await;
                 tracing::info!("get_desktop_connection result: found={}", client.is_some());
                 if let Some(client) = client {
-                    let (w, h) = {
+                    let ((w, h), audio_muted) = {
                         let c = client.read().await;
-                        c.desktop_size()
+                        (
+                            c.desktop_size(),
+                            c.audio_playback().map(|audio| audio.muted()),
+                        )
                     };
                     tracing::info!("Desktop size: {}x{}", w, h);
                     let stream_id = NEXT_DESKTOP_STREAM.fetch_add(1, Ordering::Relaxed);
@@ -1048,37 +1202,66 @@ impl WebSocketServer {
                     let forward_cancel = CancellationToken::new();
                     let desktop_cancel = {
                         let mut streams = desktop_streams.lock().await;
+                        let owner = Arc::downgrade(&client);
                         // Reattaching replaces the consumer, not the RDP session.
-                        let session_cancel = if let Some(old) = streams.remove(&connection_id) {
+                        let session_cancel = if let Some(old) = streams.get(&connection_id) {
+                            // A late reattach on the old socket cannot claim the new session.
+                            if !old.client.ptr_eq(&owner) {
+                                return Ok(PtyLifecycleEvent::None);
+                            }
                             old.forward_cancel.cancel();
-                            old.session_cancel
-                        } else { CancellationToken::new() };
-                        streams.insert(connection_id.clone(), DesktopStream {
-                            session_cancel: session_cancel.clone(),
-                            forward_cancel: forward_cancel.clone(),
-                            stream_id,
-                            acknowledged,
-                        });
+                            old.session_cancel.clone()
+                        } else {
+                            CancellationToken::new()
+                        };
+                        streams.insert(
+                            connection_id.clone(),
+                            DesktopStream {
+                                client: owner,
+                                session_cancel: session_cancel.clone(),
+                                forward_cancel: forward_cancel.clone(),
+                                stream_id,
+                                acknowledged,
+                            },
+                        );
                         session_cancel
                     };
                     let started = WsMessage::DesktopStarted {
-                        connection_id: connection_id.clone(), width: w, height: h, stream_id,
+                        connection_id: connection_id.clone(),
+                        width: w,
+                        height: h,
+                        stream_id,
+                        audio_muted,
                     };
                     let message = serde_json::to_string(&started).map_err(anyhow::Error::from)?;
-                    tx.send(Message::Text(message.into())).await.map_err(anyhow::Error::from)?;
+                    tx.send(Message::Text(message.into()))
+                        .await
+                        .map_err(anyhow::Error::from)?;
 
                     let (event_tx, event_rx) = crate::desktop_frames::desktop_event_channel();
-                    let cm = self.connection_manager.clone();
                     let cid = connection_id.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = cm.start_desktop_stream(&cid, event_tx, desktop_cancel).await {
+                        // Bind cancellation to the same client that supplied DesktopStarted.
+                        if let Err(e) = client
+                            .read()
+                            .await
+                            .start_frame_loop(event_tx, desktop_cancel)
+                            .await
+                        {
                             tracing::error!("Desktop frame loop error for {}: {}", cid, e);
                         }
                     });
 
                     let tx_clone = tx.clone();
                     let cid = connection_id.clone();
-                    tokio::spawn(forward_desktop_frames(cid, stream_id, event_rx, ack_rx, tx_clone, forward_cancel));
+                    tokio::spawn(forward_desktop_frames(
+                        cid,
+                        stream_id,
+                        event_rx,
+                        ack_rx,
+                        tx_clone,
+                        forward_cancel,
+                    ));
                 } else {
                     let error = WsMessage::Error {
                         message: format!("Desktop connection not found: {}", connection_id),
@@ -1089,7 +1272,11 @@ impl WebSocketServer {
                 Ok(PtyLifecycleEvent::None)
             }
 
-            WsMessage::DesktopFrameAck { connection_id, stream_id, frame_id } => {
+            WsMessage::DesktopFrameAck {
+                connection_id,
+                stream_id,
+                frame_id,
+            } => {
                 if let Some(stream) = desktop_streams.lock().await.get(&connection_id) {
                     if stream.stream_id == stream_id {
                         let previous = *stream.acknowledged.borrow();
@@ -1106,11 +1293,7 @@ impl WebSocketServer {
                 key_code,
                 down,
             } => {
-                if let Some(client) = self
-                    .connection_manager
-                    .get_desktop_connection(&connection_id)
-                    .await
-                {
+                if let Some(client) = attached_desktop(&desktop_streams, &connection_id).await {
                     let c = client.read().await;
                     if let Err(e) = c.send_key(key_code, down).await {
                         tracing::error!("Failed to send desktop key event: {}", e);
@@ -1126,13 +1309,14 @@ impl WebSocketServer {
                 button_mask,
             } => {
                 if button_mask != 0 {
-                    tracing::debug!("WS pointer event: x={} y={} mask={:#04x}", x, y, button_mask);
+                    tracing::debug!(
+                        "WS pointer event: x={} y={} mask={:#04x}",
+                        x,
+                        y,
+                        button_mask
+                    );
                 }
-                if let Some(client) = self
-                    .connection_manager
-                    .get_desktop_connection(&connection_id)
-                    .await
-                {
+                if let Some(client) = attached_desktop(&desktop_streams, &connection_id).await {
                     let c = client.read().await;
                     if let Err(e) = c.send_pointer(x, y, button_mask).await {
                         tracing::error!("Failed to send desktop pointer event: {}", e);
@@ -1159,13 +1343,14 @@ impl WebSocketServer {
                     }
                 };
                 if pressed {
-                    tracing::info!("WS pointer button down: x={} y={} bit={:#04x}", x, y, mask_bit);
+                    tracing::info!(
+                        "WS pointer button down: x={} y={} bit={:#04x}",
+                        x,
+                        y,
+                        mask_bit
+                    );
                 }
-                if let Some(client) = self
-                    .connection_manager
-                    .get_desktop_connection(&connection_id)
-                    .await
-                {
+                if let Some(client) = attached_desktop(&desktop_streams, &connection_id).await {
                     let c = client.read().await;
                     if let Err(e) = c.send_pointer_button(x, y, mask_bit, pressed).await {
                         tracing::error!("Failed to send desktop pointer button: {}", e);
@@ -1178,11 +1363,7 @@ impl WebSocketServer {
                 connection_id,
                 text,
             } => {
-                if let Some(client) = self
-                    .connection_manager
-                    .get_desktop_connection(&connection_id)
-                    .await
-                {
+                if let Some(client) = attached_desktop(&desktop_streams, &connection_id).await {
                     let c = client.read().await;
                     if let Err(e) = c.set_clipboard(text).await {
                         tracing::error!("Failed to set desktop clipboard: {}", e);
@@ -1192,11 +1373,7 @@ impl WebSocketServer {
             }
 
             WsMessage::RequestFullFrame { connection_id } => {
-                if let Some(client) = self
-                    .connection_manager
-                    .get_desktop_connection(&connection_id)
-                    .await
-                {
+                if let Some(client) = attached_desktop(&desktop_streams, &connection_id).await {
                     let c = client.read().await;
                     if let Err(e) = c.request_full_frame().await {
                         tracing::error!("Failed to request full frame: {}", e);
@@ -1207,16 +1384,17 @@ impl WebSocketServer {
 
             WsMessage::CloseDesktop { connection_id } => {
                 tracing::info!("Closing desktop session: {}", connection_id);
-                if let Some(stream) = desktop_streams.lock().await.remove(&connection_id) {
+                let stream = desktop_streams.lock().await.remove(&connection_id);
+                if let Some(stream) = stream {
                     stream.forward_cancel.cancel();
                     stream.session_cancel.cancel();
-                }
-                if let Err(e) = self
-                    .connection_manager
-                    .close_desktop_connection(&connection_id)
-                    .await
-                {
-                    tracing::error!("Failed to close desktop connection: {}", e);
+                    if let Err(e) = self
+                        .connection_manager
+                        .remove_desktop_connection(&connection_id, Some(&stream.client))
+                        .await
+                    {
+                        tracing::error!("Failed to close desktop connection: {}", e);
+                    }
                 }
                 let response = WsMessage::Success {
                     message: format!("Desktop connection closed: {}", connection_id),
@@ -1238,6 +1416,81 @@ mod tests {
     use super::error_code;
     use super::{decode_input_frame, WsError, WsMessage, BINARY_INPUT_CMD};
     use crate::connection_manager::PtyStartError;
+
+    #[test]
+    fn tmux_handshake_omits_absent_session_and_preserves_parked_identity() {
+        let token = "0123456789abcdef0123456789abcdef";
+        for session in [None, Some(token)] {
+            let started = WsMessage::PtyStarted {
+                connection_id: "tab".into(),
+                generation: 2,
+                reattached: true,
+                tmux_session: session.map(str::to_owned),
+            };
+            let json = serde_json::to_value(started).unwrap();
+            assert_eq!(
+                json.get("tmux_session"),
+                session.map(serde_json::Value::from).as_ref()
+            );
+            assert!(serde_json::from_value::<WsMessage>(json).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn final_ssh_output_precedes_exit_and_transport_loss_keeps_its_error() {
+        use super::*;
+        use crate::ssh::PtySession;
+
+        for end in [Some(PtyEnd::Exited { exit_code: Some(0) }), None] {
+            let (output, rx) = mpsc::channel(1);
+            let session = Arc::new(PtySession {
+                tmux_session: None,
+                input_tx: mpsc::channel(1).0,
+                output_rx: Arc::new(Mutex::new(rx)),
+                resize_tx: mpsc::channel(1).0,
+                cancel: CancellationToken::new(),
+                end: Default::default(),
+            });
+            if let Some(reason) = &end {
+                session.end.set(reason.clone()).unwrap();
+            }
+            output.send(b"logout\r\n".to_vec()).await.unwrap();
+            drop(output);
+
+            let id = "saved-dup-359";
+            let cancel = session.cancel.child_token();
+            let started = StartedPty {
+                session,
+                generation: 17,
+                reattached: false,
+            };
+            // A single socket slot forces the exit to queue behind the last frame.
+            let (tx, mut frames) = mpsc::channel(1);
+            let reader = tokio::spawn(forward_ssh_output(
+                id.into(),
+                started,
+                cancel,
+                Arc::new(Semaphore::new(1)),
+                tx,
+            ));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let data = frames.recv().await.unwrap().into_data();
+                assert_eq!(data.as_ref(), encode_output_frame(id, b"logout\r\n"));
+                let message = frames.recv().await.unwrap();
+                let exit: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                if end.is_some() {
+                    assert_eq!(exit, serde_json::json!({
+                        "type": "PtyExited", "connection_id": id, "generation": 17, "reason": "exited", "exit_code": 0
+                    }));
+                } else {
+                    assert_eq!(exit["type"], "Error");
+                    assert!(exit["message"].as_str().unwrap().contains("Connection lost"));
+                }
+                reader.await.unwrap();
+                assert!(frames.recv().await.is_none());
+            }).await.expect("PTY reader should finish after its final frame");
+        }
+    }
 
     #[test]
     fn test_error_message_serde_round_trips_code() {
@@ -1481,8 +1734,78 @@ mod desktop_delivery_tests {
     use super::*;
     use crate::desktop_protocol::{DesktopEvent, FrameUpdate};
 
+    #[tokio::test]
+    async fn a_suspended_canvas_does_not_hide_session_termination() {
+        let (events, rx) = crate::desktop_frames::desktop_event_channel();
+        let (_ack, ack_rx) = watch::channel(0);
+        let (tx, mut output) = mpsc::channel(8);
+        let task = tokio::spawn(forward_desktop_frames(
+            "conn".into(),
+            7,
+            rx,
+            ack_rx,
+            tx,
+            CancellationToken::new(),
+        ));
+        events
+            .send(DesktopEvent::Resized {
+                width: 1,
+                height: 1,
+            })
+            .unwrap();
+        events.send(patch(42)).unwrap();
+        assert!(matches!(output.recv().await, Some(Message::Text(_))));
+        assert!(matches!(output.recv().await, Some(Message::Binary(_))));
+        drop(events); // no paint ACK will arrive
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(output.recv().await, Some(Message::Text(message)) if message.contains("desktop_session_ended"))
+        );
+    }
+
+    #[tokio::test]
+    async fn session_diagnostics_are_forwarded_with_the_connection_id_before_shutdown() {
+        let (events, rx) = crate::desktop_frames::desktop_event_channel();
+        let (_ack, ack_rx) = watch::channel(0);
+        let (tx, mut output) = mpsc::channel(8);
+        events
+            .send(DesktopEvent::SessionInfo(
+                crate::rdp::diagnostics::SessionInfo {
+                    logon_complete: false,
+                    session_id: None,
+                    notification: Some(crate::rdp::diagnostics::LogonNotification {
+                        code: 0xc000_0234,
+                        data: 2,
+                    }),
+                },
+            ))
+            .unwrap();
+        drop(events);
+        forward_desktop_frames("conn".into(), 7, rx, ack_rx, tx, CancellationToken::new()).await;
+        let Some(Message::Text(message)) = output.recv().await else {
+            panic!("missing logon info")
+        };
+        let message: serde_json::Value = serde_json::from_str(&message).unwrap();
+        assert_eq!(message["type"], "DesktopSessionInfo");
+        assert_eq!(message["connection_id"], "conn");
+        assert_eq!(message["info"]["notification"]["code"], 0xc000_0234u32);
+        let Some(Message::Text(ended)) = output.recv().await else {
+            panic!("missing disconnect")
+        };
+        assert!(ended.contains("desktop_session_ended"));
+    }
+
     fn patch(value: u8) -> DesktopEvent {
-        DesktopEvent::Frame(FrameUpdate { x: 0, y: 0, width: 1, height: 1, rgba_data: vec![value; 4] })
+        DesktopEvent::Frame(FrameUpdate {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            rgba_data: vec![value; 4],
+        })
     }
 
     #[tokio::test]
@@ -1491,26 +1814,65 @@ mod desktop_delivery_tests {
         let (ack, ack_rx) = watch::channel(0);
         let (tx, mut output) = mpsc::channel(8);
         let cancel = CancellationToken::new();
-        let task = tokio::spawn(forward_desktop_frames("conn".into(), 7, rx, ack_rx, tx, cancel.clone()));
-        events.send(DesktopEvent::Resized { width: 2, height: 2 }).unwrap();
+        let task = tokio::spawn(forward_desktop_frames(
+            "conn".into(),
+            7,
+            rx,
+            ack_rx,
+            tx,
+            cancel.clone(),
+        ));
+        events
+            .send(DesktopEvent::Resized {
+                width: 2,
+                height: 2,
+            })
+            .unwrap();
         events.send(patch(1)).unwrap();
         assert!(matches!(output.recv().await, Some(Message::Text(_))));
-        let Some(Message::Binary(first)) = output.recv().await else { panic!("missing first frame") };
+        let Some(Message::Binary(first)) = output.recv().await else {
+            panic!("missing first frame")
+        };
         assert_eq!(&first[7..15], &[0, 0, 0, 7, 0, 0, 0, 1]);
         events.send(patch(2)).unwrap();
         events.send(patch(3)).unwrap();
         tokio::task::yield_now().await;
-        assert!(output.try_recv().is_err(), "must wait for the browser paint");
+        assert!(
+            output.try_recv().is_err(),
+            "must wait for the browser paint"
+        );
+        // A logon failure must remain visible even if the canvas is not
+        // painting; subsequent pixels still wait for the original ACK.
+        events
+            .send(DesktopEvent::SessionInfo(
+                crate::rdp::diagnostics::SessionInfo::default(),
+            ))
+            .unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(1), output.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(status, Some(Message::Text(message)) if message.contains("DesktopSessionInfo"))
+        );
+        assert!(output.try_recv().is_err());
         ack.send_replace(1);
-        let Some(Message::Binary(second)) = output.recv().await else { panic!("missing second frame") };
-        assert_eq!(&second[second.len()-4..], &[3; 4]);
+        let Some(Message::Binary(second)) = output.recv().await else {
+            panic!("missing second frame")
+        };
+        assert_eq!(&second[second.len() - 4..], &[3; 4]);
         // Repeated old acknowledgements must not release the next frame.
         events.send(patch(4)).unwrap();
         ack.send_replace(1);
         tokio::task::yield_now().await;
         assert!(output.try_recv().is_err());
         cancel.cancel();
-        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
-        assert!(output.recv().await.is_none(), "replaced streams must not send a session-ended error");
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.recv().await.is_none(),
+            "replaced streams must not send a session-ended error"
+        );
     }
 }

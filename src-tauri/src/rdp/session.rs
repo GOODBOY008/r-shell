@@ -3,14 +3,20 @@
 //! through `RenderMode` — either a channel (WebSocket path) or a native
 //! softbuffer window.
 
+use super::clipboard;
 use super::native_render::NativeRenderer;
 use super::ErasedStream;
 use super::SessionSignal;
 use crate::desktop_protocol::{DesktopEvent, FrameUpdate};
 use crate::rdp::input::{encode_slow_path_input_pdus, map_input, InputCommand};
 use anyhow::Result;
-use ironrdp_connector::ConnectionResult;
+use ironrdp_connector::connection_activation::{
+    ConnectionActivationSequence, ConnectionActivationState,
+};
+use ironrdp_connector::{ConnectionResult, Sequence as _};
+use ironrdp_core::WriteBuf;
 use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_pdu::Action;
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageOutput};
 use ironrdp_tokio::FramedWrite;
@@ -31,6 +37,7 @@ pub(super) enum RenderMode {
 
 /// State captured during `connect` and consumed once by the session loop.
 pub(super) struct SessionState {
+    pub(super) connection_id: String,
     pub(super) framed: ironrdp_tokio::TokioFramed<ErasedStream>,
     pub(super) connection_result: ConnectionResult,
     pub(super) input_rx: mpsc::UnboundedReceiver<InputCommand>,
@@ -53,10 +60,12 @@ impl PendingResize {
     const MAX_ATTEMPTS: u8 = 4;
 
     fn request(&mut self, width: u16, height: u16) {
-        self.target = Some(ironrdp_displaycontrol::pdu::MonitorLayoutEntry::adjust_display_size(
-            u32::from(width),
-            u32::from(height),
-        ));
+        self.target = Some(
+            ironrdp_displaycontrol::pdu::MonitorLayoutEntry::adjust_display_size(
+                u32::from(width),
+                u32::from(height),
+            ),
+        );
         self.retry_at = None;
         self.attempts = 0;
     }
@@ -108,6 +117,7 @@ pub(super) async fn rdp_session_loop(
     size: super::SizeHandle,
 ) -> Result<()> {
     let SessionState {
+        connection_id,
         mut framed,
         connection_result,
         mut input_rx,
@@ -116,6 +126,13 @@ pub(super) async fn rdp_session_loop(
     } = state;
 
     let desktop_size = connection_result.desktop_size;
+    let mut session_info = super::diagnostics::SessionInfo::default();
+    // Keep the metadata route when pixels move to a native window. The tab
+    // remains a controller and must receive late logon failures and warnings.
+    let mut info_tx = match &mode {
+        RenderMode::Channel(tx) => Some(tx.clone()),
+        _ => None,
+    };
     // Slow-path input routing: the PDU rides the IO channel, is addressed
     // from the user channel, and must carry the CURRENT share id (updated
     // on every Deactivate-Reactivation below).
@@ -124,12 +141,10 @@ pub(super) async fn rdp_session_loop(
         io_channel_id: connection_result.io_channel_id,
         share_id: connection_result.share_id,
     };
-    let mut image = DecodedImage::new(
-        PixelFormat::RgbA32,
-        desktop_size.width,
-        desktop_size.height,
-    );
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let activation_factory = connection_result.activation_factory.clone();
+    let mut reactivation: Option<ConnectionActivationSequence> = None;
+    let mut queued_pdus = Vec::new().into_iter();
     let mut active_stage = ironrdp_session::ActiveStageBuilder {
         static_channels: connection_result.static_channels,
         user_channel_id: connection_result.user_channel_id,
@@ -139,10 +154,13 @@ pub(super) async fn rdp_session_loop(
         compression_type: connection_result.compression_type,
         enable_server_pointer: connection_result.enable_server_pointer,
         pointer_software_rendering: connection_result.pointer_software_rendering,
-    }.build();
+    }
+    .build();
+    let mut clipboard = clipboard::Session::start(&mut active_stage, connection_id);
 
     // Notify the frontend of the actual negotiated size (channel mode only).
     if let RenderMode::Channel(ref tx) = mode {
+        let _ = tx.send(DesktopEvent::SessionInfo(session_info.clone()));
         let _ = tx.send(DesktopEvent::Resized {
             width: desktop_size.width,
             height: desktop_size.height,
@@ -163,11 +181,11 @@ pub(super) async fn rdp_session_loop(
     // the slow-path sequence instead.
 
     // ── Main session loop ───────────────────────────────────────────
-    let mut consecutive_errors = 0;
+    let mut consecutive_errors;
     let mut loop_iter: u64 = 0;
     let mut pending_resize = PendingResize::default();
     loop {
-        let resize_retry_at = pending_resize.retry_at;
+        let resize_retry_at = pending_resize.retry_at.filter(|_| reactivation.is_none());
         loop_iter += 1;
         if loop_iter % 50 == 1 {
             tracing::debug!("RDP session loop iteration {}", loop_iter);
@@ -180,7 +198,7 @@ pub(super) async fn rdp_session_loop(
             }
 
             // Read server PDU
-            frame = framed.read_pdu() => {
+            frame = read_session_pdu(&mut framed, &mut queued_pdus, route.io_channel_id) => {
                 let (action, payload) = match frame {
                     Ok(f) => f,
                     Err(e) => {
@@ -194,6 +212,57 @@ pub(super) async fn rdp_session_loop(
                 if is_mcs_disconnect_ultimatum(&payload) {
                     tracing::info!("RDP server disconnected (MCS Disconnect Provider Ultimatum)");
                     return Ok(());
+                }
+
+                if let Some(seq) = reactivation.as_mut().filter(|_| {
+                    is_activation_pdu(action, &payload, route.io_channel_id)
+                }) {
+                    let mut response = WriteBuf::new();
+                    let step = advance_reactivation(seq, &payload, &mut response)?;
+                    if !response.filled().is_empty() {
+                        framed.write_all(response.filled()).await?;
+                    }
+                    match step {
+                        ReactivationStep::DesktopChanged { width, height, share_id, chunk_size } => {
+                            // xrdp can paint the new desktop before FontMap. Resize the
+                            // decoder and viewer before consuming any of those pixels.
+                            anyhow::ensure!(active_stage.reactivate(
+                                route.io_channel_id, route.user_channel_id, share_id,
+                                connection_result.enable_server_pointer,
+                                connection_result.pointer_software_rendering, chunk_size,
+                            ), "invalid RDP virtual channel chunk size during reactivation");
+                            route.share_id = share_id;
+                            image = DecodedImage::new(PixelFormat::RgbA32, width, height);
+                            *size.lock().unwrap() = (width, height);
+                            match &mut mode {
+                                RenderMode::Channel(tx) => {
+                                    let _ = tx.send(DesktopEvent::Resized { width, height });
+                                }
+                                RenderMode::Native(renderer) => {
+                                    renderer.set_remote_size(width, height);
+                                    if let Some(frame) = compact_frame(
+                                        &image, &mut rgba_buf, 0, 0, width.into(), height.into(),
+                                    ) {
+                                        renderer.blit(&frame);
+                                    }
+                                }
+                                RenderMode::Noop => {}
+                            }
+                        }
+                        ReactivationStep::Complete { refresh_rect_support, suppress_output_support } => {
+                            let (w, h) = (image.width(), image.height());
+                            tracing::info!("RDP reactivation done: {w}x{h}");
+                            pending_resize.acknowledge(w, h);
+                            // A static desktop may provide no damage after a resize.
+                            // Ask for the full image using the newly negotiated capabilities.
+                            for packet in active_stage.request_full_redraw(w, h, refresh_rect_support, suppress_output_support)? {
+                                framed.write_all(&packet).await?;
+                            }
+                            reactivation = None;
+                        }
+                        ReactivationStep::AwaitInput => {}
+                    }
+                    continue;
                 }
 
                 let mut all_outputs = Vec::new();
@@ -236,14 +305,25 @@ pub(super) async fn rdp_session_loop(
                 all_outputs
             }
 
+            // Use the same SVC encoder and transport as the display channel.
+            // Pause outbound clipboard traffic during DeactivateAll as for input.
+            event = clipboard::Session::next(&mut clipboard), if reactivation.is_none() => {
+                clipboard.as_mut().map_or_else(Vec::new, |c| c.process(&mut active_stage, event))
+            }
+
             // Handle input commands from the frontend
-            cmd = input_rx.recv() => {
+            cmd = input_rx.recv(), if reactivation.is_none() => {
                 let cmd = match cmd {
                     Some(c) => c,
                     None => break, // channel closed
                 };
                 tracing::debug!("RDP input arm: {:?}", std::mem::discriminant(&cmd));
                 match cmd {
+                    InputCommand::Clipboard(text) => {
+                        clipboard.as_mut().map_or_else(Vec::new, |c| {
+                            c.process(&mut active_stage, clipboard::Event::Text(text))
+                        })
+                    }
                     InputCommand::Resize { width, height, scale_factor } => {
                         if let Some(scale) = scale_factor { desktop_scale_factor = scale.clamp(100, 500); }
                         tracing::info!("RDP resize requested: {}x{}", width, height);
@@ -280,6 +360,7 @@ pub(super) async fn rdp_session_loop(
                     // Native-window pointer events arrive normalized to the
                     // window content; scale them to the remote desktop here,
                     // where the current size is known.
+                    #[cfg(target_os = "macos")]
                     InputCommand::PointerNorm { xn, yn, mask, prev_mask } => {
                         let x = ((xn.clamp(0.0, 1.0) * image.width() as f32) as u16)
                             .min(image.width().saturating_sub(1));
@@ -337,8 +418,10 @@ pub(super) async fn rdp_session_loop(
             sig = signal_rx.recv() => {
                 match sig {
                     Some(SessionSignal::FrameLoop(event_tx, _)) => {
+                        info_tx = Some(event_tx.clone());
                         mode = RenderMode::Channel(event_tx);
                         if let RenderMode::Channel(ref tx) = mode {
+                            let _ = tx.send(DesktopEvent::SessionInfo(session_info.clone()));
                             let _ = tx.send(DesktopEvent::Resized {
                                 width: image.width(),
                                 height: image.height(),
@@ -357,6 +440,9 @@ pub(super) async fn rdp_session_loop(
                     }
                     Some(SessionSignal::NativeRender(handles, _)) => match handles.renderer {
                         Some(mut renderer) => {
+                            if let Some(ref tx) = info_tx {
+                                tx.release_framebuffer();
+                            }
                             renderer.set_remote_size(image.width(), image.height());
                             mode = RenderMode::Native(renderer);
                             if let Some(frame) = compact_frame(
@@ -416,6 +502,11 @@ pub(super) async fn rdp_session_loop(
             tracing::debug!("RDP: {} outputs from active_stage", outputs.len());
         }
         for output in outputs {
+            if session_info.observe(&output) {
+                if let Some(ref tx) = info_tx {
+                    let _ = tx.send(DesktopEvent::SessionInfo(session_info.clone()));
+                }
+            }
             match output {
                 ActiveStageOutput::ResponseFrame(frame) => {
                     if frame.is_empty() {
@@ -443,9 +534,11 @@ pub(super) async fn rdp_session_loop(
                 ActiveStageOutput::GraphicsUpdate(region) => {
                     use ironrdp_pdu::geometry::Rectangle as _;
 
-                    let w = region.width() as usize;   // right - left + 1
-                    let h = region.height() as usize;  // bottom - top + 1
-                    let Some(frame) = compact_frame(&image, &mut rgba_buf, region.left, region.top, w, h) else {
+                    let w = region.width() as usize; // right - left + 1
+                    let h = region.height() as usize; // bottom - top + 1
+                    let Some(frame) =
+                        compact_frame(&image, &mut rgba_buf, region.left, region.top, w, h)
+                    else {
                         continue;
                     };
 
@@ -465,56 +558,7 @@ pub(super) async fn rdp_session_loop(
                 }
                 ActiveStageOutput::DeactivateAll => {
                     tracing::info!("RDP DeactivateAll — running reactivation sequence");
-                    let cas = Box::new(activation_factory.create());
-                    match run_reactivation(&mut framed, cas).await {
-                        Ok(None) => {
-                            tracing::info!(
-                                "RDP server disconnected during reactivation (idle policy) — ending session"
-                            );
-                            return Ok(());
-                        }
-                        Ok(Some((w, h, share_id))) => {
-                            tracing::info!("RDP reactivation done: {}x{} share_id={}", w, h, share_id);
-                            pending_resize.acknowledge(w, h);
-                            route.share_id = share_id;
-                            image = DecodedImage::new(PixelFormat::RgbA32, w, h);
-                            // The framebuffer now truly has this size — publish
-                            // it so DesktopStarted (WS reconnects) stops
-                            // reporting the pre-resize resolution.
-                            *size.lock().unwrap() = (w, h);
-                            active_stage.set_share_id(share_id);
-                            match mode {
-                                RenderMode::Channel(ref tx) => {
-                                    let _ = tx.send(DesktopEvent::Resized {
-                                        width: w,
-                                        height: h,
-                                    });
-                                }
-                                RenderMode::Native(ref mut renderer) => {
-                                    // The reactivated desktop has a new size
-                                    // and layout — sync the renderer and
-                                    // push a full repaint (the framebuffer
-                                    // still holds the pre-resize picture).
-                                    renderer.set_remote_size(w, h);
-                                    if let Some(frame) = compact_frame(
-                                        &image,
-                                        &mut rgba_buf,
-                                        0,
-                                        0,
-                                        w as usize,
-                                        h as usize,
-                                    ) {
-                                        renderer.blit(&frame);
-                                    }
-                                }
-                                RenderMode::Noop => {}
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!("RDP reactivation failed: {}", e);
-                            return Ok(());
-                        }
-                    }
+                    reactivation = Some(activation_factory.create());
                 }
                 ActiveStageOutput::PointerDefault
                 | ActiveStageOutput::PointerHidden
@@ -526,10 +570,18 @@ pub(super) async fn rdp_session_loop(
 
         // Retain the latest size until acknowledged, with bounded retries for
         // Windows ignoring a layout during startup despite ready capabilities.
+        if reactivation.is_some() {
+            continue;
+        }
         if let Some(result) = pending_resize.encode(Instant::now(), |w, h| {
             let result = active_stage.encode_resize(w, h, Some(desktop_scale_factor), None);
             if matches!(result, Some(Ok(_))) {
-                tracing::info!("RDP resize sent: {}x{} scale={}%", w, h, desktop_scale_factor);
+                tracing::info!(
+                    "RDP resize sent: {}x{} scale={}%",
+                    w,
+                    h,
+                    desktop_scale_factor
+                );
             }
             result
         }) {
@@ -542,113 +594,6 @@ pub(super) async fn rdp_session_loop(
 
     tracing::info!("RDP session loop exited");
     Ok(())
-}
-
-#[cfg(test)]
-mod resize_tests {
-    use super::{Instant, PendingResize};
-
-    fn encoded(width: u32, height: u32) -> Option<Result<(u32, u32), &'static str>> {
-        Some(Ok((width, height)))
-    }
-
-    #[test]
-    fn initial_resize_survives_delayed_display_control_negotiation() {
-        let mut resize = PendingResize::default();
-        let now = Instant::now();
-        resize.request(1600, 900);
-        for _ in 0..3 {
-            assert_eq!(resize.encode(now, |_, _| None::<Result<(), ()>>), None);
-            assert!(resize.retry_at.is_none(), "unsupported channels must not arm retries");
-        }
-        assert_eq!(resize.encode(now, encoded), Some(Ok((1600, 900))));
-        resize.acknowledge(1600, 900);
-        assert!(resize.target.is_none());
-        assert!(resize.retry_at.is_none());
-    }
-
-    #[test]
-    fn ignored_startup_resize_retries_until_acknowledged() {
-        let mut resize = PendingResize::default();
-        let now = Instant::now();
-        resize.request(4092, 2580);
-        assert_eq!(resize.encode(now, encoded), Some(Ok((4092, 2580))));
-        assert_eq!(resize.encode(now, encoded), None, "do not resend on each frame");
-        let retry = now + PendingResize::RETRY_DELAY;
-        assert_eq!(resize.encode(retry, encoded), Some(Ok((4092, 2580))));
-        resize.acknowledge(4092, 2580);
-        assert_eq!(resize.encode(retry + PendingResize::RETRY_DELAY, encoded), None);
-    }
-
-    #[test]
-    fn unacknowledged_resizes_have_a_bounded_retry_budget() {
-        let mut resize = PendingResize::default();
-        let now = Instant::now();
-        resize.request(1600, 900);
-        for attempt in 0..PendingResize::MAX_ATTEMPTS {
-            let time = now + PendingResize::RETRY_DELAY * u32::from(attempt);
-            assert_eq!(resize.encode(time, encoded), Some(Ok((1600, 900))));
-        }
-        assert!(resize.target.is_none());
-        assert!(resize.retry_at.is_none());
-        assert_eq!(resize.encode(now + PendingResize::RETRY_DELAY * 10, encoded), None);
-    }
-
-    #[test]
-    fn unavailable_channel_disarms_an_elapsed_retry_timer() {
-        let mut resize = PendingResize::default();
-        let now = Instant::now();
-        resize.request(1600, 900);
-        assert_eq!(resize.encode(now, encoded), Some(Ok((1600, 900))));
-        assert_eq!(resize.encode(now + PendingResize::RETRY_DELAY, |_, _| None::<Result<(), ()>>), None);
-        assert!(resize.retry_at.is_none());
-        assert_eq!(resize.target, Some((1600, 900)));
-    }
-
-    #[test]
-    fn fullscreen_round_trip_replaces_inflight_size_and_ignores_stale_ack() {
-        let mut resize = PendingResize::default();
-        let now = Instant::now();
-        resize.request(1600, 900);
-        resize.request(2560, 1440);
-        assert_eq!(resize.encode(now, encoded), Some(Ok((2560, 1440))));
-        resize.request(1600, 900);
-        resize.acknowledge(2560, 1440);
-        assert_eq!(resize.encode(now, encoded), Some(Ok((1600, 900))));
-        resize.acknowledge(1600, 900);
-        assert!(resize.retry_at.is_none());
-    }
-
-    #[test]
-    fn ready_channel_encodes_both_fullscreen_and_restored_window_sizes() {
-        let mut resize = PendingResize::default();
-        let now = Instant::now();
-        for (width, height) in [(1600, 900), (2560, 1440), (1600, 900)] {
-            resize.request(width, height);
-            assert_eq!(resize.encode(now, encoded), Some(Ok((u32::from(width), u32::from(height)))));
-            resize.acknowledge(width, height);
-            assert!(resize.target.is_none());
-        }
-    }
-
-    #[test]
-    fn encoding_errors_do_not_repeat_on_every_server_frame() {
-        let mut resize = PendingResize::default();
-        let now = Instant::now();
-        resize.request(1600, 900);
-        assert_eq!(resize.encode(now, |_, _| Some(Err::<(), _>("rejected"))), Some(Err("rejected")));
-        assert_eq!(resize.encode(now, encoded), None);
-        assert!(resize.retry_at.is_none());
-    }
-
-    #[test]
-    fn acknowledgement_uses_the_protocol_adjusted_dimensions() {
-        let mut resize = PendingResize::default();
-        resize.request(1601, 100);
-        assert_eq!(resize.encode(Instant::now(), encoded), Some(Ok((1600, 200))));
-        resize.acknowledge(1600, 200);
-        assert!(resize.target.is_none());
-    }
 }
 
 /// Compact a rect of `image` into a tight `FrameUpdate`. `DecodedImage::
@@ -706,132 +651,114 @@ fn deliver_frame(mode: &mut RenderMode, frame: FrameUpdate) {
     }
 }
 
-/// Drive a Deactivation-Reactivation sequence to completion, returning the
-/// new desktop size and share_id. The caller rebuilds `DecodedImage` and
-/// applies the new share_id from these values.
-///
-/// Returns `Ok(None)` when the server sends an MCS Disconnect Provider
-/// Ultimatum instead of reactivating — i.e. the server is tearing the
-/// session down (typically its idle-disconnect policy) and the caller
-/// should end the session cleanly rather than treat it as an error.
-///
-/// Manual re-implementation of `ironrdp_tokio::single_sequence_step` with a
-/// fallback for legacy servers (e.g. the one at 192.168.20.180) that
-/// concatenate multiple ShareControl PDUs into a single MCS frame: when a
-/// step fails to decode, the frame is split the same way the main session
-/// loop does and each sub-PDU is fed to the activation state machine.
-async fn run_reactivation(
+/// A single MCS indication can contain both handshake and graphics PDUs. Return
+/// each separately so that the session switches decoders at the right point.
+pub(super) async fn read_session_pdu(
     framed: &mut ironrdp_tokio::TokioFramed<ErasedStream>,
-    cas: Box<ironrdp_connector::connection_activation::ConnectionActivationSequence>,
-) -> Result<Option<(u16, u16, u32)>> {
-    use ironrdp_connector::connection_activation::ConnectionActivationState;
-    use ironrdp_connector::Sequence as _;
-    use ironrdp_connector::Written;
-    use ironrdp_core::WriteBuf;
+    queued: &mut std::vec::IntoIter<Vec<u8>>,
+    io_channel_id: u16,
+) -> std::io::Result<(Action, tokio_util::bytes::Bytes)> {
+    use ironrdp_pdu::mcs::decode_send_data_indication;
 
-    fn finalized(
-        seq: &ironrdp_connector::connection_activation::ConnectionActivationSequence,
-    ) -> Option<(u16, u16, u32)> {
-        if let ConnectionActivationState::Finalized {
-            desktop_size, share_id, ..
-        } = seq.connection_activation_state()
-        {
-            Some((desktop_size.width, desktop_size.height, share_id))
-        } else {
-            None
-        }
+    if let Some(packet) = queued.next() {
+        return Ok((Action::X224, packet.into()));
     }
 
-    /// Advance the sequence by one input PDU, writing any response.
-    ///
-    /// `ConnectionActivationSequence::step` uses `mem::take` on its state —
-    /// a decode failure leaves the sequence permanently Consumed. So every
-    /// input is first probed on a throwaway clone; only a successful decode
-    /// is committed to the real sequence.
-    async fn step_and_write(
-        framed: &mut ironrdp_tokio::TokioFramed<ErasedStream>,
-        seq: &mut ironrdp_connector::connection_activation::ConnectionActivationSequence,
-        buf: &mut ironrdp_core::WriteBuf,
-        input: &[u8],
-    ) -> Result<()> {
-        buf.clear();
-        let mut probe = seq.clone();
-        let written: Written = probe
-            .step(input, None, buf)
-            .map_err(|e| anyhow::anyhow!("reactivation step failed: {}", e))?;
-        *seq = probe;
-        if let Some(len) = written.size() {
-            debug_assert_eq!(buf.filled_len(), len);
-            framed
-                .write_all(buf.filled())
-                .await
-                .map_err(|e| anyhow::anyhow!("reactivation write failed: {}", e))?;
+    let (action, packet) = framed.read_pdu().await?;
+    let nonstandard_length = action == Action::X224
+        && decode_send_data_indication(&packet).is_ok_and(|ctx| {
+            ctx.channel_id == io_channel_id
+                && share_control_length(ctx.user_data).is_some_and(|len| len != ctx.user_data.len())
+        });
+    if nonstandard_length {
+        // The same helper also repairs an overstated length from legacy servers.
+        *queued = split_concatenated_share_control(&packet).into_iter();
+        if let Some(first) = queued.next() {
+            return Ok((action, first.into()));
         }
-        Ok(())
     }
+    Ok((action, packet.freeze()))
+}
 
-    let mut seq = *cas;
-    let mut buf = WriteBuf::new();
-    loop {
-        if let Some(result) = finalized(&seq) {
-            return Ok(Some(result));
+/// Ordinary graphics, pointer, and virtual channel traffic continues to use the
+/// active stage even while the connector waits for the server's FontMap.
+fn is_activation_pdu(action: Action, packet: &[u8], io_channel_id: u16) -> bool {
+    use ironrdp_pdu::mcs::decode_send_data_indication;
+    use ironrdp_pdu::rdp::headers::{decode_share_data, ShareDataPduType};
+
+    if action == Action::FastPath {
+        return false;
+    }
+    let Ok(ctx) = decode_send_data_indication(packet) else {
+        return true;
+    };
+    if ctx.channel_id != io_channel_id {
+        return false;
+    }
+    match decode_share_data(ctx) {
+        Ok(data) => matches!(
+            data.pdu.share_header_type(),
+            ShareDataPduType::Synchronize
+                | ShareDataPduType::Control
+                | ShareDataPduType::FontMap
+                | ShareDataPduType::MonitorLayoutPdu
+                | ShareDataPduType::SetErrorInfoPdu
+        ),
+        Err(_) => true, // DemandActive, DeactivateAll, redirection, or an invalid control PDU.
+    }
+}
+
+enum ReactivationStep {
+    AwaitInput,
+    DesktopChanged {
+        width: u16,
+        height: u16,
+        share_id: u32,
+        chunk_size: usize,
+    },
+    Complete {
+        refresh_rect_support: bool,
+        suppress_output_support: bool,
+    },
+}
+
+fn advance_reactivation(
+    seq: &mut ConnectionActivationSequence,
+    packet: &[u8],
+    response: &mut WriteBuf,
+) -> Result<ReactivationStep> {
+    let waiting_for_demand = matches!(
+        seq.connection_activation_state(),
+        ConnectionActivationState::CapabilitiesExchange
+    );
+    seq.step(packet, None, response)?;
+    while !seq.state().is_terminal() && seq.next_pdu_hint().is_none() {
+        seq.step_no_input(response)?;
+    }
+    match seq.connection_activation_state() {
+        ConnectionActivationState::ConnectionFinalization {
+            desktop_size,
+            share_id,
+            static_channel_chunk_size,
+            ..
+        } if waiting_for_demand => Ok(ReactivationStep::DesktopChanged {
+            width: desktop_size.width,
+            height: desktop_size.height,
+            share_id,
+            chunk_size: static_channel_chunk_size,
+        }),
+        ConnectionActivationState::Finalized {
+            refresh_rect_support,
+            suppress_output_support,
+            ..
+        } => Ok(ReactivationStep::Complete {
+            refresh_rect_support,
+            suppress_output_support,
+        }),
+        ConnectionActivationState::Redirected { .. } => {
+            anyhow::bail!("server redirected the session during RDP reactivation")
         }
-
-        if let Some(hint) = seq.next_pdu_hint() {
-            let pdu = framed
-                .read_by_hint(hint)
-                .await
-                .map_err(|e| anyhow::anyhow!("reactivation read failed: {}", e))?;
-
-            if is_mcs_disconnect_ultimatum(&pdu) {
-                tracing::info!("RDP reactivation: server sent Disconnect Provider Ultimatum");
-                return Ok(None);
-            }
-
-            if let Err(e) = step_and_write(framed, &mut seq, &mut buf, &pdu).await {
-                // Decode failed — dump the raw PDU for diagnosis and retry
-                // with split sub-PDUs (legacy server concatenation workaround,
-                // same as the main session loop).
-                tracing::warn!(
-                    "RDP reactivation: PDU decode failed ({}); raw PDU ({} bytes): {:02x?}",
-                    e,
-                    pdu.len(),
-                    &pdu[..pdu.len().min(160)]
-                );
-                let sub_pdus = split_concatenated_share_control(&pdu);
-                let mut any_ok = false;
-                let mut last_err = e;
-                for sub in &sub_pdus {
-                    match step_and_write(framed, &mut seq, &mut buf, sub).await {
-                        Ok(()) => {
-                            any_ok = true;
-                            if finalized(&seq).is_some() {
-                                break;
-                            }
-                        }
-                        Err(e2) => {
-                            last_err = e2;
-                            break;
-                        }
-                    }
-                }
-                if !any_ok {
-                    return Err(last_err);
-                }
-            }
-        } else {
-            buf.clear();
-            let written: Written = seq
-                .step_no_input(&mut buf)
-                .map_err(|e| anyhow::anyhow!("reactivation step (no input) failed: {}", e))?;
-            if let Some(len) = written.size() {
-                debug_assert_eq!(buf.filled_len(), len);
-                framed
-                    .write_all(buf.filled())
-                    .await
-                    .map_err(|e| anyhow::anyhow!("reactivation write failed: {}", e))?;
-            }
-        }
+        _ => Ok(ReactivationStep::AwaitInput),
     }
 }
 
@@ -854,7 +781,7 @@ struct InputRoute {
 /// (via `encode_resize`).
 fn map_input_to_outputs(
     route: InputRoute,
-    enable_server_pointer: bool,
+    _enable_server_pointer: bool,
     active_stage: &mut ActiveStage,
     image: &mut DecodedImage,
     cmd: InputCommand,
@@ -904,6 +831,15 @@ fn is_mcs_disconnect_ultimatum(pdu: &[u8]) -> bool {
     pdu.len() >= 8 && pdu[0] == 3 && pdu[5] == 0xF0 && pdu[7] == 0x21
 }
 
+/// Length of a version 1 Share Control PDU (or a version 0 Server Redirection).
+fn share_control_length(data: &[u8]) -> Option<usize> {
+    let [lo, hi, 0x11 | 0x13 | 0x16 | 0x17 | 0x0a, 0, _, _, ..] = data else {
+        return None;
+    };
+    let len = usize::from(u16::from_le_bytes([*lo, *hi]));
+    (len >= 6).then_some(len)
+}
+
 /// Split concatenated ShareControl PDUs from a single MCS SendDataIndication.
 ///
 /// Windows Server 2025+ concatenates multiple ShareControl PDUs inside one MCS
@@ -923,11 +859,19 @@ fn split_concatenated_share_control(frame: &[u8]) -> Vec<Vec<u8>> {
     }
 
     // Debug: log first 20 bytes to understand frame structure
-    tracing::debug!("RDP split: frame_len={}, first_bytes={:02x?}", frame.len(), &frame[..20.min(frame.len())]);
+    tracing::debug!(
+        "RDP split: frame_len={}, first_bytes={:02x?}",
+        frame.len(),
+        &frame[..20.min(frame.len())]
+    );
 
     // Verify TPKT version and X.224 Data TPDU
     if frame[0] != 3 || frame[5] != 0xF0 {
-        tracing::debug!("RDP split: not TPKT/X.224 frame, frame[0]={:#04x}, frame[5]={:#04x}", frame[0], frame[5]);
+        tracing::debug!(
+            "RDP split: not TPKT/X.224 frame, frame[0]={:#04x}, frame[5]={:#04x}",
+            frame[0],
+            frame[5]
+        );
         return vec![frame.to_vec()];
     }
 
@@ -992,15 +936,17 @@ fn split_concatenated_share_control(frame: &[u8]) -> Vec<Vec<u8>> {
     let mut offset = 0;
     while offset < user_data.len() {
         let remaining = &user_data[offset..];
-        if remaining.len() < 6 {
+        // VirtualBox VRDP can declare just the headers of a Font Map (18
+        // bytes), followed by its 8-byte body. Only split at a real next header.
+        let Some(total_length) = share_control_length(remaining).filter(|&len| {
+            remaining
+                .get(len..)
+                .and_then(share_control_length)
+                .is_some()
+        }) else {
             sub_pdus.push(remaining);
             break;
-        }
-        let total_length = u16::from_le_bytes([remaining[0], remaining[1]]) as usize;
-        if total_length < 6 || total_length > remaining.len() {
-            sub_pdus.push(remaining);
-            break;
-        }
+        };
         sub_pdus.push(&remaining[..total_length]);
         offset += total_length;
     }
@@ -1042,7 +988,7 @@ fn split_concatenated_share_control(frame: &[u8]) -> Vec<Vec<u8>> {
         new_frame.push(frame_header[1]); // reserved
         new_frame.push((tpkt_total >> 8) as u8); // length high
         new_frame.push((tpkt_total & 0xFF) as u8); // length low
-        // X.224 Data TPDU
+                                                   // X.224 Data TPDU
         new_frame.extend_from_slice(&frame_header[4..7]);
         // MCS header (type + initiator + channel + priority)
         new_frame.extend_from_slice(mcs_header);
@@ -1055,4 +1001,138 @@ fn split_concatenated_share_control(frame: &[u8]) -> Vec<Vec<u8>> {
     }
 
     result
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::{Instant, PendingResize};
+
+    fn encoded(width: u32, height: u32) -> Option<Result<(u32, u32), &'static str>> {
+        Some(Ok((width, height)))
+    }
+
+    #[test]
+    fn initial_resize_survives_delayed_display_control_negotiation() {
+        let mut resize = PendingResize::default();
+        let now = Instant::now();
+        resize.request(1600, 900);
+        for _ in 0..3 {
+            assert_eq!(resize.encode(now, |_, _| None::<Result<(), ()>>), None);
+            assert!(
+                resize.retry_at.is_none(),
+                "unsupported channels must not arm retries"
+            );
+        }
+        assert_eq!(resize.encode(now, encoded), Some(Ok((1600, 900))));
+        resize.acknowledge(1600, 900);
+        assert!(resize.target.is_none());
+        assert!(resize.retry_at.is_none());
+    }
+
+    #[test]
+    fn ignored_startup_resize_retries_until_acknowledged() {
+        let mut resize = PendingResize::default();
+        let now = Instant::now();
+        resize.request(4092, 2580);
+        assert_eq!(resize.encode(now, encoded), Some(Ok((4092, 2580))));
+        assert_eq!(
+            resize.encode(now, encoded),
+            None,
+            "do not resend on each frame"
+        );
+        let retry = now + PendingResize::RETRY_DELAY;
+        assert_eq!(resize.encode(retry, encoded), Some(Ok((4092, 2580))));
+        resize.acknowledge(4092, 2580);
+        assert_eq!(
+            resize.encode(retry + PendingResize::RETRY_DELAY, encoded),
+            None
+        );
+    }
+
+    #[test]
+    fn unacknowledged_resizes_have_a_bounded_retry_budget() {
+        let mut resize = PendingResize::default();
+        let now = Instant::now();
+        resize.request(1600, 900);
+        for attempt in 0..PendingResize::MAX_ATTEMPTS {
+            let time = now + PendingResize::RETRY_DELAY * u32::from(attempt);
+            assert_eq!(resize.encode(time, encoded), Some(Ok((1600, 900))));
+        }
+        assert!(resize.target.is_none());
+        assert!(resize.retry_at.is_none());
+        assert_eq!(
+            resize.encode(now + PendingResize::RETRY_DELAY * 10, encoded),
+            None
+        );
+    }
+
+    #[test]
+    fn unavailable_channel_disarms_an_elapsed_retry_timer() {
+        let mut resize = PendingResize::default();
+        let now = Instant::now();
+        resize.request(1600, 900);
+        assert_eq!(resize.encode(now, encoded), Some(Ok((1600, 900))));
+        assert_eq!(
+            resize.encode(now + PendingResize::RETRY_DELAY, |_, _| None::<
+                Result<(), ()>,
+            >),
+            None
+        );
+        assert!(resize.retry_at.is_none());
+        assert_eq!(resize.target, Some((1600, 900)));
+    }
+
+    #[test]
+    fn fullscreen_round_trip_replaces_inflight_size_and_ignores_stale_ack() {
+        let mut resize = PendingResize::default();
+        let now = Instant::now();
+        resize.request(1600, 900);
+        resize.request(2560, 1440);
+        assert_eq!(resize.encode(now, encoded), Some(Ok((2560, 1440))));
+        resize.request(1600, 900);
+        resize.acknowledge(2560, 1440);
+        assert_eq!(resize.encode(now, encoded), Some(Ok((1600, 900))));
+        resize.acknowledge(1600, 900);
+        assert!(resize.retry_at.is_none());
+    }
+
+    #[test]
+    fn ready_channel_encodes_both_fullscreen_and_restored_window_sizes() {
+        let mut resize = PendingResize::default();
+        let now = Instant::now();
+        for (width, height) in [(1600, 900), (2560, 1440), (1600, 900)] {
+            resize.request(width, height);
+            assert_eq!(
+                resize.encode(now, encoded),
+                Some(Ok((u32::from(width), u32::from(height))))
+            );
+            resize.acknowledge(width, height);
+            assert!(resize.target.is_none());
+        }
+    }
+
+    #[test]
+    fn encoding_errors_do_not_repeat_on_every_server_frame() {
+        let mut resize = PendingResize::default();
+        let now = Instant::now();
+        resize.request(1600, 900);
+        assert_eq!(
+            resize.encode(now, |_, _| Some(Err::<(), _>("rejected"))),
+            Some(Err("rejected"))
+        );
+        assert_eq!(resize.encode(now, encoded), None);
+        assert!(resize.retry_at.is_none());
+    }
+
+    #[test]
+    fn acknowledgement_uses_the_protocol_adjusted_dimensions() {
+        let mut resize = PendingResize::default();
+        resize.request(1601, 100);
+        assert_eq!(
+            resize.encode(Instant::now(), encoded),
+            Some(Ok((1600, 200)))
+        );
+        resize.acknowledge(1600, 200);
+        assert!(resize.target.is_none());
+    }
 }

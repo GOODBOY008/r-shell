@@ -1,21 +1,35 @@
-mod desktop_frames;
 #[cfg(test)]
 mod acl_tests;
 mod commands;
+mod config_sync;
 mod connection_manager;
+mod cpu_stats;
+mod desktop_frames;
 mod desktop_protocol;
+mod desktop_tcp;
+mod folder_transfer;
+mod forwarding;
 mod ftp_client;
+mod local_pty;
+mod local_shell;
 mod ls_parser;
+mod managed_backup;
+mod managed_keys;
 mod os_detect;
 mod os_keypath;
 mod proxy;
 mod quit_guard;
 mod rdp;
 mod rdp_keymap;
+mod remote_editor;
+mod session_logs;
 mod sftp_client;
 mod sftp_transfer;
 mod socks_proxy;
 mod ssh;
+mod ssh_config;
+mod terminal_stream;
+mod update_sources;
 mod vnc_client;
 mod websocket_server;
 mod x11;
@@ -35,31 +49,6 @@ pub static WEBSOCKET_PORT: AtomicU16 = AtomicU16::new(0);
 /// `get_websocket_endpoint` command, so a foreign local process or a web page
 /// that can reach 127.0.0.1 cannot open or drive sessions (issue #138).
 pub static WEBSOCKET_TOKEN: OnceLock<String> = OnceLock::new();
-
-/// Monotonic resize-event generation per RDP window, for the debounced
-/// remote-resolution sync: a spawned task only acts when its generation is
-/// still the newest one.
-static RDP_RESIZE_GENS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, u64>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-fn next_rdp_resize_gen(connection_id: &str) -> u64 {
-    let mut map = RDP_RESIZE_GENS
-        .lock()
-        .expect("rdp resize gen mutex poisoned");
-    let entry = map.entry(connection_id.to_string()).or_insert(0);
-    *entry += 1;
-    *entry
-}
-
-fn current_rdp_resize_gen(connection_id: &str) -> u64 {
-    RDP_RESIZE_GENS
-        .lock()
-        .expect("rdp resize gen mutex poisoned")
-        .get(connection_id)
-        .copied()
-        .unwrap_or(0)
-}
 
 /// Applies the saved top-left position of the "main" window on startup.
 ///
@@ -138,41 +127,44 @@ fn build_app_menu<F: Fn(&str) -> String>(
             &MenuItem::with_id(
                 app,
                 "quit_app",
-                &t("menuBar.quit"),
+                t("menuBar.quit"),
                 true,
                 Some("CmdOrCtrl+Q"),
             )?,
         ],
     )?;
 
+    // Custom actions are click adapters. Their keyboard bindings belong to
+    // the focused webview router; native accelerators would bypass contexts,
+    // remapping and the shortcut recorder. Standard OS/editing roles remain.
     // ── File menu ─────────────────────────────────────────────────────────────
     let file_menu = Submenu::with_id_and_items(
         app,
         "m_file",
-        &t("menuBar.file"),
+        t("menuBar.file"),
         true,
         &[
             &MenuItem::with_id(
                 app,
                 "new_connection",
-                &t("menuBar.newConnection"),
+                t("menuBar.newConnection"),
                 true,
-                Some("CmdOrCtrl+N"),
+                None::<&str>,
             )?,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(
                 app,
                 "save_connection",
-                &t("menuBar.saveConnection"),
+                t("menuBar.saveFile"),
                 true,
-                Some("CmdOrCtrl+S"),
+                None::<&str>,
             )?,
             &MenuItem::with_id(
                 app,
                 "close_connection",
-                &t("menuBar.closeTab"),
+                t("menuBar.closeTab"),
                 true,
-                Some("CmdOrCtrl+W"),
+                None::<&str>,
             )?,
         ],
     )?;
@@ -187,7 +179,7 @@ fn build_app_menu<F: Fn(&str) -> String>(
     let edit_menu = Submenu::with_id_and_items(
         app,
         "m_edit",
-        &t("menuBar.edit"),
+        t("menuBar.edit"),
         true,
         &[
             &PredefinedMenuItem::undo(app, Some(&t("menuBar.undo")))?,
@@ -199,13 +191,13 @@ fn build_app_menu<F: Fn(&str) -> String>(
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::select_all(app, Some(&t("menuBar.selectAll")))?,
             &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, "find", &t("menuBar.find"), true, Some("CmdOrCtrl+F"))?,
+            &MenuItem::with_id(app, "find", t("menuBar.find"), true, None::<&str>)?,
             &MenuItem::with_id(
                 app,
                 "clear_screen",
-                &t("menuBar.clearScreen"),
+                t("menuBar.clearScreen"),
                 true,
-                Some("CmdOrCtrl+L"),
+                None::<&str>,
             )?,
         ],
     )?;
@@ -214,21 +206,15 @@ fn build_app_menu<F: Fn(&str) -> String>(
     let tools_menu = Submenu::with_id_and_items(
         app,
         "m_tools",
-        &t("menuBar.tools"),
+        t("menuBar.tools"),
         true,
         &[
-            &MenuItem::with_id(
-                app,
-                "settings",
-                &t("menuBar.options"),
-                true,
-                Some("CmdOrCtrl+,"),
-            )?,
+            &MenuItem::with_id(app, "settings", t("menuBar.options"), true, None::<&str>)?,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(
                 app,
                 "check_updates",
-                &t("menuBar.checkForUpdates"),
+                t("menuBar.checkForUpdates"),
                 true,
                 None::<&str>,
             )?,
@@ -239,38 +225,32 @@ fn build_app_menu<F: Fn(&str) -> String>(
     let connection_menu = Submenu::with_id_and_items(
         app,
         "m_connection",
-        &t("menuBar.connection"),
+        t("menuBar.connection"),
         true,
         &[
-            &MenuItem::with_id(
-                app,
-                "new_tab",
-                &t("menuBar.newTab"),
-                true,
-                Some("CmdOrCtrl+T"),
-            )?,
+            &MenuItem::with_id(app, "new_tab", t("menuBar.newTab"), true, None::<&str>)?,
             &MenuItem::with_id(
                 app,
                 "clone_tab",
-                &t("menuBar.duplicateTab"),
-                true,
-                Some("CmdOrCtrl+D"),
-            )?,
-            &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, "next_tab", &t("menuBar.nextTab"), true, None::<&str>)?,
-            &MenuItem::with_id(
-                app,
-                "prev_tab",
-                &t("menuBar.previousTab"),
+                t("menuBar.duplicateTab"),
                 true,
                 None::<&str>,
             )?,
             &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, "reconnect", &t("menuBar.reconnect"), true, Some("F5"))?,
+            &MenuItem::with_id(app, "next_tab", t("menuBar.nextTab"), true, None::<&str>)?,
+            &MenuItem::with_id(
+                app,
+                "prev_tab",
+                t("menuBar.previousTab"),
+                true,
+                None::<&str>,
+            )?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "reconnect", t("menuBar.reconnect"), true, None::<&str>)?,
             &MenuItem::with_id(
                 app,
                 "disconnect",
-                &t("menuBar.disconnect"),
+                t("menuBar.disconnect"),
                 true,
                 None::<&str>,
             )?,
@@ -281,7 +261,7 @@ fn build_app_menu<F: Fn(&str) -> String>(
     let window_menu = Submenu::with_id_and_items(
         app,
         "m_window",
-        &t("menuBar.window"),
+        t("menuBar.window"),
         true,
         &[
             &PredefinedMenuItem::minimize(app, Some(&t("menuBar.minimize")))?,
@@ -319,7 +299,7 @@ fn default_menu_text(key: &str) -> String {
         "menuBar.showAll" => "Show All",
         "menuBar.quit" => "Quit R-Shell",
         "menuBar.newConnection" => "New Connection...",
-        "menuBar.saveConnection" => "Save Connection",
+        "menuBar.saveFile" => "Save File",
         "menuBar.closeTab" => "Close Tab",
         "menuBar.find" => "Find...",
         "menuBar.clearScreen" => "Clear Screen",
@@ -352,6 +332,7 @@ pub fn run() {
 
     // Create connection manager
     let connection_manager = Arc::new(ConnectionManager::new());
+    let local_shells = Arc::new(local_shell::LocalShells::default());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -364,16 +345,17 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
-        // Global shortcuts are registered at runtime from the frontend
-        // (src/lib/keyboard-shortcuts.ts) via the plugin's JS API.
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_positioner::init())
         .setup({
             let connection_manager_clone = connection_manager.clone();
+            let local_shells = local_shells.clone();
             move |app| {
                 // Let the connection manager emit SOCKS proxy list changes
                 connection_manager_clone.set_app_handle(app.handle().clone());
+                if session_logs::install(app.handle()).is_err() {
+                    tracing::warn!("SSH session logging is unavailable");
+                }
 
                 // RDP server certificates are pinned TOFU-style (like the SSH
                 // client's known_hosts); the fingerprint store lives in the
@@ -390,7 +372,7 @@ pub fn run() {
                 // Register native macOS menu and forward item events to the frontend
                 #[cfg(target_os = "macos")]
                 {
-                    match build_app_menu(&app.handle(), default_menu_text) {
+                    match build_app_menu(app.handle(), default_menu_text) {
                         Ok(menu) => {
                             if let Err(e) = app.set_menu(menu) {
                                 tracing::warn!("Failed to set native menu: {}", e);
@@ -409,7 +391,8 @@ pub fn run() {
 
                 // Start WebSocket server for terminal I/O
                 // Try ports 9001-9010 to avoid conflicts with other instances
-                let ws_server = Arc::new(WebSocketServer::new(connection_manager_clone));
+                let ws_server =
+                    Arc::new(WebSocketServer::new(connection_manager_clone, local_shells));
                 tauri::async_runtime::spawn(async move {
                     if let Err(e) = ws_server.start().await {
                         tracing::error!("WebSocket server error: {}", e);
@@ -427,7 +410,21 @@ pub fn run() {
             }
             let _ = app.emit("menu-action", event.id().0.as_str());
         })
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+            {
+                if let Some(manager) = webview.try_state::<Arc<ConnectionManager>>() {
+                    manager.logins.reset();
+                }
+            }
+        })
         .on_window_event(|window, event| {
+            crate::rdp::clipboard::window_event(window.label(), event);
+            #[cfg(target_os = "macos")]
+            if let tauri::WindowEvent::Focused(focused) = event {
+                crate::rdp::keyboard_capture::window_focus_changed(window.label(), *focused);
+            }
             // macOS close semantics: the red X (and any programmatic close of
             // the main window, e.g. Ctrl+W with no tabs left) hides the
             // window instead of destroying it. Clicking the Dock icon then
@@ -454,7 +451,9 @@ pub fn run() {
                     let app = window.app_handle().clone();
                     let connection_id = connection_id.to_string();
                     tauri::async_runtime::spawn(async move {
-                        let state = app.state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>();
+                        let state = app
+                            .state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>(
+                            );
                         if let Err(e) = state.stop_desktop_native_render(&connection_id).await {
                             tracing::debug!(
                                 "stop_desktop_native_render for {}: {}",
@@ -472,10 +471,32 @@ pub fn run() {
                     return;
                 }
             }
+            #[cfg(not(target_os = "macos"))]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main"
+                    && window
+                        .state::<Arc<local_shell::LocalShells>>()
+                        .active_count()
+                        > 0
+                {
+                    api.prevent_close();
+                    quit_guard::request_quit(window.app_handle());
+                }
+            }
             // Keep the quit guard's dirty/pending registries free of stale
             // window labels (also resolves a pending quit when the last
             // dirty editor is discarded during quit confirmation).
-            if matches!(event, tauri::WindowEvent::Destroyed { .. }) {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                #[cfg(target_os = "macos")]
+                {
+                    let label = window.label().to_string();
+                    let _ = window.app_handle().run_on_main_thread(move || {
+                        crate::rdp::keyboard_capture::release_window(&label);
+                    });
+                }
+                if window.label() == "main" {
+                    window.state::<Arc<ConnectionManager>>().logins.reset();
+                }
                 quit_guard::window_destroyed(window.app_handle(), window.label());
 
                 // Native RDP windows: the softbuffer surface belongs to the
@@ -507,7 +528,9 @@ pub fn run() {
                     let app = window.app_handle().clone();
                     let connection_id = connection_id.to_string();
                     tauri::async_runtime::spawn(async move {
-                        let state = app.state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>();
+                        let state = app
+                            .state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>(
+                            );
                         if let Err(e) = state.stop_desktop_native_render(&connection_id).await {
                             tracing::debug!(
                                 "stop_desktop_native_render for {}: {}",
@@ -520,80 +543,43 @@ pub fn run() {
                         }
                     });
                 }
-
-                // Global shortcuts are registered from the main window's JS
-                // runtime; when that webview is torn down with the window,
-                // its unregisterAll cleanup never runs. The OS hotkeys would
-                // stay registered with handlers pointing at the dead webview
-                // (keystrokes swallowed while the app runs window-less), and
-                // the window recreated by RunEvent::Reopen would then fail
-                // to re-register every accelerator ("already registered"
-                // toast). Unregister everything here so the recreated
-                // window starts from a clean slate. Only the main window
-                // registers global shortcuts today.
-                if window.label() == "main" {
-                    use tauri_plugin_global_shortcut::GlobalShortcutExt;
-                    if let Err(e) = window.app_handle().global_shortcut().unregister_all() {
-                        tracing::warn!(
-                            "Failed to unregister global shortcuts on window destroy: {e}"
-                        );
-                    }
-                }
-            }
-
-            // Native RDP windows: follow the user's window resize — resize
-            // the softbuffer surface (physical pixels) and, debounced, ask
-            // the remote desktop to match (Display Control DVC).
-            if let tauri::WindowEvent::Resized(size) = event {
-                if let Some(connection_id) = window.label().strip_prefix("rdp-") {
-                    let app = window.app_handle().clone();
-                    let connection_id = connection_id.to_string();
-                    let (w, h) = (size.width, size.height);
-
-                    // Surface resize follows every event — cheap and keeps
-                    // blits aligned with the backing store mid-drag.
-                    let cm = app.state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>().inner().clone();
-                    {
-                        let connection_id = connection_id.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = cm.resize_desktop_native_surface(&connection_id, w, h).await;
-                        });
-                    }
-
-                    // Remote resize is debounced: only act after the user
-                    // stops dragging (a DVC resize triggers a server-side
-                    // reactivation, which is expensive).
-                    let gen = next_rdp_resize_gen(&connection_id);
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                        if gen != current_rdp_resize_gen(&connection_id) {
-                            return; // superseded by a newer resize
-                        }
-                        let state = app.state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>();
-                        if let Some(client) = state.get_desktop_connection(&connection_id).await {
-                            let mut c = client.write().await;
-                            let _ = c.resize(w.min(u16::MAX as u32) as u16, h.min(u16::MAX as u32) as u16).await;
-                        }
-                    });
-                }
             }
         })
+        .manage(local_shells)
         .manage(connection_manager)
         .manage(quit_guard::QuitGuard::default())
         .manage(commands::PendingUpdate::default())
+        .manage(config_sync::SyncService::default())
         .invoke_handler(tauri::generate_handler![
+            config_sync::config_sync_status,
+            config_sync::config_sync_test,
+            config_sync::config_sync_configure,
+            config_sync::config_sync_export_storage,
+            config_sync::config_sync_import_storage,
+            config_sync::config_sync_prepare,
+            config_sync::config_sync_commit,
+            config_sync::config_sync_ack,
+            config_sync::config_sync_stage_apply,
+            config_sync::config_sync_recovery,
+            config_sync::config_sync_finish_apply,
             commands::authorize_local_file,
             commands::ssh_connect,
+            commands::preview_ssh_config_import,
             commands::ssh_cancel_connect,
+            commands::ssh_auth_respond,
+            commands::ssh_login_snapshot,
+            commands::ssh_invalidate_login_policy,
             commands::ssh_disconnect,
             commands::get_session_health,
             commands::list_detached_sessions,
             commands::has_detached_session,
             commands::close_detached_session,
             commands::ssh_execute_command,
-            commands::ssh_tab_complete,
+            commands::run_monitor_command,
+            commands::cancel_monitor_command,
             commands::get_system_stats,
             commands::list_files,
+            commands::get_remote_home_dir,
             commands::list_connections,
             commands::sftp_download_file,
             commands::sftp_upload_file,
@@ -620,6 +606,10 @@ pub fn run() {
             commands::get_gpu_stats,
             commands::get_websocket_port,
             commands::get_websocket_endpoint,
+            local_shell::local_shell_start,
+            local_shell::local_shell_close,
+            local_shell::terminal_stream_open,
+            local_shell::terminal_stream_close,
             // Standalone SFTP/FTP commands
             commands::sftp_connect,
             commands::sftp_standalone_disconnect,
@@ -630,6 +620,7 @@ pub fn run() {
             commands::download_remote_file,
             commands::download_remote_file_confined,
             commands::upload_remote_file,
+            commands::transfer_directory,
             commands::cancel_transfer,
             commands::delete_remote_item,
             commands::create_remote_directory,
@@ -650,6 +641,9 @@ pub fn run() {
             commands::desktop_connect,
             commands::desktop_disconnect,
             commands::desktop_send_key,
+            commands::rdp_set_keyboard_capture,
+            commands::rdp_set_audio_muted,
+            commands::rdp_set_clipboard_active,
             commands::desktop_send_pointer,
             commands::desktop_request_frame,
             commands::desktop_set_clipboard,
@@ -665,11 +659,38 @@ pub fn run() {
             commands::editor_dirty_changed,
             commands::credential_seal,
             commands::credential_open,
+            commands::backup_seal,
+            managed_backup::managed_backup_export,
+            managed_backup::managed_backup_stage,
+            managed_backup::managed_backup_commit,
+            managed_backup::managed_backup_recovery,
+            managed_backup::managed_backup_finish,
+            commands::backup_open,
+            commands::custom_font_list,
+            commands::custom_font_migration_complete,
+            commands::custom_font_read,
+            commands::custom_font_store,
+            commands::custom_font_migrate,
+            commands::custom_font_delete,
+            managed_keys::managed_key_list,
+            managed_keys::managed_key_inspect,
+            managed_keys::managed_key_import,
+            managed_keys::managed_key_update,
+            managed_keys::managed_key_delete,
+            session_logs::ssh_session_log_settings,
+            session_logs::open_ssh_session_logs,
+            commands::list_ssh_key_passphrases,
+            commands::forget_ssh_key_passphrase,
             // In-app updater (channel endpoints + Homebrew detection)
             commands::get_update_context,
             commands::updater_check,
             commands::updater_download_and_install,
             // SOCKS proxy (Dynamic port forwarding) commands
+            commands::start_forward,
+            commands::stop_forward,
+            commands::stop_forwards_for_session,
+            commands::list_forwards,
+            commands::get_forward_details,
             commands::start_socks_proxy,
             commands::stop_socks_proxy,
             commands::list_socks_proxies,
@@ -696,6 +717,14 @@ pub fn run() {
                 #[cfg(not(target_os = "macos"))]
                 let _ = api;
             }
+            tauri::RunEvent::Exit => {
+                crate::rdp::clipboard::shutdown();
+                if let Some(logs) = app.try_state::<session_logs::SessionLogs>() {
+                    tauri::async_runtime::block_on(logs.shutdown());
+                }
+                let shells = app.state::<Arc<local_shell::LocalShells>>();
+                tauri::async_runtime::block_on(shells.shutdown());
+            }
             // Dock icon clicked while no window is visible (macOS): the main
             // window usually still exists but hidden (close-to-hide above) —
             // show the SAME webview so terminals and scrollback come back
@@ -713,91 +742,11 @@ pub fn run() {
                     let _ = main.set_focus();
                 } else if let Some(window_config) = app.config().app.windows.first() {
                     let builder = tauri::WebviewWindowBuilder::from_config(app, window_config);
-                    if let Err(e) = builder.map_err(tauri::Error::from).and_then(|b| b.build()) {
+                    if let Err(e) = builder.and_then(|b| b.build()) {
                         tracing::warn!("Failed to recreate main window: {e}");
                     }
                 }
             }
             _ => {}
         });
-}
-
-#[cfg(test)]
-mod shortcut_accelerator_tests {
-    use std::str::FromStr;
-    use tauri_plugin_global_shortcut::Shortcut;
-
-    /// Every accelerator string the frontend can emit (toAccelerator in
-    /// src/lib/keyboard-shortcuts.ts) must parse on all platforms; the plugin
-    /// rejects unparseable registrations at runtime.
-    #[test]
-    fn frontend_accelerators_parse() {
-        let mut accelerators: Vec<String> = vec![
-            // Default app/layout/split shortcuts
-            "CommandOrControl+N".to_string(),
-            "CommandOrControl+W".to_string(),
-            "CommandOrControl+Tab".to_string(),
-            "CommandOrControl+Shift+Tab".to_string(),
-            "CommandOrControl+B".to_string(),
-            "CommandOrControl+J".to_string(),
-            "CommandOrControl+M".to_string(),
-            "CommandOrControl+Z".to_string(),
-            "CommandOrControl+Backslash".to_string(),
-            "CommandOrControl+Shift+Backslash".to_string(),
-        ];
-        for i in 1..=9 {
-            accelerators.push(format!("CommandOrControl+{i}"));
-        }
-
-        // Named keys and symbols that customizable bindings can produce
-        let keys = [
-            "Escape",
-            "Enter",
-            "Space",
-            "Backspace",
-            "Delete",
-            "Insert",
-            "PageUp",
-            "PageDown",
-            "Home",
-            "End",
-            "ArrowUp",
-            "ArrowDown",
-            "ArrowLeft",
-            "ArrowRight",
-            "Pause",
-            "CapsLock",
-            "PrintScreen",
-            "ScrollLock",
-            "NumLock",
-            "F1",
-            "F5",
-            "F13",
-            "F24",
-            "Backquote",
-            "BracketLeft",
-            "BracketRight",
-            "Comma",
-            "Equal",
-            "Minus",
-            "Period",
-            "Quote",
-            "Semicolon",
-            "Slash",
-            "1",
-            "9",
-            "0",
-        ];
-        for key in keys {
-            accelerators.push(format!("CommandOrControl+{key}"));
-            accelerators.push(format!("Option+Shift+{key}"));
-        }
-
-        for accelerator in accelerators {
-            assert!(
-                Shortcut::from_str(&accelerator).is_ok(),
-                "accelerator failed to parse: {accelerator}"
-            );
-        }
-    }
 }

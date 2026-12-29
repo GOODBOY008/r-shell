@@ -22,10 +22,10 @@ export function getSavedTheme(): ThemeMode {
   try {
     const settings = localStorage.getItem('sshClientSettings');
     if (settings) {
-      const parsed = JSON.parse(settings);
-      if (parsed.theme === 'dark' || parsed.theme === 'light' || parsed.theme === 'auto') {
-        return parsed.theme;
-      }
+      const parsed: unknown = JSON.parse(settings);
+      if (!parsed || typeof parsed !== 'object' || !('theme' in parsed)) return 'auto';
+      const { theme } = parsed;
+      if (theme === 'dark' || theme === 'light' || theme === 'auto') return theme;
     }
   } catch {
     // Ignore invalid JSON in localStorage

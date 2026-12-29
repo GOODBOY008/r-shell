@@ -63,7 +63,7 @@ describe('host-key policy from Settings', () => {
   });
 });
 
-describe('sshConnect (changed host key → user decision → accept-new retry)', () => {
+describe('sshConnect (decisions stay on the original native task)', () => {
   beforeEach(() => {
     invoke.mockReset();
   });
@@ -72,7 +72,7 @@ describe('sshConnect (changed host key → user decision → accept-new retry)',
     invoke.mockResolvedValueOnce({ success: true });
     await expect(sshConnect(request)).resolves.toEqual({ success: true });
     expect(invoke).toHaveBeenCalledTimes(1);
-    expect(invoke).toHaveBeenCalledWith('ssh_connect', { request });
+    expect(invoke).toHaveBeenCalledWith('ssh_connect', { request: expect.objectContaining({ ...request, attempt_id: expect.any(String), auth_responses: [] }) });
   });
 
   it('returns an ordinary failure without asking anyone', async () => {
@@ -86,24 +86,16 @@ describe('sshConnect (changed host key → user decision → accept-new retry)',
     expect(invoke).toHaveBeenCalledTimes(1);
   });
 
-  it('retries once with accept-new when the user trusts the new key', async () => {
-    invoke
-      .mockResolvedValueOnce({ success: false, error: 'HOST KEY CHANGED', host_key_changed: changed })
-      .mockResolvedValueOnce({ success: true });
+  it('never restarts the SSH route on a terminal host key result, even if an SFTP dialog is mounted', async () => {
+    const refusal = { success: false, error: 'HOST KEY CHANGED', host_key_changed: changed };
+    invoke.mockResolvedValueOnce(refusal);
     const unmount = answerWith(true);
     try {
-      await expect(sshConnect(request)).resolves.toEqual({ success: true });
+      await expect(sshConnect(request)).resolves.toEqual(refusal);
     } finally {
       unmount();
     }
-    expect(invoke).toHaveBeenCalledTimes(2);
-    expect(invoke).toHaveBeenLastCalledWith('ssh_connect', {
-      request: {
-        ...request,
-        host_key_policy: 'accept-new',
-        accept_new_for: { host: changed.host, port: changed.port },
-      },
-    });
+    expect(invoke).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the refusal when the user declines', async () => {

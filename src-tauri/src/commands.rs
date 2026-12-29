@@ -1,10 +1,14 @@
 use crate::connection_manager::ConnectionManager;
+use crate::cpu_stats::{parse_cpu_stats, CpuCoreGroup, CpuCoreUsage};
 use crate::ftp_client::FtpConfig;
 use crate::os_detect::{self, OsInfo};
 use crate::os_keypath::resolve_private_key_path;
-use crate::proxy::{ProxyConfig, ProxyType};
-use crate::sftp_client::{FileEntry, FileEntryType, SftpAuthMethod, SftpConfig};
+use crate::proxy::ProxyRequest;
+use crate::sftp_client::{FileEntry, FileEntryType, SftpConfig};
 use crate::sftp_transfer;
+use crate::ssh::auth_prompt;
+use crate::ssh::login::{self, Origin, Policy};
+use crate::ssh::passphrase_store::{PassphraseAttempt, PassphraseStore, SavedKeyPassphrase};
 use crate::ssh::{
     AuthMethod, HostKeyChanged, HostKeyPolicy, SshConfig, TunnelConfig,
     DEFAULT_COMMAND_TIMEOUT_SECS,
@@ -17,9 +21,233 @@ use tauri_plugin_fs::FsExt;
 use tauri_plugin_updater::UpdaterExt;
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct IdentityRequest {
+    #[serde(default)]
+    login_origin: Origin,
+    #[serde(default)]
+    saved_connection_id: Option<String>,
+    #[serde(default)]
+    login_revision: Option<String>,
+    #[serde(default)]
+    reuse_only: bool,
+    #[serde(default)]
+    login_policy: Option<Policy>,
+    #[serde(default)]
+    tunnel_login_policy: Option<Policy>,
+    #[serde(default)]
+    sealed_secrets: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    resume_id: Option<String>,
+    pub identity_files: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_managed_key_id: Option<String>,
+    #[serde(skip)]
+    vault: Option<Result<crate::managed_keys::Vault, String>>,
+    pub identity_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_agent_rsa_sha512: bool,
+    #[serde(default)]
+    pub identities_only: bool,
+    #[serde(default)]
+    pub attempt_id: String,
+    #[serde(default)]
+    pub auth_responses: Vec<crate::ssh::auto_auth::AuthReply>,
+    #[serde(skip)]
+    passphrases: Option<PassphraseAttempt>,
+}
+impl std::fmt::Debug for IdentityRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdentityRequest").finish_non_exhaustive()
+    }
+}
+
+fn build_auth(
+    method: &str,
+    password: Option<String>,
+    key_path: Option<String>,
+    passphrase: Option<String>,
+    identity: &IdentityRequest,
+    endpoint: String,
+) -> Result<AuthMethod, String> {
+    if let Some(id) = &identity.managed_key_id {
+        if method != "publickey" {
+            return Err("MANAGED_KEY_AUTH_METHOD".into());
+        }
+        let vault = identity.vault.clone().ok_or("MANAGED_KEY_STORAGE")??;
+        // Check availability before transport reuse, including dashboard leases.
+        let revision = vault.revision_for_key(id)?;
+        let reply = identity
+            .auth_responses
+            .iter()
+            .rev()
+            .find(|reply| {
+                reply.endpoint == endpoint
+                    && reply.attempt_id.as_ref() == Some(&identity.attempt_id)
+                    && reply.managed_key_id.as_ref() == Some(id)
+                    && reply.key_digest.as_ref() == Some(id)
+            })
+            .cloned();
+        return Ok(AuthMethod::ManagedKey {
+            id: id.clone(),
+            revision,
+            runtime: Some(crate::managed_keys::ManagedAuth::new(
+                vault,
+                identity.attempt_id.clone(),
+                endpoint,
+                reply,
+                identity.passphrases.clone(),
+            )),
+        });
+    }
+    match method {
+        "password" => Ok(AuthMethod::Password {
+            password: password.ok_or("Password required")?,
+        }),
+        "publickey" => {
+            let key_path = resolve_private_key_path(key_path.as_deref())?;
+            if identity.attempt_id.is_empty() {
+                return Ok(AuthMethod::PublicKey {
+                    key_path,
+                    passphrase,
+                });
+            }
+            let files = if key_path.is_empty() {
+                crate::os_keypath::default_key_candidates()
+            } else {
+                vec![key_path]
+            };
+            let mut replies = Vec::new();
+            if let Some(passphrase) = passphrase {
+                for file in &files {
+                    replies.push(crate::ssh::auto_auth::AuthReply {
+                        endpoint: endpoint.clone(),
+                        key_path: file.clone(),
+                        passphrase: Some(passphrase.clone()),
+                        ..Default::default()
+                    });
+                }
+            }
+            replies.extend(
+                identity
+                    .auth_responses
+                    .iter()
+                    .filter(|r| r.endpoint == endpoint)
+                    .cloned(),
+            );
+            Ok(AuthMethod::AutoKey {
+                options: crate::ssh::auto_auth::AutoKeyOptions {
+                    identity_files: Some(files),
+                    identity_agent: Some("none".into()),
+                    prefer_agent_rsa_sha512: false,
+                    identities_only: true,
+                    attempt_id: identity.attempt_id.clone(),
+                    endpoint,
+                    replies,
+                    passphrases: identity.passphrases.clone(),
+                },
+            })
+        }
+        "auto" => Ok(AuthMethod::AutoKey {
+            options: crate::ssh::auto_auth::AutoKeyOptions {
+                identity_files: identity.identity_files.clone(),
+                identity_agent: identity.identity_agent.clone(),
+                prefer_agent_rsa_sha512: identity.prefer_agent_rsa_sha512,
+                identities_only: identity.identities_only,
+                attempt_id: identity.attempt_id.clone(),
+                endpoint,
+                replies: identity.auth_responses.clone(),
+                passphrases: identity.passphrases.clone(),
+            },
+        }),
+        // Never offer a retained password when the profile explicitly
+        // selects server-driven prompts. Password + MFA starts in Password.
+        "keyboard-interactive" => Ok(AuthMethod::KeyboardInteractive),
+        _ => Err("Invalid SSH auth method".into()),
+    }
+}
+
+pub(crate) fn build_jump_chain(
+    hops: &[crate::ssh_config::SshEndpoint],
+    identity: &IdentityRequest,
+) -> Result<Option<TunnelConfig>, String> {
+    if hops.len() > crate::ssh_config::MAX_JUMPS {
+        return Err("ProxyJump exceeds 8 hops".into());
+    }
+    let mut chain = None;
+    for (index, hop) in hops.iter().enumerate() {
+        // The gateway resolves later hops. SSH direct-tcpip carries no family
+        // selector, so reject a reordered or hand-edited route before dialing.
+        if index > 0 && hop.address_family.is_some() {
+            return Err("Only the first SSH jump host can specify an address family".into());
+        }
+        if hop.host.trim().is_empty() || hop.username.trim().is_empty() || hop.port == 0 {
+            return Err(format!(
+                "Jump host {} requires a host, username and valid port",
+                index + 1
+            ));
+        }
+        let hop_identity = IdentityRequest {
+            managed_key_id: hop.managed_key_id.clone(),
+            identity_files: hop.identity_files.clone(),
+            identity_agent: hop.identity_agent.clone(),
+            prefer_agent_rsa_sha512: hop.prefer_agent_rsa_sha512,
+            identities_only: hop.identities_only,
+            ..identity.clone()
+        };
+        let auth_method = build_auth(
+            &hop.auth_method,
+            hop.password.clone(),
+            hop.private_key_path.clone(),
+            hop.passphrase.clone(),
+            &hop_identity,
+            format!(
+                "jump {} {}@{}:{}",
+                index + 1,
+                hop.username,
+                hop.host,
+                hop.port
+            ),
+        )?;
+        chain = Some(TunnelConfig {
+            host: hop.host.clone(),
+            port: hop.port,
+            username: hop.username.clone(),
+            auth_method,
+            via: chain.map(Box::new),
+            options: Some(crate::ssh::JumpConnectionOptions {
+                address_family: hop.address_family,
+                require_known_host_key: hop.require_known_host_key,
+                connect_timeout: hop.connect_timeout,
+                compression: hop.compression,
+                keepalive_interval: if hop.keep_alive && hop.keep_alive_interval > 0 {
+                    Some(hop.keep_alive_interval)
+                } else {
+                    None
+                },
+                keepalive_max: Some(hop.server_alive_count_max),
+            }),
+        });
+    }
+    Ok(chain)
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ConnectRequest {
+    #[serde(flatten)]
+    pub identity: IdentityRequest,
+    pub jump_hosts: Option<Vec<crate::ssh_config::SshEndpoint>>,
     pub connection_id: String,
+    /// Dashboard-only opt-in; normal terminal logins retain their own transport.
+    #[serde(default)]
+    pub reuse_existing: bool,
+    /// Only foreground attempts with a listening window may ask questions.
+    #[serde(default)]
+    pub allow_interaction: bool,
+    #[serde(default)]
+    pub terminal_only: bool,
     pub host: String,
     pub port: u16,
     pub username: String,
@@ -30,6 +258,8 @@ pub struct ConnectRequest {
     /// "strict" (default), "accept-new" (after the user confirmed a changed
     /// key) or "off" (Host Key Verification switched off in Settings).
     pub host_key_policy: Option<String>,
+    #[serde(default)]
+    pub require_known_host_key: bool,
     /// With "accept-new": the endpoint (target or jump host) whose changed
     /// key the user confirmed. Missing means the target.
     pub accept_new_for: Option<AcceptNewFor>,
@@ -43,11 +273,8 @@ pub struct ConnectRequest {
     pub keepalive_interval: Option<u64>,
     pub keepalive_max: Option<u32>,
     /// Proxy options — ignored when `proxy_type` is "none" or missing.
-    pub proxy_type: Option<String>,
-    pub proxy_host: Option<String>,
-    pub proxy_port: Option<u16>,
-    pub proxy_username: Option<String>,
-    pub proxy_password: Option<String>,
+    #[serde(flatten)]
+    pub proxy: ProxyRequest,
     /// SSH tunnel (jump host) options — ignored when `tunnel_enabled` is
     /// false/missing. Legacy callers that omit them connect directly.
     pub tunnel_enabled: Option<bool>,
@@ -82,6 +309,10 @@ pub struct DiskStats {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SystemStats {
     pub cpu_percent: f64,
+    pub cpu_logical_count: Option<usize>,
+    pub cpu_cores: Vec<CpuCoreUsage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpu_core_groups: Vec<CpuCoreGroup>,
     pub memory: MemoryStats,
     pub swap: MemoryStats,
     pub disk: DiskStats,
@@ -98,13 +329,44 @@ pub struct CommandResponse {
 
 /// `ssh_connect` result. Same shape as `CommandResponse` plus the details
 /// of a refused host key, so the UI can offer to trust the new key.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct SshConnectResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_connection_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_attempt_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_hop_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_id: Option<String>,
+    pub needs_reconnect: bool,
+    pub credential_error: bool,
+    pub authentication_started: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_field: Option<String>,
     pub success: bool,
     pub output: Option<String>,
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_key_changed: Option<HostKeyChanged>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_required: Option<crate::ssh::auto_auth::AuthRequired>,
+    pub passphrase_save_failed: bool,
+    pub cancelled: bool,
+    pub needs_input: bool,
+}
+
+// Keep the UI handle at the command boundary. Authentication state also lives in
+// pooled SSH transports and is used by the standalone Windows test binary.
+async fn save_connection_passphrases(
+    app: &tauri::AppHandle,
+    passphrases: PassphraseAttempt,
+) -> bool {
+    let outcome = passphrases.save().await;
+    if outcome.managed_keys_changed {
+        let _ = app.emit("managed-keys-changed", ());
+    }
+    !outcome.failed
 }
 
 /// Endpoint named by an "accept-new" request: the host whose changed key the
@@ -127,12 +389,159 @@ fn parse_host_key_policy(value: Option<&str>, accept_new_for: AcceptNewFor) -> H
 }
 
 #[tauri::command]
+pub async fn preview_ssh_config_import(
+    path: Option<String>,
+) -> Result<crate::ssh_config::ImportPreview, crate::ssh_config::Reason> {
+    tauri::async_runtime::spawn_blocking(move || crate::ssh_config::preview(path))
+        .await
+        .map_err(|e| crate::ssh_config::Reason::PreviewFailed {
+            detail: e.to_string(),
+        })?
+}
+
+fn manual_route(
+    identity: &IdentityRequest,
+    menu: bool,
+    hops: Option<&[crate::ssh_config::SshEndpoint]>,
+    tunnel: Option<bool>,
+) -> bool {
+    identity.login_policy.map_or(menu, |p| p == Policy::Manual)
+        || hops.map_or_else(
+            || tunnel == Some(true) && identity.tunnel_login_policy == Some(Policy::Manual),
+            |hops| hops.iter().any(|h| h.login_policy == Some(Policy::Manual)),
+        )
+}
+
+impl ConnectRequest {
+    /// Resolve storage values only after identifying the effective fields.
+    /// Never reinterpret a typed password based on its shape.
+    fn open_saved(&mut self, open: impl Fn(&str) -> Result<String, String>) -> Result<(), String> {
+        let mut stored = std::mem::take(&mut self.identity.sealed_secrets);
+        let mut read = |field: &str, value: &mut Option<String>| -> Result<(), String> {
+            if let Some(sealed) = stored.remove(field) {
+                if value.is_some() {
+                    return Err(field.into());
+                }
+                *value = Some(open(&sealed).map_err(|_| field.to_owned())?);
+            }
+            Ok(())
+        };
+        match self.auth_method.as_str() {
+            "password" => read("password", &mut self.password)?,
+            "publickey" if self.identity.managed_key_id.is_none() => {
+                read("passphrase", &mut self.passphrase)?
+            }
+            _ => {}
+        }
+        let tunneled = self
+            .jump_hosts
+            .as_ref()
+            .map_or(self.tunnel_enabled == Some(true), |h| !h.is_empty());
+        if !tunneled && matches!(self.proxy.proxy_type.as_deref(), Some("http" | "socks5")) {
+            read("proxyPassword", &mut self.proxy.proxy_password)?;
+        }
+        if let Some(hops) = &mut self.jump_hosts {
+            for (i, hop) in hops.iter_mut().enumerate() {
+                match hop.auth_method.as_str() {
+                    "password" => read(&format!("password.{i}"), &mut hop.password)?,
+                    "publickey" if hop.managed_key_id.is_none() => {
+                        read(&format!("passphrase.{i}"), &mut hop.passphrase)?
+                    }
+                    _ => {}
+                }
+            }
+        } else if tunneled {
+            match self.tunnel_auth_method.as_deref().unwrap_or("password") {
+                "password" => read("tunnelPassword", &mut self.tunnel_password)?,
+                "publickey" if self.identity.tunnel_managed_key_id.is_none() => {
+                    read("tunnelPassphrase", &mut self.tunnel_passphrase)?
+                }
+                _ => {}
+            }
+        }
+        if !stored.is_empty() {
+            return Err("unknown".into());
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
 pub async fn ssh_connect(
-    request: ConnectRequest,
+    app: tauri::AppHandle,
+    mut request: ConnectRequest,
+    webview: tauri::Webview,
+    on_progress: Option<tauri::ipc::JavaScriptChannelId>,
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<SshConnectResponse, String> {
-    let proxy = build_proxy(&request)?;
+    let passphrases = PassphraseAttempt::for_app(&app);
+    request.identity.vault = Some(crate::managed_keys::Vault::for_app(&app));
+    request.identity.passphrases = Some(passphrases.clone());
+    if webview.label() != "main" {
+        return Err("SSH login requires the main window".into());
+    }
+    let background = request.identity.login_origin != Origin::User
+        || !request.allow_interaction
+        || on_progress.is_none()
+        || request.reuse_existing;
+    let manual = request.identity.reuse_only
+        || manual_route(
+            &request.identity,
+            request.terminal_only,
+            request.jump_hosts.as_deref(),
+            request.tunnel_enabled,
+        );
+    let progress: Option<login::Progress> = on_progress.filter(|_| !background).map(|id| {
+        let channel: tauri::ipc::Channel<serde_json::Value> = id.channel_on(webview);
+        Arc::new(move |value| {
+            channel.send(value)?;
+            Ok(())
+        }) as login::Progress
+    });
+    let interactive = request.auth_method == "keyboard-interactive"
+        || request.jump_hosts.as_deref().map_or_else(
+            || {
+                request.tunnel_enabled == Some(true)
+                    && request.tunnel_auth_method.as_deref() == Some("keyboard-interactive")
+            },
+            |hops| {
+                hops.iter()
+                    .any(|hop| hop.auth_method == "keyboard-interactive")
+            },
+        );
+    if background && (manual || interactive) && !request.reuse_existing {
+        return Ok(SshConnectResponse {
+            needs_input: true,
+            ..Default::default()
+        });
+    }
+    let preflight = state
+        .logins
+        .prepare(&request.connection_id, &request.identity.attempt_id)
+        .map_err(|error| error.to_string())?;
+    if let Err(field) = request.open_saved(|sealed| {
+        let key = master_key(dev_master_key_path(&app)?.as_deref())?;
+        open_with_key(&key, sealed, b"")
+    }) {
+        return Ok(SshConnectResponse {
+            credential_error: true,
+            credential_field: Some(field),
+            ..Default::default()
+        });
+    }
+    // SSH approval and key unlock now belong to a live decision only.
+    request.identity.auth_responses.clear();
+    if request.host_key_policy.as_deref() == Some("accept-new") {
+        request.host_key_policy = None;
+    }
+    let attempt_id = request.identity.attempt_id.clone();
+    let resume_id = request.identity.resume_id.clone();
     let tunnel = build_tunnel(&request)?;
+    let proxy = if tunnel.is_some() {
+        None
+    } else {
+        request.proxy.to_config()?
+    };
 
     // Keepalive defaults match the connection dialog UI: enabled at 60 s / 3.
     let keepalive_enabled = request.keepalive_enabled.unwrap_or(true);
@@ -147,16 +556,17 @@ pub async fn ssh_connect(
         None
     };
 
-    let auth_method = match request.auth_method.as_str() {
-        "password" => AuthMethod::Password {
-            password: request.password.ok_or("Password required")?,
-        },
-        "publickey" => AuthMethod::PublicKey {
-            key_path: resolve_private_key_path(request.key_path.as_deref())?,
-            passphrase: request.passphrase,
-        },
-        _ => return Err("Invalid auth method".to_string()),
-    };
+    let auth_method = build_auth(
+        &request.auth_method,
+        request.password,
+        request.key_path,
+        request.passphrase,
+        &request.identity,
+        format!(
+            "target {}@{}:{}",
+            request.username, request.host, request.port
+        ),
+    )?;
 
     let host_key_policy = parse_host_key_policy(
         request.host_key_policy.as_deref(),
@@ -176,60 +586,132 @@ pub async fn ssh_connect(
         proxy,
         tunnel,
         host_key_policy,
+        require_known_host_key: request.require_known_host_key,
         connect_timeout: request.connect_timeout.unwrap_or(3),
         x11: request.x11,
+        terminal_only: request.terminal_only,
     };
 
-    match state
-        .create_connection(request.connection_id.clone(), config)
-        .await
-    {
+    let key = if progress.is_some() && config.tunnel.is_some() {
+        Some(config.reuse_key().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let login = state
+        .logins
+        .begin(
+            &request.connection_id,
+            &attempt_id,
+            login::Route::ssh(&config, manual).profile(
+                request.identity.saved_connection_id.as_deref(),
+                request.identity.login_revision.as_deref(),
+            ),
+            progress,
+            background,
+            key,
+        )
+        .map_err(|e| e.to_string())?;
+    if preflight.cancelled() {
+        return Ok(SshConnectResponse {
+            cancelled: true,
+            ..Default::default()
+        });
+    }
+    let connected = match login.resume(resume_id.as_deref()) {
+        Err(e) => Err(e),
+        Ok(()) => {
+            login
+                .run(state.create_ssh_connection(
+                    request.connection_id.clone(),
+                    config,
+                    request.reuse_existing,
+                    login.sink(),
+                ))
+                .await
+        }
+    };
+    match connected {
         Ok(_) => Ok(SshConnectResponse {
             success: true,
             output: Some(format!("Connected: {}", request.connection_id)),
             error: None,
             host_key_changed: None,
+            auth_required: None,
+            cancelled: false,
+            needs_input: false,
+            passphrase_save_failed: !save_connection_passphrases(&app, passphrases).await,
+            ..Default::default()
         }),
         Err(e) => Ok(SshConnectResponse {
             success: false,
             output: None,
-            error: Some(e.to_string()),
+            error: Some(format!("{e:#}")),
             host_key_changed: e.downcast_ref::<HostKeyChanged>().cloned(),
+            auth_required: e
+                .downcast_ref::<crate::ssh::auto_auth::AuthRequired>()
+                .cloned(),
+            cancelled: login.cancelled() || e.is::<auth_prompt::Cancelled>(),
+            needs_input: e.is::<auth_prompt::NeedsInput>(),
+            busy_connection_id: e.downcast_ref::<login::Busy>().map(|b| b.0.clone()),
+            busy_attempt_id: e.downcast_ref::<login::Busy>().map(|b| b.1.clone()),
+            busy_hop_index: e.downcast_ref::<login::Busy>().map(|b| b.2),
+            authentication_started: login.authentication_started(),
+            needs_reconnect: e.is::<login::Expired>() || login.has_lost_upstream(),
+            resume_id: if e.is::<auth_prompt::Cancelled>()
+                || e.is::<login::Busy>()
+                || e.is::<login::Expired>()
+            {
+                None
+            } else {
+                login.park()
+            },
+            ..Default::default()
         }),
     }
 }
 
-/// Map the proxy request fields into a `ProxyConfig`, or `None` when the
-/// connection should go direct.
-fn build_proxy(request: &ConnectRequest) -> Result<Option<ProxyConfig>, String> {
-    match request.proxy_type.as_deref() {
-        None | Some("none") | Some("") => Ok(None),
-        Some(kind) => {
-            let host = request
-                .proxy_host
-                .clone()
-                .filter(|h| !h.trim().is_empty())
-                .ok_or("Proxy host is required")?;
-            let proxy_type = match kind {
-                "http" => ProxyType::Http,
-                "socks4" => ProxyType::Socks4,
-                "socks5" => ProxyType::Socks5,
-                other => return Err(format!("Invalid proxy type: {other}")),
-            };
-            Ok(Some(ProxyConfig {
-                proxy_type,
-                host,
-                port: request.proxy_port.unwrap_or(8080),
-                username: request.proxy_username.clone(),
-                password: request.proxy_password.clone(),
-            }))
-        }
-    }
+/// A webview can only answer a still-open decision from the same attempt.
+#[tauri::command]
+pub fn ssh_auth_respond(
+    state: State<'_, Arc<ConnectionManager>>,
+    id: String,
+    connection_id: String,
+    attempt_id: String,
+    responses: Vec<String>,
+    cancelled: bool,
+) -> bool {
+    state.logins.respond(
+        &connection_id,
+        &attempt_id,
+        &id,
+        (!cancelled).then_some(responses),
+    )
+}
+
+#[tauri::command]
+pub fn ssh_login_snapshot(
+    state: State<'_, Arc<ConnectionManager>>,
+    connection_id: String,
+    attempt_id: String,
+) -> Option<serde_json::Value> {
+    state.logins.snapshot(&connection_id, &attempt_id)
+}
+
+#[tauri::command]
+pub fn ssh_invalidate_login_policy(
+    state: State<'_, Arc<ConnectionManager>>,
+    saved_connection_id: String,
+    revision: String,
+) {
+    state.logins.invalidate(&saved_connection_id, &revision);
 }
 
 /// Map the tunnel request fields into a `TunnelConfig` (SSH jump host), or
 /// `None` when the tunnel is disabled.
 fn build_tunnel(request: &ConnectRequest) -> Result<Option<TunnelConfig>, String> {
+    if let Some(hops) = &request.jump_hosts {
+        return build_jump_chain(hops, &request.identity);
+    }
     build_tunnel_config(
         request.tunnel_enabled,
         request.tunnel_host.clone(),
@@ -239,13 +721,13 @@ fn build_tunnel(request: &ConnectRequest) -> Result<Option<TunnelConfig>, String
         request.tunnel_password.clone(),
         request.tunnel_key_path.clone(),
         request.tunnel_passphrase.clone(),
+        &request.identity,
     )
 }
 
 /// Shared tunnel-config builder, used by both the SSH and SFTP commands.
 ///
-/// Takes the eight raw request fields rather than a request struct so the two
-/// (otherwise unrelated) connect request types can share it.
+/// Keeps legacy tunnel fields independent of the target and of ProxyJump identities.
 #[allow(clippy::too_many_arguments)]
 fn build_tunnel_config(
     enabled: Option<bool>,
@@ -256,6 +738,7 @@ fn build_tunnel_config(
     password: Option<String>,
     key_path: Option<String>,
     passphrase: Option<String>,
+    identity: &IdentityRequest,
 ) -> Result<Option<TunnelConfig>, String> {
     match enabled {
         Some(true) => {
@@ -265,19 +748,42 @@ fn build_tunnel_config(
             let username = username
                 .filter(|u| !u.trim().is_empty())
                 .ok_or("SSH tunnel username is required")?;
-            let auth_method = match auth_method.as_deref() {
-                None | Some("password") => AuthMethod::Password {
-                    password: password.unwrap_or_default(),
-                },
-                Some("publickey") => AuthMethod::PublicKey {
-                    key_path: key_path.ok_or("SSH tunnel key path required")?,
+            let method = auth_method.as_deref().unwrap_or("password");
+            if !matches!(method, "publickey" | "password" | "keyboard-interactive") {
+                return Err(format!("Invalid SSH tunnel auth method: {method:?}"));
+            }
+            if method == "publickey"
+                && key_path.is_none()
+                && identity.tunnel_managed_key_id.is_none()
+            {
+                return Err("SSH tunnel key path required".into());
+            }
+            let hop_identity = IdentityRequest {
+                managed_key_id: identity.tunnel_managed_key_id.clone(),
+                ..identity.clone()
+            };
+            // Legacy tunnel callers without a UI attempt keep deferred path lookup.
+            let auth_method = if method == "publickey"
+                && hop_identity.managed_key_id.is_none()
+                && identity.attempt_id.is_empty()
+            {
+                AuthMethod::PublicKey {
+                    key_path: key_path.unwrap_or_default(),
                     passphrase,
-                },
-                other => {
-                    return Err(format!("Invalid SSH tunnel auth method: {other:?}"));
                 }
+            } else {
+                build_auth(
+                    method,
+                    Some(password.unwrap_or_default()),
+                    key_path,
+                    passphrase,
+                    &hop_identity,
+                    format!("jump 1 {username}@{host}:{}", port.unwrap_or(22)),
+                )?
             };
             Ok(Some(TunnelConfig {
+                via: None,
+                options: None,
                 host,
                 port: port.unwrap_or(22),
                 username,
@@ -288,12 +794,17 @@ fn build_tunnel_config(
     }
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn ssh_cancel_connect(
     connection_id: String,
+    attempt_id: Option<String>,
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<CommandResponse, String> {
-    if state.cancel_pending_connection(&connection_id).await {
+    let cancelled = match attempt_id {
+        Some(id) => state.logins.cancel(&connection_id, &id),
+        None => state.cancel_pending_connection(&connection_id).await,
+    };
+    if cancelled {
         Ok(CommandResponse {
             success: true,
             output: Some("Connection cancelled".to_string()),
@@ -308,7 +819,7 @@ pub async fn ssh_cancel_connect(
     }
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn ssh_disconnect(
     connection_id: String,
     state: State<'_, Arc<ConnectionManager>>,
@@ -347,7 +858,7 @@ pub async fn list_detached_sessions(
 }
 
 /// Check whether a connection currently has a detached session.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn has_detached_session(
     connection_id: String,
     state: State<'_, Arc<ConnectionManager>>,
@@ -356,7 +867,7 @@ pub async fn has_detached_session(
 }
 
 /// Terminate a detached background session (PTY + SSH connection).
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn close_detached_session(
     connection_id: String,
     state: State<'_, Arc<ConnectionManager>>,
@@ -414,6 +925,39 @@ pub async fn ssh_execute_command(
             })
         }
     }
+}
+
+#[tauri::command]
+pub async fn run_monitor_command(
+    connection_id: String,
+    run_id: String,
+    command: String,
+    timeout_ms: u64,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<crate::ssh::monitor::MonitorResult, String> {
+    if command.trim().is_empty()
+        || command.len() > 64 * 1024
+        || run_id.is_empty()
+        || run_id.len() > 128
+        || !(1000..=60000).contains(&timeout_ms)
+    {
+        return Err("Invalid monitor command parameters".into());
+    }
+    let (client, job) = state.start_monitor_job(&connection_id, &run_id).await?;
+    Ok(crate::ssh::monitor::execute(client, job, &command, timeout_ms).await)
+}
+
+#[tauri::command]
+pub async fn cancel_monitor_command(
+    connection_id: String,
+    run_id: String,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<(), String> {
+    if run_id.is_empty() || run_id.len() > 128 {
+        return Err("Invalid monitor run id".into());
+    }
+    state.monitor_jobs.cancel(&connection_id, &run_id);
+    Ok(())
 }
 
 // Helper function to transform interactive commands to batch mode
@@ -497,14 +1041,16 @@ pub async fn get_system_stats(
     // Detect OS for distro-aware commands
     let os_info = get_os_info(&connection_id, &client, state.inner()).await;
 
-    // CPU usage (percentage)
+    // Aggregate and logical-CPU usage share the same sampling window/request.
     let cpu_cmd = os_info.cpu_cmd();
-    let cpu_percent = client
+    let cpu_output = client
         .execute_command(cpu_cmd)
         .await
-        .ok()
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .unwrap_or(0.0);
+        .map_err(|error| format!("Failed to sample CPU usage: {error}"))?;
+    let cpu = parse_cpu_stats(&cpu_output);
+    let cpu_percent = cpu
+        .percent
+        .ok_or_else(|| "CPU usage unavailable".to_string())?;
 
     // Memory stats (in MB)
     let mem_cmd = os_info.memory_cmd();
@@ -531,9 +1077,9 @@ pub async fn get_system_stats(
     // Disk stats for root filesystem
     let disk_cmd = os_info.disk_cmd();
     let disk_output = client.execute_command(disk_cmd).await.unwrap_or_default();
-    let disk_parts: Vec<&str> = disk_output.trim().split_whitespace().collect();
+    let disk_parts: Vec<&str> = disk_output.split_whitespace().collect();
     let disk = DiskStats {
-        total: disk_parts.get(0).unwrap_or(&"0").to_string(),
+        total: disk_parts.first().unwrap_or(&"0").to_string(),
         used: disk_parts.get(1).unwrap_or(&"0").to_string(),
         available: disk_parts.get(2).unwrap_or(&"0").to_string(),
         use_percent: disk_parts
@@ -561,6 +1107,9 @@ pub async fn get_system_stats(
 
     Ok(SystemStats {
         cpu_percent,
+        cpu_logical_count: cpu.logical_count,
+        cpu_cores: cpu.cores,
+        cpu_core_groups: cpu.core_groups,
         memory,
         swap,
         disk,
@@ -599,6 +1148,66 @@ pub async fn list_files(
         .collect::<Vec<_>>();
 
     Ok(entries)
+}
+
+/// Resolve the session user's home directory on the remote host.
+///
+/// The file browser used to hard-code `/home`, which is wrong for any host
+/// whose user home lives elsewhere (macOS, BSD, `/root`, containers). SFTP's
+/// `canonicalize(".")` resolves the server-side default directory without
+/// assuming a shell, so it is the primary source for SFTP/SSH. An SSH
+/// connection falls back to `$HOME` when the server has no SFTP subsystem.
+#[tauri::command]
+pub async fn get_remote_home_dir(
+    connection_id: String,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<String, String> {
+    let connection_type = state.get_connection_type(&connection_id).await;
+
+    match connection_type.as_deref() {
+        Some("SFTP") => {
+            let sftp_map = state.get_sftp_connection().await;
+            let connections = sftp_map.read().await;
+            let client = connections
+                .get(&connection_id)
+                .ok_or("SFTP connection not found")?;
+            let sftp = client.sftp_session().map_err(|e| e.to_string())?;
+            let path = sftp.canonicalize(".").await.map_err(|e| e.to_string())?;
+            Ok(path)
+        }
+        // FTP has no per-user home concept in this client; stay at the root.
+        Some("FTP") => Ok("/".to_string()),
+        None | Some("SSH") => {
+            let connection = state
+                .get_connection(&connection_id)
+                .await
+                .ok_or("Connection not found")?;
+            let client = connection.read().await;
+
+            // Prefer the SFTP default directory: it is shell-independent and
+            // matches what an `sftp` client lands on.
+            if let Ok(sftp) = client.open_sftp_session().await {
+                if let Ok(path) = sftp.canonicalize(".").await {
+                    if path.starts_with('/') {
+                        return Ok(path);
+                    }
+                }
+            }
+
+            // No SFTP subsystem — fall back to the login shell's $HOME.
+            let output = client
+                .execute_command(r#"printf '%s' "$HOME""#)
+                .await
+                .map_err(|e| e.to_string())?;
+            let home = output.trim();
+            if home.starts_with('/') {
+                Ok(home.to_string())
+            } else {
+                Err("Unable to resolve remote home directory".to_string())
+            }
+        }
+        Some(other) => Err(format!("Unsupported protocol: {}", other)),
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -754,13 +1363,6 @@ fn canonicalize_for_scope(path: &std::path::Path) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
-/// Escape a path for use inside a POSIX single-quoted shell argument.
-/// Single quotes cannot appear inside a single-quoted string, so we end the
-/// quote, emit the escaped quote, and reopen the quote: `'` → `'\''`.
-fn shell_escape_single_quoted(path: &str) -> String {
-    path.replace('\'', "'\\''")
-}
-
 /// Deadline for user-initiated reads that legitimately take minutes: a grep
 /// over a large log tree, a `du` across log sources, opening a big text file
 /// in the editor. Monitoring polls keep the shorter default via
@@ -814,7 +1416,7 @@ pub async fn create_directory(
         .ok_or("Connection not found")?;
 
     let client = connection.read().await;
-    let command = format!("mkdir -p '{}'", shell_escape_single_quoted(&path));
+    let command = exact_remote_path_command("mkdir -p", &path);
 
     match client.execute_command(&command).await {
         Ok(_) => Ok(true),
@@ -835,11 +1437,8 @@ pub async fn delete_file(
         .ok_or("Connection not found")?;
 
     let client = connection.read().await;
-    let command = if is_directory {
-        format!("rm -rf '{}'", shell_escape_single_quoted(&path))
-    } else {
-        format!("rm -f '{}'", shell_escape_single_quoted(&path))
-    };
+    let operation = if is_directory { "rm -rf" } else { "rm -f" };
+    let command = exact_remote_path_command(operation, &path);
 
     match client.execute_command(&command).await {
         Ok(_) => Ok(true),
@@ -860,11 +1459,7 @@ pub async fn rename_file(
         .ok_or("Connection not found")?;
 
     let client = connection.read().await;
-    let command = format!(
-        "mv '{}' '{}'",
-        shell_escape_single_quoted(&old_path),
-        shell_escape_single_quoted(&new_path)
-    );
+    let command = exact_remote_file_command("mv", &old_path, &new_path);
 
     match client.execute_command(&command).await {
         Ok(_) => Ok(true),
@@ -879,6 +1474,12 @@ pub async fn create_file(
     content: String,
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<bool, String> {
+    if crate::remote_editor::write_file(&state, &connection_id, &path, content.as_bytes())
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(true);
+    }
     let connection = state
         .get_connection(&connection_id)
         .await
@@ -902,13 +1503,19 @@ pub async fn read_file_content(
     path: String,
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<String, String> {
+    if let Some(bytes) = crate::remote_editor::read_file(&state, &connection_id, &path)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return crate::remote_editor::decode_text(bytes).map_err(|error| error.to_string());
+    }
     let connection = state
         .get_connection(&connection_id)
         .await
         .ok_or("Connection not found")?;
 
     let client = connection.read().await;
-    let command = format!("cat '{}'", shell_escape_single_quoted(&path));
+    let command = exact_remote_path_command("cat", &path);
 
     // The editor opens arbitrary text files; a large one streams for a while
     // and must not die at the 60 s monitoring deadline.
@@ -937,6 +1544,16 @@ pub async fn read_remote_file_base64(
     path: String,
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<Base64FileResponse, String> {
+    if let Some(bytes) = crate::remote_editor::read_file(&state, &connection_id, &path)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(Base64FileResponse {
+            size: bytes.len() as u64,
+            data: BASE64.encode(&bytes),
+            mime_type: editor_mime_type(&path).to_string(),
+        });
+    }
     let connection = state
         .get_connection(&connection_id)
         .await
@@ -945,11 +1562,7 @@ pub async fn read_remote_file_base64(
     let client = connection.read().await;
 
     // Refuse very large files to avoid memory / performance issues
-    let size_cmd = format!(
-        "stat -c '%s' '{}' 2>/dev/null || stat -f '%z' '{}'",
-        shell_escape_single_quoted(&path),
-        shell_escape_single_quoted(&path)
-    );
+    let size_cmd = remote_file_size_command(&path);
     let size_str = client
         .execute_command(&size_cmd)
         .await
@@ -965,21 +1578,22 @@ pub async fn read_remote_file_base64(
     }
 
     // Read raw bytes via `cat` then base64-encode on the remote side.
-    // `base64 -w0` (GNU) disables line wrapping; on macOS `base64` wraps by default,
-    // so we pipe through `tr -d '\n'` as a portable fallback.
-    let b64_cmd = format!(
-        "base64 -w0 '{}' 2>/dev/null || base64 '{}' | tr -d '\\n'",
-        shell_escape_single_quoted(&path),
-        shell_escape_single_quoted(&path)
-    );
+    let b64_cmd = remote_base64_command(&path);
     let b64_data = client
         .execute_command_with_timeout(&b64_cmd, base64_transfer_deadline(file_size))
         .await
         .map_err(|e| e.to_string())?;
 
-    // Infer MIME type from extension
+    Ok(Base64FileResponse {
+        data: b64_data.trim().to_string(),
+        size: file_size,
+        mime_type: editor_mime_type(&path).to_string(),
+    })
+}
+
+fn editor_mime_type(path: &str) -> &'static str {
     let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
-    let mime = match ext.as_str() {
+    match ext.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
@@ -990,13 +1604,7 @@ pub async fn read_remote_file_base64(
         "tiff" | "tif" => "image/tiff",
         "avif" => "image/avif",
         _ => "application/octet-stream",
-    };
-
-    Ok(Base64FileResponse {
-        data: b64_data.trim().to_string(),
-        size: file_size,
-        mime_type: mime.to_string(),
-    })
+    }
 }
 
 #[tauri::command]
@@ -1012,16 +1620,88 @@ pub async fn copy_file(
         .ok_or("Connection not found")?;
 
     let client = connection.read().await;
-    let command = format!(
-        "cp -r '{}' '{}'",
-        shell_escape_single_quoted(&source_path),
-        shell_escape_single_quoted(&dest_path)
-    );
+    copy_remote_path(&client, &source_path, &dest_path).await?;
+    Ok(true)
+}
 
-    match client.execute_command(&command).await {
-        Ok(_) => Ok(true),
-        Err(e) => Err(e.to_string()),
-    }
+async fn copy_remote_path(
+    client: &crate::ssh::SshClient,
+    source_path: &str,
+    dest_path: &str,
+) -> Result<(), String> {
+    let command = exact_remote_file_command("cp -R", source_path, dest_path);
+    client
+        .execute_command(&command)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn exact_remote_file_command(operation: &str, source_path: &str, dest_path: &str) -> String {
+    crate::ssh::remote_shell::sh_with_args(
+        &format!(
+            r#"if [ -d "$2" ]; then printf "Destination is an existing directory: %s\n" "$2" >&2; exit 1; fi; exec {operation} -- "$1" "$2""#
+        ),
+        &[source_path, dest_path],
+    )
+}
+
+/// `<operation> -- <path>` run by sh, so the login shell never parses the path.
+/// Fish reads `\'` inside single quotes as a literal quote, which let a file
+/// name containing `\'` end the old `'\''` quoting early and run the rest.
+fn exact_remote_path_command(operation: &str, path: &str) -> String {
+    crate::ssh::remote_shell::sh_with_args(&format!(r#"{operation} -- "$1""#), &[path])
+}
+
+fn remote_file_size_command(path: &str) -> String {
+    crate::ssh::remote_shell::sh_with_args(
+        r#"stat -c %s -- "$1" 2>/dev/null || stat -f %z -- "$1""#,
+        &[path],
+    )
+}
+
+/// `base64 -w0` (GNU) disables line wrapping; on macOS `base64` wraps by
+/// default, so we pipe through `tr -d "\n"` as a portable fallback.
+fn remote_base64_command(path: &str) -> String {
+    crate::ssh::remote_shell::sh_with_args(
+        r#"base64 -w0 -- "$1" 2>/dev/null || base64 -- "$1" | tr -d "\n""#,
+        &[path],
+    )
+}
+
+fn log_sizes_command(paths: &[&str]) -> String {
+    crate::ssh::remote_shell::sh_with_args(r#"du -h -- "$@" 2>/dev/null"#, paths)
+}
+
+fn read_log_command(source_type: &str, path: &str, lines: u32) -> String {
+    let script = match source_type {
+        "journal" => format!(r#"journalctl -u "$1" -n {lines} --no-pager 2>/dev/null"#),
+        "docker" => format!(r#"docker logs --tail {lines} "$1" 2>&1"#),
+        _ => format!(r#"tail -n {lines} -- "$1" 2>/dev/null"#),
+    };
+    crate::ssh::remote_shell::sh_with_args(&script, &[path])
+}
+
+fn search_log_command(
+    source_type: &str,
+    path: &str,
+    pattern: &str,
+    is_regex: bool,
+    limit: u32,
+) -> String {
+    let grep = if is_regex {
+        "grep -nE -i"
+    } else {
+        "grep -nF -i"
+    };
+    let script = match source_type {
+        "journal" => format!(
+            r#"journalctl -u "$1" --no-pager 2>/dev/null | {grep} -- "$2" | tail -n {limit}"#
+        ),
+        "docker" => format!(r#"docker logs "$1" 2>&1 | {grep} -- "$2" | tail -n {limit}"#),
+        _ => format!(r#"{grep} -- "$2" "$1" 2>/dev/null | tail -n {limit}"#),
+    };
+    crate::ssh::remote_shell::sh_with_args(&script, &[path, pattern])
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1031,6 +1711,78 @@ pub struct ProcessInfo {
     pub cpu: String,
     pub mem: String,
     pub command: String,
+}
+
+pub(crate) fn parse_process_output(output: &str) -> Vec<ProcessInfo> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 5 || parts[1].parse::<u32>().ok()? == 0 {
+                return None;
+            }
+            let cpu = parts[2].parse::<f64>().ok()?;
+            let mem = parts[3].parse::<f64>().ok()?;
+            if !cpu.is_finite() || cpu < 0.0 || !mem.is_finite() || mem < 0.0 {
+                return None;
+            }
+            Some(ProcessInfo {
+                user: parts[0].to_string(),
+                pid: parts[1].to_string(),
+                cpu: parts[2].to_string(),
+                mem: parts[3].to_string(),
+                command: parts[4..].join(" "),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod process_output_tests {
+    use super::parse_process_output;
+
+    #[test]
+    fn preserves_first_process_and_commands_with_arguments() {
+        let processes = parse_process_output(
+            "root 1 0.0 0.1 /sbin/init\nuser 42 125.5 3.2 /usr/bin/worker --name two words\n",
+        );
+        assert_eq!(processes.len(), 2);
+        assert_eq!(processes[0].pid, "1");
+        assert_eq!(processes[0].command, "/sbin/init");
+        assert_eq!(processes[1].cpu, "125.5");
+        assert_eq!(processes[1].command, "/usr/bin/worker --name two words");
+    }
+
+    #[test]
+    fn parses_macos_and_normalized_busybox_rows() {
+        let processes = parse_process_output(
+            "  aiden 321  4.5  0.7 /Applications/My App.app/Contents/MacOS/app\n\
+             testuser 36 0.0 0.1 sshd: testuser@pts/0\n",
+        );
+        assert_eq!(processes.len(), 2);
+        assert_eq!(processes[0].user, "aiden");
+        assert_eq!(processes[0].mem, "0.7");
+        assert_eq!(processes[1].pid, "36");
+        assert_eq!(processes[1].command, "sshd: testuser@pts/0");
+    }
+
+    #[test]
+    fn ignores_headers_malformed_ids_and_non_finite_percentages() {
+        let processes = parse_process_output(
+            "USER PID CPU MEM COMMAND\n\
+             root bad 0.0 0.0 invalid-pid\n\
+             root 12oops 0.0 0.0 partial-pid\n\
+             root 0 0.0 0.0 invalid-pid\n\
+             root 12 NaN 0.0 invalid-cpu\n\
+             root 13 0.0 inf invalid-memory\n\
+             root 14 -1.0 0.0 negative-cpu\n\
+             root 15 0.0 -1.0 negative-memory\n\
+             root 16 0.0 0.0\n\
+             root 17 1.0 2.0 valid\n",
+        );
+        assert_eq!(processes.len(), 1);
+        assert_eq!(processes[0].pid, "17");
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1063,21 +1815,7 @@ pub async fn get_processes(
 
     match client.execute_command(&command).await {
         Ok(output) => {
-            let mut processes = Vec::new();
-
-            // Parse ps output (skip header line)
-            for line in output.lines().skip(1) {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 11 {
-                    processes.push(ProcessInfo {
-                        user: parts[0].to_string(),
-                        pid: parts[1].to_string(),
-                        cpu: parts[2].to_string(),
-                        mem: parts[3].to_string(),
-                        command: parts[10..].join(" "),
-                    });
-                }
-            }
+            let processes = parse_process_output(&output);
 
             Ok(ProcessListResponse {
                 success: true,
@@ -1132,13 +1870,6 @@ pub async fn list_connections(
     Ok(state.list_connections().await)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TailLogRequest {
-    pub connection_id: String,
-    pub log_path: String,
-    pub lines: Option<u32>, // Number of lines to show (default 50)
-}
-
 #[tauri::command]
 pub async fn tail_log(
     connection_id: String,
@@ -1154,11 +1885,7 @@ pub async fn tail_log(
     let client = connection.read().await;
 
     let line_count = lines.unwrap_or(50);
-    let command = format!(
-        "tail -n {} '{}'",
-        line_count,
-        shell_escape_single_quoted(&log_path)
-    );
+    let command = exact_remote_path_command(&format!("tail -n {line_count}"), &log_path);
 
     match client.execute_command(&command).await {
         Ok(output) => Ok(CommandResponse {
@@ -1243,6 +1970,54 @@ fn categorize_log_file(name: &str) -> String {
     }
 }
 
+// BSD and GNU find both support -exec; test -r checks access as the SSH user.
+const LOG_DISCOVERY_COMMAND: &str = concat!(
+    "find /var/log -maxdepth 3 -type f \\( ",
+    "-name '*.log' -o -name '*.log.*' -o ",
+    "-name 'syslog' -o -name 'syslog.*' -o ",
+    "-name 'messages' -o -name 'messages.*' -o ",
+    "-name 'auth.log' -o -name 'auth.log.*' -o ",
+    "-name 'secure' -o -name 'secure.*' -o ",
+    "-name 'kern.log' -o -name 'daemon.log' -o ",
+    "-name 'dmesg' -o -name 'mail.log' -o ",
+    "-name 'cron' -o -name 'cron.log' -o ",
+    "-name 'boot.log' -o -name 'dpkg.log' -o ",
+    "-name 'yum.log' -o -name 'alternatives.log' ",
+    "\\) -exec test -r {} \\; -print 2>/dev/null | head -80"
+);
+
+#[cfg(all(test, unix))]
+mod log_discovery_command_tests {
+    use super::LOG_DISCOVERY_COMMAND;
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    #[test]
+    fn discovers_only_matching_files_readable_by_the_current_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private.log");
+        fs::write(&private, "").unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(dir.path().join("with spaces.log"), "").unwrap();
+        fs::write(dir.path().join("other.txt"), "").unwrap();
+
+        let output = Command::new("sh")
+            .args(["-c", &LOG_DISCOVERY_COMMAND.replacen("/var/log", ".", 1)])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let paths: Vec<_> = stdout.lines().collect();
+        assert!(paths.contains(&"./with spaces.log"));
+        assert!(!paths.contains(&"./other.txt"));
+        // A privileged account can legitimately read a mode-000 file.
+        assert_eq!(
+            paths.contains(&"./private.log"),
+            fs::File::open(private).is_ok()
+        );
+    }
+}
+
 #[tauri::command]
 pub async fn discover_log_sources(
     connection_id: String,
@@ -1256,38 +2031,23 @@ pub async fn discover_log_sources(
 
     let mut sources: Vec<LogSource> = Vec::new();
 
-    // 1. Discover log files in /var/log (broad search)
-    let file_cmd = concat!(
-        "find /var/log -maxdepth 3 -type f \\( ",
-        "-name '*.log' -o -name '*.log.*' -o ",
-        "-name 'syslog' -o -name 'syslog.*' -o ",
-        "-name 'messages' -o -name 'messages.*' -o ",
-        "-name 'auth.log' -o -name 'auth.log.*' -o ",
-        "-name 'secure' -o -name 'secure.*' -o ",
-        "-name 'kern.log' -o -name 'daemon.log' -o ",
-        "-name 'dmesg' -o -name 'mail.log' -o ",
-        "-name 'cron' -o -name 'cron.log' -o ",
-        "-name 'boot.log' -o -name 'dpkg.log' -o ",
-        "-name 'yum.log' -o -name 'alternatives.log' ",
-        "\\) -readable 2>/dev/null | head -80"
-    );
-
+    // 1. Discover readable log files in /var/log.
     if let Ok(output) = client
-        .execute_command_with_timeout(file_cmd, LONG_COMMAND_TIMEOUT)
+        .execute_command_with_timeout(LOG_DISCOVERY_COMMAND, LONG_COMMAND_TIMEOUT)
         .await
     {
-        for line in output.lines() {
-            let path = line.trim().to_string();
-            if path.is_empty() {
-                continue;
-            }
-            let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        for path in output
+            .lines()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        {
+            let name = path.rsplit('/').next().unwrap_or(path).to_string();
             let category = categorize_log_file(&name);
             sources.push(LogSource {
                 id: format!("file:{}", path),
                 name,
                 source_type: "file".into(),
-                path,
+                path: path.to_string(),
                 category,
                 size_human: None,
             });
@@ -1296,14 +2056,14 @@ pub async fn discover_log_sources(
 
     // Get file sizes using du -h
     if !sources.is_empty() {
-        let file_paths: Vec<String> = sources
+        let file_paths: Vec<&str> = sources
             .iter()
             .filter(|s| s.source_type == "file")
-            .map(|s| format!("'{}'", shell_escape_single_quoted(&s.path)))
+            .map(|s| s.path.as_str())
             .collect();
 
         if !file_paths.is_empty() {
-            let size_cmd = format!("du -h {} 2>/dev/null", file_paths.join(" "));
+            let size_cmd = log_sizes_command(&file_paths);
             if let Ok(output) = client.execute_command(&size_cmd).await {
                 for line in output.lines() {
                     let parts: Vec<&str> = line.trim().split('\t').collect();
@@ -1399,23 +2159,7 @@ pub async fn read_log(
 
     let line_count = lines.unwrap_or(200);
 
-    let cmd = match source_type.as_str() {
-        "journal" => format!(
-            "journalctl -u '{}' -n {} --no-pager 2>/dev/null",
-            shell_escape_single_quoted(&path),
-            line_count
-        ),
-        "docker" => format!(
-            "docker logs --tail {} '{}' 2>&1",
-            line_count,
-            shell_escape_single_quoted(&path)
-        ),
-        _ => format!(
-            "tail -n {} '{}' 2>/dev/null",
-            line_count,
-            shell_escape_single_quoted(&path)
-        ),
-    };
+    let cmd = read_log_command(&source_type, &path, line_count);
 
     match client
         .execute_command_with_timeout(&cmd, LONG_COMMAND_TIMEOUT)
@@ -1451,28 +2195,13 @@ pub async fn search_log(
     let client = connection.read().await;
 
     let limit = max_results.unwrap_or(500);
-    let escaped = shell_escape_single_quoted(&pattern);
-    let escaped_path = shell_escape_single_quoted(&path);
-    let grep_flag = if is_regex.unwrap_or(false) {
-        "-nE"
-    } else {
-        "-nF"
-    };
-
-    let cmd = match source_type.as_str() {
-        "journal" => format!(
-            "journalctl -u '{}' --no-pager 2>/dev/null | grep {} -i '{}' | tail -n {}",
-            escaped_path, grep_flag, escaped, limit
-        ),
-        "docker" => format!(
-            "docker logs '{}' 2>&1 | grep {} -i '{}' | tail -n {}",
-            escaped_path, grep_flag, escaped, limit
-        ),
-        _ => format!(
-            "grep {} -i '{}' '{}' 2>/dev/null | tail -n {}",
-            grep_flag, escaped, escaped_path, limit
-        ),
-    };
+    let cmd = search_log_command(
+        &source_type,
+        &path,
+        &pattern,
+        is_regex.unwrap_or(false),
+        limit,
+    );
 
     // A grep over a multi-GB log legitimately runs past the 60 s monitoring
     // deadline — this is the path the review flagged as a regression.
@@ -1913,126 +2642,6 @@ pub async fn get_disk_usage(
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TabCompletionRequest {
-    pub connection_id: String,
-    pub input: String,
-    pub cursor_position: usize,
-}
-
-#[derive(Debug, Serialize)]
-pub struct TabCompletionResponse {
-    pub success: bool,
-    pub completions: Vec<String>,
-    pub common_prefix: Option<String>,
-    pub error: Option<String>,
-}
-
-#[tauri::command]
-pub async fn ssh_tab_complete(
-    connection_id: String,
-    input: String,
-    cursor_position: usize,
-    state: State<'_, Arc<ConnectionManager>>,
-) -> Result<TabCompletionResponse, String> {
-    let connection = state
-        .get_connection(&connection_id)
-        .await
-        .ok_or("Connection not found")?;
-
-    let client = connection.read().await;
-
-    // Extract the word to complete (last word before cursor)
-    let text_before_cursor = &input[..cursor_position.min(input.len())];
-    let words: Vec<&str> = text_before_cursor.split_whitespace().collect();
-    let word_to_complete = words.last().copied().unwrap_or("");
-
-    // Determine completion type
-    let is_first_word = words.len() <= 1;
-
-    // Build completion command based on context. The word comes from the
-    // user's own shell input, but it still crosses into a shell command, so
-    // it gets the same quoting treatment as remote paths.
-    let escaped_word = shell_escape_single_quoted(word_to_complete);
-    let completion_cmd = if is_first_word {
-        // Command completion: use compgen -c for commands
-        format!("compgen -c '{}' 2>/dev/null || echo", escaped_word)
-    } else {
-        // File/directory completion: use compgen -f for files
-        let escaped_prefix = if word_to_complete.is_empty() {
-            ".".to_string()
-        } else {
-            escaped_word.clone()
-        };
-        // grep -F: the word is a fixed-string prefix, not a regex — `[`, `*`,
-        // `\` or `^` in the typed word would otherwise break the fallback or
-        // over-match. The client-side starts_with filter narrows to a prefix
-        // anyway, so a fixed match is exactly the intent.
-        format!(
-            "compgen -f '{}' 2>/dev/null || ls -1ap '{}' 2>/dev/null | grep -F -- '{}' || echo",
-            escaped_word, escaped_prefix, escaped_word
-        )
-    };
-
-    match client.execute_command(&completion_cmd).await {
-        Ok(output) => {
-            let completions: Vec<String> = output
-                .lines()
-                .filter(|s| !s.is_empty() && s.starts_with(word_to_complete))
-                .map(|s| s.trim().to_string())
-                .take(50) // Limit to 50 completions
-                .collect();
-
-            // Find common prefix
-            let common_prefix = if completions.len() > 1 {
-                find_common_prefix(&completions)
-            } else {
-                None
-            };
-
-            Ok(TabCompletionResponse {
-                success: true,
-                completions,
-                common_prefix,
-                error: None,
-            })
-        }
-        Err(e) => Ok(TabCompletionResponse {
-            success: false,
-            completions: Vec::new(),
-            common_prefix: None,
-            error: Some(e.to_string()),
-        }),
-    }
-}
-
-// Helper function to find common prefix among strings
-fn find_common_prefix(strings: &[String]) -> Option<String> {
-    if strings.is_empty() {
-        return None;
-    }
-    if strings.len() == 1 {
-        return Some(strings[0].clone());
-    }
-
-    let first = &strings[0];
-    let mut prefix = String::new();
-
-    for (i, ch) in first.chars().enumerate() {
-        if strings.iter().all(|s| s.chars().nth(i) == Some(ch)) {
-            prefix.push(ch);
-        } else {
-            break;
-        }
-    }
-
-    if prefix.is_empty() || prefix == strings[0] {
-        None
-    } else {
-        Some(prefix)
-    }
-}
-
 // ========== GPU Monitoring ==========
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -2040,6 +2649,7 @@ fn find_common_prefix(strings: &[String]) -> Option<String> {
 pub enum GpuVendor {
     Nvidia,
     Amd,
+    Apple,
     Unknown,
 }
 
@@ -2057,10 +2667,10 @@ pub struct GpuStats {
     pub index: u32,
     pub name: String,
     pub vendor: GpuVendor,
-    pub utilization: f64,          // GPU core usage %
-    pub memory_used: u64,          // MiB
-    pub memory_total: u64,         // MiB
-    pub memory_percent: f64,       // Calculated
+    pub utilization: f64,  // GPU core usage %
+    pub memory_used: u64,  // MiB
+    pub memory_total: u64, // MiB
+    pub memory_percent: Option<f64>,
     pub temperature: Option<f64>,  // Celsius
     pub power_draw: Option<f64>,   // Watts
     pub power_limit: Option<f64>,  // Watts
@@ -2082,6 +2692,164 @@ pub struct GpuStatsResponse {
     pub success: bool,
     pub gpus: Vec<GpuStats>,
     pub error: Option<String>,
+}
+
+/// Values read from `ioreg -c IOAccelerator` on Apple Silicon macOS.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct AppleGpuSample {
+    pub model: Option<String>,
+    pub utilization: Option<f64>,
+    pub memory_used_bytes: Option<u64>,
+}
+
+/// Extract a quoted value from an ioreg assignment. Handles both `"model" = "Apple M4"`
+/// (plain `-w 0` output) and the `"model" = <"Apple M4">` form older ioreg versions print.
+fn parse_ioreg_string(value: &str) -> Option<String> {
+    let value = value.trim().trim_end_matches(',').trim();
+    let inner = if value.starts_with('<') && value.ends_with('>') {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    };
+    let inner = inner.trim().trim_matches('"').trim();
+    (!inner.is_empty()).then(|| inner.to_string())
+}
+
+/// Find `"key"` in an ioreg line and parse the numeric value after the following `=`.
+/// An exact key match avoids picking up `"In use system memory (driver)"`.
+fn parse_ioreg_number(output: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{}\"", key);
+    for line in output.lines() {
+        let Some(key_pos) = line.find(&needle) else {
+            continue;
+        };
+        let Some(eq_offset) = line[key_pos + needle.len()..].find('=') else {
+            continue;
+        };
+        let rest = line[key_pos + needle.len() + eq_offset + 1..].trim_start();
+        let token: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+            .collect();
+        if let Ok(value) = token.parse::<f64>() {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Parse the GPU block emitted by `ioreg -r -d 1 -w 0 -c IOAccelerator`.
+/// Returns `None` when the output has no recognisable Apple accelerator data.
+pub(crate) fn parse_apple_gpu_ioreg(output: &str) -> Option<AppleGpuSample> {
+    // At depth 1 each root accelerator starts with "+-o ". The performance
+    // keys are shared with other vendors, so read only the Apple device's block.
+    let devices = output.trim_start().strip_prefix("+-o ")?;
+    devices.split("\n+-o ").find_map(|device| {
+        let (header, properties) = device.split_once('\n')?;
+        let agx = header.contains("<class AGXAccelerator");
+        let apple_vendor = properties
+            .lines()
+            .any(|line| line.trim() == "\"vendor-id\" = <6b100000>");
+        if !agx && !apple_vendor {
+            return None;
+        }
+        let model = properties.lines().find_map(|line| {
+            let rest = line.trim().strip_prefix("\"model\"")?;
+            parse_ioreg_string(rest.trim_start().strip_prefix('=')?)
+        });
+        let utilization = parse_ioreg_number(properties, "Device Utilization %");
+        let memory_used_bytes = parse_ioreg_number(properties, "In use system memory")
+            .map(|bytes| bytes.max(0.0) as u64);
+        if model.is_none() && utilization.is_none() && memory_used_bytes.is_none() {
+            return None;
+        }
+        Some(AppleGpuSample {
+            model,
+            utilization,
+            memory_used_bytes,
+        })
+    })
+}
+
+fn gpu_memory_percent(used: u64, total: u64) -> Option<f64> {
+    if total == 0 {
+        return None;
+    }
+    Some(used as f64 / total as f64 * 100.0)
+}
+
+const IOREG_GPU_COMMAND: &str = "ioreg -r -d 1 -w 0 -c IOAccelerator 2>/dev/null";
+
+#[cfg(test)]
+mod apple_gpu_parse_tests {
+    use super::{gpu_memory_percent, parse_apple_gpu_ioreg};
+
+    const SAMPLE: &str = r#"
++-o AGXAcceleratorG16G  <class AGXAcceleratorG16G, id 0x1000005d9>
+    {
+      "vendor-id" = <6b100000>
+      "PerformanceStatistics" = {"In use system memory (driver)"=0,"Alloc system memory"=3576643584,"Tiler Utilization %"=9,"Renderer Utilization %"=9,"Device Utilization %"=9,"In use system memory"=724271104}
+      "model" = "Apple M4"
+      "gpu-core-count" = 10
+    }
+"#;
+
+    #[test]
+    fn parses_model_utilization_and_unified_memory() {
+        let sample = parse_apple_gpu_ioreg(SAMPLE).expect("sample must parse");
+        assert_eq!(sample.model.as_deref(), Some("Apple M4"));
+        assert_eq!(sample.utilization, Some(9.0));
+        assert_eq!(sample.memory_used_bytes, Some(724271104));
+    }
+
+    #[test]
+    fn ignores_the_driver_memory_key() {
+        let sample = parse_apple_gpu_ioreg(SAMPLE).unwrap();
+        assert_ne!(sample.memory_used_bytes, Some(0));
+    }
+
+    #[test]
+    fn accepts_the_older_angle_bracket_model_form() {
+        let output = r#"+-o gpu  <class IOAccelerator>
+            "vendor-id" = <6b100000>
+            "model" = <"Apple M2">
+        "#;
+        let sample = parse_apple_gpu_ioreg(output).unwrap();
+        assert_eq!(sample.model.as_deref(), Some("Apple M2"));
+        assert_eq!(sample.utilization, None);
+    }
+
+    #[test]
+    fn rejects_output_without_accelerator_fields() {
+        assert_eq!(parse_apple_gpu_ioreg(""), None);
+        assert_eq!(
+            parse_apple_gpu_ioreg("+-o something\n  \"foo\" = 1\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn ignores_other_vendors_and_keeps_counters_on_their_own_accelerator() {
+        let intel = r#"+-o IntelAccelerator  <class IntelAccelerator>
+    "model" = "Intel Iris"
+    "PerformanceStatistics" = {"Device Utilization %"=89,"In use system memory"=4096}
+"#;
+        let apple = "+-o gpu  <class AGXAcceleratorG16G>\n  \"model\" = \"Apple M4\"\n";
+        assert_eq!(parse_apple_gpu_ioreg(intel), None);
+        for output in [format!("{intel}{apple}"), format!("{apple}{intel}")] {
+            let sample = parse_apple_gpu_ioreg(&output).unwrap();
+            assert_eq!(sample.model.as_deref(), Some("Apple M4"));
+            assert_eq!(sample.utilization, None);
+            assert_eq!(sample.memory_used_bytes, None);
+        }
+    }
+
+    #[test]
+    fn distinguishes_missing_vram_capacity_from_an_idle_device() {
+        assert_eq!(gpu_memory_percent(807, 0), None);
+        assert_eq!(gpu_memory_percent(0, 4096), Some(0.0));
+        assert_eq!(gpu_memory_percent(100, 400), Some(25.0));
+    }
 }
 
 #[tauri::command]
@@ -2241,6 +3009,26 @@ pub async fn detect_gpu(
         }
     }
 
+    // Apple Silicon GPU (macOS): ioreg exposes the AGX accelerator and its
+    // performance counters. `ioreg` is absent on other platforms, where the
+    // command simply produces no parseable output.
+    if let Ok(output) = client.execute_command(IOREG_GPU_COMMAND).await {
+        if let Some(sample) = parse_apple_gpu_ioreg(&output) {
+            return Ok(GpuDetectionResult {
+                available: true,
+                vendor: GpuVendor::Apple,
+                gpus: vec![GpuInfo {
+                    index: 0,
+                    name: sample.model.unwrap_or_else(|| "Apple GPU".to_string()),
+                    vendor: GpuVendor::Apple,
+                    driver_version: None,
+                    cuda_version: None,
+                }],
+                detection_method: "ioreg".to_string(),
+            });
+        }
+    }
+
     // No GPU detected
     Ok(GpuDetectionResult {
         available: false,
@@ -2281,12 +3069,7 @@ pub async fn get_gpu_stats(
                     let name = parts[1].to_string();
                     let utilization = parts[2].parse::<f64>().unwrap_or(0.0);
                     let memory_used = parts[3].parse::<u64>().unwrap_or(0);
-                    let memory_total = parts[4].parse::<u64>().unwrap_or(1);
-                    let memory_percent = if memory_total > 0 {
-                        (memory_used as f64 / memory_total as f64) * 100.0
-                    } else {
-                        0.0
-                    };
+                    let memory_total = parts[4].parse::<u64>().unwrap_or(0);
 
                     let temperature = parts.get(5).and_then(|s| s.parse::<f64>().ok());
                     let power_draw = parts.get(6).and_then(|s| s.parse::<f64>().ok());
@@ -2302,7 +3085,7 @@ pub async fn get_gpu_stats(
                         utilization,
                         memory_used,
                         memory_total,
-                        memory_percent,
+                        memory_percent: gpu_memory_percent(memory_used, memory_total),
                         temperature,
                         power_draw,
                         power_limit,
@@ -2358,13 +3141,7 @@ pub async fn get_gpu_stats(
                                 .and_then(|v| v.as_str())
                                 .and_then(|s| s.parse::<u64>().ok())
                                 .map(|b| b / (1024 * 1024))
-                                .unwrap_or(1);
-
-                            let memory_percent = if memory_total > 0 {
-                                (memory_used as f64 / memory_total as f64) * 100.0
-                            } else {
-                                0.0
-                            };
+                                .unwrap_or(0);
 
                             let temperature = value
                                 .get("Temperature (Sensor edge) (C)")
@@ -2388,7 +3165,7 @@ pub async fn get_gpu_stats(
                                 utilization,
                                 memory_used,
                                 memory_total,
-                                memory_percent,
+                                memory_percent: gpu_memory_percent(memory_used, memory_total),
                                 temperature,
                                 power_draw,
                                 power_limit: None,
@@ -2451,12 +3228,7 @@ done
                     let index = parts[0].parse::<u32>().unwrap_or(0);
                     let utilization = parts[1].parse::<f64>().unwrap_or(0.0);
                     let memory_used = parts[2].parse::<u64>().unwrap_or(0) / (1024 * 1024); // bytes to MiB
-                    let memory_total = parts[3].parse::<u64>().unwrap_or(1) / (1024 * 1024);
-                    let memory_percent = if memory_total > 0 {
-                        (memory_used as f64 / memory_total as f64) * 100.0
-                    } else {
-                        0.0
-                    };
+                    let memory_total = parts[3].parse::<u64>().unwrap_or(0) / (1024 * 1024);
 
                     // Temperature is in millidegrees
                     let temperature = parts[4].parse::<f64>().ok().map(|t| t / 1000.0);
@@ -2475,7 +3247,7 @@ done
                         utilization,
                         memory_used,
                         memory_total,
-                        memory_percent,
+                        memory_percent: gpu_memory_percent(memory_used, memory_total),
                         temperature,
                         power_draw,
                         power_limit: None,
@@ -2493,6 +3265,34 @@ done
                     error: None,
                 });
             }
+        }
+    }
+
+    // Apple Silicon GPU (macOS). Unified memory has no VRAM total exposed by
+    // ioreg, so memory_total stays 0 and the UI shows the in-use amount only.
+    if let Ok(output) = client.execute_command(IOREG_GPU_COMMAND).await {
+        if let Some(sample) = parse_apple_gpu_ioreg(&output) {
+            let name = sample.model.unwrap_or_else(|| "Apple GPU".to_string());
+            let memory_used = sample.memory_used_bytes.unwrap_or(0) / (1024 * 1024);
+            return Ok(GpuStatsResponse {
+                success: true,
+                gpus: vec![GpuStats {
+                    index: 0,
+                    name,
+                    vendor: GpuVendor::Apple,
+                    utilization: sample.utilization.unwrap_or(0.0),
+                    memory_used,
+                    memory_total: 0,
+                    memory_percent: None,
+                    temperature: None,
+                    power_draw: None,
+                    power_limit: None,
+                    fan_speed: None,
+                    encoder_util: None,
+                    decoder_util: None,
+                }],
+                error: None,
+            });
         }
     }
 
@@ -2548,6 +3348,10 @@ pub async fn get_websocket_endpoint() -> Result<WebSocketEndpoint, String> {
 
 #[derive(Debug, Deserialize)]
 pub struct SftpConnectRequest {
+    #[serde(flatten)]
+    pub identity: IdentityRequest,
+    pub jump_hosts: Option<Vec<crate::ssh_config::SshEndpoint>>,
+    pub accept_new_for: Option<AcceptNewFor>,
     pub connection_id: String,
     pub host: String,
     pub port: u16,
@@ -2558,9 +3362,15 @@ pub struct SftpConnectRequest {
     pub passphrase: Option<String>,
     /// "strict" (default), "accept-new" or "off" — see `HostKeyPolicy`.
     pub host_key_policy: Option<String>,
+    #[serde(default)]
+    pub require_known_host_key: bool,
     /// TCP/SSH handshake timeout in seconds — from the Settings "Connection
     /// Timeout" slider. `None` keeps the backend default (10 s).
     pub connect_timeout: Option<u64>,
+    pub compression: Option<bool>,
+    pub keepalive_enabled: Option<bool>,
+    pub keepalive_interval: Option<u64>,
+    pub keepalive_max: Option<u32>,
     /// SSH tunnel (jump host) options — ignored when `tunnel_enabled` is
     /// false/missing. Legacy callers that omit them connect directly.
     pub tunnel_enabled: Option<bool>,
@@ -2575,67 +3385,133 @@ pub struct SftpConnectRequest {
 
 #[tauri::command]
 pub async fn sftp_connect(
-    request: SftpConnectRequest,
+    app: tauri::AppHandle,
+    mut request: SftpConnectRequest,
     state: State<'_, Arc<ConnectionManager>>,
-) -> Result<CommandResponse, String> {
-    let auth = match request.auth_method.as_str() {
-        "password" => SftpAuthMethod::Password {
-            password: request.password.unwrap_or_default(),
-        },
-        "publickey" => SftpAuthMethod::PublicKey {
-            key_path: resolve_private_key_path(request.key_path.as_deref())?,
-            passphrase: request.passphrase,
-        },
-        _ => return Err("Invalid SFTP auth method".to_string()),
-    };
-
-    let tunnel = build_tunnel_config(
+) -> Result<SshConnectResponse, String> {
+    let manual = manual_route(
+        &request.identity,
+        false,
+        request.jump_hosts.as_deref(),
         request.tunnel_enabled,
-        request.tunnel_host.clone(),
-        request.tunnel_port,
-        request.tunnel_username.clone(),
-        request.tunnel_auth_method.clone(),
-        request.tunnel_password.clone(),
-        request.tunnel_key_path.clone(),
-        request.tunnel_passphrase.clone(),
+    );
+    let background = request.identity.login_origin != Origin::User;
+    let preflight = state
+        .logins
+        .prepare(&request.connection_id, &request.identity.attempt_id)
+        .map_err(|error| error.to_string())?;
+    let passphrases = PassphraseAttempt::for_app(&app);
+    request.identity.vault = Some(crate::managed_keys::Vault::for_app(&app));
+    request.identity.passphrases = Some(passphrases.clone());
+    let auth = build_auth(
+        &request.auth_method,
+        Some(request.password.unwrap_or_default()),
+        request.key_path,
+        request.passphrase,
+        &request.identity,
+        format!(
+            "target {}@{}:{}",
+            request.username, request.host, request.port
+        ),
     )?;
+    let tunnel = if let Some(hops) = &request.jump_hosts {
+        build_jump_chain(hops, &request.identity)?
+    } else {
+        build_tunnel_config(
+            request.tunnel_enabled,
+            request.tunnel_host,
+            request.tunnel_port,
+            request.tunnel_username,
+            request.tunnel_auth_method,
+            request.tunnel_password,
+            request.tunnel_key_path,
+            request.tunnel_passphrase,
+            &request.identity,
+        )?
+    };
 
     let host_key_policy = parse_host_key_policy(
         request.host_key_policy.as_deref(),
-        AcceptNewFor {
+        request.accept_new_for.unwrap_or(AcceptNewFor {
             host: request.host.clone(),
             port: request.port,
-        },
+        }),
     );
     let config = SftpConfig {
         host: request.host,
         port: request.port,
         username: request.username,
         auth_method: auth,
+        options: Some(crate::ssh::JumpConnectionOptions {
+            address_family: None,
+            require_known_host_key: false,
+            connect_timeout: request.connect_timeout,
+            compression: request.compression.unwrap_or(false),
+            keepalive_interval: request
+                .keepalive_enabled
+                .unwrap_or(false)
+                .then_some(request.keepalive_interval.unwrap_or(60)),
+            keepalive_max: request.keepalive_max,
+        }),
         tunnel,
         host_key_policy,
+        require_known_host_key: request.require_known_host_key,
         connect_timeout: request.connect_timeout.unwrap_or(10),
     };
 
-    match state
-        .create_sftp_connection(request.connection_id.clone(), config)
-        .await
-    {
-        Ok(_) => Ok(CommandResponse {
-            success: true,
-            output: Some(format!("SFTP connected: {}", request.connection_id)),
-            error: None,
-        }),
-        Err(e) => {
-            // The SFTP path has no "trust new key" dialog; point the user at
-            // the SSH terminal, which does, and shares the same known_hosts.
-            let hint = if e.downcast_ref::<HostKeyChanged>().is_some() {
-                " Open an SSH terminal to this host to review and trust the new key, or fix the entry in known_hosts."
-            } else {
-                ""
-            };
-            Err(format!("SFTP connection failed: {}{}", e, hint))
+    let login = state
+        .logins
+        .begin(
+            &request.connection_id,
+            &request.identity.attempt_id,
+            login::Route::sftp(&config, manual).profile(
+                request.identity.saved_connection_id.as_deref(),
+                request.identity.login_revision.as_deref(),
+            ),
+            None,
+            background,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    if preflight.cancelled() {
+        return Ok(SshConnectResponse {
+            cancelled: true,
+            ..Default::default()
+        });
+    }
+    let result = match login.resume(None) {
+        Ok(()) => {
+            login
+                .run(state.create_sftp_connection(request.connection_id.clone(), config))
+                .await
         }
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(_) => Ok(SshConnectResponse {
+            success: true,
+            output: None,
+            error: None,
+            host_key_changed: None,
+            auth_required: None,
+            cancelled: false,
+            needs_input: false,
+            passphrase_save_failed: !save_connection_passphrases(&app, passphrases).await,
+            ..Default::default()
+        }),
+        Err(e) => Ok(SshConnectResponse {
+            success: false,
+            output: None,
+            error: Some(format!("{e:#}")),
+            host_key_changed: e.downcast_ref::<HostKeyChanged>().cloned(),
+            auth_required: e
+                .downcast_ref::<crate::ssh::auto_auth::AuthRequired>()
+                .cloned(),
+            cancelled: login.cancelled() || e.is::<auth_prompt::Cancelled>(),
+            needs_input: e.is::<auth_prompt::NeedsInput>() || e.is::<login::Busy>(),
+            passphrase_save_failed: false,
+            ..Default::default()
+        }),
     }
 }
 
@@ -2747,6 +3623,7 @@ pub async fn ftp_disconnect(
 pub async fn list_remote_files(
     connection_id: String,
     path: String,
+    for_sync: Option<bool>,
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<Vec<FileEntry>, String> {
     let conn_type = state
@@ -2773,7 +3650,12 @@ pub async fn list_remote_files(
                     .ok_or("FTP connection not found")?
             };
             let mut client = client.lock().await;
-            client.list_dir(&path).await.map_err(|e| e.to_string())
+            if for_sync.unwrap_or(false) {
+                client.folder_entries(&path).await
+            } else {
+                client.list_dir(&path).await
+            }
+            .map_err(|e| e.to_string())
         }
         _ => Err(format!("Unsupported protocol: {}", conn_type)),
     }
@@ -2999,6 +3881,47 @@ pub async fn cancel_transfer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn transfer_directory(
+    connection_id: String,
+    upload: bool,
+    local_path: std::path::PathBuf,
+    remote_path: String,
+    directory_name: Option<String>,
+    transfer_id: String,
+    on_progress: tauri::ipc::Channel<crate::folder_transfer::FolderProgress>,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<FileTransferResponse, String> {
+    let manager = state.inner();
+    run_registered_transfer(
+        manager,
+        &connection_id,
+        &transfer_id,
+        if upload {
+            "folder upload"
+        } else {
+            "folder download"
+        },
+        &remote_path,
+        |cancel| {
+            crate::folder_transfer::run(
+                manager,
+                &connection_id,
+                upload,
+                &local_path,
+                &remote_path,
+                directory_name.as_deref(),
+                move |event| {
+                    let _ = on_progress.send(event);
+                },
+                cancel,
+            )
+        },
+    )
+    .await
+}
+
 #[tauri::command]
 pub async fn download_remote_file(
     connection_id: String,
@@ -3019,6 +3942,7 @@ pub async fn download_remote_file(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn download_remote_file_confined(
     connection_id: String,
@@ -3323,8 +4247,33 @@ pub async fn rename_remote_item(
 
 // ========== Local Filesystem Commands ==========
 
+fn sync_file_name(item: &std::fs::DirEntry) -> Result<String, String> {
+    item.file_name()
+        .into_string()
+        .map_err(|_| format!("Filename is not valid UTF-8: {}", item.path().display()))
+}
+
+fn local_entry_type(metadata: &std::fs::Metadata, for_sync: bool) -> FileEntryType {
+    // Sync must not traverse Windows junctions and other reparse points.
+    let is_link = if for_sync {
+        crate::folder_transfer::is_link(metadata)
+    } else {
+        metadata.is_symlink()
+    };
+    if is_link {
+        FileEntryType::Symlink
+    } else if metadata.is_dir() {
+        FileEntryType::Directory
+    } else {
+        FileEntryType::File
+    }
+}
+
 #[tauri::command]
-pub async fn list_local_files(path: String) -> Result<Vec<FileEntry>, String> {
+pub async fn list_local_files(
+    path: String,
+    for_sync: Option<bool>,
+) -> Result<Vec<FileEntry>, String> {
     use std::fs;
 
     let dir_path = std::path::Path::new(&path);
@@ -3338,29 +4287,32 @@ pub async fn list_local_files(path: String) -> Result<Vec<FileEntry>, String> {
     let read_dir = fs::read_dir(dir_path)
         .map_err(|e| format!("Failed to read directory '{}': {}", path, e))?;
 
+    // Browsing is best effort. Sync must not mistake an unreadable or
+    // unrepresentable name for a missing file and offer to delete its peer.
+    let strict = for_sync.unwrap_or(false);
     let mut entries: Vec<FileEntry> = Vec::new();
     for item in read_dir {
         let item = match item {
             Ok(i) => i,
+            Err(e) if strict => return Err(format!("Failed to read '{}': {}", path, e)),
             Err(_) => continue,
         };
 
-        let name = item.file_name().to_string_lossy().to_string();
-        // Skip hidden files starting with . (optional, but common in FTP clients)
-        // Actually, let's show all files like FileZilla does
+        let name = if strict {
+            sync_file_name(&item)?
+        } else {
+            item.file_name().to_string_lossy().to_string()
+        };
 
         let metadata = match item.metadata() {
             Ok(m) => m,
+            Err(e) if strict => {
+                return Err(format!("Failed to stat '{}': {}", item.path().display(), e))
+            }
             Err(_) => continue,
         };
 
-        let file_type = if metadata.is_dir() {
-            FileEntryType::Directory
-        } else if metadata.file_type().is_symlink() {
-            FileEntryType::Symlink
-        } else {
-            FileEntryType::File
-        };
+        let file_type = local_entry_type(&metadata, strict);
 
         let size = metadata.len();
 
@@ -3418,7 +4370,7 @@ pub async fn list_local_files(path: String) -> Result<Vec<FileEntry>, String> {
 }
 
 /// Format a unix timestamp (seconds since epoch) into an ISO-like datetime string.
-fn format_unix_timestamp(secs: i64) -> String {
+pub(crate) fn format_unix_timestamp(secs: i64) -> String {
     // Simple manual conversion for local display
     // This avoids pulling in chrono — we just need a readable date string
     let days = secs / 86400;
@@ -3528,7 +4480,7 @@ pub async fn rename_local_item(old_path: String, new_path: String) -> Result<(),
         .map_err(|e| format!("Failed to rename '{}' to '{}': {}", old_path, new_path, e))
 }
 
-fn validate_remote_relative_path(remote_relative_path: &str) -> Result<(), String> {
+pub(crate) fn validate_remote_relative_path(remote_relative_path: &str) -> Result<(), String> {
     if remote_relative_path.is_empty()
         || remote_relative_path.starts_with('/')
         || remote_relative_path.starts_with('\\')
@@ -3568,11 +4520,16 @@ fn resolve_confined_local_path(
     if !destination_root.is_absolute() {
         return Err("Destination root must be absolute".to_string());
     }
-    validate_remote_relative_path(remote_relative_path)?;
-
     let mut resolved = destination_root.to_path_buf();
     for component in remote_relative_path.split('/') {
-        resolved.push(component);
+        resolved.push(crate::folder_transfer::component(component).map_err(|e| e.to_string())?);
+        // A lexical prefix alone cannot prevent a pre-existing link from
+        // directing mkdir or a file write outside the selected root.
+        if let Err(error) = crate::folder_transfer::no_link(&resolved) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error.to_string());
+            }
+        }
     }
 
     if !resolved.starts_with(destination_root) {
@@ -3675,16 +4632,8 @@ pub async fn list_local_files_recursive(
 ) -> Result<Vec<SyncFileEntry>, String> {
     use std::fs;
 
-    fn relative_path_to_string(path: &std::path::Path) -> String {
-        path.components()
-            .map(|component| component.as_os_str().to_string_lossy())
-            .filter(|component| !component.is_empty())
-            .collect::<Vec<_>>()
-            .join("/")
-    }
-
     fn walk_dir(
-        base: &std::path::Path,
+        prefix: &str,
         current: &std::path::Path,
         exclude: &[String],
         results: &mut Vec<SyncFileEntry>,
@@ -3693,36 +4642,25 @@ pub async fn list_local_files_recursive(
             .map_err(|e| format!("Failed to read '{}': {}", current.display(), e))?;
 
         for item in read_dir {
-            let item = match item {
-                Ok(i) => i,
-                Err(_) => continue,
-            };
-            let name = item.file_name().to_string_lossy().to_string();
+            let item =
+                item.map_err(|e| format!("Failed to read '{}': {}", current.display(), e))?;
+            let name = sync_file_name(&item)?;
 
             // Check exclude patterns
             if matches_exclude(&name, exclude) {
                 continue;
             }
 
-            let metadata = match item.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-
-            let rel_path = item
-                .path()
-                .strip_prefix(base)
-                .unwrap_or(item.path().as_path())
-                .to_path_buf();
-            let rel_path = relative_path_to_string(&rel_path);
-
-            let file_type = if metadata.is_dir() {
-                FileEntryType::Directory
-            } else if metadata.file_type().is_symlink() {
-                FileEntryType::Symlink
+            let metadata = item
+                .metadata()
+                .map_err(|e| format!("Failed to stat '{}': {}", item.path().display(), e))?;
+            let rel_path = if prefix.is_empty() {
+                name.clone()
             } else {
-                FileEntryType::File
+                format!("{prefix}/{name}")
             };
+            let file_type = local_entry_type(&metadata, true);
+            let is_directory = file_type == FileEntryType::Directory;
 
             let modified = metadata.modified().ok().map(|t| {
                 let duration = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -3732,15 +4670,15 @@ pub async fn list_local_files_recursive(
 
             results.push(SyncFileEntry {
                 relative_path: rel_path.clone(),
-                name: name.clone(),
+                name,
                 size: metadata.len(),
                 modified,
-                file_type: file_type.clone(),
+                file_type,
             });
 
             // Recurse into directories
-            if metadata.is_dir() {
-                walk_dir(base, &item.path(), exclude, results)?;
+            if is_directory {
+                walk_dir(&rel_path, &item.path(), exclude, results)?;
             }
         }
         Ok(())
@@ -3755,7 +4693,7 @@ pub async fn list_local_files_recursive(
     }
 
     let mut results = Vec::new();
-    walk_dir(base_path, base_path, &exclude_patterns, &mut results)?;
+    walk_dir("", base_path, &exclude_patterns, &mut results)?;
 
     // Sort: directories first, then by relative path
     results.sort_by(|a, b| {
@@ -3786,13 +4724,9 @@ fn walk_sftp<'a>(
             if matches_exclude(&entry.name, exclude) {
                 continue;
             }
-            let full_path = if current == "/" {
-                format!("/{}", entry.name)
-            } else {
-                format!("{}/{}", current, entry.name)
-            };
+            let full_path = sync_child_path(current, &entry.name)?;
             let relative_path = full_path
-                .strip_prefix(base)
+                .strip_prefix(base.trim_end_matches('/'))
                 .unwrap_or(&full_path)
                 .trim_start_matches('/')
                 .to_string();
@@ -3850,18 +4784,17 @@ pub async fn list_remote_files_recursive(
             // FTP recursive walk — iterative with a queue since we need &mut
             let mut dirs_to_visit: Vec<String> = vec![path.clone()];
             while let Some(dir) = dirs_to_visit.pop() {
-                let entries = client.list_dir(&dir).await.map_err(|e| e.to_string())?;
+                let entries = client
+                    .folder_entries(&dir)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 for entry in entries {
                     if matches_exclude(&entry.name, &exclude_patterns) {
                         continue;
                     }
-                    let full_path = if dir == "/" {
-                        format!("/{}", entry.name)
-                    } else {
-                        format!("{}/{}", dir, entry.name)
-                    };
+                    let full_path = sync_child_path(&dir, &entry.name)?;
                     let rel = full_path
-                        .strip_prefix(&path)
+                        .strip_prefix(path.trim_end_matches('/'))
                         .unwrap_or(&full_path)
                         .trim_start_matches('/')
                         .to_string();
@@ -3909,6 +4842,11 @@ pub async fn list_remote_files_recursive(
     });
 
     Ok(results)
+}
+
+fn sync_child_path(parent: &str, name: &str) -> Result<String, String> {
+    crate::folder_transfer::component(name).map_err(|e| e.to_string())?;
+    Ok(format!("{}/{name}", parent.trim_end_matches('/')))
 }
 
 /// Simple glob-like pattern matching for exclude filter.
@@ -3967,6 +4905,12 @@ pub async fn desktop_disconnect(
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<(), String> {
     tracing::info!("Desktop disconnect: {}", connection_id);
+    #[cfg(target_os = "macos")]
+    {
+        let id = connection_id.clone();
+        let _ =
+            app.run_on_main_thread(move || crate::rdp::keyboard_capture::release_connection(&id));
+    }
     // Tear down a native RDP window first — closing the connection cancels
     // the session and would leave the window showing a frozen last frame.
     close_rdp_native_window(&app, &state, &connection_id).await;
@@ -3974,6 +4918,118 @@ pub async fn desktop_disconnect(
         .close_desktop_connection(&connection_id)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Mute just this session without changing the remote or system mixer.
+#[tauri::command]
+pub async fn rdp_set_audio_muted(
+    connection_id: String,
+    muted: bool,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<(), String> {
+    let client = state
+        .get_desktop_connection(&connection_id)
+        .await
+        .ok_or_else(|| format!("Desktop connection not found: {}", connection_id))?;
+    // Muting joins the device thread. Serialize it with reattachment and
+    // disconnect without blocking an async runtime worker.
+    tokio::task::spawn_blocking(move || {
+        let client = client.blocking_write();
+        if !client.is_connected() {
+            return Err("RDP session is disconnected".into());
+        }
+        client
+            .audio_playback()
+            .ok_or("RDP audio playback is disabled")?
+            .set_muted(muted);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Only the active RDP view may own the shared system clipboard. The
+/// connection must also have opted in and completed CLIPRDR negotiation.
+#[tauri::command]
+pub fn rdp_set_clipboard_active(
+    window: tauri::Window,
+    connection_id: String,
+    owner: String,
+    active: bool,
+) -> Result<(), String> {
+    let app = window.app_handle().clone();
+    app.run_on_main_thread(move || {
+        if !active || window.is_focused().unwrap_or(false) {
+            crate::rdp::clipboard::set_active(window.label(), connection_id, owner, active);
+        }
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// Capture a focused embedded RDP surface before native menu accelerators.
+/// The invoking window supplies its own identity; a stale focus cleanup can
+/// release only its own lease, never a different session's capture.
+#[tauri::command]
+pub async fn rdp_set_keyboard_capture(
+    connection_id: String,
+    owner: String,
+    capture: bool,
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<bool, String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (connection_id, owner, capture, window, app, state);
+        Ok(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let input_tx = if capture {
+            let client = state
+                .get_desktop_connection(&connection_id)
+                .await
+                .ok_or_else(|| format!("Desktop connection not found: {}", connection_id))?;
+            let client = client.read().await;
+            if !client.is_connected() {
+                return Err("RDP session is disconnected".into());
+            }
+            Some(
+                client
+                    .input_sender()
+                    .ok_or_else(|| "Session does not support native keyboard input".to_string())?,
+            )
+        } else {
+            None
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let result = (|| {
+                if let Some(input_tx) = input_tx {
+                    if !window.is_focused().map_err(|e| e.to_string())? {
+                        return Ok(false);
+                    }
+                    let handles = extract_window_handles(&window)?;
+                    let window_id = get_macos_window_number(handles.window);
+                    crate::rdp::keyboard_capture::acquire(
+                        window.label(),
+                        &owner,
+                        &connection_id,
+                        window_id,
+                        input_tx,
+                    )?;
+                    Ok(true)
+                } else {
+                    crate::rdp::keyboard_capture::release_owner(window.label(), &owner);
+                    Ok(false)
+                }
+            })();
+            let _ = tx.send(result);
+        })
+        .map_err(|e| e.to_string())?;
+        rx.await
+            .map_err(|_| "RDP keyboard capture task was cancelled".to_string())?
+    }
 }
 
 /// Send a keyboard event to a remote desktop session
@@ -4056,7 +5112,58 @@ pub async fn desktop_resize(
         .await
         .ok_or_else(|| format!("Desktop connection not found: {}", connection_id))?;
     let mut c = client.write().await;
-    c.resize_with_scale(width, height, scale_factor).await.map_err(|e| e.to_string())
+    c.resize_with_scale(width, height, scale_factor)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ========== Port forwarding ==========
+
+#[tauri::command]
+pub(crate) async fn start_forward(
+    session_id: String,
+    saved_connection_id: Option<String>,
+    rule: crate::forwarding::ForwardRule,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<crate::forwarding::ForwardRun, String> {
+    state
+        .start_forward(&session_id, saved_connection_id, rule)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub(crate) async fn stop_forward(
+    run_id: String,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<(), String> {
+    state.stop_forward(&run_id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn stop_forwards_for_session(
+    session_id: String,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<(), String> {
+    state
+        .stop_forwards_for_session(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn list_forwards(
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Result<Vec<crate::forwarding::ForwardRun>, String> {
+    Ok(state.list_forwards().await)
+}
+
+#[tauri::command]
+pub(crate) fn get_forward_details(
+    run_id: String,
+    state: State<'_, Arc<ConnectionManager>>,
+) -> Option<crate::forwarding::ForwardDetails> {
+    state.get_forward_details(&run_id)
 }
 
 // ========== SOCKS Proxy Commands ==========
@@ -4149,6 +5256,7 @@ pub async fn list_socks_proxies(
 pub async fn rdp_open_native_window(
     connection_id: String,
     title: Option<String>,
+    resolution: Option<String>,
     app: tauri::AppHandle,
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<String, String> {
@@ -4157,16 +5265,16 @@ pub async fn rdp_open_native_window(
     // unverified). Everywhere else the tab canvas keeps showing the session.
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (&connection_id, &title, &app, &state);
-        return Err(
+        let _ = (&connection_id, &title, &resolution, &app, &state);
+        Err(
             "The standalone RDP window is currently supported on macOS; the in-tab canvas works on all platforms."
                 .to_string(),
-        );
+        )
     }
 
     #[cfg(target_os = "macos")]
     {
-        open_rdp_native_window_macos(connection_id, title, app, state).await
+        open_rdp_native_window_macos(connection_id, title, resolution, app, state).await
     }
 }
 
@@ -4175,6 +5283,7 @@ pub async fn rdp_open_native_window(
 async fn open_rdp_native_window_macos(
     connection_id: String,
     title: Option<String>,
+    resolution: Option<String>,
     app: tauri::AppHandle,
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<String, String> {
@@ -4188,7 +5297,8 @@ async fn open_rdp_native_window_macos(
     let (w, h, input_tx) = {
         let c = client.read().await;
         let (w, h) = c.desktop_size();
-        let tx = c.input_sender()
+        let tx = c
+            .input_sender()
             .ok_or_else(|| "Protocol does not support native input".to_string())?;
         (w, h, tx)
     };
@@ -4223,7 +5333,8 @@ async fn open_rdp_native_window_macos(
     // match the window's backing store or blits only cover a fraction of a
     // Retina window.
     let (wp, hp) = {
-        let s = window.inner_size()
+        let s = window
+            .inner_size()
             .map_err(|e| format!("Failed to read window size: {}", e))?;
         (s.width.max(1), s.height.max(1))
     };
@@ -4274,6 +5385,13 @@ async fn open_rdp_native_window_macos(
         .await
         .map_err(|e| format!("Failed to start native render: {}", e))?;
 
+    crate::rdp::display::follow_native_display(
+        &window,
+        state.inner().clone(),
+        connection_id.clone(),
+        resolution.unwrap_or_else(|| "fit".to_string()),
+    );
+
     // Set up native input monitoring (macOS: NSEvent local monitor). The
     // monitor handle is tracked under the connection id so the window
     // destroy cleanup in lib.rs can remove it from the OS event loop.
@@ -4283,8 +5401,21 @@ async fn open_rdp_native_window_macos(
 
         let prev_mask = Arc::new(AtomicU8::new(0));
 
-        // Install the NSEvent monitor on the main thread
-        let _ = app.run_on_main_thread(move || {
+        // Keyboard capture must precede native menus, including Command+W/Q.
+        let keyboard_label = label.clone();
+        let (input_ready_tx, input_ready_rx) = tokio::sync::oneshot::channel();
+        let scheduled = app.run_on_main_thread(move || {
+            let capture = crate::rdp::keyboard_capture::acquire(
+                &keyboard_label,
+                &keyboard_label,
+                &connection_id,
+                window_id,
+                input_tx.clone(),
+            );
+            if let Err(error) = capture {
+                let _ = input_ready_tx.send(Err(error));
+                return;
+            }
             let monitor = crate::rdp::native_input::install_native_input_monitor(
                 input_tx,
                 window_id,
@@ -4298,12 +5429,26 @@ async fn open_rdp_native_window_macos(
             );
             // Tracked in the registry; removed on window destroy.
             let _ = monitor;
+            let _ = input_ready_tx.send(Ok(()));
         });
+        if let Err(error) = scheduled {
+            let _ = window.destroy();
+            return Err(error.to_string());
+        }
+        if let Err(error) = input_ready_rx
+            .await
+            .unwrap_or_else(|_| Err("Native input task was cancelled".into()))
+        {
+            let _ = window.destroy();
+            return Err(error);
+        }
     }
 
     tracing::info!(
         "RDP native window opened: label={}, size={}x{}",
-        label, w, h
+        label,
+        w,
+        h
     );
 
     Ok(label)
@@ -4351,14 +5496,17 @@ async fn close_rdp_native_window(
 
 /// Extract raw window handles from a Tauri Window.
 /// Isolated in a helper so non-Send values don't cross await points.
+#[cfg(target_os = "macos")]
 fn extract_window_handles(
     window: &tauri::Window,
 ) -> Result<crate::desktop_protocol::SendableHandles, String> {
     use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-    let display = window.display_handle()
+    let display = window
+        .display_handle()
         .map_err(|e| format!("Failed to get display handle: {}", e))?
         .as_raw();
-    let win = window.window_handle()
+    let win = window
+        .window_handle()
         .map_err(|e| format!("Failed to get window handle: {}", e))?
         .as_raw();
     Ok(crate::desktop_protocol::SendableHandles {
@@ -4466,7 +5614,7 @@ pub fn editor_dirty_changed(app: tauri::AppHandle, label: String, dirty: bool) {
 const MASTER_KEY_SERVICE: &str = "com.aiden.r-shell.dataprotection";
 const MASTER_KEY_USER: &str = "connection-secrets";
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -4491,11 +5639,17 @@ fn keychain_disabled() -> bool {
 /// Tauri-resolved app-data dir (`app_data_dir()` — the same dir the app
 /// already uses for localStorage), so the key persists across dev relaunches
 /// and follows tauri.conf.json's identifier instead of a hardcoded copy.
-fn file_master_key_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-    app.path()
-        .app_data_dir()
-        .map(|dir| dir.join("dev-master-key.dat"))
-        .map_err(|e| format!("Cannot resolve the app data directory: {e}"))
+pub(crate) fn dev_master_key_path(
+    app: &tauri::AppHandle,
+) -> Result<Option<std::path::PathBuf>, String> {
+    if keychain_disabled() {
+        app.path()
+            .app_data_dir()
+            .map(|dir| Some(dir.join("dev-master-key.dat")))
+            .map_err(|e| format!("Cannot resolve the app data directory: {e}"))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Decode a previously persisted 32-byte file master key.
@@ -4556,22 +5710,20 @@ fn load_or_create_file_key(path: &std::path::Path) -> Result<Vec<u8>, String> {
 /// Load (or first-use create) the 32-byte master key. Stored in the OS
 /// keychain normally; in a local file in dev/e2e runs so automation never
 /// trips a keychain authorization prompt.
-fn master_key(app: &tauri::AppHandle) -> Result<Vec<u8>, String> {
-    if let Some(key) = MASTER_KEY_CACHE
+pub(crate) fn master_key(dev_key_path: Option<&std::path::Path>) -> Result<Vec<u8>, String> {
+    let mut cache = MASTER_KEY_CACHE
         .lock()
-        .map_err(|e| format!("Key cache lock poisoned: {e}"))?
-        .as_ref()
-    {
+        .map_err(|e| format!("Key cache lock poisoned: {e}"))?;
+    if let Some(key) = cache.as_ref() {
         return Ok(key.clone());
     }
 
-    let key = if keychain_disabled() {
-        let path = file_master_key_path(app)?;
+    let key = if let Some(path) = dev_key_path {
         tracing::info!(
             "Dev/e2e run: OS keychain bypassed, master key file at {}",
             path.display()
         );
-        load_or_create_file_key(&path)?
+        load_or_create_file_key(path)?
     } else {
         let entry = keyring::Entry::new(MASTER_KEY_SERVICE, MASTER_KEY_USER)
             .map_err(|e| format!("Failed to open keychain entry: {e}"))?;
@@ -4599,15 +5751,13 @@ fn master_key(app: &tauri::AppHandle) -> Result<Vec<u8>, String> {
         key
     };
 
-    if let Ok(mut cache) = MASTER_KEY_CACHE.lock() {
-        *cache = Some(key.clone());
-    }
+    *cache = Some(key.clone());
     Ok(key)
 }
 
 /// Encrypt a secret with the given master key (AES-256-GCM).
 /// Returns a base64 string: `v1:<nonce>:<ciphertext>` (both parts base64).
-fn seal_with_key(key: &[u8], secret: &str) -> Result<String, String> {
+pub(crate) fn seal_with_key(key: &[u8], secret: &str, aad: &[u8]) -> Result<String, String> {
     let cipher =
         Aes256Gcm::new_from_slice(key).map_err(|e| format!("Failed to init cipher: {e}"))?;
 
@@ -4616,7 +5766,13 @@ fn seal_with_key(key: &[u8], secret: &str) -> Result<String, String> {
     rand::rng().fill_bytes(&mut nonce_bytes);
 
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), secret.as_bytes())
+        .encrypt(
+            &Nonce::from(nonce_bytes),
+            Payload {
+                msg: secret.as_bytes(),
+                aad,
+            },
+        )
         .map_err(|e| format!("Failed to encrypt secret: {e}"))?;
 
     Ok(format!(
@@ -4627,17 +5783,16 @@ fn seal_with_key(key: &[u8], secret: &str) -> Result<String, String> {
 }
 
 /// Decrypt a value produced by `seal_with_key`.
-fn open_with_key(key: &[u8], sealed: &str) -> Result<String, String> {
+pub(crate) fn open_with_key(key: &[u8], sealed: &str, aad: &[u8]) -> Result<String, String> {
     let parts: Vec<&str> = sealed.splitn(3, ':').collect();
     if parts.len() != 3 || parts[0] != "v1" {
         return Err("Unrecognized sealed secret format".to_string());
     }
-    let nonce_bytes = BASE64
+    let nonce_bytes: [u8; 12] = BASE64
         .decode(parts[1])
-        .map_err(|e| format!("Corrupt nonce: {e}"))?;
-    if nonce_bytes.len() != 12 {
-        return Err("Corrupt nonce: invalid length".to_string());
-    }
+        .map_err(|e| format!("Corrupt nonce: {e}"))?
+        .try_into()
+        .map_err(|_| "Corrupt nonce: invalid length".to_string())?;
     let ciphertext = BASE64
         .decode(parts[2])
         .map_err(|e| format!("Corrupt ciphertext: {e}"))?;
@@ -4645,10 +5800,95 @@ fn open_with_key(key: &[u8], sealed: &str) -> Result<String, String> {
     let cipher =
         Aes256Gcm::new_from_slice(key).map_err(|e| format!("Failed to init cipher: {e}"))?;
     let plaintext = cipher
-        .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_ref())
+        .decrypt(
+            &Nonce::from(nonce_bytes),
+            Payload {
+                msg: &ciphertext,
+                aad,
+            },
+        )
         .map_err(|e| format!("Failed to decrypt secret: {e}"))?;
 
     String::from_utf8(plaintext).map_err(|e| format!("Decrypted secret is not UTF-8: {e}"))
+}
+
+/// Argon2id cost for passphrase-protected backups: 64 MiB, 3 passes, 1 lane.
+const BACKUP_KDF_MEMORY_KIB: u32 = 64 * 1024;
+const BACKUP_KDF_PASSES: u32 = 3;
+const BACKUP_SALT_LEN: usize = 16;
+
+/// Derive the 32-byte backup key from the user's export passphrase.
+pub(crate) fn backup_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32], String> {
+    let params = argon2::Params::new(BACKUP_KDF_MEMORY_KIB, BACKUP_KDF_PASSES, 1, Some(32))
+        .map_err(|e| format!("Invalid backup KDF parameters: {e}"))?;
+    let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut key = [0u8; 32];
+    argon
+        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .map_err(|e| format!("Failed to derive the backup key: {e}"))?;
+    Ok(key)
+}
+
+/// Encrypt text under a passphrase for a config export:
+/// `b1:<salt>:<nonce>:<ciphertext>` (all base64). Unlike `v1:` values, which
+/// need this machine's master key, the result opens on any machine that
+/// knows the passphrase. `aad` names what the block is, so one kind of block
+/// cannot be opened as another.
+pub(crate) fn seal_for_backup(
+    passphrase: &str,
+    secret: &str,
+    aad: &[u8],
+) -> Result<String, String> {
+    if passphrase.is_empty() {
+        return Err("The backup passphrase is empty".to_string());
+    }
+    use rand::Rng;
+    let mut salt = [0u8; BACKUP_SALT_LEN];
+    rand::rng().fill_bytes(&mut salt);
+    let sealed = seal_with_key(&backup_key(passphrase, &salt)?, secret, aad)?;
+    Ok(format!(
+        "b1:{}:{}",
+        BASE64.encode(salt),
+        &sealed["v1:".len()..]
+    ))
+}
+
+/// Decrypt a value produced by `seal_for_backup`. A wrong passphrase fails
+/// the AES-GCM tag check and surfaces as a decrypt error.
+pub(crate) fn open_from_backup(
+    passphrase: &str,
+    sealed: &str,
+    aad: &[u8],
+) -> Result<String, String> {
+    let parts: Vec<&str> = sealed.splitn(4, ':').collect();
+    if parts.len() != 4 || parts[0] != "b1" {
+        return Err("Unrecognized backup format".to_string());
+    }
+    let salt = BASE64
+        .decode(parts[1])
+        .map_err(|e| format!("Corrupt salt: {e}"))?;
+    if salt.len() != BACKUP_SALT_LEN {
+        return Err("Corrupt salt: invalid length".to_string());
+    }
+    let key = backup_key(passphrase, &salt)?;
+    open_with_key(&key, &format!("v1:{}:{}", parts[2], parts[3]), aad)
+}
+
+/// Encrypt a config export's credentials block under the user's passphrase.
+/// Argon2id is deliberately slow, so the work stays off the async runtime.
+#[tauri::command]
+pub async fn backup_seal(passphrase: String, secret: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || seal_for_backup(&passphrase, &secret, b""))
+        .await
+        .map_err(|e| format!("Backup sealing failed: {e}"))?
+}
+
+/// Decrypt a credentials block produced by `backup_seal`.
+#[tauri::command]
+pub async fn backup_open(passphrase: String, sealed: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || open_from_backup(&passphrase, &sealed, b""))
+        .await
+        .map_err(|e| format!("Backup opening failed: {e}"))?
 }
 
 /// Encrypt a secret with the app master key (AES-256-GCM).
@@ -4657,13 +5897,30 @@ fn open_with_key(key: &[u8], sealed: &str) -> Result<String, String> {
 /// I/O, which must not block the main thread. The `AppHandle` is injected.
 #[tauri::command]
 pub async fn credential_seal(app: tauri::AppHandle, secret: String) -> Result<String, String> {
-    seal_with_key(&master_key(&app)?, &secret)
+    let key = master_key(dev_master_key_path(&app)?.as_deref())?;
+    seal_with_key(&key, &secret, b"")
 }
 
 /// Decrypt a value produced by `credential_seal`.
 #[tauri::command]
 pub async fn credential_open(app: tauri::AppHandle, sealed: String) -> Result<String, String> {
-    open_with_key(&master_key(&app)?, &sealed)
+    let key = master_key(dev_master_key_path(&app)?.as_deref())?;
+    open_with_key(&key, &sealed, b"")
+}
+
+#[tauri::command]
+pub async fn list_ssh_key_passphrases(
+    app: tauri::AppHandle,
+) -> Result<Vec<SavedKeyPassphrase>, String> {
+    PassphraseStore::for_app(&app)?.list()
+}
+
+#[tauri::command]
+pub async fn forget_ssh_key_passphrase(
+    app: tauri::AppHandle,
+    digest: String,
+) -> Result<(), String> {
+    PassphraseStore::for_app(&app)?.forget(&digest)
 }
 
 #[cfg(test)]
@@ -4715,12 +5972,39 @@ mod credential_key_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("dev-master-key.dat");
         let key = load_or_create_file_key(&path).expect("key");
-        let sealed = seal_with_key(&key, "s3cret-パスワード").expect("seal");
+        let sealed = seal_with_key(&key, "s3cret-パスワード", b"").expect("seal");
         assert!(sealed.starts_with("v1:"));
         assert_eq!(
-            open_with_key(&key, &sealed).expect("open"),
+            open_with_key(&key, &sealed, b"").expect("open"),
             "s3cret-パスワード"
         );
+    }
+
+    #[test]
+    fn backup_block_roundtrips_under_its_passphrase_only() {
+        let block = r#"{"connections":{"c1":{"password":"hunter2"}}}"#;
+        let sealed = seal_for_backup("correct horse", block, b"").expect("seal");
+        assert!(sealed.starts_with("b1:"));
+        assert_eq!(sealed.split(':').count(), 4);
+        assert!(!sealed.contains("hunter2"));
+        assert_eq!(
+            open_from_backup("correct horse", &sealed, b"").expect("open"),
+            block
+        );
+        assert!(open_from_backup("wrong horse", &sealed, b"").is_err());
+        // A fresh salt per call: the same input never yields the same block.
+        assert_ne!(
+            seal_for_backup("correct horse", block, b"").expect("seal"),
+            sealed
+        );
+    }
+
+    #[test]
+    fn backup_block_rejects_malformed_input() {
+        assert!(seal_for_backup("", "x", b"").is_err());
+        assert!(open_from_backup("pw", "v1:QUJD:REVG", b"").is_err());
+        assert!(open_from_backup("pw", "b1:QUJD:REVG:R0hJ", b"").is_err());
+        assert!(open_from_backup("pw", "b1:not base64!:REVG:R0hJ", b"").is_err());
     }
 }
 
@@ -4736,15 +6020,6 @@ pub const HOMEBREW_MANAGED_MARKER: &str = "HOMEBREW_MANAGED_INSTALL";
 /// evolution-line `r-shell@current` cask. A receipt for either marks the
 /// install as brew-managed.
 const HOMEBREW_CASK_TOKENS: [&str; 2] = ["r-shell", "r-shell@current"];
-
-/// Stable channel manifest. `releases/latest` never points at a prerelease,
-/// so evolution-line tags (`v*-current.N`) cannot hijack this URL.
-const STABLE_MANIFEST_URL: &str =
-    "https://github.com/GOODBOY008/r-shell/releases/latest/download/latest.json";
-/// Evolution channel manifest, attached to the rolling lightweight `current`
-/// tag (moved to the latest `v*-current.N` release by CI).
-const CURRENT_MANIFEST_URL: &str =
-    "https://github.com/GOODBOY008/r-shell/releases/download/current/current.json";
 
 /// Environment facts the update settings UI gates on. `current` channel is
 /// only offered for macOS ≥ 26 on Apple Silicon outside Homebrew.
@@ -4882,11 +6157,18 @@ pub struct UpdateMeta {
     pub body: Option<String>,
 }
 
-/// Process-wide cache of the update found by the last `updater_check`. The
-/// entry survives a failed `updater_download_and_install` so the frontend's
-/// retry re-downloads; it is only cleared after a successful install.
+/// Serialize checks and installations so concurrent IPC calls cannot install twice.
 #[derive(Default)]
-pub struct PendingUpdate(Mutex<Option<tauri_plugin_updater::Update>>);
+pub struct PendingUpdate(tokio::sync::Mutex<Option<crate::update_sources::SelectedUpdate>>);
+
+fn update_source_changed(app: &tauri::AppHandle, source: crate::update_sources::Source) {
+    let _ = app.emit(
+        "updater://progress",
+        serde_json::json!({
+            "downloaded": 0, "total": null, "fallbackSource": source.label()
+        }),
+    );
+}
 
 #[tauri::command]
 pub async fn updater_check(
@@ -4895,48 +6177,42 @@ pub async fn updater_check(
     proxy: Option<String>,
     pending: State<'_, PendingUpdate>,
 ) -> Result<Option<UpdateMeta>, String> {
+    use crate::update_sources::{Channel, Sources};
     if homebrew_managed() {
         return Err(HOMEBREW_MANAGED_MARKER.to_string());
     }
-
-    // Endpoint override only exists on the Rust UpdaterBuilder (the JS
-    // CheckOptions have no such field), which is why the check lives here.
-    let endpoint = match channel.as_str() {
-        "stable" => STABLE_MANIFEST_URL,
-        "current" => CURRENT_MANIFEST_URL,
-        _ => return Err(format!("Unknown update channel: {channel}")),
-    };
-
-    let mut builder = app
-        .updater_builder()
-        .endpoints(vec![endpoint
-            .parse()
-            .map_err(|e| format!("Invalid endpoint: {e}"))?])
-        .map_err(|e| e.to_string())?;
-
-    if let Some(proxy) = proxy {
-        let url: tauri::Url = proxy
-            .parse()
-            .map_err(|_| "Invalid update proxy URL".to_string())?;
-        if url.scheme() != "http" && url.scheme() != "https" {
-            return Err("Invalid update proxy URL".to_string());
-        }
-        builder = builder.proxy(url);
+    let channel = Channel::parse(&channel)?;
+    let proxy = proxy
+        .map(|v| {
+            v.parse::<tauri::Url>()
+                .map_err(|_| "Invalid update proxy URL".to_owned())
+        })
+        .transpose()?;
+    if proxy
+        .as_ref()
+        .is_some_and(|u| !matches!(u.scheme(), "http" | "https"))
+    {
+        return Err("Invalid update proxy URL".into());
     }
-
-    let update = builder
-        .build()
-        .map_err(|e| e.to_string())?
-        .check()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    *pending.0.lock().map_err(|e| e.to_string())? = update.clone();
-
-    Ok(update.map(|u| UpdateMeta {
-        version: u.version.clone(),
-        current_version: u.current_version.clone(),
-        body: u.body.clone(),
+    let mut slot = pending.0.lock().await;
+    Sources::official()
+        .refresh(
+            &mut slot,
+            channel,
+            || {
+                let builder = app.updater_builder();
+                match &proxy {
+                    Some(url) => builder.proxy(url.clone()),
+                    None => builder,
+                }
+            },
+            |source| update_source_changed(&app, source),
+        )
+        .await?;
+    Ok(slot.as_ref().map(|s| UpdateMeta {
+        version: s.update.version.clone(),
+        current_version: s.update.current_version.clone(),
+        body: s.update.body.clone(),
     }))
 }
 
@@ -4945,38 +6221,27 @@ pub async fn updater_download_and_install(
     app: tauri::AppHandle,
     pending: State<'_, PendingUpdate>,
 ) -> Result<(), String> {
-    // Clone rather than take: `Update` is cheap to clone and the cached one
-    // must survive a failed transfer, otherwise the dialog's retry would
-    // always die with "No update available" instead of re-downloading.
-    let update = pending.0.lock().map_err(|e| e.to_string())?.clone();
-    let Some(update) = update else {
-        return Err("No update available — run updater_check first".to_string());
-    };
-
-    let mut downloaded: u64 = 0;
-    let progress_app = app.clone();
-    let result = update
-        .download_and_install(
-            move |chunk_len, total| {
-                downloaded += chunk_len as u64;
-                let _ = progress_app.emit(
+    if homebrew_managed() {
+        return Err(HOMEBREW_MANAGED_MARKER.to_string());
+    }
+    let mut slot = pending.0.lock().await;
+    let selected = slot
+        .as_ref()
+        .ok_or("No update available — run updater_check first")?;
+    selected
+        .apply(
+            |downloaded, total| {
+                let _ = app.emit(
                     "updater://progress",
                     serde_json::json!({ "downloaded": downloaded, "total": total }),
                 );
             },
-            || {},
+            |source| update_source_changed(&app, source),
+            |update, bytes| update.install(bytes).map_err(|e| e.to_string()),
         )
-        .await;
-
-    match result {
-        Ok(()) => {
-            // Installed: drop the cache so a stale `Update` can never be
-            // re-downloaded against the now-current version.
-            *pending.0.lock().map_err(|e| e.to_string())? = None;
-            Ok(())
-        }
-        Err(e) => Err(e.to_string()),
-    }
+        .await?;
+    *slot = None;
+    Ok(())
 }
 
 // ========== Updater Tests ==========
@@ -5094,7 +6359,7 @@ mod local_fs_tests {
     async fn test_list_local_files() {
         let dir = create_test_dir();
         let path = dir.path().to_string_lossy().to_string();
-        let result = list_local_files(path).await;
+        let result = list_local_files(path, None).await;
         assert!(result.is_ok());
         let entries = result.unwrap();
         // subdir should come first (directories first)
@@ -5108,9 +6373,27 @@ mod local_fs_tests {
 
     #[tokio::test]
     async fn test_list_local_files_nonexistent() {
-        let result = list_local_files("/nonexistent/path/xyz".to_string()).await;
+        let result = list_local_files("/nonexistent/path/xyz".to_string(), None).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("does not exist"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sync_requires_lossless_local_names_while_browsing_remains_best_effort() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = create_test_dir();
+        let path = dir.path().to_string_lossy().into_owned();
+        fs::write(
+            dir.path().join(std::ffi::OsStr::from_bytes(b"bad-\xff")),
+            b"",
+        )
+        .unwrap();
+
+        let browser = list_local_files(path.clone(), None).await.unwrap();
+        assert!(browser.iter().any(|entry| entry.name == "file1.txt"));
+        assert!(list_local_files(path.clone(), Some(true)).await.is_err());
+        assert!(list_local_files_recursive(path, vec![]).await.is_err());
     }
 
     #[tokio::test]
@@ -5188,6 +6471,48 @@ mod local_fs_tests {
 
         assert!(result.is_err());
         assert!(!dir.path().join("outside").exists());
+    }
+
+    #[test]
+    fn sync_requires_one_portable_name_per_remote_entry() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../outside",
+            "nested/file",
+            "bad\\name",
+            "C:",
+        ] {
+            assert!(sync_child_path("/base", name).is_err(), "{name:?}");
+        }
+        assert_eq!(sync_child_path("/", ".env").unwrap(), "/.env");
+        assert_eq!(sync_child_path("/base/", "子目录").unwrap(), "/base/子目录");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn confined_sync_rejects_existing_links_and_does_not_walk_them() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let other = create_test_dir();
+        let root = dir.path().to_string_lossy().into_owned();
+        symlink(other.path(), dir.path().join("link")).unwrap();
+        symlink(other.path().join("missing"), dir.path().join("dangling")).unwrap();
+
+        let entries = list_local_files_recursive(root.clone(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .all(|e| e.file_type == FileEntryType::Symlink));
+        assert!(resolve_confined_local_path(dir.path(), "link/file1.txt").is_err());
+        assert!(resolve_confined_local_path(dir.path(), "dangling").is_err());
+        assert!(create_local_directory_confined(root, "link/sub".into())
+            .await
+            .is_err());
+        assert!(!other.path().join("sub").exists());
     }
 
     #[test]
@@ -5286,11 +6611,17 @@ mod local_fs_tests {
 #[cfg(test)]
 mod proxy_config_tests {
     use super::*;
+    use crate::proxy::ProxyType;
 
     pub(super) fn request(proxy_type: Option<&str>) -> ConnectRequest {
         ConnectRequest {
+            identity: IdentityRequest::default(),
+            jump_hosts: None,
             x11: None,
+            terminal_only: false,
             connection_id: "c1".to_string(),
+            reuse_existing: false,
+            allow_interaction: false,
             host: "example.com".to_string(),
             port: 22,
             username: "root".to_string(),
@@ -5299,17 +6630,17 @@ mod proxy_config_tests {
             key_path: None,
             passphrase: None,
             host_key_policy: None,
+            require_known_host_key: false,
             accept_new_for: None,
             compression: None,
             keepalive_enabled: None,
             keepalive_interval: None,
             keepalive_max: None,
             connect_timeout: None,
-            proxy_type: proxy_type.map(|s| s.to_string()),
-            proxy_host: None,
-            proxy_port: None,
-            proxy_username: None,
-            proxy_password: None,
+            proxy: ProxyRequest {
+                proxy_type: proxy_type.map(str::to_string),
+                ..Default::default()
+            },
             tunnel_enabled: None,
             tunnel_host: None,
             tunnel_port: None,
@@ -5323,48 +6654,54 @@ mod proxy_config_tests {
 
     #[test]
     fn no_proxy_when_type_none_or_none_type() {
-        assert!(build_proxy(&request(None)).unwrap().is_none());
-        assert!(build_proxy(&request(Some("none"))).unwrap().is_none());
-        assert!(build_proxy(&request(Some(""))).unwrap().is_none());
+        for kind in [None, Some("none"), Some("")] {
+            assert!(request(kind).proxy.to_config().unwrap().is_none());
+        }
     }
 
     /// Request with a proxy host set, so type/host validation reaches the type.
     fn request_with_host(proxy_type: &str) -> ConnectRequest {
         let mut req = request(Some(proxy_type));
-        req.proxy_host = Some("proxy.local".to_string());
+        req.proxy.proxy_host = Some("proxy.local".to_string());
         req
     }
 
     #[test]
     fn maps_supported_proxy_types() {
-        let http = build_proxy(&request_with_host("http")).unwrap().unwrap();
-        assert_eq!(http.proxy_type, ProxyType::Http);
-        let socks5 = build_proxy(&request_with_host("socks5")).unwrap().unwrap();
-        assert_eq!(socks5.proxy_type, ProxyType::Socks5);
-        let socks4 = build_proxy(&request_with_host("socks4")).unwrap().unwrap();
-        assert_eq!(socks4.proxy_type, ProxyType::Socks4);
+        for (kind, expected) in [
+            ("http", ProxyType::Http),
+            ("socks5", ProxyType::Socks5),
+            ("socks4", ProxyType::Socks4),
+        ] {
+            let request = request_with_host(kind);
+            let proxy = request.proxy.to_config().unwrap().unwrap();
+            assert_eq!(proxy.proxy_type, expected);
+        }
     }
 
     #[test]
     fn requires_proxy_host() {
-        let err = build_proxy(&request(Some("http"))).unwrap_err();
+        let err = request(Some("http")).proxy.to_config().unwrap_err();
         assert!(err.contains("Proxy host is required"));
     }
 
     #[test]
     fn rejects_unknown_proxy_type() {
-        let err = build_proxy(&request_with_host("ftp")).unwrap_err();
+        let err = request_with_host("ftp").proxy.to_config().unwrap_err();
         assert!(err.contains("Invalid proxy type"));
     }
 
     #[test]
     fn carries_proxy_credentials_and_port() {
         let mut req = request(Some("socks5"));
-        req.proxy_host = Some("proxy.local".to_string());
-        req.proxy_port = Some(1080);
-        req.proxy_username = Some("user".to_string());
-        req.proxy_password = Some("pass".to_string());
-        let cfg = build_proxy(&req).unwrap().unwrap();
+        req.proxy.proxy_host = Some("proxy.local".to_string());
+        req.proxy.proxy_port = Some(1080);
+        req.proxy.proxy_username = Some("user".to_string());
+        req.proxy.proxy_password = Some("pass".to_string());
+        let payload = serde_json::to_value(&req).unwrap();
+        assert_eq!(payload["proxy_type"], "socks5");
+        let req: ConnectRequest = serde_json::from_value(payload).unwrap();
+        let cfg = req.proxy.to_config().unwrap().unwrap();
         assert_eq!(cfg.host, "proxy.local");
         assert_eq!(cfg.port, 1080);
         assert_eq!(cfg.username.as_deref(), Some("user"));
@@ -5374,8 +6711,8 @@ mod proxy_config_tests {
     #[test]
     fn defaults_proxy_port_to_8080() {
         let mut req = request(Some("http"));
-        req.proxy_host = Some("proxy.local".to_string());
-        let cfg = build_proxy(&req).unwrap().unwrap();
+        req.proxy.proxy_host = Some("proxy.local".to_string());
+        let cfg = req.proxy.to_config().unwrap().unwrap();
         assert_eq!(cfg.port, 8080);
     }
 }
@@ -5402,6 +6739,52 @@ mod tunnel_config_tests {
         let mut req = proxy_config_tests::request(None);
         req.tunnel_enabled = Some(false);
         assert!(build_tunnel(&req).unwrap().is_none());
+    }
+
+    #[test]
+    fn rsa_agent_preferences_do_not_leak_between_the_target_and_gateways() {
+        let identity: IdentityRequest = serde_json::from_value(serde_json::json!({
+            "prefer_agent_rsa_sha512": true
+        }))
+        .unwrap();
+        let target = build_auth("auto", None, None, None, &identity, "target".into()).unwrap();
+        let hops = serde_json::from_value::<Vec<crate::ssh_config::SshEndpoint>>(serde_json::json!([
+            {"host":"first", "port":22, "username":"ops", "authMethod":"auto"},
+            {"host":"second", "port":22, "username":"ops", "authMethod":"auto", "preferAgentRsaSha512":true}
+        ])).unwrap();
+        let last = build_jump_chain(&hops, &identity).unwrap().unwrap();
+        let prefer_sha512 = |method: &AuthMethod| {
+            let AuthMethod::AutoKey { options } = method else {
+                panic!("expected automatic key authentication")
+            };
+            options.prefer_agent_rsa_sha512
+        };
+        assert!(prefer_sha512(&target));
+        assert!(prefer_sha512(&last.auth_method));
+        assert!(!prefer_sha512(&last.via.unwrap().auth_method));
+    }
+
+    #[test]
+    fn jump_address_family_is_preserved_only_on_the_locally_dialed_hop() {
+        use crate::ssh_config::AddressFamily;
+        let mut req = request();
+        req.jump_hosts = Some(serde_json::from_value(serde_json::json!([
+            {"host": "first", "port": 22, "username": "a", "authMethod": "auto", "addressFamily": "inet6"},
+            {"host": "second", "port": 22, "username": "b", "authMethod": "auto"}
+        ])).unwrap());
+        let last = build_tunnel(&req).unwrap().unwrap();
+        assert_eq!(last.options.unwrap().address_family, None);
+        let first = last.via.unwrap();
+        assert_eq!(first.host, "first");
+        assert_eq!(
+            first.options.unwrap().address_family,
+            Some(AddressFamily::Inet6)
+        );
+
+        req.jump_hosts.as_mut().unwrap().reverse();
+        assert!(build_tunnel(&req)
+            .unwrap_err()
+            .contains("first SSH jump host"));
     }
 
     #[test]
@@ -5438,11 +6821,77 @@ mod tunnel_config_tests {
     }
 
     #[test]
+    fn target_identity_is_never_inherited_by_a_jump_or_replaced_by_a_default_file() {
+        use crate::managed_keys::Vault;
+        use russh::keys::{ssh_key::LineEnding, Algorithm, PrivateKey};
+        let directory = tempfile::tempdir().unwrap();
+        let vault = Vault::for_test(directory.path().join("vault.enc"), [25; 32]);
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let source = key.to_openssh(LineEnding::LF).unwrap().to_string();
+        let id = vault
+            .import(source, "jump".into(), None, false, false, None)
+            .unwrap()
+            .id;
+        let mut req = request();
+        req.identity.vault = Some(Ok(vault));
+        let absent = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        req.identity.managed_key_id = Some(absent.into());
+        req.identity.tunnel_managed_key_id = Some(id.clone());
+        req.tunnel_auth_method = Some("publickey".into());
+        assert!(
+            matches!(build_tunnel(&req).unwrap().unwrap().auth_method, AuthMethod::ManagedKey { id: selected, .. } if selected == id)
+        );
+        assert_eq!(
+            build_auth(
+                "publickey",
+                None,
+                Some("fallback".into()),
+                None,
+                &req.identity,
+                "target".into()
+            )
+            .unwrap_err(),
+            format!("MANAGED_KEY_MISSING: {absent}")
+        );
+        req.jump_hosts = Some(serde_json::from_value(serde_json::json!([{
+            "host": "jump", "port": 22, "username": "user", "authMethod": "publickey", "managedKeyId": id
+        }])).unwrap());
+        assert!(
+            matches!(build_tunnel(&req).unwrap().unwrap().auth_method, AuthMethod::ManagedKey { id: selected, .. } if selected == id)
+        );
+        req.jump_hosts.as_mut().unwrap()[0].auth_method = "password".into();
+        assert_eq!(build_tunnel(&req).unwrap_err(), "MANAGED_KEY_AUTH_METHOD");
+    }
+
+    #[test]
     fn requires_tunnel_host_when_enabled() {
         let mut req = proxy_config_tests::request(None);
         req.tunnel_enabled = Some(true);
         let err = build_tunnel(&req).unwrap_err();
         assert!(err.contains("tunnel host is required"));
+    }
+
+    #[test]
+    fn keyboard_interactive_never_offers_a_retained_password() {
+        let mut req = request();
+        for password in [None, Some(String::new()), Some("stale".into())] {
+            let method = build_auth(
+                "keyboard-interactive",
+                password.clone(),
+                None,
+                None,
+                &req.identity,
+                "target".into(),
+            )
+            .unwrap();
+            assert!(matches!(method, AuthMethod::KeyboardInteractive));
+            req.tunnel_auth_method = Some("keyboard-interactive".into());
+            req.tunnel_password = password;
+            assert!(matches!(
+                build_tunnel(&req).unwrap().unwrap().auth_method,
+                AuthMethod::KeyboardInteractive
+            ));
+        }
     }
 
     #[test]
@@ -5492,17 +6941,218 @@ mod deadline_tests {
 
 #[cfg(test)]
 mod shell_escape_tests {
-    use super::{shell_escape_single_quoted, validate_kill_args};
+    use super::{copy_remote_path, exact_remote_file_command, validate_kill_args};
+    use crate::ls_parser::parse_ls_long_line;
+    use crate::ssh::remote_shell::sh_with_args;
+    use crate::ssh::{AuthMethod, HostKeyPolicy, SshClient, SshConfig};
 
+    /// sshd passes an exec request to the account's login shell as
+    /// `$SHELL -c <command>`, so running the built commands the same way shows
+    /// what each shell makes of a hostile name. Shells that are not installed
+    /// are skipped, unless RSHELL_TEST_REQUIRE_LOGIN_SHELLS is set (CI sets it).
+    #[cfg(target_os = "linux")]
     #[test]
-    fn single_quotes_are_escaped_for_posix_shell() {
-        assert_eq!(shell_escape_single_quoted("plain"), "plain");
-        // The quote is closed, escaped, and reopened: ' -> '\''
-        assert_eq!(shell_escape_single_quoted("it's.txt"), "it'\\''s.txt");
-        assert_eq!(
-            shell_escape_single_quoted("x'; touch /tmp/pwned; #"),
-            "x'\\''; touch /tmp/pwned; #"
-        );
+    fn hostile_file_names_stay_literal_in_every_installed_login_shell() {
+        use super::{
+            exact_remote_path_command, log_sizes_command, read_log_command, remote_base64_command,
+            remote_file_size_command, search_log_command,
+        };
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use std::path::Path;
+        use std::process::Command;
+
+        // Under fish the old '\'' quoting closed early and ran `touch pwned`.
+        let name = r"x\'; touch pwned; #!";
+        let content = "alpha\nneedle one\nNEEDLE two\n";
+        let mut covered = Vec::new();
+        for shell in ["sh", "bash", "dash", "zsh", "fish", "tcsh"] {
+            if Command::new(shell).args(["-c", "exit 0"]).output().is_err() {
+                continue;
+            }
+            let scratch = tempfile::tempdir().unwrap();
+            let run = |command: String| {
+                let output = Command::new(shell)
+                    .args(["-c", &command])
+                    .current_dir(scratch.path())
+                    .env("HOME", scratch.path())
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{shell}: {command}: {output:?}");
+                String::from_utf8(output.stdout).unwrap()
+            };
+            let directory = format!("{}/{name}", scratch.path().display());
+            let file = format!("{directory}/{name}");
+
+            run(exact_remote_path_command("mkdir -p", &directory));
+            assert!(
+                Path::new(&directory).is_dir(),
+                "{shell} did not take the name literally"
+            );
+            std::fs::write(&file, content).unwrap();
+            assert_eq!(run(exact_remote_path_command("cat", &file)), content);
+            assert_eq!(
+                run(exact_remote_path_command("tail -n 1", &file)),
+                "NEEDLE two\n"
+            );
+            assert_eq!(
+                run(remote_file_size_command(&file)).trim(),
+                content.len().to_string()
+            );
+            assert_eq!(
+                run(remote_base64_command(&file)).trim(),
+                STANDARD.encode(content)
+            );
+            assert!(run(log_sizes_command(&[&file])).ends_with(&format!("\t{file}\n")));
+            assert_eq!(
+                run(read_log_command("file", &file, 2)),
+                "needle one\nNEEDLE two\n"
+            );
+            assert_eq!(
+                run(search_log_command("file", &file, "needle", false, 10)),
+                "2:needle one\n3:NEEDLE two\n"
+            );
+            run(exact_remote_path_command("rm -f", &file));
+            assert!(!Path::new(&file).exists());
+            run(exact_remote_path_command("rm -rf", &directory));
+            assert!(!Path::new(&directory).exists());
+            assert!(
+                !scratch.path().join("pwned").exists(),
+                "{shell} ran part of the file name"
+            );
+            covered.push(shell);
+        }
+        eprintln!("login shells covered: {covered:?}");
+        if std::env::var_os("RSHELL_TEST_REQUIRE_LOGIN_SHELLS").is_some() {
+            assert!(
+                covered.contains(&"fish") && covered.contains(&"tcsh"),
+                "fish and tcsh must be installed, covered only {covered:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Docker SSH fixture"]
+    async fn docker_ssh_copies_listed_pdf_and_reports_server_errors() {
+        let mut client = SshClient::new();
+        client
+            .connect(&SshConfig {
+                host: std::env::var("RSHELL_TEST_SSH_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
+                port: std::env::var("RSHELL_TEST_SSH_PORT")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(2225),
+                username: "testuser".into(),
+                auth_method: AuthMethod::Password {
+                    password: "testpass".into(),
+                },
+                compression: false,
+                keepalive_interval: None,
+                keepalive_max: None,
+                proxy: None,
+                // The Docker fixture generates a throwaway host key.
+                host_key_policy: HostKeyPolicy::Off,
+                require_known_host_key: false,
+                connect_timeout: 3,
+                tunnel: None,
+                x11: None,
+                terminal_only: false,
+            })
+            .await
+            .expect("connect to Docker SSH fixture");
+
+        let scratch = client.execute_command("mktemp -d").await.unwrap();
+        let scratch = scratch.trim();
+        let directory = format!("{scratch}/report's folder!\\");
+        let name = "  采购  O'Brien 2024-12-25 23:59!.pdf";
+        let source = format!("{directory}/{name}");
+        let dest = format!("{directory}/dist/{name}");
+        let outcome = async {
+            client
+                .execute_command(&sh_with_args(
+                    r#"mkdir -p "$1/dist" && printf "%s" "%PDF-1.7" > "$2""#,
+                    &[&directory, &source],
+                ))
+                .await?;
+            let info = crate::os_detect::detect_os(&client).await;
+            let listing = client
+                .execute_command(&info.list_files_cmd(&directory))
+                .await?;
+            let entry = listing
+                .lines()
+                .filter_map(parse_ls_long_line)
+                .find(|entry| entry.name.ends_with(".pdf"))
+                .ok_or_else(|| anyhow::anyhow!("PDF missing from parsed listing: {listing}"))?;
+            assert_eq!(entry.name, name);
+
+            copy_remote_path(&client, &format!("{directory}/{}", entry.name), &dest)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            client
+                .execute_command(&sh_with_args(r#"cmp "$1" "$2""#, &[&source, &dest]))
+                .await?;
+
+            let error = copy_remote_path(&client, &source, &format!("{directory}/missing/{name}"))
+                .await
+                .expect_err("copy should fail when the destination parent is missing");
+            assert!(error.contains("No such file or directory"), "{error}");
+
+            let folder = format!("{directory}/release");
+            let folder_dest = format!("{directory}/dist/release");
+            client
+                .execute_command(&sh_with_args(
+                    r#"mkdir "$1" && cp -- "$2" "$1/""#,
+                    &[&folder, &source],
+                ))
+                .await?;
+            copy_remote_path(&client, &folder, &folder_dest)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let error = copy_remote_path(&client, &folder, &folder_dest)
+                .await
+                .expect_err("pasting a folder twice should report a directory conflict");
+            assert!(
+                error.contains("Destination is an existing directory"),
+                "{error}"
+            );
+            client
+                .execute_command(&sh_with_args(
+                    r#"if [ -e "$1/release" ]; then exit 1; fi"#,
+                    &[&folder_dest],
+                ))
+                .await?;
+
+            let literal_name = "quote' and backslash!\\\n";
+            let old_path = format!("{directory}/{literal_name}");
+            client
+                .execute_command(&sh_with_args(r#"printf data > "$1""#, &[&old_path]))
+                .await?;
+            let new_path = format!("{directory}/moved");
+            client
+                .execute_command(&exact_remote_file_command("mv", &old_path, &new_path))
+                .await?;
+            let conflict = client
+                .execute_command(&exact_remote_file_command("mv", &new_path, &folder_dest))
+                .await
+                .expect_err("moving to an existing directory must fail");
+            assert!(conflict
+                .to_string()
+                .contains("Destination is an existing directory"));
+            client
+                .execute_command(&sh_with_args(r#"test -f "$1""#, &[&new_path]))
+                .await?;
+            assert_eq!(
+                client
+                    .execute_command("sh -c 'printf stdout; printf stderr >&2'")
+                    .await?,
+                "stdout"
+            );
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        let _ = client
+            .execute_command(&sh_with_args(r#"rm -rf -- "$1""#, &[scratch]))
+            .await;
+        outcome.unwrap();
     }
 
     #[test]
@@ -5642,5 +7292,1041 @@ Proto/ID  Flags  Local Address  Foreign Address  (state)
 tcp 0 0 0.0.0.0:22 0.0.0.0:* LISTEN 1/sshd
 tcp 0";
         assert_eq!(parse_active_connections(netstat, false).len(), 1);
+    }
+}
+
+// ── Custom font storage ────────────────────────────────────────────────
+//
+// Uploaded fonts live under `<app_data_dir>/custom-fonts/` instead of the
+// webview's IndexedDB, so they survive webview data resets and stay inside the
+// app's private data directory. `catalog.json` maps a content id to its display
+// label; each font body is a raw file named by the hash of its id. Ids are produced
+// by the frontend (SHA-256 of the bytes, or a legacy family name) and stored
+// verbatim, so saved terminal/editor selections keep resolving after the
+// migration off IndexedDB.
+
+const CUSTOM_FONT_DIR: &str = "custom-fonts";
+const CUSTOM_FONT_CATALOG: &str = "catalog.json";
+const CUSTOM_FONT_MAX_UPLOAD_ID: usize = 128;
+const CUSTOM_FONT_MAX_LABEL: usize = 512;
+
+// Serialize threads before taking the per-directory OS lock. Separate app
+// processes must also agree on the catalog and migration marker.
+static CUSTOM_FONT_LOCK: Mutex<()> = Mutex::new(());
+
+struct CustomFontStorageGuard {
+    // Closing the file releases its lock. Keep the lockfile itself in place:
+    // unlinking it would let another process lock a different inode.
+    _file: std::fs::File,
+    _thread: std::sync::MutexGuard<'static, ()>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomFontEntry {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct CustomFontCatalog {
+    #[serde(default)]
+    fonts: Vec<CustomFontEntry>,
+    // Committed with the catalog so a delayed migration from another webview
+    // cannot overwrite a native change, even before localStorage catches up.
+    #[serde(default)]
+    legacy_migrated: bool,
+    #[serde(default)]
+    hashed_filenames: bool,
+}
+
+#[derive(Deserialize)]
+pub struct LegacyCustomFont {
+    id: String,
+    label: String,
+    data: String,
+}
+
+struct CustomFontStore {
+    root: std::path::PathBuf,
+}
+
+// A body is only published once its catalog entry commits. Keep this guard
+// inside the storage lock so a failed attempt cannot delete a later import.
+#[derive(Default)]
+struct PendingFontBodies(Vec<std::path::PathBuf>);
+
+impl PendingFontBodies {
+    fn write(&mut self, path: std::path::PathBuf, data: &[u8]) -> Result<(), String> {
+        let exists = path
+            .try_exists()
+            .map_err(|e| format!("Failed to inspect the custom font file: {e}"))?;
+        write_atomic(&path, data)?;
+        if !exists {
+            self.0.push(path);
+        }
+        Ok(())
+    }
+
+    fn commit(
+        mut self,
+        store: &CustomFontStore,
+        catalog: &mut CustomFontCatalog,
+    ) -> Result<(), String> {
+        store.write_catalog(catalog)?;
+        self.0.clear();
+        Ok(())
+    }
+}
+
+impl Drop for PendingFontBodies {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl CustomFontStore {
+    fn for_app(app: &tauri::AppHandle) -> Result<Self, String> {
+        let dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("Cannot resolve the app data directory: {e}"))?;
+        let dev_url = if tauri::is_dev() {
+            app.config().build.dev_url.as_ref()
+        } else {
+            None
+        };
+        Ok(Self::in_app_data(&dir, dev_url))
+    }
+
+    // Even a status query can wait for another process to finish a migration.
+    // Keep the OS lock, file I/O and base64 conversion off the window thread.
+    async fn run<T: Send + 'static>(
+        self,
+        operation: impl FnOnce(&Self) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        tauri::async_runtime::spawn_blocking(move || operation(&self))
+            .await
+            .map_err(|e| format!("Custom font operation could not complete: {e}"))?
+    }
+
+    // A dev server and the packaged app share an identifier but have distinct
+    // IndexedDB origins. An empty dev migration must never commit the packaged
+    // origin's marker. Paths and queries (including popups) share one origin.
+    fn in_app_data(dir: &std::path::Path, dev_url: Option<&tauri::Url>) -> Self {
+        let root = match dev_url {
+            Some(url) => dir
+                .join("custom-fonts-dev")
+                .join(Self::digest(&url.origin().ascii_serialization())),
+            None => dir.join(CUSTOM_FONT_DIR),
+        };
+        Self { root }
+    }
+
+    fn digest(value: &str) -> String {
+        openssl::sha::sha256(value.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn files_dir(&self) -> std::path::PathBuf {
+        self.root.join("fonts")
+    }
+
+    fn catalog_path(&self) -> std::path::PathBuf {
+        self.root.join(CUSTOM_FONT_CATALOG)
+    }
+
+    fn lock(&self) -> Result<CustomFontStorageGuard, String> {
+        let thread = CUSTOM_FONT_LOCK
+            .lock()
+            .map_err(|_| "Custom font storage lock is poisoned")?;
+        std::fs::create_dir_all(&self.root)
+            .map_err(|e| format!("Failed to create the custom font directory: {e}"))?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join("storage.lock"))
+            .map_err(|e| format!("Failed to open the custom font storage lock: {e}"))?;
+        file.lock()
+            .map_err(|e| format!("Failed to lock custom font storage: {e}"))?;
+        Ok(CustomFontStorageGuard {
+            _file: file,
+            _thread: thread,
+        })
+    }
+
+    /// Hash the exact id, not the display label or the font bytes. Lowercase
+    /// hex stays distinct on case-insensitive disks and fits even for long v1 ids.
+    fn font_path(&self, id: &str) -> std::path::PathBuf {
+        self.files_dir().join(format!("{}.bin", Self::digest(id)))
+    }
+
+    /// Ids come from the webview and are stored verbatim, but they must never
+    /// contain a path separator or control character.
+    fn valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id != "."
+            && id != ".."
+            && id.chars().all(|c| !c.is_control() && c != '/' && c != '\\')
+    }
+
+    fn read_catalog(&self) -> Result<CustomFontCatalog, String> {
+        match std::fs::read_to_string(self.catalog_path()) {
+            Ok(text) => {
+                let mut catalog: CustomFontCatalog = serde_json::from_str(&text)
+                    .map_err(|e| format!("Custom font catalog is corrupt: {e}"))?;
+                if !catalog.hashed_filenames {
+                    self.upgrade_filenames(&mut catalog)?;
+                }
+                Ok(catalog)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CustomFontCatalog::default()),
+            Err(e) => Err(format!("Failed to read the custom font catalog: {e}")),
+        }
+    }
+
+    // Early app-data builds used base64 names. Two of those names may alias
+    // on disk, so copy every referenced body before removing any old name.
+    fn upgrade_filenames(&self, catalog: &mut CustomFontCatalog) -> Result<(), String> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut old_paths = Vec::new();
+        let mut pending = PendingFontBodies::default();
+        for font in &catalog.fonts {
+            if font.id.len() > CUSTOM_FONT_MAX_UPLOAD_ID {
+                continue; // The previous app-data format rejected these ids.
+            }
+            let name = URL_SAFE_NO_PAD.encode(font.id.as_bytes());
+            let old = self.files_dir().join(format!("font-{name}.bin"));
+            let bytes = match std::fs::read(&old) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("Failed to read the previous custom font: {e}")),
+            };
+            let dest = self.font_path(&font.id);
+            if !dest.is_file() {
+                pending.write(dest, &bytes)?;
+            }
+            old_paths.push(old);
+        }
+        pending.commit(self, catalog)?;
+        for old in old_paths {
+            let _ = std::fs::remove_file(old);
+        }
+        Ok(())
+    }
+
+    fn write_catalog(&self, catalog: &mut CustomFontCatalog) -> Result<(), String> {
+        catalog.hashed_filenames = true;
+        catalog
+            .fonts
+            .sort_by(|a, b| a.label.cmp(&b.label).then(a.id.cmp(&b.id)));
+        let text = serde_json::to_string_pretty(catalog)
+            .map_err(|e| format!("Failed to encode the custom font catalog: {e}"))?;
+        write_atomic(&self.catalog_path(), text.as_bytes())
+    }
+
+    fn migration_complete(&self) -> Result<bool, String> {
+        let _guard = self.lock()?;
+        Ok(self.read_catalog()?.legacy_migrated)
+    }
+
+    fn list(&self) -> Result<Vec<CustomFontEntry>, String> {
+        let _guard = self.lock()?;
+        let mut fonts = self.read_catalog()?.fonts;
+        // Drop metadata whose file disappeared (manual cleanup, failed write).
+        fonts.retain(|font| self.font_path(&font.id).is_file());
+        fonts.sort_by(|a, b| a.label.cmp(&b.label).then(a.id.cmp(&b.id)));
+        Ok(fonts)
+    }
+
+    fn write_font(
+        &self,
+        catalog: &mut CustomFontCatalog,
+        pending: &mut PendingFontBodies,
+        id: &str,
+        label: &str,
+        data: &[u8],
+    ) -> Result<(), String> {
+        if !Self::valid_id(id) {
+            return Err("Invalid custom font id".into());
+        }
+        if label.trim().is_empty() {
+            return Err("Invalid custom font label".into());
+        }
+        let path = self.font_path(id);
+        // A retry may meet an already committed entry from an earlier build.
+        // Never overwrite its body while a later catalog write can still fail.
+        if catalog.fonts.iter().any(|font| font.id == id) && path.is_file() {
+            return Ok(());
+        }
+        pending.write(path, data)?;
+        match catalog.fonts.iter_mut().find(|font| font.id == id) {
+            Some(font) => font.label = label.to_string(),
+            None => catalog.fonts.push(CustomFontEntry {
+                id: id.to_string(),
+                label: label.to_string(),
+            }),
+        }
+        Ok(())
+    }
+
+    fn store(&self, id: &str, label: &str, data: &[u8]) -> Result<String, String> {
+        if id.len() > CUSTOM_FONT_MAX_UPLOAD_ID || !Self::valid_id(id) {
+            return Err("Invalid custom font id".into());
+        }
+        let _guard = self.lock()?;
+        let mut catalog = self.read_catalog()?;
+        // A different webview may have imported or deleted this content since
+        // the caller last loaded the catalog. The first live entry wins.
+        if let Some(entry) = catalog.fonts.iter().find(|font| font.id == id) {
+            if self.font_path(id).is_file() {
+                return Ok(entry.label.clone());
+            }
+        }
+        let label = label.trim();
+        if label.len() > CUSTOM_FONT_MAX_LABEL {
+            return Err("Invalid custom font label".into());
+        }
+        let mut pending = PendingFontBodies::default();
+        self.write_font(&mut catalog, &mut pending, id, label, data)?;
+        pending.commit(self, &mut catalog)?;
+        Ok(label.to_owned())
+    }
+
+    fn migrate(&self, fonts: Vec<LegacyCustomFont>) -> Result<(), String> {
+        let _guard = self.lock()?;
+        let mut catalog = self.read_catalog()?;
+        if catalog.legacy_migrated {
+            return Ok(());
+        }
+        let mut pending = PendingFontBodies::default();
+        for font in fonts {
+            let bytes = BASE64
+                .decode(font.data.as_bytes())
+                .map_err(|e| format!("Custom font data is not valid base64: {e}"))?;
+            self.write_font(&mut catalog, &mut pending, &font.id, &font.label, &bytes)?;
+        }
+        catalog.legacy_migrated = true;
+        pending.commit(self, &mut catalog)
+    }
+
+    fn read(&self, id: &str) -> Result<Vec<u8>, String> {
+        if !Self::valid_id(id) {
+            return Err("Invalid custom font id".into());
+        }
+        let _guard = self.lock()?;
+        if !self.read_catalog()?.fonts.iter().any(|font| font.id == id) {
+            return Err(format!("Custom font {id} is unavailable"));
+        }
+        std::fs::read(self.font_path(id))
+            .map_err(|e| format!("Custom font {id} is unavailable: {e}"))
+    }
+
+    fn delete(&self, ids: &[String]) -> Result<(), String> {
+        let _guard = self.lock()?;
+        let mut catalog = self.read_catalog()?;
+        for id in ids {
+            if !Self::valid_id(id) {
+                return Err("Invalid custom font id".into());
+            }
+            match std::fs::remove_file(self.font_path(id)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Failed to delete custom font {id}: {e}")),
+            }
+        }
+        catalog
+            .fonts
+            .retain(|font| !ids.iter().any(|id| id == &font.id));
+        self.write_catalog(&mut catalog)
+    }
+}
+
+/// Write a file atomically: a sibling temp file is renamed over the target so a
+/// crash never leaves a half-written font or catalog behind.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    write_atomic_with(path, |file| file.write_all(bytes))
+}
+
+fn write_atomic_with(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let parent = path.parent().ok_or("Invalid custom font storage path")?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create the custom font directory: {e}"))?;
+    // The guard removes even partially written files on write, sync or persist errors.
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("Failed to create the temporary custom font file: {e}"))?;
+    write(tmp.as_file_mut())
+        .and_then(|()| tmp.as_file().sync_all())
+        .map_err(|e| format!("Failed to write the custom font file: {e}"))?;
+    tmp.persist(path)
+        .map_err(|e| format!("Failed to replace the custom font file: {e}"))?;
+    Ok(())
+}
+
+/// Also available to read-only viewers, even when localStorage is full.
+#[tauri::command]
+pub async fn custom_font_migration_complete(app: tauri::AppHandle) -> Result<bool, String> {
+    CustomFontStore::for_app(&app)?
+        .run(CustomFontStore::migration_complete)
+        .await
+}
+
+/// List the font catalog stored in the app data directory.
+#[tauri::command]
+pub async fn custom_font_list(app: tauri::AppHandle) -> Result<Vec<CustomFontEntry>, String> {
+    CustomFontStore::for_app(&app)?
+        .run(CustomFontStore::list)
+        .await
+}
+
+/// Read one font body as base64 so the webview can register a `FontFace`.
+#[tauri::command]
+pub async fn custom_font_read(app: tauri::AppHandle, id: String) -> Result<String, String> {
+    CustomFontStore::for_app(&app)?
+        .run(move |store| Ok(BASE64.encode(store.read(&id)?)))
+        .await
+}
+
+/// Import a font by content id and return the label committed on disk.
+#[tauri::command]
+pub async fn custom_font_store(
+    app: tauri::AppHandle,
+    id: String,
+    label: String,
+    data: String,
+) -> Result<String, String> {
+    CustomFontStore::for_app(&app)?
+        .run(move |store| {
+            let bytes = BASE64
+                .decode(data.as_bytes())
+                .map_err(|e| format!("Custom font data is not valid base64: {e}"))?;
+            store.store(&id, &label, &bytes)
+        })
+        .await
+}
+
+/// Commit one legacy snapshot before any other webview can replay it.
+#[tauri::command]
+pub async fn custom_font_migrate(
+    app: tauri::AppHandle,
+    fonts: Vec<LegacyCustomFont>,
+) -> Result<(), String> {
+    CustomFontStore::for_app(&app)?
+        .run(move |store| store.migrate(fonts))
+        .await
+}
+
+/// Delete font bodies and their catalog entries.
+#[tauri::command]
+pub async fn custom_font_delete(app: tauri::AppHandle, ids: Vec<String>) -> Result<(), String> {
+    CustomFontStore::for_app(&app)?
+        .run(move |store| store.delete(&ids))
+        .await
+}
+
+#[cfg(test)]
+mod custom_font_storage_tests {
+    use super::*;
+
+    fn store_at(dir: &std::path::Path) -> CustomFontStore {
+        CustomFontStore::in_app_data(dir, None)
+    }
+
+    #[tokio::test]
+    async fn font_operations_wait_for_storage_on_a_blocking_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let caller = std::thread::current().id();
+        let (worker, entries) = store_at(dir.path())
+            .run(|store| Ok((std::thread::current().id(), store.list()?)))
+            .await
+            .unwrap();
+        assert_ne!(worker, caller);
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn empty_dev_migration_cannot_consume_the_packaged_webviews_legacy_fonts() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev_store = |url: &str| {
+            CustomFontStore::in_app_data(dir.path(), Some(&tauri::Url::parse(url).unwrap()))
+        };
+        let dev = dev_store("http://localhost:1420/");
+        let packaged = store_at(dir.path());
+        dev.migrate(Vec::new()).unwrap();
+        assert!(dev_store("http://localhost:1420/?mode=file-viewer")
+            .migration_complete()
+            .unwrap());
+        assert!(!dev_store("http://localhost:1421/")
+            .migration_complete()
+            .unwrap());
+        assert!(!packaged.migration_complete().unwrap());
+
+        packaged.migrate(vec![legacy_font("shared", 1)]).unwrap();
+        assert_eq!(packaged.read("shared").unwrap(), vec![1]);
+        assert!(dev.list().unwrap().is_empty());
+        dev.store("shared", "Dev", &[2]).unwrap();
+        assert_eq!(dev.read("shared").unwrap(), vec![2]);
+        packaged.delete(&["shared".into()]).unwrap();
+        assert_eq!(dev.read("shared").unwrap(), vec![2]);
+        assert_eq!(packaged.root, dir.path().join("custom-fonts"));
+    }
+
+    struct FontTestProcess(std::process::Child);
+
+    impl Drop for FontTestProcess {
+        fn drop(&mut self) {
+            // A failed assertion must not leave a worker blocked on the lock.
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    #[ignore = "subprocess entry point for all_font_operations_share_an_interprocess_lock"]
+    fn custom_font_process_worker() {
+        let Ok(root) = std::env::var("RSHELL_CUSTOM_FONT_TEST_ROOT") else {
+            return;
+        };
+        let action = std::env::var("RSHELL_CUSTOM_FONT_TEST_ACTION").unwrap();
+        let dir = std::path::Path::new(&root);
+        let store = store_at(dir);
+        std::fs::write(dir.join(format!("ready-{action}")), b"").unwrap();
+        match action.as_str() {
+            "status" => {
+                store.migration_complete().unwrap();
+            }
+            "list" => {
+                store.list().unwrap();
+            }
+            "read" => {
+                assert_eq!(store.read("readable").unwrap(), vec![1]);
+            }
+            "store" => {
+                store.store("new", "New", &[2]).unwrap();
+            }
+            "migrate" => {
+                store.migrate(vec![legacy_font("legacy", 3)]).unwrap();
+            }
+            "delete" => {
+                store.delete(&["deleted".into()]).unwrap();
+            }
+            _ => panic!("Unknown font test action: {action}"),
+        }
+        std::fs::write(dir.join(format!("finished-{action}")), b"").unwrap();
+    }
+
+    #[test]
+    fn all_font_operations_share_an_interprocess_lock() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.store("readable", "Readable", &[1]).unwrap();
+        store.store("deleted", "Deleted", &[9]).unwrap();
+        let guard = store.lock().unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let worker = format!("{module}::custom_font_process_worker");
+        let actions = ["status", "list", "read", "store", "migrate", "delete"];
+        let mut children: Vec<_> = actions
+            .iter()
+            .map(|action| {
+                FontTestProcess(
+                    std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", &worker, "--ignored", "--nocapture"])
+                        .env("RSHELL_CUSTOM_FONT_TEST_ROOT", dir.path())
+                        .env("RSHELL_CUSTOM_FONT_TEST_ACTION", action)
+                        .stdout(std::process::Stdio::null())
+                        .spawn()
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for (action, child) in actions.iter().zip(&mut children) {
+            while !dir.path().join(format!("ready-{action}")).exists() {
+                assert!(
+                    child.0.try_wait().unwrap().is_none(),
+                    "{action} exited early"
+                );
+                assert!(Instant::now() < deadline, "{action} did not become ready");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // Each worker has reached its actual storage operation in a separate
+        // process. None may return while this process owns the storage lock.
+        std::thread::sleep(Duration::from_millis(250));
+        let returned_while_locked: Vec<_> = actions
+            .iter()
+            .filter(|action| dir.path().join(format!("finished-{action}")).exists())
+            .copied()
+            .collect();
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for (action, child) in actions.iter().zip(&mut children) {
+            loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    assert!(status.success(), "{action} worker failed: {status}");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{action} worker did not finish");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(
+            returned_while_locked.is_empty(),
+            "operations bypassed the interprocess lock: {returned_while_locked:?}"
+        );
+        assert_eq!(store.read("readable").unwrap(), vec![1]);
+        assert_eq!(store.read("new").unwrap(), vec![2]);
+        assert_eq!(store.read("legacy").unwrap(), vec![3]);
+        assert!(store.read("deleted").is_err());
+        assert_eq!(store.list().unwrap().len(), 3);
+        assert!(store.read_catalog().unwrap().legacy_migrated);
+    }
+
+    #[test]
+    fn rejects_ids_that_could_escape_the_font_directory() {
+        for id in ["", ".", "..", "../escape", "a/b", "a\\b", "a\u{0}b"] {
+            assert!(!CustomFontStore::valid_id(id), "id {id:?} must be rejected");
+        }
+        // Legacy v1 ids are sanitized family names, spaces and all.
+        for id in ["rshell-font-0123abcd", "Legacy Mono", "等宽字体"] {
+            assert!(CustomFontStore::valid_id(id), "id {id:?} must be accepted");
+        }
+    }
+
+    #[test]
+    fn stores_lists_and_reads_font_bytes_with_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store
+            .store("rshell-font-aa", "My Font", &[1, 2, 3])
+            .unwrap();
+        assert_eq!(
+            store.list().unwrap(),
+            vec![CustomFontEntry {
+                id: "rshell-font-aa".into(),
+                label: "My Font".into()
+            }]
+        );
+        assert_eq!(store.read("rshell-font-aa").unwrap(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn duplicate_import_returns_the_first_label_until_the_font_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        let other = store_at(dir.path());
+        assert_eq!(store.store("id-1", "First", &[1]).unwrap(), "First");
+        assert_eq!(other.store("id-1", "Renamed", &[1]).unwrap(), "First");
+        assert_eq!(
+            store.list().unwrap(),
+            vec![CustomFontEntry {
+                id: "id-1".into(),
+                label: "First".into()
+            }]
+        );
+        other.delete(&["id-1".into()]).unwrap();
+        assert_eq!(store.store("id-1", "Restored", &[1]).unwrap(), "Restored");
+        assert_eq!(other.read("id-1").unwrap(), vec![1]);
+        assert_eq!(other.list().unwrap()[0].label, "Restored");
+    }
+
+    #[test]
+    fn catalog_survives_a_new_store_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        store_at(dir.path()).store("id-2", "On Disk", &[9]).unwrap();
+        assert_eq!(store_at(dir.path()).list().unwrap()[0].label, "On Disk");
+    }
+
+    #[test]
+    fn delete_removes_the_file_and_catalog_entry_and_tolerates_missing_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.store("id-a", "A", &[1]).unwrap();
+        store.store("id-b", "B", &[2]).unwrap();
+        store.delete(&["id-a".into(), "missing".into()]).unwrap();
+        assert_eq!(
+            store.list().unwrap(),
+            vec![CustomFontEntry {
+                id: "id-b".into(),
+                label: "B".into()
+            }]
+        );
+        assert!(!store.font_path("id-a").exists());
+    }
+
+    fn legacy_font(id: &str, byte: u8) -> LegacyCustomFont {
+        LegacyCustomFont {
+            id: id.into(),
+            label: id.into(),
+            data: BASE64.encode([byte]),
+        }
+    }
+
+    #[test]
+    fn late_migration_cannot_restore_a_native_deletion_or_replace_a_native_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store
+            .migrate(vec![legacy_font("deleted", 1), legacy_font("replaced", 2)])
+            .unwrap();
+        store
+            .delete(&["deleted".into(), "replaced".into()])
+            .unwrap();
+        store.store("replaced", "New import", &[3]).unwrap();
+
+        let reopened = store_at(dir.path());
+        reopened
+            .migrate(vec![legacy_font("deleted", 1), legacy_font("replaced", 2)])
+            .unwrap();
+
+        assert!(!reopened.font_path("deleted").exists());
+        assert_eq!(reopened.list().unwrap()[0].label, "New import");
+        assert_eq!(reopened.read("replaced").unwrap(), vec![3]);
+    }
+
+    #[test]
+    fn unsuccessful_migration_does_not_commit_the_cutover() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        let mut malformed = legacy_font("second", 2);
+        malformed.data = "! not base64".into();
+
+        assert!(store
+            .migrate(vec![legacy_font("first", 1), malformed])
+            .is_err());
+        assert!(!store.read_catalog().unwrap().legacy_migrated);
+        assert!(store.list().unwrap().is_empty());
+        assert!(!store.font_path("first").exists());
+
+        store
+            .migrate(vec![legacy_font("first", 1), legacy_font("second", 2)])
+            .unwrap();
+        assert!(store.read_catalog().unwrap().legacy_migrated);
+        assert_eq!(store.read("second").unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn failed_catalog_publish_rolls_back_new_bodies_and_preserves_existing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.store("existing", "Existing", &[1]).unwrap();
+        {
+            let _guard = store.lock().unwrap();
+            let mut catalog = store.read_catalog().unwrap();
+            let mut pending = PendingFontBodies::default();
+            for (id, byte) in [("existing", 9), ("new", 2), ("another", 3)] {
+                store
+                    .write_font(&mut catalog, &mut pending, id, id, &[byte])
+                    .unwrap();
+            }
+            // Fault the actual catalog rename after all body writes succeeded.
+            let saved = store.root.join("saved-catalog");
+            std::fs::rename(store.catalog_path(), &saved).unwrap();
+            std::fs::create_dir(store.catalog_path()).unwrap();
+            assert!(store.font_path("new").is_file());
+            assert!(pending.commit(&store, &mut catalog).is_err());
+            assert!(!store.font_path("new").exists());
+            assert!(!store.font_path("another").exists());
+            std::fs::remove_dir(store.catalog_path()).unwrap();
+            std::fs::rename(saved, store.catalog_path()).unwrap();
+        }
+        assert_eq!(store.read("existing").unwrap(), [1]);
+        assert_eq!(store.list().unwrap().len(), 1);
+        store.store("new", "Retry", &[2]).unwrap();
+        assert_eq!(store.read("new").unwrap(), [2]);
+    }
+
+    #[test]
+    fn partial_write_failures_leave_no_temporary_files_and_can_retry() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CUSTOM_FONT_CATALOG);
+        write_atomic(&path, b"previous").unwrap();
+        for _ in 0..2 {
+            let result = write_atomic_with(&path, |file| {
+                file.write_all(b"partial")?;
+                Err(std::io::Error::other("simulated quota exhaustion"))
+            });
+            assert!(result.unwrap_err().contains("simulated quota exhaustion"));
+            assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+        write_atomic(&path, b"updated").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"updated");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_font_write_keeps_the_published_catalog_and_can_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.store("existing", "Existing", &[9]).unwrap();
+        let published = std::fs::read(store.catalog_path()).unwrap();
+        // A directory at the second destination fails the actual rename after
+        // the first file was copied, without depending on OS permission rules.
+        std::fs::create_dir(store.font_path("second")).unwrap();
+
+        assert!(store
+            .migrate(vec![legacy_font("first", 1), legacy_font("second", 2)])
+            .is_err());
+        assert_eq!(std::fs::read(store.catalog_path()).unwrap(), published);
+        assert!(!store.font_path("first").exists());
+        assert!(!store.read_catalog().unwrap().legacy_migrated);
+        assert_eq!(store.list().unwrap()[0].id, "existing");
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        std::fs::remove_dir(store.font_path("second")).unwrap();
+        let reopened = store_at(dir.path());
+        reopened
+            .migrate(vec![legacy_font("first", 1), legacy_font("second", 2)])
+            .unwrap();
+        assert!(reopened.read_catalog().unwrap().legacy_migrated);
+        assert_eq!(reopened.list().unwrap().len(), 3);
+        assert_eq!(reopened.read("first").unwrap(), vec![1]);
+        assert_eq!(reopened.read("second").unwrap(), vec![2]);
+        assert_eq!(reopened.read("existing").unwrap(), vec![9]);
+    }
+
+    #[test]
+    fn migration_preserves_legacy_uuid_and_exact_bytes_with_a_localized_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        let id = "rshell-font-12345678-1234-4abc-8def-123456789abc";
+        let bytes = [0, 1, 127, 128, 254, 255];
+        // The frontend supplies its existing localized default for a legacy
+        // whitespace-only label; the original key and body must stay intact.
+        store
+            .migrate(vec![LegacyCustomFont {
+                id: id.into(),
+                label: "自定义字体".into(),
+                data: BASE64.encode(bytes),
+            }])
+            .unwrap();
+
+        let reopened = store_at(dir.path());
+        assert_eq!(
+            reopened.list().unwrap(),
+            vec![CustomFontEntry {
+                id: id.into(),
+                label: "自定义字体".into(),
+            }]
+        );
+        assert_eq!(reopened.read(id).unwrap(), bytes);
+        assert!(reopened.read_catalog().unwrap().legacy_migrated);
+    }
+
+    #[test]
+    fn migration_preserves_nonblank_legacy_labels_but_new_imports_still_trim() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store
+            .migrate(vec![LegacyCustomFont {
+                id: "legacy".into(),
+                label: "  Ordinary  ".into(),
+                data: BASE64.encode([1]),
+            }])
+            .unwrap();
+        assert_eq!(store.list().unwrap()[0].label, "  Ordinary  ");
+
+        store.store("new", "  New import  ", &[2]).unwrap();
+        assert_eq!(
+            store
+                .list()
+                .unwrap()
+                .into_iter()
+                .find(|font| font.id == "new")
+                .unwrap()
+                .label,
+            "New import"
+        );
+    }
+
+    #[test]
+    fn another_windows_delayed_snapshot_is_ignored_after_cutover_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let window_a = store_at(dir.path());
+        let window_b = store_at(dir.path());
+        let (snapshot_taken, snapshot_ready) = std::sync::mpsc::channel();
+        let (resume, proceed) = std::sync::mpsc::channel();
+        let delayed = std::thread::spawn(move || {
+            let snapshot = vec![legacy_font("old", 1)];
+            snapshot_taken.send(()).unwrap();
+            proceed.recv().unwrap();
+            window_b.migrate(snapshot)
+        });
+        snapshot_ready.recv().unwrap();
+
+        window_a.migrate(vec![legacy_font("old", 1)]).unwrap();
+        window_a.delete(&["old".into()]).unwrap();
+        window_a.store("new", "New import", &[2]).unwrap();
+        resume.send(()).unwrap();
+        delayed.join().unwrap().unwrap();
+
+        let reopened = store_at(dir.path());
+        assert!(reopened.read("old").is_err());
+        assert_eq!(reopened.list().unwrap().len(), 1);
+        assert_eq!(reopened.list().unwrap()[0].id, "new");
+        assert_eq!(reopened.read("new").unwrap(), vec![2]);
+        assert!(reopened.read_catalog().unwrap().legacy_migrated);
+    }
+
+    #[test]
+    fn migration_keeps_case_fold_collisions_and_long_legacy_ids_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        // "AAG" and "AAa" previously used QUFH and QUFh on disk. Even on a
+        // case-sensitive test machine the two paths must differ after folding.
+        assert!(!store
+            .font_path("AAG")
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&store.font_path("AAa").to_string_lossy()));
+        let long = "A".repeat(240);
+        store
+            .migrate(vec![
+                legacy_font("AAG", 1),
+                legacy_font("AAa", 2),
+                legacy_font(&long, 3),
+            ])
+            .unwrap();
+        let reopened = store_at(dir.path());
+        assert_eq!(reopened.read("AAG").unwrap(), [1]);
+        assert_eq!(reopened.read("AAa").unwrap(), [2]);
+        assert_eq!(reopened.read(&long).unwrap(), [3]);
+        assert!(reopened
+            .list()
+            .unwrap()
+            .iter()
+            .any(|f| f.id == long && f.label == long));
+        reopened.delete(&["AAG".into(), long.clone()]).unwrap();
+        assert_eq!(reopened.read("AAa").unwrap(), [2]);
+        assert!(reopened.read(&long).is_err());
+        assert_eq!(reopened.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reads_catalogs_written_before_the_native_migration_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        // The first app-data implementation used base64url("existing").
+        let old = store.files_dir().join("font-ZXhpc3Rpbmc.bin");
+        write_atomic(&old, &[1]).unwrap();
+        write_atomic(
+            &store.catalog_path(),
+            br#"{"fonts":[{"id":"existing","label":"Existing"}]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(store.read("existing").unwrap(), vec![1]);
+        assert!(!old.exists());
+        assert!(!store.read_catalog().unwrap().legacy_migrated);
+        store.migrate(Vec::new()).unwrap();
+
+        let catalog = store.read_catalog().unwrap();
+        assert!(catalog.legacy_migrated);
+        assert!(catalog.hashed_filenames);
+        assert_eq!(catalog.fonts[0].id, "existing");
+        assert_eq!(store.read("existing").unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn list_hides_metadata_whose_file_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.store("id-c", "C", &[3]).unwrap();
+        std::fs::remove_file(store.font_path("id-c")).unwrap();
+        assert!(store.list().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod login_request_tests {
+    use super::{manual_route, proxy_config_tests::request, Policy};
+    use serde_json::json;
+
+    #[test]
+    fn resolve_active_fields_once_before_building_a_route() {
+        let mut req = request(None);
+        req.password = None;
+        req.jump_hosts = Some(serde_json::from_value(json!([
+            {"host":"gateway","username":"ops","port":22,"authMethod":"password","loginPolicy":"manual"},
+            {"host":"proxy","username":"ops","port":22,"authMethod":"publickey"}
+        ])).unwrap());
+        req.identity.sealed_secrets = [
+            ("password".into(), "target".into()),
+            ("password.0".into(), "hop".into()),
+            ("passphrase.1".into(), "key".into()),
+        ]
+        .into();
+        assert!(manual_route(
+            &req.identity,
+            false,
+            req.jump_hosts.as_deref(),
+            None
+        ));
+        req.open_saved(|v| Ok(format!("opened-{v}"))).unwrap();
+        assert_eq!(req.password.as_deref(), Some("opened-target"));
+        let hops = req.jump_hosts.unwrap();
+        assert_eq!(hops[0].password.as_deref(), Some("opened-hop"));
+        assert_eq!(hops[1].passphrase.as_deref(), Some("opened-key"));
+        assert!(req.identity.sealed_secrets.is_empty());
+    }
+
+    #[test]
+    fn unreadable_secrets_stop_preflight_and_do_not_report_the_secret() {
+        for field in ["password", "proxyPassword", "tunnelPassword", "passphrase"] {
+            let mut req = request(Some("http"));
+            req.password = None;
+            req.tunnel_enabled = Some(field == "tunnelPassword");
+            if field == "passphrase" {
+                req.auth_method = "publickey".into();
+            }
+            req.identity
+                .sealed_secrets
+                .insert(field.into(), "sensitive".into());
+            let error = req
+                .open_saved(|_| Err("keychain details".into()))
+                .unwrap_err();
+            assert_eq!(error, field);
+        }
+    }
+
+    #[test]
+    fn never_infer_storage_origin_from_a_typed_secret_or_replace_it_silently() {
+        let mut req = request(None);
+        for secret in ["", "v1:looks:sealed"] {
+            req.password = Some(secret.into());
+            req.open_saved(|_| panic!("typed input reached the vault"))
+                .unwrap();
+            assert_eq!(req.password.as_deref(), Some(secret));
+        }
+        req.identity
+            .sealed_secrets
+            .insert("password".into(), "conflict".into());
+        assert!(req
+            .open_saved(|_| panic!("ambiguous input reached the vault"))
+            .is_err());
+    }
+
+    #[test]
+    fn ordered_hops_override_legacy_policy_and_menu_default_is_overridable() {
+        let mut req = request(None);
+        req.identity.tunnel_login_policy = Some(Policy::Manual);
+        assert!(manual_route(&req.identity, false, None, Some(true)));
+        assert!(!manual_route(&req.identity, false, Some(&[]), Some(true)));
+        assert!(manual_route(&req.identity, true, None, None));
+        req.identity.login_policy = Some(Policy::Auto);
+        assert!(!manual_route(&req.identity, true, None, None));
     }
 }
