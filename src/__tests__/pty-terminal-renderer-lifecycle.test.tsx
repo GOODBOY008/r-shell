@@ -68,8 +68,9 @@ const mocks = vi.hoisted(() => {
     }
   }
 
-  const Terminal = vi.fn(function Terminal() {
+  const Terminal = vi.fn(function Terminal(options: Record<string, unknown>) {
     const terminal = new MockTerminal();
+    terminal.options = { ...options };
     terminals.push(terminal);
     return terminal;
   });
@@ -233,6 +234,30 @@ describe('PtyTerminal renderer lifecycle (issue #87)', () => {
     expect(mocks.terminals).toHaveLength(1);
     expect(mocks.webSockets).toHaveLength(1);
     expect(mocks.WebglAddon).not.toHaveBeenCalled();
+  });
+
+  it('keeps the existing theme and geometry on unrelated settings saves', async () => {
+    const props = { connectionId: 'settings', connectionName: 'Settings' };
+    const appearance = loadAppearanceSettings();
+    const view = render(<PtyTerminal {...props} appearance={appearance} />);
+    await flushFrames(5);
+    const term = mocks.terminals[0];
+    const fit = term.loadAddon.mock.calls[0][0].fit;
+    const original = term.options.theme;
+    fit.mockClear();
+    view.rerender(<PtyTerminal {...props} appearance={{ ...appearance, backgroundImageBlur: 4 }} />);
+    expect(term.options.theme).toBe(original);
+    expect(fit).not.toHaveBeenCalled();
+
+    view.rerender(<PtyTerminal {...props} appearance={{ ...appearance, fontSize: 18 }} />);
+    expect(term.options.fontSize).toBe(18);
+    expect(term.options.theme).toBe(original);
+    expect(fit).toHaveBeenCalledOnce();
+
+    view.rerender(<PtyTerminal {...props} appearance={appearance} themeKey={1} />);
+    expect(term.options.theme).not.toBe(original);
+    expect(mocks.webglInstances).toHaveLength(1);
+    expect(mocks.webSockets).toHaveLength(1);
   });
 
   it('switches between opaque, wallpaper and transparent modes on one live terminal', async () => {

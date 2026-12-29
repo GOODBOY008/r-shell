@@ -219,8 +219,8 @@ export function PtyTerminal({
   // whole session setup.
   const webglControlsRef = React.useRef<{ ensure: () => void; release: () => void } | null>(null);
   const isTerminalActive = React.useEffectEvent(() => isActive);
-  const reportWorkingDirectory = React.useEffectEvent((path: string) => {
-    onWorkingDirectoryChange?.(connectionId, path);
+  const reportWorkingDirectory = React.useEffectEvent((id: string, path: string) => {
+    onWorkingDirectoryChange?.(id, path);
   });
   // Set by the activation effect while an activation is pending; lets the
   // ResizeObserver finish an activation on a 0×0 → non-zero transition.
@@ -406,6 +406,7 @@ export function PtyTerminal({
   const appearance = React.useMemo(() => suppliedAppearance ?? loadAppearanceSettings(), [suppliedAppearance]);
   const needsDomRenderer = appearance.allowTransparency || !!appearance.backgroundImage;
   const canUseWebgl = React.useEffectEvent(() => isActive && !needsDomRenderer);
+  const appliedAppearance = React.useRef({ appearance, themeKey, needsDomRenderer });
 
   React.useEffect(() => {
     if (!terminalRef.current) return;
@@ -414,9 +415,10 @@ export function PtyTerminal({
 
     // Create terminal with user's appearance settings
     const term = new XTerm(termOptions);
+    appliedAppearance.current = { appearance, themeKey, needsDomRenderer };
     const workingDirectoryDisposable = usesNativeRun ? undefined : registerTerminalWorkingDirectoryHandler(
       term.parser,
-      (path) => reportWorkingDirectory(path),
+      (path) => reportWorkingDirectory(connectionId, path),
     );
 
     const fitAddon = new FitAddon();
@@ -1524,20 +1526,34 @@ export function PtyTerminal({
   React.useEffect(() => {
     const term = xtermRef.current;
     if (!term) return;
-    // allowTransparency is an open-time option. xterm 6's DOM renderer
-    // takes the live alpha from the theme. Switch away from WebGL first.
-    if (needsDomRenderer) webglControlsRef.current?.release();
+    const previous = appliedAppearance.current;
+    if (previous.appearance === appearance && previous.themeKey === themeKey) return;
+    appliedAppearance.current = { appearance, themeKey, needsDomRenderer };
+
+    // All settings saves publish a fresh object. Replacing an identical theme
+    // makes xterm refresh its glyph atlas in every mounted pane.
+    const rendererChanged = previous.needsDomRenderer !== needsDomRenderer;
+    const themeChanged = previous.themeKey !== themeKey || previous.appearance.theme !== appearance.theme;
     const opts = getThemeAwareTerminalOptions(appearance);
-    term.options.theme = opts.theme;
-    term.options.fontSize = opts.fontSize;
-    term.options.fontFamily = opts.fontFamily;
-    term.options.lineHeight = opts.lineHeight;
-    term.options.letterSpacing = opts.letterSpacing;
+    if (rendererChanged || themeChanged) {
+      // allowTransparency is an open-time option. xterm 6's DOM renderer
+      // takes the live alpha from the theme. Switch away from WebGL first.
+      if (needsDomRenderer) webglControlsRef.current?.release();
+      term.options.theme = opts.theme;
+    }
+    const fontChanged = term.options.fontSize !== opts.fontSize || term.options.fontFamily !== opts.fontFamily ||
+      term.options.lineHeight !== opts.lineHeight || term.options.letterSpacing !== opts.letterSpacing;
+    if (fontChanged) {
+      term.options.fontSize = opts.fontSize;
+      term.options.fontFamily = opts.fontFamily;
+      term.options.lineHeight = opts.lineHeight;
+      term.options.letterSpacing = opts.letterSpacing;
+    }
     term.options.cursorStyle = opts.cursorStyle;
     term.options.cursorBlink = opts.cursorBlink;
     term.options.scrollback = opts.scrollback;
-    if (!needsDomRenderer) webglControlsRef.current?.ensure();
-    fitRef.current?.fit();
+    if (rendererChanged && !needsDomRenderer) webglControlsRef.current?.ensure();
+    if (fontChanged || rendererChanged) fitRef.current?.fit();
     updateScrollability(term.buffer.active.length > term.rows);
   }, [themeKey, appearance, needsDomRenderer, updateScrollability]);
 
