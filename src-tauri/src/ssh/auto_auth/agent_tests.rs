@@ -263,7 +263,7 @@ async fn rsa_file_uses_the_best_advertised_signature_and_stops_after_partial_suc
 }
 
 #[tokio::test]
-async fn a_server_without_rsa_still_reaches_the_next_ed25519_identity() {
+async fn an_unknown_rsa_hint_gives_the_next_identity_a_turn_before_retrying() {
     let dir = directory();
     let rsa = dir.path().join("rsa");
     let ed = dir.path().join("ed");
@@ -305,6 +305,10 @@ async fn a_server_without_rsa_still_reaches_the_next_ed25519_identity() {
     assert_eq!(
         *events.lock().unwrap(),
         [
+            // russh returns the same hint for no RSA and no advertisement.
+            KeyEvent::Offered(Algorithm::Rsa {
+                hash: Some(HashAlg::Sha512)
+            }),
             KeyEvent::Offered(Algorithm::Ed25519),
             KeyEvent::Verified(Algorithm::Ed25519)
         ]

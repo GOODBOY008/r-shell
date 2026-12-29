@@ -145,21 +145,21 @@ endpoint and is cleared after the attempt.
 R-Shell groups files and agent keys by public identity. Ready identities
 get a turn before local unlock prompts. Additional RSA signature attempts
 wait until after those prompts. An accepted first factor ends the search,
-including when a server requests a second factor. To restrict a large agent
-to the right key, specify its public file and set `IdentitiesOnly yes`.
+including when a server requests a second factor.
 
-Each hop uses its own server's signature list. With the
-[OpenSSH per-user extension](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL),
-the first authentication response can narrow that list. If it excludes the
-first choice, R-Shell can immediately offer the same key with a compatible
-signature. A server without an advertisement retains the existing SHA-2
-and legacy compatibility options. R-Shell never redials to reset an
-authentication limit.
+Each hop checks its server's preferred RSA signature once. When the server
+reports SHA-512 or gives no usable RSA hint, files and managed keys start
+with `rsa-sha2-512` and agents default to `rsa-sha2-256`. When SHA-256 is the
+highest advertised choice, both start with SHA-256. R-Shell tries legacy
+`ssh-rsa` last, or directly when it is the only advertised RSA signature.
 
-When both RSA SHA-2 signatures are available, files and managed keys prefer
-`rsa-sha2-512`. Agents default to `rsa-sha2-256`, following
-[AsyncSSH](https://github.com/ronf/asyncssh/blob/develop/asyncssh/agent.py)
-and [Go SSH](https://github.com/golang/crypto/blob/master/ssh/common.go).
+The published SSH library cannot yet request the
+[per-account signature list](https://github.com/GOODBOY008/r-shell/issues/452).
+If the account requires a different signature, you may see an unlock prompt
+for another file before the retry. With several RSA keys, the server may
+reach its authentication limit first. Select the matching identity and
+set `IdentitiesOnly yes` to reduce attempts.
+
 For an agent that requires SHA-512, turn on **Prefer SHA-512 for RSA agent
 signatures** in the target or jump host's automatic authentication settings.
 This preference stays on the device during cloud sync. A refusal retires
@@ -227,12 +227,13 @@ connections; terminal input and commands; SFTP; remote editing; parallel upload
 and download; per-hop host-key refusal; encrypted keys and skipped identities;
 agent identity restrictions, unavailable agents, refused signatures, and legacy
 RSA algorithm fallback with private-key and public-key-only identities.
-The suite rotates the correct identity through all three positions for
-SHA-512-only, SHA-256-only and legacy accounts under OpenSSH's default
-six-attempt limit. It also checks interactive unlock after two rejected
-RSA keys and a two-hop route with different signing policies. An isolated
-home and agent contain working fixture keys so the opt-out tests can
-detect unexpected logins. Trust checks use temporary known-hosts files.
+Under OpenSSH's default six-attempt limit, the suite rotates the correct
+identity through three positions for SHA-512-only and SHA-256-only accounts
+and two positions for legacy accounts. It also checks interactive unlock
+after two rejected RSA keys and a two-hop route with different signing
+policies. An isolated home and agent contain working fixture keys so the
+opt-out tests can detect unexpected logins. Trust checks use temporary
+known-hosts files.
 Containers, networks, and fixture keys are removed on exit. The Linux runner
 keeps reusable Cargo cache volumes named `rshell-import-linux-target` and
 `rshell-import-linux-cargo`.

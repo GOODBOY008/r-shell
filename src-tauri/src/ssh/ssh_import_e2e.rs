@@ -685,15 +685,18 @@ async fn two_rejected_rsa_keys_leave_room_for_interactive_unlock() {
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires local ssh-agent and disposable Docker OpenSSH fixtures"]
-async fn per_account_rsa_policy_reaches_every_key_within_six_attempts() {
+async fn rsa_retries_rotate_identities_within_six_attempts() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("agent.sock");
     let _agent = start_agent(&socket, &["legacyrsa", "rsa512", "rsa256"]).await;
 
-    // The same server advertises different policies once it knows the user.
-    // Rotate the identities so a specific position cannot hide a regression.
-    for username in ["legacyrsa", "rsa512", "rsa256"] {
-        let mut files = ["legacyrsa", "rsa512", "rsa256"];
+    // Two SHA-2 rounds fit three keys. Legacy needs a third round until
+    // russh exposes the account policy (#452). Keep MaxAuthTries at six.
+    for (username, mut files) in [
+        ("rsa512", vec!["legacyrsa", "rsa512", "rsa256"]),
+        ("rsa256", vec!["legacyrsa", "rsa512", "rsa256"]),
+        ("legacyrsa", vec!["legacyrsa", "rsa512"]),
+    ] {
         for _ in 0..files.len() {
             for jump in [false, true] {
                 for agent in [None, socket.to_str()] {
@@ -715,13 +718,41 @@ async fn per_account_rsa_policy_reaches_every_key_within_six_attempts() {
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires local ssh-agent and disposable Docker OpenSSH fixtures"]
-async fn a_changed_account_policy_does_not_prompt_for_an_unrelated_locked_key() {
+async fn a_matching_first_signature_avoids_an_unrelated_unlock_for_ssh_and_sftp() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agent.sock");
+    let _agent = start_agent(&socket, &["rsa256"]).await;
+    for (username, agent) in [("rsa512", None), ("rsa256", socket.to_str())] {
+        let cfg = rsa_route(username, false, agent, &[username, "target-locked"]);
+        // No prompt sink. Asking for a passphrase would return AuthRequired.
+        check_ssh_and_sftp(&cfg, None).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires local ssh-agent and disposable Docker OpenSSH fixtures"]
+async fn skipping_an_unrelated_locked_key_allows_rsa_fallback_for_ssh_and_sftp() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("agent.sock");
     let _agent = start_agent(&socket, &["rsa512"]).await;
+    // The account requires the opposite of the signer's first choice. Until
+    // #452, standalone callers can get a challenge before the second round.
     for (username, agent) in [("rsa256", None), ("rsa512", socket.to_str())] {
-        let cfg = rsa_route(username, false, agent, &[username, "target-locked"]);
-        // No prompt sink. Asking for a passphrase would return AuthRequired.
+        let mut cfg = rsa_route(username, false, agent, &[username, "target-locked"]);
+        let error = connect(&cfg).await.err().expect("expected unlock request");
+        let challenge = error.downcast_ref::<AuthRequired>().unwrap();
+        assert_eq!(challenge.key_path, key("target-locked"));
+        let AuthMethod::AutoKey { options } = &mut cfg.auth_method else {
+            unreachable!()
+        };
+        options.replies.push(AuthReply {
+            endpoint: challenge.endpoint.clone(),
+            key_path: challenge.key_path.clone(),
+            key_digest: Some(challenge.key_digest.clone()),
+            skip: true,
+            ..Default::default()
+        });
         check_ssh_and_sftp(&cfg, None).await;
     }
 }
