@@ -127,6 +127,16 @@ describe('named workspace snapshots', () => {
     expect(readWorkspaces()).toEqual([snapshot(setup())]);
   });
 
+  it('preserves unknown icon IDs and rejects invalid icon data without replacing the store', () => {
+    const item = { ...snapshot(setup()), icon: 'future-icon' };
+    saveWorkspaces([item]);
+    expect(readWorkspaces()).toEqual([item]);
+    const invalid = { ...item };
+    Object.assign(invalid, { icon: 42 });
+    expect(() => saveWorkspaces([invalid])).toThrow();
+    expect(readWorkspaces()).toEqual([item]);
+  });
+
   it('rejects invalid split geometry, references and selected indices before rendering', () => {
     const item = snapshot(setup());
     for (const bad of [

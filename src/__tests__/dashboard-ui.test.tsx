@@ -54,6 +54,7 @@ describe('template onboarding', () => {
     expect(context.saveBoard).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Create dashboard' }));
     const saved = vi.mocked(context.saveBoard).mock.calls[0][0];
+    expect(saved.icon).toBe('container');
     expect(saved.widgets).toHaveLength(4);
     expect(saved.sources).toHaveLength(3);
     expect(saved.paused).toBe(true);
@@ -72,24 +73,31 @@ describe('template onboarding', () => {
     expect((screen.getByRole('button', { name: 'Create and start' }) as HTMLButtonElement).disabled).toBe(true);
     expect(context.saveBoard).not.toHaveBeenCalled();
   });
-  it('can create an empty dashboard with no saved SSH connections and preserves a custom name', () => {
+  it('keeps the custom name and icon when switching to a blank dashboard without SSH connections', () => {
     context.connections = [];
     render(<DashboardCreateDialog onClose={() => {}} />);
     expect(screen.getByRole('button', { name: 'Add SSH connection' })).toBeTruthy();
     fireEvent.change(screen.getByLabelText('Dashboard name'), { target: { value: 'My workspace' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Dashboard icon' }));
+    expect(document.activeElement).toBe(screen.getByRole('radio', { name: 'Server' }));
+    const database = screen.getByRole('radio', { name: 'Database' });
+    fireEvent.click(database);
+    fireEvent.keyDown(database, { key: 'Escape' });
     fireEvent.click(screen.getByRole('button', { name: /Blank dashboard/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Create dashboard' }));
     const saved = vi.mocked(context.saveBoard).mock.calls[0][0];
-    expect(saved.name).toBe('My workspace'); expect(saved.widgets).toEqual([]);
+    expect(saved).toMatchObject({ name: 'My workspace', icon: 'database', widgets: [] });
     expect(execute).not.toHaveBeenCalled();
   });
   it('appends a template without replacing existing cards or resume state', () => {
-    const board = { ...fixture(), paused: true };
+    const board = { ...fixture(), paused: true, icon: 'star' };
     render(<DashboardCreateDialog board={board} onClose={() => {}} />);
+    expect(screen.queryByRole('button', { name: 'Dashboard icon' })).toBeNull();
     fireEvent.click(screen.getByRole('checkbox', { name: /one/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Add to dashboard' }));
     const saved = vi.mocked(context.saveBoard).mock.calls[0][0];
     expect(saved.id).toBe(board.id); expect(saved.paused).toBe(true);
+    expect(saved.icon).toBe(board.icon);
     expect(saved.widgets.slice(0, 2)).toEqual(board.widgets);
     expect(saved.sources[0]).toEqual(board.sources[0]);
     expect(saved.widgets).toHaveLength(6);

@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { createEditorTab } from '../lib/editor-tabs';
 import type { TerminalTab } from '../lib/terminal-group-types';
 import { getTabDisplayName } from '../lib/terminal-group-utils';
 
@@ -26,6 +27,22 @@ describe('getTabDisplayName', () => {
   it('returns name without suffix when single duplicate tab is alone', () => {
     const tab = makeTab({ id: 'conn-1-dup-123', originalConnectionId: 'conn-1' });
     expect(getTabDisplayName(tab, [tab])).toBe('My Server');
+  });
+
+  it.each(['SSH', 'SFTP', 'FTP'])('keeps editor filenames out of %s session numbering', (protocol) => {
+    const owner = makeTab({
+      id: 'host-dup-1', originalConnectionId: 'host', protocol,
+      tabType: protocol === 'SSH' ? 'terminal' : 'file-browser',
+    });
+    const editor = createEditorTab({
+      connectionId: owner.id, savedConnectionId: owner.originalConnectionId,
+      name: owner.name, protocol, status: owner.connectionStatus,
+    }, '/notes.txt', 'notes.txt');
+    const tabs = [owner, editor];
+    expect(tabs.map(tab => getTabDisplayName(tab, tabs))).toEqual(['My Server', 'notes.txt']);
+
+    tabs.push({ ...owner, id: 'host-dup-2' });
+    expect(tabs.map(tab => getTabDisplayName(tab, tabs))).toEqual(['My Server (1)', 'notes.txt', 'My Server (2)']);
   });
 
   // Task 7.2: correct suffixes for 2 tabs from same profile

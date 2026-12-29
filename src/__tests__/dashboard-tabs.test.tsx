@@ -1,9 +1,11 @@
-import { act, cleanup, renderHook } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DashboardSidebar } from '../components/dashboard-sidebar';
+import { DashboardTabIcon } from '../components/dashboard-tab-status';
 import { DashboardProvider } from '../lib/dashboard-context';
 import { useDashboards } from '../lib/use-dashboards';
 import { TerminalGroupProvider, useTerminalGroups } from '../lib/terminal-group-context';
-import { dashboardTabId, newDashboard, saveDashboard } from '../lib/dashboard-config';
+import { dashboardTabId, loadDashboardStore, newDashboard, saveDashboard } from '../lib/dashboard-config';
 import { createDefaultState, deserialize, loadState, saveState, serialize } from '../lib/terminal-group-serializer';
 import { isSshTerminalTab } from '../lib/session-health';
 import { DashboardRuntime } from '../lib/dashboard-runtime';
@@ -13,6 +15,42 @@ beforeEach(() => localStorage.clear());
 afterEach(() => { cleanup(); localStorage.clear(); vi.restoreAllMocks(); });
 const wrapper = ({ children }: { children: React.ReactNode }) => <TerminalGroupProvider><DashboardProvider>{children}</DashboardProvider></TerminalGroupProvider>;
 describe('dashboard workspace tabs', () => {
+  it('previews icon edits locally and updates the sidebar and open tab only after saving', async () => {
+    const board = newDashboard('Fleet');
+    saveDashboard(board);
+    const ui = <><DashboardSidebar /><div data-testid="tab-icon"><DashboardTabIcon id={board.id} /></div></>;
+    const first = render(ui, { wrapper });
+    fireEvent.click(screen.getByTitle('Fleet'));
+    const chooseDatabase = async () => {
+      fireEvent.keyDown(screen.getByRole('button', { name: 'Actions for Fleet' }), { key: 'ArrowDown' });
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Change icon' }));
+      fireEvent.click(screen.getByRole('radio', { name: 'Database' }));
+    };
+    const checkIcons = (selector: string) => {
+      expect(screen.getByTitle('Fleet').querySelector(selector)).toBeTruthy();
+      expect(screen.getByTestId('tab-icon').querySelector(selector)).toBeTruthy();
+    };
+    await chooseDatabase();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(loadDashboardStore().dashboards).toEqual([board]);
+    checkIcons('.lucide-layout-dashboard');
+    await chooseDatabase();
+    act(() => saveDashboard({ ...board, paused: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(loadDashboardStore().dashboards).toEqual([{ ...board, paused: true, icon: 'database' }]);
+    checkIcons('.lucide-database');
+    first.unmount();
+    render(ui, { wrapper });
+    checkIcons('.lucide-database');
+  });
+
+  it('falls back to the default icon without changing unknown icon IDs', () => {
+    const board = { ...newDashboard('Future'), icon: 'constructor' };
+    saveDashboard(board);
+    const { container } = render(<DashboardTabIcon id={board.id} />, { wrapper });
+    expect(container.querySelector('.lucide-layout-dashboard')).toBeTruthy();
+    expect(loadDashboardStore().dashboards).toEqual([board]);
+  });
   it('does not reconcile or rebroadcast dashboards when an unrelated terminal is renamed', () => {
     const configure = vi.spyOn(DashboardRuntime.prototype, 'configure');
     const board = newDashboard('Fleet'); saveDashboard(board);

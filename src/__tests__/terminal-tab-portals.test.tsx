@@ -173,6 +173,17 @@ describe('TerminalTabPortalProvider', () => {
     expect(lifecycle.reconnect).toHaveBeenLastCalledWith(tabA.id, undefined);
   });
 
+  it.each(['SFTP', 'FTP'])('preserves the saved connection when opening a file from a duplicate %s session', (protocol) => {
+    mockState.groups['1'].tabs = [{ ...tabA, tabType: 'file-browser', protocol, originalConnectionId: 'saved-files' }];
+    render(<PortalHosts split={false} />);
+    const { onOpenInEditor } = lifecycle.fileBrowserProps.mock.lastCall![0];
+    act(() => onOpenInEditor('/notes.txt', 'notes.txt'));
+    expect(lifecycle.dispatch).toHaveBeenCalledWith({
+      type: 'OPEN_EDITOR_TAB',
+      tab: expect.objectContaining({ editorConnectionId: tabA.id, originalConnectionId: 'saved-files' }),
+    });
+  });
+
   it.each([undefined, 'saved-rdp'])('passes the saved RDP resolution using the original connection id: %s', (originalConnectionId) => {
     localStorage.setItem('r-shell-connections', JSON.stringify([
       { id: originalConnectionId || tabA.id, rdpResolution: '1920x1080' },

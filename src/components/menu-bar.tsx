@@ -28,6 +28,7 @@ import {
 } from './ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from './ui/tooltip';
 import { useRecentConnections, type RecentConnection } from '@/lib/use-recent-connections';
+import { ConnectionProtocolIcon } from './connection-protocol-icon';
 import { formatKeyboardShortcut, focusedFindCommand, terminalShortcutBinding } from '@/lib/keyboard-shortcuts';
 import { useShortcutBindings, type ShortcutCommandId } from '@/lib/shortcut-registry';
 import type { UpdateAnnouncement } from './update-checker';
@@ -48,7 +49,6 @@ import {
   Scissors,
   ArrowRight,
   ArrowLeft,
-  Globe,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
@@ -221,7 +221,7 @@ export function MenuBar({
                     onClick={() => onRecentConnectionSelect?.(connection)}
                   >
                     <span className="flex items-center gap-2">
-                      {connection.protocol === 'WEB' && <Globe className="size-4" aria-hidden="true" />}
+                      <ConnectionProtocolIcon connection={connection} />
                       <span className="font-medium">{connection.name}</span>
                       <span className="text-xs text-muted-foreground" dir="ltr">
                         ({connection.protocol === 'WEB' ? connection.webOrigin : connection.username ? `${connection.username}@${connection.host}` : connection.host})

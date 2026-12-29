@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowRight, ArrowUpRight, FolderTree, Globe, History, Keyboard, LayoutGrid, MonitorDot, Plus, Server, Settings, Terminal } from 'lucide-react';
+import { ArrowRight, ArrowUpRight, FolderTree, History, Keyboard, LayoutGrid, MonitorDot, Plus, Server, Settings, Terminal } from 'lucide-react';
 import { Button } from './ui/button';
 import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { formatKeyboardShortcut } from '@/lib/keyboard-shortcuts';
 import { useShortcutBindings } from '@/lib/shortcut-registry';
 import { useRecentConnections } from '@/lib/use-recent-connections';
+import { connectionProtocolLabel } from '@/lib/protocol-config';
+import { ConnectionProtocolIcon } from './connection-protocol-icon';
 import { quickConnectConnection } from '@/lib/app-events';
 import { useLayout } from '@/lib/layout-context';
 import { version as appVersion } from '../../package.json';
@@ -110,12 +112,12 @@ export function WelcomeScreen({ onNewConnection, onNewLocalTerminal, onOpenSetti
                   className="group flex w-full items-center gap-3 border-b border-border/70 px-4 py-4 text-left transition-colors last:border-b-0 hover:bg-accent/50 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 >
                   <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border bg-background text-muted-foreground transition-colors group-hover:border-primary/30 group-hover:text-primary">
-                    {connection.protocol === 'WEB' ? <Globe className="size-4" aria-hidden="true" /> : <Server className="size-4" aria-hidden="true" />}
+                    <ConnectionProtocolIcon connection={connection} />
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="flex items-center gap-2">
                       <span className="truncate text-sm font-medium">{connection.name}</span>
-                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[9px] text-muted-foreground">{connection.protocol}</span>
+                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[9px] text-muted-foreground whitespace-nowrap">{connectionProtocolLabel(connection)}</span>
                     </span>
                     <span className="mt-1 block truncate font-mono text-[11px] text-muted-foreground" dir="ltr">
                       {connection.protocol === 'WEB' ? connection.webOrigin : (

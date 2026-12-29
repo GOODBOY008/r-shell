@@ -6,10 +6,13 @@ import type { TerminalTab } from './terminal-group-types';
 const sessionIds = new Intl.Collator('en', { numeric: true });
 
 export function getTabDisplayName(tab: TerminalTab, groupTabs: TerminalTab[], label = tab.name): string {
+  // Editors share their owner's saved connection but do not open another session.
+  if (tab.tabType === 'editor') return label;
   const profileId = tab.originalConnectionId || tab.id;
   const siblings = groupTabs.filter(other => tab.tabType === 'local-terminal'
     ? other.tabType === 'local-terminal' && other.name === tab.name
-    : other.tabType !== 'local-terminal' && (other.originalConnectionId || other.id) === profileId);
+    : other.tabType !== 'local-terminal' && other.tabType !== 'editor'
+      && (other.originalConnectionId || other.id) === profileId);
   if (siblings.length <= 1) return label;
 
   // The label follows the session when the tab strip is reordered.

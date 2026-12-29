@@ -67,7 +67,7 @@ For **Serial**, enter a device such as `/dev/ttyUSB0` on Linux, `/dev/cu.usbseri
 
 Close a terminal tab to cancel a pending connection or release its socket or serial port. When a connection ends, the tab keeps its output and offers **Reconnect**.
 
-- **Connection Manager** — Tree-view sidebar with folders, favorites, tags, and drag-and-drop reordering
+- **Connection Manager** — Organize connections with folders, favorites, tags, and drag-and-drop reordering. Switch tabs or panes to reveal the current session’s saved connection in the tree. A colored bar marks it even when you select another connection to view its details.
 - **[Web connections](docs/web-connections.md)** — Save management pages alongside your servers and open them in the system browser.
 - **OpenSSH import** — Preview hosts and jump chains from `~/.ssh/config` and save them as editable connections. [OpenSSH import guide](docs/openssh-import.md)
 - **SSH Tunnel (Jump Host)** — Route connections through a bastion or jump server

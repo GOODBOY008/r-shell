@@ -13,6 +13,16 @@ export const MAX_BAUD_RATE = 0xffff_ffff;
 
 export type StreamProtocol = (typeof STREAM_PROTOCOLS)[number];
 export type Protocol = (typeof SUPPORTED_PROTOCOLS)[number];
+export type ConnectionProtocolInfo = { protocol?: string; ftpsEnabled?: boolean };
+
+/** FTPS is stored as FTP with TLS enabled, not as a separate transport. */
+export function connectionProtocolLabel({ protocol, ftpsEnabled }: ConnectionProtocolInfo) {
+  return protocol === 'FTP' && ftpsEnabled ? 'FTPS' : protocol;
+}
+
+export function connectionProtocolHint(connection: ConnectionProtocolInfo) {
+  return connection.protocol === 'Raw' ? 'Raw TCP' : connectionProtocolLabel(connection);
+}
 
 export function isStreamProtocol(value: unknown): value is StreamProtocol {
   return STREAM_PROTOCOLS.some(protocol => protocol === value);
