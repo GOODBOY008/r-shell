@@ -114,6 +114,13 @@ format v7 for sync, backups and connection or profile exports. This prevents
 older clients from silently using a different network path. **Automatic**
 keeps the existing format requirements. See [Gateway address selection](openssh-import.md#gateway-address-selection).
 
+Disabling SSH Agent discovery (`IdentityAgent none`) or default identity files
+(`IdentityFile none`) on a connection, profile or jump host requires sync
+format v8. Both restrictions apply on a new device even when credential sync
+is off. An older snapshot or a change of route cannot turn a disabled source
+back on. To enable it again, edit the connection on that device. File paths
+and agent sockets stay local. Backups already preserve these settings.
+
 Update every device before choosing **Apply and sync**. Until you approve
 the upgrade, the entire batch stays pending, including ordinary SSH edits.
 Choose **Review later** to leave the cloud snapshot unchanged. After approval,

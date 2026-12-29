@@ -89,6 +89,10 @@ jobs:
           RSHELL_TEST_REQUIRE_LOGIN_SHELLS: '1'
         run: cargo test
 
+      - name: Verify SSH authentication and jump hosts with OpenSSH
+        if: matrix.platform == 'ubuntu-latest'
+        run: bash scripts/test-ssh-import.sh
+
       - name: Verify two-device S3 sync with MinIO
         if: matrix.platform == 'ubuntu-latest'
         env:

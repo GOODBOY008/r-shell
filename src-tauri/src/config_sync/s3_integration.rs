@@ -130,8 +130,7 @@ impl Device {
 
 const PHRASE: &str = "fixture vault passphrase";
 
-pub(super) async fn exercise_login_policy(store: &dyn ObjectStore) -> Result<(), String> {
-    let dir = tempfile::tempdir().unwrap();
+fn device_pair(dir: &tempfile::TempDir) -> (Device, Device) {
     let device = |name: &str, byte| Device {
         runtime: runtime(Stored {
             passphrase: Some(PHRASE.into()),
@@ -141,8 +140,50 @@ pub(super) async fn exercise_login_policy(store: &dyn ObjectStore) -> Result<(),
         path: dir.path().join(name).join("state.enc"),
         records: root(),
     };
-    let mut desktop = device("desktop", 11);
-    let mut laptop = device("laptop", 22);
+    (device("desktop", 11), device("laptop", 22))
+}
+
+async fn identity_roundtrip(store: &dyn ObjectStore) -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut desktop, mut laptop) = device_pair(&dir);
+    let choices = BTreeMap::new();
+    let owner = "connections/a";
+    desktop.records.insert(owner.into(), json!({
+        "name":"App","protocol":"SSH","host":"target","port":22,"username":"app",
+        "authMethod":"auto","folderId":"$root",
+        "jumpHosts":[{"host":"gw","port":22,"username":"ops","authMethod":"auto","addressFamily":"inet6"}]
+    }));
+    let initial = desktop.preview(store).await?;
+    assert_eq!(initial.snapshot.version, 7);
+    desktop.apply(store, &initial, &choices).await?;
+
+    let row = desktop.records.get_mut(owner).unwrap();
+    row["identityAgent"] = json!("none");
+    row["jumpHosts"][0]["identityFiles"] = json!([]);
+    let upgrade = desktop.preview(store).await?;
+    assert!(upgrade.upgrade_required);
+    assert_eq!(upgrade.snapshot.version, 8);
+    desktop.apply(store, &upgrade, &choices).await?;
+
+    let receive = laptop.preview(store).await?;
+    laptop.apply(store, &receive, &choices).await?;
+    assert_eq!(laptop.records, desktop.records);
+    laptop.records.get_mut(owner).unwrap()["jumpHosts"][0]["addressFamily"] = json!("inet");
+    let edit = laptop.preview(store).await?;
+    laptop.apply(store, &edit, &choices).await?;
+    let update = desktop.preview(store).await?;
+    assert!(!update.upgrade_required && update.conflicts.is_empty());
+    desktop.apply(store, &update, &choices).await?;
+    let row = &desktop.records[owner];
+    assert_eq!(row["identityAgent"], "none");
+    assert_eq!(row["jumpHosts"][0]["addressFamily"], "inet");
+    assert_eq!(row["jumpHosts"][0]["identityFiles"], json!([]));
+    Ok(())
+}
+
+pub(super) async fn exercise_login_policy(store: &dyn ObjectStore) -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut desktop, mut laptop) = device_pair(&dir);
     let owners = ["connections/a", "connections/b"];
     for name in owners {
         desktop.records.insert(name.into(), json!({
@@ -530,6 +571,7 @@ async fn two_devices_sync_through_real_s3() {
         paused: false,
     };
     let race = ".rshell-probe-race";
+    exercise_identity_restrictions(store.as_ref()).await;
     exercise_managed_keys(store.as_ref()).await;
     exercise_shared_credentials(store.as_ref()).await;
     let result = AssertUnwindSafe(exercise(options, auth, store.as_ref(), race))
@@ -721,6 +763,21 @@ async fn managed_roundtrip(store: &dyn ObjectStore) -> Result<(), String> {
             .contains_key(&secret)
     );
     Ok(())
+}
+
+pub(super) async fn exercise_identity_restrictions(store: &dyn ObjectStore) {
+    let scoped = ScopedVault {
+        store,
+        file: format!(".rshell-identity-{}", model::random_id()),
+    };
+    let result = AssertUnwindSafe(identity_roundtrip(&scoped))
+        .catch_unwind()
+        .await;
+    let cleanup = scoped.delete(FILE).await;
+    result
+        .unwrap_or_else(|err| std::panic::resume_unwind(err))
+        .unwrap();
+    cleanup.unwrap();
 }
 
 pub(super) async fn exercise_managed_keys(store: &dyn ObjectStore) {

@@ -52,6 +52,7 @@ merged into it.
 | `StrictHostKeyChecking yes` | Each target or jump host with this setting requires a matching key in the user's `~/.ssh/known_hosts`. Entries marked `@revoked` for that endpoint are rejected. Connections cannot add or replace the key. Other explicit values remain unsupported. |
 | `ProxyJump` | Supports aliases, explicit users and ports, SSH URIs with percent-encoded usernames, bracketed IPv6, comma-separated chains, and a first hop's own route. Every hop resolves its own user and identity settings. |
 | `ProxyCommand` | A literal `ssh [options] <alias> -W %h:%p` becomes one jump host. The gateway resolves its own host, port, user, identities and upstream route. See [Gateway address selection](#gateway-address-selection). |
+| `AddressFamily` | The locally dialed jump host honors `any`, `inet` and `inet6`. An explicit `-4` or `-6` overrides the gateway’s setting. |
 | Connection options | Maps `ConnectTimeout`, `Compression`, `ServerAliveInterval`, and `ServerAliveCountMax`. An omitted timeout uses the application setting. |
 
 Paths support `~`, named Unix users, `${VARIABLE}`, and the applicable OpenSSH
@@ -99,9 +100,16 @@ first jump host's **IP version** in the connection editor.
 
 | SSH option | IP version | Connection behavior |
 | --- | --- | --- |
-| Omitted | Automatic | Keep the system resolver's address order. |
-| `-4` | IPv4 only | Try only IPv4 addresses for the gateway. |
-| `-6` | IPv6 only | Try only IPv6 addresses for the gateway. |
+| Omitted or `AddressFamily any` | Automatic | Keep the system resolver's address order. |
+| `-4` or `AddressFamily inet` | IPv4 only | Try only IPv4 addresses for the gateway. |
+| `-6` or `AddressFamily inet6` | IPv6 only | Try only IPv6 addresses for the gateway. |
+
+For both `ProxyJump` and `ProxyCommand`, the first matching
+[`AddressFamily`](https://man.openbsd.org/ssh_config#AddressFamily) for each
+gateway wins, including values from `Include` files and wildcard blocks. An
+explicit `any` keeps a later wildcard from setting a restriction. A restricted
+alias can serve as the first jump even when its standalone entry is blocked.
+R-Shell cannot store this restriction on a destination itself.
 
 Preview shows the selected restriction without querying DNS. At connection
 time, DNS lookup and all matching TCP attempts share the original timeout.
@@ -134,16 +142,29 @@ transfer sessions use the same transport and authentication routines. Each
 checks its own host key. A changed-key confirmation applies only to the named
 endpoint and is cleared after the attempt.
 
-Authentication deduplicates public identities, tries the appropriate agent
-signer, and falls back to permitted local keys if the agent is unavailable or
-refuses signing. For RSA user authentication, R-Shell checks the server's
-signature advertisement once per login. It prefers `rsa-sha2-512` when
-available and starts with `rsa-sha2-256` when that is the highest advertised
-RSA SHA-2 option. Without an advertisement it tries both, starting with
-SHA-512. A server can apply a different policy to each account. When trying
-multiple available identities, R-Shell defers legacy `ssh-rsa` fallback
-until after the SHA-2 attempts so other keys get a chance within the
-server's login limit. An accepted first factor ends the search immediately.
+R-Shell groups files and agent keys by public identity. Ready identities
+get a turn before local unlock prompts. Additional RSA signature attempts
+wait until after those prompts. An accepted first factor ends the search,
+including when a server requests a second factor.
+
+Each hop checks its server's preferred RSA signature once. When the server
+reports SHA-512 or gives no usable RSA hint, files and managed keys start
+with `rsa-sha2-512` and agents default to `rsa-sha2-256`. When SHA-256 is the
+highest advertised choice, both start with SHA-256. R-Shell tries legacy
+`ssh-rsa` last, or directly when it is the only advertised RSA signature.
+
+The published SSH library cannot yet request the
+[per-account signature list](https://github.com/GOODBOY008/r-shell/issues/452).
+If the account requires a different signature, you may see an unlock prompt
+for another file before the retry. With several RSA keys, the server may
+reach its authentication limit first. Select the matching identity and
+set `IdentitiesOnly yes` to reduce attempts.
+
+For an agent that requires SHA-512, turn on **Prefer SHA-512 for RSA agent
+signatures** in the target or jump host's automatic authentication settings.
+This preference stays on the device during cloud sync. A refusal retires
+that signer for this key. Other allowed agents or a local file can still
+sign, without asking the same agent for a second approval.
 
 Encrypted OpenSSH and PEM keys return a structured
 `auth_required` result identifying the attempt, endpoint, key path, key digest,
@@ -196,7 +217,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 bash scripts/test-ssh-import.sh
 
 # Actual Linux backend and native Linux agent inside Docker
-# Builds the frontend first if dist/ is absent: pnpm build
+# Run pnpm build first if dist/ is absent.
 bash scripts/test-ssh-import.sh --linux
 ```
 
@@ -206,9 +227,13 @@ connections; terminal input and commands; SFTP; remote editing; parallel upload
 and download; per-hop host-key refusal; encrypted keys and skipped identities;
 agent identity restrictions, unavailable agents, refused signatures, and legacy
 RSA algorithm fallback with private-key and public-key-only identities.
-SHA-512-only and SHA-256-only accounts also exercise a valid third RSA
-identity under a six-attempt limit. Tests
-use temporary known-hosts files, not personal credentials or host-key records.
+Under OpenSSH's default six-attempt limit, the suite rotates the correct
+identity through three positions for SHA-512-only and SHA-256-only accounts
+and two positions for legacy accounts. It also checks interactive unlock
+after two rejected RSA keys and a two-hop route with different signing
+policies. An isolated home and agent contain working fixture keys so the
+opt-out tests can detect unexpected logins. Trust checks use temporary
+known-hosts files.
 Containers, networks, and fixture keys are removed on exit. The Linux runner
 keeps reusable Cargo cache volumes named `rshell-import-linux-target` and
 `rshell-import-linux-cargo`.

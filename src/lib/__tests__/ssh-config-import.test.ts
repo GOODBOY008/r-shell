@@ -51,6 +51,24 @@ const initial = () =>
 
 describe('OpenSSH import merge', () => {
   beforeEach(() => localStorage.clear());
+  it('keeps the local agent preference out of snapshots and scopes it to each SSH/SFTP signer', () => {
+    const [saved] = initial();
+    saved.preferAgentRsaSha512 = true;
+    saved.jumpHosts![0].preferAgentRsaSha512 = true;
+    const incoming = entry();
+    incoming.config.jumpHosts[0].connectTimeout = 12;
+    incoming.config.jumpHosts.push({ ...incoming.config.jumpHosts[0], host: 'inner' });
+    const [next] = mergeSshImport([saved], preview(incoming), [{ alias: 'prod' }], 'All Connections');
+    expect(JSON.stringify(next.sshConfigSource)).not.toContain('preferAgentRsaSha512');
+    const config = toConnectionConfig(next);
+    config.identityAgent = undefined;
+    for (const build of [buildSshConnectRequest, buildSftpConnectRequest]) {
+      const request = build('ssh', config);
+      expect(request.prefer_agent_rsa_sha512).toBe(true);
+      expect(request.jump_hosts?.map(h => h.preferAgentRsaSha512)).toEqual([true, undefined]);
+    }
+  });
+
   it('keeps a family constraint on the gateway through save, SSH/SFTP, reimport and removal', () => {
     const incoming = entry();
     const apply = () => ConnectionStorageManager.importSshConfig(

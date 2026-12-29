@@ -91,9 +91,9 @@ pub enum DiagnosticReason {
     IgnoredOption,
     #[error("This ProxyCommand is not supported")]
     ProxyCommandUnsupported,
-    #[error("ProxyCommand {flag} requires a directly connected jump host")]
+    #[error("{flag} requires a directly connected jump host")]
     ProxyCommandOptionUnsupported { flag: &'static str },
-    #[error("The jump host IP address conflicts with ProxyCommand {flag}")]
+    #[error("The jump host IP address conflicts with {flag}")]
     ProxyCommandAddressMismatch { flag: &'static str },
     #[error("SSH configuration exceeds {limit} aliases")]
     TooManyAliases { limit: usize },

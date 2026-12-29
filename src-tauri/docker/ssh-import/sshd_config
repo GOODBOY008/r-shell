@@ -8,7 +8,8 @@ PermitRootLogin no
 AllowTcpForwarding yes
 AllowAgentForwarding no
 UseDNS no
-MaxAuthTries 20
+# Keep every target and gateway at the OpenSSH default.
+MaxAuthTries 6
 LogLevel VERBOSE
 Subsystem sftp internal-sftp
 
@@ -20,7 +21,5 @@ Match User legacyrsa
 # Exercise per-user policies with the usual OpenSSH authentication limit.
 Match User rsa512
     PubkeyAcceptedAlgorithms rsa-sha2-512
-    MaxAuthTries 6
 Match User rsa256
     PubkeyAcceptedAlgorithms rsa-sha2-256
-    MaxAuthTries 6

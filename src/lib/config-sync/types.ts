@@ -2,7 +2,8 @@ import type { ConnectionVersion } from '../connection-format';
 
 export type SyncRecords = Record<string, unknown>;
 export interface SyncSnapshot {
-  version: ConnectionVersion;
+  // v8 only changes cloud projection. Backups already carry SSH selectors.
+  version: ConnectionVersion | 8;
   vaultId: string;
   revision: number;
   records: SyncRecords;
