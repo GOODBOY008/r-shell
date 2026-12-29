@@ -4,6 +4,7 @@ import type { TFunction } from 'i18next';
 import { Button } from './ui/button';
 import { openLocalShellSettings } from '../lib/app-events';
 import { LocalShellInput } from '../lib/local-shell-input';
+import { createTerminalOutputBuffer } from '../lib/terminal-output-buffer';
 import { startLocalShell } from '../lib/local-shell-runtime';
 import { sshSessionRoute, tmuxSessionForTab } from '@/lib/forwarding-storage';
 import { getStreamRunId, getStreamSource } from '../lib/terminal-stream';
@@ -678,11 +679,31 @@ export function PtyTerminal({
     let socketAttempt = 0;
     let localReconnectBy: number | undefined;
     let localRetryDelay = LOCAL_INITIAL_RETRY_MS;
-    let localRetryTimer: ReturnType<typeof setTimeout> | undefined;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelSizeWait: (() => void) | undefined;
+    const outputBuffer = createTerminalOutputBuffer((text, parsed) => term.write(text, parsed));
+    const detachSocket = (socket: WebSocket) => {
+      socket.onmessage = null;
+      socket.onclose = null;
+      socket.onerror = null;
+      socket.onopen = null;
+      if (wsRef.current !== socket) return;
+      wsRef.current = null;
+      ptyGenerationRef.current = null;
+      outputBuffer.setCreditHandler(undefined);
+      unregisterBroadcast?.();
+      unregisterBroadcast = undefined;
+    };
+    const scheduleRetry = (delay: number) => {
+      retryTimer = setTimeout(() => {
+        if (isRunning && !finished) void connectWebSocket();
+      }, delay);
+    };
     const finishSession = (end: TerminalEnd) => {
       if (!isRunning || finished) return;
       finished = true;
-      clearTimeout(localRetryTimer);
+      outputBuffer.finish();
+      clearTimeout(retryTimer);
       if (startPtyWatchdog) clearTimeout(startPtyWatchdog);
       term.options.disableStdin = true;
       if ((end.kind === 'attachFailed' || end.kind === 'streamClosed') && localInputRef.current?.hasPending) {
@@ -728,31 +749,6 @@ export function PtyTerminal({
     // re-attached a parked session (reattached: true) or started fresh.
     let startedAfterReconnect = false;
 
-    // RAF write batching state — lifted to effect scope so cleanup can cancel.
-    let writeBuffer = '';
-    // A single paint may span multiple attachments. Each socket gets credit
-    // only for its own frames, after that paint has been consumed by xterm.
-    let pendingCredits = new Map<(count: number) => void, number>();
-    const localOutputDecoder = usesNativeRun ? new TextDecoder('utf-8') : undefined;
-    let rafId: number | null = null;
-    let flushTimer: ReturnType<typeof setTimeout> | null = null;
-    // WKWebView pauses requestAnimationFrame while the window is occluded.
-    // Background timers still fire, often throttled to about one second.
-    const BACKGROUND_FLUSH_MS = 1000;
-    const clearScheduledFlush = () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      if (flushTimer !== null) clearTimeout(flushTimer);
-      rafId = null;
-      flushTimer = null;
-    };
-    let flushWhenBackgrounded = () => {};
-    const onVisibilityChange = () => {
-      if (document.hidden) flushWhenBackgrounded();
-    };
-    const onWindowBlur = () => {
-      flushWhenBackgrounded();
-    };
-
     // StartPty handshake watchdog. If the backend never confirms the PTY
     // (Success/PtyStarted) within this window — e.g. the ssh_session_dead
     // error frame was lost, or the socket silently stalled — trigger the same
@@ -769,6 +765,11 @@ export function PtyTerminal({
       return new Promise<void>((resolve) => {
         const MAX_WAIT_MS = 10_000; // Give up after 10 seconds (tab is probably hidden)
         const startTime = Date.now();
+        let timer: ReturnType<typeof setTimeout>;
+        cancelSizeWait = () => {
+          clearTimeout(timer);
+          resolve();
+        };
 
         const checkSize = () => {
           if (!isRunning) return;
@@ -788,12 +789,12 @@ export function PtyTerminal({
             resolve();
           } else {
             // Terminal still too small (probably hidden), retry after 100ms
-            setTimeout(checkSize, 100);
+            timer = setTimeout(checkSize, 100);
           }
         };
         
         // Start checking after a brief delay
-        setTimeout(checkSize, 50);
+        timer = setTimeout(checkSize, 50);
       });
     };
 
@@ -820,9 +821,9 @@ export function PtyTerminal({
         }
       } else if (!isStream) {
         await waitForProperSize();
+        cancelSizeWait = undefined;
       }
-      // waitForProperSize stops polling without resolving once !isRunning, but
-      // its resolution can race the cleanup within the same tick.
+      // Both a normal size check and cancellation can resume after cleanup.
       if (!isRunning) return;
 
       // Notify parent that we're connecting
@@ -846,8 +847,10 @@ export function PtyTerminal({
         }
         localInputRef.current = null;
         const oldSocket = wsRef.current;
-        wsRef.current = null;
-        oldSocket?.close();
+        if (oldSocket) {
+          detachSocket(oldSocket);
+          oldSocket.close();
+        }
         const now = Date.now();
         localReconnectBy ??= now + LOCAL_ATTACH_GRACE_MS;
         const remaining = localReconnectBy - now;
@@ -859,9 +862,7 @@ export function PtyTerminal({
           connectionStatusRef.current = 'connecting';
           onConnectionStatusChange?.(connectionId, 'connecting');
         }
-        localRetryTimer = setTimeout(() => {
-          if (isRunning && !finished) void connectWebSocket();
-        }, Math.min(localRetryDelay, remaining));
+        scheduleRetry(Math.min(localRetryDelay, remaining));
         localRetryDelay = Math.min(localRetryDelay * 2, LOCAL_MAX_RETRY_MS);
       };
 
@@ -886,11 +887,17 @@ export function PtyTerminal({
       // encoding Vec<u8> as integer arrays.  The backend sends binary output
       // frames with the format: [0x01][id_len: u16 BE][connection_id][payload]
       ws.binaryType = 'arraybuffer';
-      // One streaming TextDecoder per WebSocket connection: preserves UTF-8
-      // multi-byte sequences that may be split across successive output frames.
-      const outputDecoder = localOutputDecoder ?? new TextDecoder('utf-8');
       wsRef.current = ws;
       ptyGenerationRef.current = null;
+      // A local shell or stream has a native run id distinct from the tab id.
+      const transportIdBytes = usesNativeRun ? inputEncoder.encode(transportId) : connectionIdBytes;
+      const resume = JSON.stringify({ type: 'Resume', connection_id: transportId });
+      const grantCredits = (count: number) => {
+        if (!attemptIsCurrent() || ws.readyState !== WebSocket.OPEN) return;
+        // The backend grants exactly one semaphore permit per Resume.
+        for (let i = 0; i < count; i++) ws.send(resume);
+      };
+      outputBuffer.setCreditHandler(grantCredits);
 
       ws.onopen = () => {
         if (!attemptIsCurrent()) return;
@@ -920,7 +927,8 @@ export function PtyTerminal({
           if (startPtyWatchdog) clearTimeout(startPtyWatchdog);
           startPtyWatchdog = setTimeout(() => {
             startPtyWatchdog = null;
-            if (ptyHandshakeDone) return;
+            if (ptyHandshakeDone || !attemptIsCurrent()) return;
+            outputBuffer.finish();
             console.warn(
               `[PTY Terminal] [${connectionId}] StartPty handshake watchdog fired (no Success/PtyStarted within ${START_PTY_WATCHDOG_MS}ms) — escalating to full reconnect`,
             );
@@ -963,99 +971,6 @@ export function PtyTerminal({
         }
       };
 
-      // =========================================================================
-      // RAF-Based Write Batching + Credit Flow Control
-      //
-      // Based on xterm.js best practices:
-      // - http://xtermjs.org/docs/guides/flowcontrol/
-      // - https://github.com/github/copilot-cli/issues/1805 (4-layer solution)
-      //
-      // Problem: calling term.write() for every WebSocket frame creates hundreds
-      // of write operations per second, each with its own callback. This
-      // overwhelms xterm's internal write buffer (hardcoded 50 MB limit) and
-      // creates massive GC pressure from per-chunk closures.
-      //
-      // Solution:
-      // 1. Accumulate all incoming frames in a string buffer.
-      // 2. Flush once per requestAnimationFrame (~60 writes/s instead of 100+).
-      // 3. Return exactly one credit per frame after xterm processes the batch.
-      // 4. If the window is hidden or animation frames pause (macOS background),
-      //    flush from a timer so the PTY reader keeps receiving Resume credits.
-      // =========================================================================
-
-      const grantCredits = (count: number) => {
-        if (wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
-          // Send a single Resume per credit (backend Semaphore.add_permits(1))
-          const msg = JSON.stringify({ type: 'Resume', connection_id: transportId });
-          for (let i = 0; i < count; i++) {
-            ws.send(msg);
-          }
-        }
-      };
-
-      const flushWriteBuffer = () => {
-        flushTimer = null;
-        if (!writeBuffer) return;
-
-        const data = writeBuffer;
-        const credits = pendingCredits;
-        writeBuffer = '';
-        pendingCredits = new Map();
-
-        // Only return credits once xterm has consumed the entire batch.
-        term.write(data, () => {
-          for (const [grant, count] of credits) grant(count);
-        });
-
-        // If more data arrived during the write, schedule another flush
-        if (writeBuffer) {
-          scheduleOutputFlush();
-        }
-      };
-
-      const scheduleOutputFlush = () => {
-        if (flushTimer !== null) return;
-        // A frame still pending after its timer fired means rendering is
-        // paused. Drain subsequent credit windows without another 1s wait.
-        if (document.hidden || rafId !== null) {
-          flushTimer = setTimeout(flushWriteBuffer, 0);
-          return;
-        }
-        rafId = requestAnimationFrame(() => {
-          rafId = null;
-          if (flushTimer !== null) clearTimeout(flushTimer);
-          flushWriteBuffer();
-        });
-        // WKWebView can pause frames even when the page reports visible.
-        // Keep this frame queued so its arrival restores normal batching.
-        flushTimer = setTimeout(flushWriteBuffer, BACKGROUND_FLUSH_MS);
-      };
-
-      flushWhenBackgrounded = () => {
-        if (!writeBuffer) return;
-        if (flushTimer !== null) clearTimeout(flushTimer);
-        flushTimer = setTimeout(flushWriteBuffer, 0);
-      };
-
-      const flushFinalOutput = () => {
-        writeBuffer += outputDecoder.decode();
-        clearScheduledFlush();
-        flushWriteBuffer();
-      };
-
-      const enqueueOutput = (text: string) => {
-        // A streaming decoder can retain an incomplete UTF-8 sequence without
-        // producing text. It has already consumed the frame, so return that
-        // credit immediately to avoid stalling on multi-frame characters.
-        if (!text) {
-          grantCredits(1);
-          return;
-        }
-        writeBuffer += text;
-        pendingCredits.set(grantCredits, (pendingCredits.get(grantCredits) ?? 0) + 1);
-        scheduleOutputFlush();
-      };
-
       ws.onmessage = (event) => {
         if (!isRunning || finished || wsRef.current !== ws) return;
         // Binary frames carry raw PTY output.
@@ -1065,13 +980,12 @@ export function PtyTerminal({
           if (data.length < 3 || data[0] !== 0x01) return;
           const idLen = (data[1] << 8) | data[2];
           const payloadOffset = 3 + idLen;
-          if (data.length < payloadOffset) return;
-          const frameConnectionId = new TextDecoder().decode(data.subarray(3, payloadOffset));
-          if (frameConnectionId !== transportId) return;
-          const payload = data.subarray(payloadOffset);
-          if (payload.length === 0) return;
+          if (idLen !== transportIdBytes.length || data.length <= payloadOffset) return;
+          for (let i = 0; i < idLen; i++) {
+            if (data[3 + i] !== transportIdBytes[i]) return;
+          }
           onOutputRef.current?.(connectionId);
-          enqueueOutput(outputDecoder.decode(payload, { stream: true }));
+          outputBuffer.enqueue(data.subarray(payloadOffset));
           return;
         }
 
@@ -1104,7 +1018,6 @@ export function PtyTerminal({
                 break;
               }
               // Both bridges send the exit after the final output frame.
-              flushFinalOutput();
               finishSession(end);
               break;
             }
@@ -1124,6 +1037,7 @@ export function PtyTerminal({
                 startedAfterReconnect = hasEverConnected || isReconnectAfterDrop;
                 reconnectAttemptsRef.current = 0;
                 autoReconnectAfterDropRef.current = 0; // Reset drop-reconnect counter on success
+                outputBuffer.flush();
                 if (!startedAfterReconnect) {
                   term.writeln(`\x1b[32m${i18n.t('ptyTerminal.ptyStarted')}\x1b[0m`);
                   term.writeln(`\x1b[90m${i18n.t('ptyTerminal.interactiveHint')}\x1b[0m`);
@@ -1150,10 +1064,9 @@ export function PtyTerminal({
                 console.log(`[PTY Terminal] [${connectionId}] PTY generation: ${msg.generation}`);
                 if (usesNativeRun) {
                   if (localInputRef.current?.generation === msg.generation) break;
-                  const id = inputEncoder.encode(transportId);
                   localInputRef.current = new LocalShellInput(
                     msg.generation,
-                    bytes => sendBinaryInput(ws, id, bytes),
+                    bytes => sendBinaryInput(ws, transportIdBytes, bytes),
                     () => notify.warning(i18n.t(isStream ? 'terminalStream.inputOverflow' : 'localShell.inputOverflow')),
                   );
                   localReconnectBy = undefined;
@@ -1182,7 +1095,7 @@ export function PtyTerminal({
                 if (!localShell) signalReady(connectionId);
                 // Credit-based flow control: seed the pipeline with initial
                 // credits so the PTY reader can start sending immediately.
-                // Ongoing credits are returned by the flush callback above.
+                // Ongoing credits are returned after xterm parses each batch.
                 const INITIAL_WINDOW = 2;
                 grantCredits(INITIAL_WINDOW);
                 // Issue #88 self-heal: if the terminal was refitted while the
@@ -1212,6 +1125,7 @@ export function PtyTerminal({
                   }
                 }
                 startPtyDims = null;
+                if (!usesNativeRun && (msg.reattached || startedAfterReconnect)) outputBuffer.flush();
                 if (!usesNativeRun && msg.reattached) {
                   // The backend re-attached a parked session — the same
                   // remote shell continues (transient WebSocket drop).
@@ -1232,7 +1146,7 @@ export function PtyTerminal({
               if ((output.connection_id === undefined || output.connection_id === transportId) &&
                   Array.isArray(output.data) && output.data.length > 0) {
                 onOutputRef.current?.(connectionId);
-                enqueueOutput(new TextDecoder().decode(new Uint8Array(output.data)));
+                outputBuffer.enqueue(new Uint8Array(output.data));
               }
               break;
             }
@@ -1244,11 +1158,11 @@ export function PtyTerminal({
               if (usesNativeRun) {
                 if (msg.connection_id !== undefined && msg.connection_id !== transportId) break;
                 if (isStream) {
-                  flushFinalOutput();
                   finishSession({ kind: 'streamClosed', error: msg.message });
                 } else if (errorCode === 'local_pty_input_failed' || errorCode === 'local_pty_unavailable' || (!ptyHandshakeDone && errorCode !== 'local_pty_io')) {
                   finishSession({ kind: 'attachFailed', detail: msg.message });
                 } else {
+                  outputBuffer.flush();
                   term.writeln(i18n.t('ptyTerminal.error', { message: msg.message }));
                 }
                 break;
@@ -1260,6 +1174,7 @@ export function PtyTerminal({
               // (disconnect + re-authenticate) via the App-level handler,
               // within the module-level budget.
               if (errorCode === 'ssh_session_dead') {
+                outputBuffer.finish();
                 // Stop both frontend retry loops; recovery is App-driven now.
                 reconnectAttemptsRef.current = MAX_RECONNECT_ATTEMPTS;
                 autoReconnectAfterDropRef.current = MAX_AUTO_RECONNECT_AFTER_DROP;
@@ -1282,6 +1197,7 @@ export function PtyTerminal({
                 break;
               }
 
+              outputBuffer.flush();
               term.write(`\r\n\x1b[31m${i18n.t('ptyTerminal.error', { message: msg.message })}\x1b[0m\r\n`);
               const errorMsgLower = msg.message.toLowerCase();
               // Permanent failures (SSH session gone on the backend) — stop the
@@ -1318,6 +1234,7 @@ export function PtyTerminal({
       ws.onerror = (error) => {
         if (!attemptIsCurrent() || usesNativeRun) return; // Socket close handles local transport recovery.
         console.error('[PTY Terminal] WebSocket error:', error);
+        outputBuffer.finish();
         term.write(`\r\n\x1b[31m${i18n.t('ptyTerminal.webSocketError')}\x1b[0m\r\n`);
         // Report disconnected status on WebSocket error
         if (connectionStatusRef.current !== 'disconnected') {
@@ -1327,11 +1244,20 @@ export function PtyTerminal({
       };
 
       ws.onclose = () => {
+        if (wsRef.current !== ws) return;
+        if (finished) {
+          detachSocket(ws);
+          return;
+        }
         if (!attemptIsCurrent()) return;
         if (usesNativeRun) {
           retryLocalAttach();
           return;
         }
+        ++socketAttempt;
+        detachSocket(ws);
+        if (startPtyWatchdog) clearTimeout(startPtyWatchdog);
+        outputBuffer.finish();
         console.log('[PTY Terminal] WebSocket closed');
         // Closed as part of a ssh_session_dead escalation — App.tsx owns
         // recovery now. Don't print auto-reconnect banners on top of the
@@ -1386,11 +1312,7 @@ export function PtyTerminal({
             hasEverConnected = false;
             reconnectAttemptsRef.current = 0;
 
-            setTimeout(() => {
-              if (isRunning) {
-                void connectWebSocket();
-              }
-            }, delay);
+            scheduleRetry(delay);
             return;
           }
 
@@ -1413,11 +1335,7 @@ export function PtyTerminal({
             onConnectionStatusChange?.(connectionId, 'connecting');
           }
           term.write(`\r\n\x1b[33m${i18n.t('ptyTerminal.reconnectingAfterClose', { seconds: Math.round(delay / 1000), attempt: attempts + 1, max: MAX_RECONNECT_ATTEMPTS })}\x1b[0m\r\n`);
-          setTimeout(() => {
-            if (isRunning) {
-              void connectWebSocket();
-            }
-          }, delay);
+          scheduleRetry(delay);
         }
       };
     };
@@ -1538,30 +1456,14 @@ export function PtyTerminal({
       resizeObserver.observe(terminalRef.current);
     }
 
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    window.addEventListener('blur', onWindowBlur);
-
     // Cleanup
     return () => {
       console.log(`[PTY Terminal] [${connectionId}] Cleaning up`);
       isRunning = false;
-      unregisterBroadcast?.();
-      clearTimeout(localRetryTimer);
+      clearTimeout(retryTimer);
+      cancelSizeWait?.();
+      if (startPtyWatchdog) clearTimeout(startPtyWatchdog);
       localInputRef.current = null;
-
-      // Cancel the pending StartPty handshake watchdog, if any.
-      if (startPtyWatchdog) {
-        clearTimeout(startPtyWatchdog);
-        startPtyWatchdog = null;
-      }
-
-      // Cancel any pending write batch and discard queued data so no
-      // stale writes reach a terminal that is about to be disposed.
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.removeEventListener('blur', onWindowBlur);
-      clearScheduledFlush();
-      writeBuffer = '';
-      pendingCredits.clear();
 
       // Close PTY connection via WebSocket — include generation so the
       // backend can ignore this close if a newer session already exists.
@@ -1577,26 +1479,13 @@ export function PtyTerminal({
           closeMsg.generation = ptyGenerationRef.current;
         }
         ws.send(JSON.stringify(closeMsg));
-        ws.close();
-      } else if (ws) {
-        // Detached (or already-closed) — just tear down the WebSocket without
-        // sending Close; the backend owns the detached session now.
-        ws.close();
       }
-      ptyGenerationRef.current = null;
-
-      // CRITICAL: Null out WebSocket handlers to break closure reference chains.
-      // The onmessage/onclose/onerror handlers capture `term`, `outputDecoder`,
-      // and `enqueueOutput` via closures. Without nulling them out, V8 cannot GC
-      // these objects even after term.dispose(), causing ~1 GB of retained heap.
       if (ws) {
-        ws.onmessage = null;
-        ws.onclose = null;
-        ws.onerror = null;
-        ws.onopen = null;
+        detachSocket(ws);
+        ws.close();
       }
-      wsRef.current = null;
-      
+      outputBuffer.dispose();
+
       inputDisposable.dispose();
       macInputDisposable?.dispose();
       resizeDisposable.dispose();
@@ -1623,7 +1512,7 @@ export function PtyTerminal({
       term.dispose();
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connectionId, localShell, isStream, usesNativeRun, host, username, reconnectKey, sendInputToPty, handleSendText, updateScrollability]);
+  }, [connectionId, localShell, isStream, usesNativeRun, host, username, reconnectKey, connectionIdBytes, sendInputToPty, handleSendText, updateScrollability]);
   // NOTE: themeKey, appearance, and connectionName are intentionally NOT
   // in the deps above. Including them would tear down the WebSocket + PTY
   // session on every theme change (e.g. macOS auto Dark/Light switch), killing

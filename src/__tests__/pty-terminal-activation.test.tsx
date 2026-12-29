@@ -249,8 +249,8 @@ async function mountTerminalWithPty() {
   return webSocket;
 }
 
-function sendOutputFrame(webSocket: any, payload: Uint8Array) {
-  const connectionId = new TextEncoder().encode('connection-1');
+function sendOutputFrame(webSocket: any, payload: Uint8Array, id = 'connection-1') {
+  const connectionId = new TextEncoder().encode(id);
   const frame = new Uint8Array(3 + connectionId.length + payload.length);
   frame[0] = 0x01;
   frame[1] = connectionId.length >> 8;
@@ -507,6 +507,106 @@ describe('PtyTerminal activation', () => {
 
     expect(terminal.write).toHaveBeenCalledWith('中', expect.any(Function));
     expect(sentMessagesOfType(webSocket, 'Resume')).toHaveLength(4);
+  });
+
+  it('shares one UTF-8 stream across binary and legacy JSON frames', async () => {
+    const ws = await mountTerminalWithPty();
+    const term = mocks.terminals[0];
+    term.write.mockClear();
+    sendOutputFrame(ws, new Uint8Array([65, 0xe4]));
+    ws.onmessage({ data: JSON.stringify({ type: 'Output', data: [0xb8, 0xad, 0xf0, 0x9f] }) });
+    sendOutputFrame(ws, new Uint8Array([0x99, 0x82, 66]));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(term.write).toHaveBeenCalledExactlyOnceWith('A中🙂B', expect.any(Function));
+    expect(sentMessagesOfType(ws, 'Resume')).toHaveLength(5);
+  });
+
+  it('matches a multibyte id by its full wire length without decoding each frame id', async () => {
+    const id = '终'.repeat(90) + '🙂';
+    const onOutput = vi.fn();
+    renderTerminal(true, { connectionId: id, onOutput });
+    await act(async () => { await vi.advanceTimersByTimeAsync(60); });
+    const ws = mocks.webSockets[0];
+    const term = mocks.terminals[0];
+    term.write.mockClear();
+    const decode = vi.spyOn(TextDecoder.prototype, 'decode');
+    try {
+      sendOutputFrame(ws, new Uint8Array([65]), '终'.repeat(90) + '😉');
+      sendOutputFrame(ws, new Uint8Array([66]), id);
+      expect(decode).toHaveBeenCalledOnce();
+    } finally {
+      decode.mockRestore();
+    }
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(onOutput).toHaveBeenCalledExactlyOnceWith(id);
+    expect(term.write).toHaveBeenCalledExactlyOnceWith('B', expect.any(Function));
+    expect(sentMessagesOfType(ws, 'Resume')).toEqual([{ type: 'Resume', connection_id: id }]);
+  });
+
+  it('submits remote bytes before error and disconnect messages even without a paint', async () => {
+    localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ autoReconnect: false }));
+    const ws = await mountTerminalWithPty();
+    const term = mocks.terminals[0];
+    term.write.mockClear();
+    sendOutputFrame(ws, new TextEncoder().encode('first'));
+    ws.onmessage({ data: JSON.stringify({ type: 'Error', message: 'synthetic error' }) });
+    sendOutputFrame(ws, new TextEncoder().encode('last'));
+    ws.onclose();
+    expect(term.write.mock.calls.map(([text]: [string]) => text)).toEqual([
+      'first', expect.stringContaining('synthetic error'), 'last', expect.stringContaining('Press R'),
+    ]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    expect(term.write).toHaveBeenCalledTimes(4);
+    expect(mocks.webSockets).toHaveLength(1);
+  });
+
+  it('detaches a dropped socket and ignores late callbacks during backoff and after reconnect', async () => {
+    const ws = await mountTerminalWithPty();
+    const term = mocks.terminals[0];
+    let parsed: (() => void) | undefined;
+    term.write.mockImplementationOnce((_: string, done: () => void) => { parsed = done; });
+    sendOutputFrame(ws, new Uint8Array([65]));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(parsed).toBeTypeOf('function');
+    const { onclose, onmessage, onopen, onerror } = ws;
+    onclose();
+    expect(ws).toMatchObject({ onclose: null, onmessage: null, onopen: null, onerror: null });
+    const writes = term.write.mock.calls.length;
+    onopen();
+    onclose();
+    onerror(new Event('error'));
+    onmessage({ data: JSON.stringify({ type: 'Output', data: [90] }) });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+    expect(mocks.webSockets).toHaveLength(2);
+    parsed?.();
+    expect(term.write).toHaveBeenCalledTimes(writes);
+    expect(sentMessagesOfType(ws, 'Resume')).toHaveLength(2);
+    expect(mocks.webSockets[1].send).not.toHaveBeenCalled();
+  });
+
+  it('cancels the pending size poll on unmount', async () => {
+    const view = renderTerminal(true);
+    mocks.terminals[0].cols = 1;
+    await act(async () => { await vi.advanceTimersByTimeAsync(75); });
+    expect(mocks.webSockets).toHaveLength(0);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    view.unmount();
+    expect(vi.getTimerCount()).toBe(0);
+    await flushPromises();
+    expect(mocks.webSockets).toHaveLength(0);
+  });
+
+  it.each([true, false])('cancels reconnect timers on unmount (established=%s)', async (established) => {
+    const view = renderTerminal(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60); });
+    const ws = mocks.webSockets[0];
+    ws.onopen();
+    if (established) ws.onmessage({ data: JSON.stringify({ type: 'Success', message: 'PTY connection started' }) });
+    ws.onclose();
+    // Only the reconnect remains. The old handshake watchdog must be gone.
+    expect(vi.getTimerCount()).toBe(1);
+    view.unmount();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('relies on bounded scrollback without resetting after 2 MiB of output', async () => {
