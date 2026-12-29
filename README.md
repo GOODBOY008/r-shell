@@ -171,7 +171,7 @@ Close a terminal tab to cancel a pending connection or release its socket or ser
 - **Dark / Light / Auto** — Application theme follows system preference
 - **7 font families** — Menlo, JetBrains Mono, Fira Code, Source Code Pro, Consolas, Monaco, Courier New
 - **Custom fonts** — Upload a .ttf/.otf/.woff/.woff2 file (e.g. a Nerd Font for Powerlevel10k prompts) and use it in the terminal and editor
-- **Configurable** — Font size, line height, letter spacing, cursor style (block/underline/bar), scrollback (1K–100K lines)
+- **Configurable** — Font size, line height, letter spacing, cursor style (block/underline/bar), scrollback (off or 1,000–50,000 lines, default 10,000)
 - **Background images** — Custom image with opacity, blur, and position controls
 - **Terminal transparency** — Configurable opacity
 - **[Shared credentials](docs/shared-credentials.md)** — Link many connections to one account, review its uses and rotate its saved password in one place.

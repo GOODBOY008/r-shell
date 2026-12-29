@@ -245,9 +245,9 @@ export function TerminalSection({ appearance, onChange, query, customFonts, onRe
             <Slider aria-label={t('settings.terminal.scrollbackLines', { count: appearance.scrollback.toLocaleString() })}
               value={[appearance.scrollback]}
               onValueChange={([value]) => onChange('scrollback', value)}
-              min={MIN_TERMINAL_SCROLLBACK}
+              min={0}
               max={MAX_TERMINAL_SCROLLBACK}
-              step={1000}
+              step={MIN_TERMINAL_SCROLLBACK}
             />
           </div>
         )}

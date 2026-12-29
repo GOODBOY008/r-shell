@@ -38,9 +38,12 @@ export const MIN_TERMINAL_SCROLLBACK = 1000;
 export const MAX_TERMINAL_SCROLLBACK = 50000;
 
 export function normalizeScrollbackLines(value: unknown): number {
-  const numericValue = typeof value === 'number' ? value : Number(value);
+  // Only an explicit zero disables history. Keep migrating the old 500-line
+  // default (#34) and never coerce malformed settings such as null to zero.
+  if (value === 0 || value === '0') return 0;
+  const numericValue = typeof value === 'string' ? Number(value) : value;
 
-  if (!Number.isFinite(numericValue) || numericValue < MIN_TERMINAL_SCROLLBACK) {
+  if (typeof numericValue !== 'number' || !Number.isFinite(numericValue) || numericValue < MIN_TERMINAL_SCROLLBACK) {
     return DEFAULT_TERMINAL_SCROLLBACK;
   }
 
@@ -378,25 +381,44 @@ export function getTerminalOptions(appearance: TerminalAppearanceSettings): ITer
     theme: needsTransparency ? {
       ...theme,
       background: '#00000000', // Fully transparent background
-    } : theme,
+    } : { ...theme },
   };
+}
+
+// The portal, workspace and settings dialog may read the same large wallpaper.
+// Compare with storage on every read to pick up imports and other windows.
+let cachedAppearance: { source: string; settings: TerminalAppearanceSettings } | undefined;
+
+function cacheAppearance(source: string, settings: TerminalAppearanceSettings) {
+  // Known fields are primitives. Preserve unknown imported fields without
+  // sharing a nested object between callers that edit their own copy.
+  cachedAppearance = Object.keys(settings).length === Object.keys(defaultAppearanceSettings).length
+    ? { source, settings }
+    : undefined;
 }
 
 export function loadAppearanceSettings(): TerminalAppearanceSettings {
   try {
     const saved = localStorage.getItem('terminalAppearance');
+    if (saved && cachedAppearance?.source === saved) return { ...cachedAppearance.settings };
     if (saved) {
-      return normalizeAppearanceSettings(JSON.parse(saved));
+      const settings = normalizeAppearanceSettings(JSON.parse(saved));
+      cacheAppearance(saved, settings);
+      return { ...settings };
     }
   } catch (e) {
     console.error('Failed to load terminal appearance settings:', e);
   }
+  cachedAppearance = undefined;
   return { ...defaultAppearanceSettings };
 }
 
 export function saveAppearanceSettings(settings: TerminalAppearanceSettings): boolean {
   try {
-    localStorage.setItem('terminalAppearance', JSON.stringify(normalizeAppearanceSettings(settings)));
+    const normalized = normalizeAppearanceSettings(settings);
+    const saved = JSON.stringify(normalized);
+    localStorage.setItem('terminalAppearance', saved);
+    cacheAppearance(saved, normalized);
     return true;
   } catch (e) {
     console.error('Failed to save terminal appearance settings:', e);
@@ -499,6 +521,6 @@ export function getThemeAwareTerminalOptions(appearance: TerminalAppearanceSetti
     theme: needsTransparency ? {
       ...theme,
       background: '#00000000',
-    } : theme,
+    } : { ...theme },
   };
 }
