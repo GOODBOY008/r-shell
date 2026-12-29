@@ -213,24 +213,18 @@ export function PtyTerminal({
     // tab id may already have been reopened when an old socket event arrives.
     return () => { onOutputRef.current = undefined; };
   }, [onOutput]);
-  const rendererRef = React.useRef<string>('canvas');
-  const webglAddonRef = React.useRef<WebglAddon | null>(null);
   // Lazy WebGL controls, populated by the terminal-creation effect so the
   // activation effect can load/release the renderer without re-running the
   // whole session setup.
   const webglControlsRef = React.useRef<{ ensure: () => void; release: () => void } | null>(null);
-  // Pending grace-period release of this pane's WebGL context (see
-  // HIDDEN_WEBGL_RELEASE_MS); cancelled when the pane becomes visible again.
-  const webglReleaseTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Mirrors the latest `isActive` prop for non-effect code paths (the
-  // ResizeObserver completing a pending activation).
-  const isActiveStateRef = React.useRef(isActive);
+  const isTerminalActive = React.useEffectEvent(() => isActive);
+  const reportWorkingDirectory = React.useEffectEvent((path: string) => {
+    onWorkingDirectoryChange?.(connectionId, path);
+  });
   // Set by the activation effect while an activation is pending; lets the
   // ResizeObserver finish an activation on a 0×0 → non-zero transition.
   const activateTerminalRef = React.useRef<(() => void) | null>(null);
-  const clipboardAddonRef = React.useRef<ClipboardAddon | null>(null);
   const containerRef = React.useRef<HTMLDivElement | null>(null);
-  const initialIsActiveRef = React.useRef(isActive);
   // Starts false even for active mounts: every pane — including one that
   // mounts active behind a still-0×0 container — must pass through the
   // activation effect's measured fit + refresh + focus before the latch is
@@ -251,6 +245,17 @@ export function PtyTerminal({
 
   // Scrollbar visibility — only show when buffer overflows the visible rows
   const [hasScrollableContent, setHasScrollableContent] = React.useState(false);
+  const scrollableRef = React.useRef(false);
+  const updateScrollability = React.useCallback((scrollable: boolean) => {
+    if (scrollableRef.current === scrollable) return;
+    scrollableRef.current = scrollable;
+    setHasScrollableContent(scrollable);
+  }, []);
+  const handleClear = React.useCallback(() => {
+    // xterm.clear() clears both the viewport and history without parsing a write.
+    xtermRef.current?.clear();
+    updateScrollability(false);
+  }, [updateScrollability]);
 
   // Unique CSS scoping class for this instance — prevents dynamic scrollbar rules
   // injected via <style> from bleeding across multiple mounted terminals on the page.
@@ -363,7 +368,7 @@ export function PtyTerminal({
 
   useCommandShortcuts({
     findInTerminal: () => { setSearchVisible(true); setSearchFocusTrigger(value => value + 1); },
-    clearTerminal: () => { xtermRef.current?.clear(); xtermRef.current?.focus(); },
+    clearTerminal: () => { handleClear(); xtermRef.current?.focus(); },
     ...(usesNativeRun ? {} : { detachSession: handleDetach }),
   }, { enabled: isActive, element: () => containerRef.current });
 
@@ -398,9 +403,8 @@ export function PtyTerminal({
 
   // The portal shares a snapshot across tabs. Standalone terminals load once.
   const appearance = React.useMemo(() => suppliedAppearance ?? loadAppearanceSettings(), [suppliedAppearance]);
-  // Switching transparency modes requires recreating xterm. Other appearance
-  // changes update the existing terminal without interrupting the PTY.
-  const hasBackgroundImage = !!appearance.backgroundImage;
+  const needsDomRenderer = appearance.allowTransparency || !!appearance.backgroundImage;
+  const canUseWebgl = React.useEffectEvent(() => isActive && !needsDomRenderer);
 
   React.useEffect(() => {
     if (!terminalRef.current) return;
@@ -411,7 +415,7 @@ export function PtyTerminal({
     const term = new XTerm(termOptions);
     const workingDirectoryDisposable = usesNativeRun ? undefined : registerTerminalWorkingDirectoryHandler(
       term.parser,
-      (path) => onWorkingDirectoryChange?.(connectionId, path),
+      (path) => reportWorkingDirectory(path),
     );
 
     const fitAddon = new FitAddon();
@@ -420,66 +424,47 @@ export function PtyTerminal({
     term.loadAddon(fitAddon);
     registerTerminalLinks(term);
     term.loadAddon(searchAddon);
-    const clipboardAddon = new ClipboardAddon();
-    term.loadAddon(clipboardAddon);
-    clipboardAddonRef.current = clipboardAddon;
-    
+    term.loadAddon(new ClipboardAddon());
+
     term.open(terminalRef.current);
     const macInputDisposable = registerMacTerminalInput(term);
 
-    // --- Lazy WebGL renderer lifecycle ---
-    // Every mounted terminal used to create a WebGL context at mount and
-    // hold it for its whole life — including hidden panes. With many tabs
-    // the live contexts exceeded Chromium's budget and the oldest (hidden)
-    // ones were evicted overnight, leaving permanently black "input-dead"
-    // panes: under WebGL, text exists only as pixels on the GL canvas. The
-    // addon is now loaded only while the pane is visible; hidden panes use
-    // the DOM renderer (xterm v6 core's `_createRenderer()` builds
-    // `DomRenderer` — the same renderer the WebglAddon restores on dispose),
-    // whose text lives as DOM rows and survives the pane being hidden.
-    const ensureWebglRenderer = () => {
-      if (webglAddonRef.current) return;
-      // WebGL can't render transparency, so background images stay on canvas.
-      if (hasBackgroundImage) return;
+    // A WebGL context belongs to a visible, opaque pane. Disposing the addon
+    // restores xterm's DOM renderer without touching the terminal or its PTY.
+    let webglAddon: WebglAddon | undefined;
+    let webglUnavailable = false;
+    const releaseWebglRenderer = () => {
+      const addon = webglAddon;
+      webglAddon = undefined;
       try {
-        const webglAddon = new WebglAddon();
-        webglAddon.onContextLoss(() => {
-          // Disposing restores xterm's DOM renderer, but that path is
-          // best-effort — force a full repaint so the pane can never stay
-          // black after losing its context.
-          try { webglAddon.dispose(); } catch { /* already disposed */ }
-          webglAddonRef.current = null;
-          rendererRef.current = 'canvas';
-          console.warn('[PTY Terminal] WebGL context lost, fell back to canvas');
-          fitRef.current?.fit();
-          if (term.rows > 0) {
-            term.refresh(0, term.rows - 1);
-          }
-        });
-        term.loadAddon(webglAddon);
-        webglAddonRef.current = webglAddon;
-        rendererRef.current = 'webgl';
-        console.log('[PTY Terminal] WebGL renderer loaded');
-      } catch (e) {
-        rendererRef.current = 'canvas';
-        console.warn('[PTY Terminal] WebGL not supported, falling back to canvas:', e);
+        addon?.dispose();
+      } catch (error) {
+        console.warn('[PTY Terminal] WebGL cleanup failed', error);
       }
     };
-    const releaseWebglRenderer = () => {
-      const addon = webglAddonRef.current;
-      if (!addon) return;
-      webglAddonRef.current = null;
-      rendererRef.current = 'canvas';
-      try { addon.dispose(); } catch { /* already disposed */ }
-      console.log('[PTY Terminal] WebGL renderer released (tab hidden)');
+    const ensureWebglRenderer = () => {
+      if (webglAddon || webglUnavailable || !canUseWebgl()) return;
+      try {
+        const addon = new WebglAddon();
+        webglAddon = addon;
+        addon.onContextLoss(() => {
+          // A late notification from an old canvas must not release its replacement.
+          if (webglAddon !== addon) return;
+          releaseWebglRenderer();
+          fitAddon.fit();
+          if (term.rows > 0) term.refresh(0, term.rows - 1);
+        });
+        term.loadAddon(addon);
+      } catch (error) {
+        // xterm registers an addon before activate() can throw. Unregister
+        // partially initialized addons and avoid retrying on every activation.
+        webglUnavailable = true;
+        releaseWebglRenderer();
+        console.warn('[PTY Terminal] WebGL unavailable, using DOM renderer', error);
+      }
     };
     webglControlsRef.current = { ensure: ensureWebglRenderer, release: releaseWebglRenderer };
-    if (initialIsActiveRef.current) {
-      ensureWebglRenderer();
-    } else {
-      console.log('[PTY Terminal] Using canvas renderer (hidden tab; WebGL loads on activation)');
-    }
-
+    ensureWebglRenderer();
     fitAddon.fit();
 
     // Store refs
@@ -487,19 +472,21 @@ export function PtyTerminal({
     fitRef.current = fitAddon;
     searchRef.current = searchAddon;
 
-    // Scrollbar visibility: show only when content overflows the viewport.
+    // A single parsed batch can contain thousands of lines. Check once per
+    // batch, including soft wraps and alternate-screen switches without LF.
     const checkScrollability = () => {
-      setHasScrollableContent(term.buffer.active.length > term.rows);
+      updateScrollability(term.buffer.active.length > term.rows);
     };
-    const lineFeedDisposable = term.onLineFeed(checkScrollability);
+    const parsedDisposable = term.onWriteParsed(checkScrollability);
+    checkScrollability();
 
     // Focus terminal to enable keyboard input when this tab is mounted active.
-    if (initialIsActiveRef.current) {
+    if (isTerminalActive()) {
       term.focus();
     }
     
     // Track selection changes for context menu
-    term.onSelectionChange(() => {
+    const selectionDisposable = term.onSelectionChange(() => {
       setHasSelection(term.hasSelection());
     });
 
@@ -674,7 +661,7 @@ export function PtyTerminal({
       term.writeln('\x1b[1;32m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m');
       term.writeln(`\x1b[1;36m  ${connectionName}\x1b[0m`);
       term.writeln(`\x1b[90m  ${username}@${host}\x1b[0m`);
-      term.writeln(`\x1b[90m  ${i18n.t('ptyTerminal.renderer', { renderer: rendererRef.current.toUpperCase() })}\x1b[0m`);
+      term.writeln(`\x1b[90m  ${i18n.t('ptyTerminal.renderer', { renderer: webglAddon ? 'WEBGL' : 'DOM' })}\x1b[0m`);
       term.writeln('\x1b[1;32m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m');
       term.write('\r\n');
       term.writeln(`\x1b[33m${i18n.t('ptyTerminal.startingShell')}\x1b[0m`);
@@ -1458,8 +1445,8 @@ export function PtyTerminal({
     // an adjacent terminal group). Each redundant SIGWINCH causes the remote
     // shell to redraw its prompt, producing the repeated "root@host:~#" lines.
     const resizeDisposable = term.onResize(({ cols, rows }) => {
+      checkScrollability();
       if (cols === lastSentCols && rows === lastSentRows) return;
-      checkScrollability(); // row count changed — re-evaluate scrollability
 
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN && (!usesNativeRun || localInputRef.current)) {
@@ -1533,7 +1520,7 @@ export function PtyTerminal({
         // panes can legitimately be narrower than debouncedFit's 100px
         // threshold, and activation must not inherit it.
         if (
-          isActiveStateRef.current &&
+          isTerminalActive() &&
           !wasActiveRef.current &&
           entry.contentRect.width > 0 &&
           entry.contentRect.height > 0
@@ -1613,7 +1600,8 @@ export function PtyTerminal({
       inputDisposable.dispose();
       macInputDisposable?.dispose();
       resizeDisposable.dispose();
-      lineFeedDisposable.dispose();
+      parsedDisposable.dispose();
+      selectionDisposable.dispose();
       workingDirectoryDisposable?.dispose();
       window.removeEventListener('resize', handleWindowResize);
       resizeObserver.disconnect();
@@ -1624,27 +1612,18 @@ export function PtyTerminal({
         selectionDoc.removeEventListener('mousemove', detectStuckSelectionDrag, true);
       }
       if (fitTimer) clearTimeout(fitTimer);
-      // Dispose WebGL addon FIRST so GPU textures are released before the
-      // terminal canvas is removed from the DOM.
-      if (webglReleaseTimerRef.current) {
-        clearTimeout(webglReleaseTimerRef.current);
-        webglReleaseTimerRef.current = null;
-      }
-      if (webglAddonRef.current) {
-        try { webglAddonRef.current.dispose(); } catch (_e) { /* already disposed */ }
-        webglAddonRef.current = null;
-      }
+      // xterm owns loaded addons. Disposing WebGL separately here would
+      // create a fresh DOM renderer just before the terminal is destroyed.
+      webglAddon = undefined;
       webglControlsRef.current = null;
-      if (clipboardAddonRef.current) {
-        try { clipboardAddonRef.current.dispose(); } catch (_e) { /* already disposed */ }
-        clipboardAddonRef.current = null;
-      }
+      wasActiveRef.current = false;
+      xtermRef.current = null;
+      fitRef.current = null;
       searchRef.current = null;
-      term.reset(); // clear scrollback + viewport so GC can reclaim xterm buffers sooner
       term.dispose();
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connectionId, localShell, isStream, usesNativeRun, host, username, hasBackgroundImage, reconnectKey, sendInputToPty, handleSendText, onWorkingDirectoryChange]);
+  }, [connectionId, localShell, isStream, usesNativeRun, host, username, reconnectKey, sendInputToPty, handleSendText, updateScrollability]);
   // NOTE: themeKey, appearance, and connectionName are intentionally NOT
   // in the deps above. Including them would tear down the WebSocket + PTY
   // session on every theme change (e.g. macOS auto Dark/Light switch), killing
@@ -1656,6 +1635,9 @@ export function PtyTerminal({
   React.useEffect(() => {
     const term = xtermRef.current;
     if (!term) return;
+    // allowTransparency is an open-time option. xterm 6's DOM renderer
+    // takes the live alpha from the theme. Switch away from WebGL first.
+    if (needsDomRenderer) webglControlsRef.current?.release();
     const opts = getThemeAwareTerminalOptions(appearance);
     term.options.theme = opts.theme;
     term.options.fontSize = opts.fontSize;
@@ -1665,9 +1647,10 @@ export function PtyTerminal({
     term.options.cursorStyle = opts.cursorStyle;
     term.options.cursorBlink = opts.cursorBlink;
     term.options.scrollback = opts.scrollback;
-    // Refit so any font-size change propagates as a PTY resize.
+    if (!needsDomRenderer) webglControlsRef.current?.ensure();
     fitRef.current?.fit();
-  }, [themeKey, appearance]);
+    updateScrollability(term.buffer.active.length > term.rows);
+  }, [themeKey, appearance, needsDomRenderer, updateScrollability]);
 
   // X11 failure UX (spec §4.5): when the Rust dispatcher cannot reach the local
   // X server while X11 forwarding is enabled, it emits this event (macOS only).
@@ -1704,32 +1687,15 @@ export function PtyTerminal({
   React.useEffect(() => {
     if (!isActive) {
       wasActiveRef.current = false;
-      isActiveStateRef.current = false;
-      // Release this pane's WebGL context only once it has stayed hidden for
-      // the grace period — visible panes get the GPU; long-hidden panes keep
-      // their text via the DOM renderer (xterm v6 core's `_createRenderer()`
-      // → `DomRenderer`, restored on dispose). Releasing immediately on every
-      // hide was what made tab switching slow (issue #134).
-      if (webglReleaseTimerRef.current) clearTimeout(webglReleaseTimerRef.current);
-      webglReleaseTimerRef.current = setTimeout(() => {
-        webglReleaseTimerRef.current = null;
+      // Keep the context across quick tab switches (#134). For long-hidden
+      // panes, return the context to the browser's shared budget (#87).
+      const releaseTimer = setTimeout(() => {
         webglControlsRef.current?.release();
       }, HIDDEN_WEBGL_RELEASE_MS);
-      return;
+      return () => clearTimeout(releaseTimer);
     }
 
-    // Visible again before the grace period elapsed: keep the live renderer,
-    // so the switch costs neither a dispose nor a rebuild.
-    if (webglReleaseTimerRef.current) {
-      clearTimeout(webglReleaseTimerRef.current);
-      webglReleaseTimerRef.current = null;
-    }
-
-    if (wasActiveRef.current) {
-      isActiveStateRef.current = true;
-      return;
-    }
-    isActiveStateRef.current = true;
+    if (wasActiveRef.current) return;
 
     // Retry until the container has a real size, then fit + full refresh +
     // focus — and only then consume the activation latch. A single rAF was
@@ -1770,7 +1736,7 @@ export function PtyTerminal({
       window.cancelAnimationFrame(rafId);
       activateTerminalRef.current = null;
     };
-  }, [isActive]);
+  }, [isActive, connectionId, localShell, isStream, host, username, reconnectKey]);
 
   // Context menu handlers
   const handleCopy = React.useCallback(() => {
@@ -1788,21 +1754,6 @@ export function PtyTerminal({
   const handlePaste = React.useCallback(async () => {
     await pasteClipboardIntoPty();
   }, [pasteClipboardIntoPty]);
-
-  const handleClear = React.useCallback(() => {
-    xtermRef.current?.clear();
-    setHasScrollableContent(false);
-  }, []);
-
-  const handleClearScrollback = React.useCallback(() => {
-    const term = xtermRef.current;
-    if (term) {
-      term.clear();
-      // Note: clearScrollback method doesn't exist in newer xterm versions
-      // clear() already clears both viewport and scrollback
-      setHasScrollableContent(false);
-    }
-  }, []);
 
   const handleSearch = React.useCallback(() => {
     setSearchVisible(true);
@@ -1939,7 +1890,7 @@ export function PtyTerminal({
       onPaste={handlePaste}
       onSendSudoPassword={usesNativeRun ? undefined : handleSendSudoPassword}
       onClear={handleClear}
-      onClearScrollback={handleClearScrollback}
+      onClearScrollback={handleClear}
       onSearch={handleSearch}
       onFindNext={handleFindNext}
       onFindPrevious={handleFindPrevious}
@@ -2059,8 +2010,8 @@ export function PtyTerminal({
           border-radius: 999px;
           margin: 4px 0;
         }` : ''}
-        /* Make xterm background transparent when background image is set */
-        ${appearance.backgroundImage ? `
+        /* The DOM renderer sits over the wallpaper or translucent pane. */
+        ${needsDomRenderer ? `
         .pty-term-${scopeId} .xterm {
           background-color: transparent !important;
           background: transparent !important;

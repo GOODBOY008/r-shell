@@ -42,7 +42,7 @@ const mocks = vi.hoisted(() => {
     private data = (_data: string) => {};
     paste = vi.fn((text: string) => this.data(text.replace(/\n/g, '\r')));
     onSelectionChange = vi.fn(() => ({ dispose: vi.fn() }));
-    onLineFeed = vi.fn(() => ({ dispose: vi.fn() }));
+    onWriteParsed = vi.fn(() => ({ dispose: vi.fn() }));
     attachCustomKeyEventHandler = vi.fn();
     onData = vi.fn((listener: (data: string) => void) => {
       this.data = listener;

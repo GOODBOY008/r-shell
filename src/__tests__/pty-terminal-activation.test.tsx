@@ -42,7 +42,7 @@ const mocks = vi.hoisted(() => {
     write = vi.fn((_data: string, callback?: () => void) => callback?.());
     paste = vi.fn();
     onSelectionChange = vi.fn(() => ({ dispose: vi.fn() }));
-    onLineFeed = vi.fn(() => ({ dispose: vi.fn() }));
+    onWriteParsed = vi.fn(() => ({ dispose: vi.fn() }));
     attachCustomKeyEventHandler = vi.fn();
     onData = vi.fn(() => ({ dispose: vi.fn() }));
     onResize = vi.fn(() => ({ dispose: vi.fn() }));
@@ -324,6 +324,24 @@ describe('PtyTerminal activation', () => {
     expect(mocks.terminals[0].oscHandlers.get(7)?.('file://server/srv/app')).toBe(true);
     expect(mocks.terminalCallbacks.onWorkingDirectoryChange)
       .toHaveBeenCalledWith('connection-1', '/srv/app');
+  });
+
+  it('uses the latest OSC 7 callback without restarting the PTY', async () => {
+    const view = renderTerminal(true);
+    const original = mocks.terminalCallbacks.onWorkingDirectoryChange;
+    const updated = vi.fn();
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(60); });
+      mocks.terminalCallbacks.onWorkingDirectoryChange = updated;
+      view.rerender(<PtyTerminal connectionId="connection-1" connectionName="SSH Server" host="127.0.0.1" username="root" />);
+      mocks.terminals[0].oscHandlers.get(7)?.('file://server/srv/app');
+      expect(updated).toHaveBeenCalledWith('connection-1', '/srv/app');
+      expect(original).not.toHaveBeenCalled();
+      expect(mocks.terminals).toHaveLength(1);
+      expect(mocks.webSockets[0].close).not.toHaveBeenCalled();
+    } finally {
+      mocks.terminalCallbacks.onWorkingDirectoryChange = original;
+    }
   });
 
   it('fits, refreshes, and focuses the terminal when it becomes active', async () => {
