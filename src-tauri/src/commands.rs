@@ -6155,6 +6155,10 @@ pub struct UpdateMeta {
     pub version: String,
     pub current_version: String,
     pub body: Option<String>,
+    /// True when this came from a read-only check of a Homebrew-managed
+    /// install: the version facts are real, but nothing was cached for
+    /// install and the frontend must not offer the in-app download button.
+    pub managed: bool,
 }
 
 /// Serialize checks and installations so concurrent IPC calls cannot install twice.
@@ -6170,6 +6174,21 @@ fn update_source_changed(app: &tauri::AppHandle, source: crate::update_sources::
     );
 }
 
+/// Turn a finished check into the command result. A managed install must never
+/// answer `Ok(None)` — the frontend reads that as "you are already up to date",
+/// which is not something this app can promise for a brew-owned bundle — so it
+/// keeps the [`HOMEBREW_MANAGED_MARKER`] guidance instead. Reports that do carry
+/// a newer release stay `Ok` so the user can see the advertised version.
+fn managed_check_outcome(
+    managed: bool,
+    update: Option<UpdateMeta>,
+) -> Result<Option<UpdateMeta>, String> {
+    if managed && update.is_none() {
+        return Err(HOMEBREW_MANAGED_MARKER.to_string());
+    }
+    Ok(update)
+}
+
 #[tauri::command]
 pub async fn updater_check(
     app: tauri::AppHandle,
@@ -6178,9 +6197,6 @@ pub async fn updater_check(
     pending: State<'_, PendingUpdate>,
 ) -> Result<Option<UpdateMeta>, String> {
     use crate::update_sources::{Channel, Sources};
-    if homebrew_managed() {
-        return Err(HOMEBREW_MANAGED_MARKER.to_string());
-    }
     let channel = Channel::parse(&channel)?;
     let proxy = proxy
         .map(|v| {
@@ -6194,10 +6210,17 @@ pub async fn updater_check(
     {
         return Err("Invalid update proxy URL".into());
     }
+    let managed = homebrew_managed();
     let mut slot = pending.0.lock().await;
-    Sources::official()
+    // A managed install still fetches the manifest — the user needs to know
+    // whether a newer release exists — but the result lands in a throwaway
+    // slot. `PendingUpdate` must stay empty so `updater_download_and_install`
+    // can never replace a bundle that brew owns.
+    let mut scratch = None;
+    let target = if managed { &mut scratch } else { &mut slot };
+    let checked = Sources::official()
         .refresh(
-            &mut slot,
+            target,
             channel,
             || {
                 let builder = app.updater_builder();
@@ -6208,12 +6231,26 @@ pub async fn updater_check(
             },
             |source| update_source_changed(&app, source),
         )
-        .await?;
-    Ok(slot.as_ref().map(|s| UpdateMeta {
-        version: s.update.version.clone(),
-        current_version: s.update.current_version.clone(),
-        body: s.update.body.clone(),
-    }))
+        .await;
+    if let Err(error) = checked {
+        // Never turn a manifest failure into raw updater errors for a managed
+        // install: the actionable advice is still `brew upgrade --cask r-shell`,
+        // which is exactly what this marker produces.
+        return Err(if managed {
+            HOMEBREW_MANAGED_MARKER.to_string()
+        } else {
+            error
+        });
+    }
+    managed_check_outcome(
+        managed,
+        target.as_ref().map(|selected| UpdateMeta {
+            version: selected.update.version.clone(),
+            current_version: selected.update.current_version.clone(),
+            body: selected.update.body.clone(),
+            managed,
+        }),
+    )
 }
 
 #[tauri::command]
@@ -6258,6 +6295,44 @@ mod updater_tests {
         // pop an update dialog mid-automation again.
         std::env::remove_var("RSHELL_DISABLE_AUTO_UPDATE");
         assert!(update_auto_check_disabled());
+    }
+
+    fn meta(version: &str) -> UpdateMeta {
+        UpdateMeta {
+            version: version.to_string(),
+            current_version: "3.7.2".to_string(),
+            body: None,
+            managed: true,
+        }
+    }
+
+    #[test]
+    fn managed_check_reports_a_newer_release_with_its_version() {
+        let outcome = managed_check_outcome(true, Some(meta("3.8.0"))).unwrap();
+        let reported = outcome.expect("a newer release must survive the managed mapping");
+        assert_eq!(reported.version, "3.8.0");
+        assert_eq!(reported.current_version, "3.7.2");
+        assert!(
+            reported.managed,
+            "the frontend must know it cannot install this"
+        );
+    }
+
+    #[test]
+    fn managed_check_without_a_newer_release_keeps_the_brew_guidance() {
+        // `Ok(None)` would render as "you are already up to date", which the
+        // app cannot promise for a bundle brew owns.
+        let error = managed_check_outcome(true, None).unwrap_err();
+        assert_eq!(error, HOMEBREW_MANAGED_MARKER);
+    }
+
+    #[test]
+    fn unmanaged_checks_are_unchanged_by_the_managed_mapping() {
+        assert!(managed_check_outcome(false, None).unwrap().is_none());
+        let reported = managed_check_outcome(false, Some(meta("3.8.0")))
+            .unwrap()
+            .expect("unmanaged checks keep reporting available updates");
+        assert_eq!(reported.version, "3.8.0");
     }
 
     #[test]

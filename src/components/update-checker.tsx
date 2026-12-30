@@ -60,6 +60,12 @@ interface UpdateMeta {
   version: string;
   currentVersion: string;
   body: string | null;
+  /**
+   * True for a read-only check of a Homebrew-managed install: the versions are
+   * real, but the backend cached nothing to install and refuses the download
+   * command, so the dialog's install path must stay closed.
+   */
+  managed: boolean;
 }
 
 interface UpdaterProgressPayload {
@@ -146,6 +152,53 @@ export function UpdateChecker({ checkSignal, openDialogSignal, onAnnouncement }:
       .catch(() => { currentVersionRef.current = null; });
   }, []);
 
+  // Homebrew Caskroom install: brew owns the bundle, so every managed outcome
+  // ends in this toast instead of the update dialog. With `versions` it reports
+  // the advertised release (issue #158: managed users could not tell whether a
+  // newer version existed); without them it is the plain upgrade guidance.
+  const showHomebrewGuidance = useCallback(
+    (versions?: { version: string; currentVersion: string }) => {
+      const brewCommand = t('settings.updates.homebrewManaged.command');
+      notify.info(
+        versions
+          ? t('updateChecker.homebrewAvailable', {
+              version: versions.version,
+              current: versions.currentVersion,
+            })
+          : t('updateChecker.homebrewManaged'),
+        {
+          description: (
+            <span className="flex flex-col gap-1.5">
+              <span>
+                {versions
+                  ? t('updateChecker.homebrewAvailableDesc')
+                  : t('updateChecker.homebrewManagedDesc')}
+              </span>
+              <span className="flex items-center gap-1.5">
+                <code className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-xs">
+                  {brewCommand}
+                </code>
+                <button
+                  type="button"
+                  aria-label={t('settings.updates.homebrewManaged.copyCommand')}
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+                  onClick={() => {
+                    void writeClipboardText(brewCommand)
+                      .then(() => notify.success(t('updateChecker.homebrewCommandCopied')))
+                      .catch((err: unknown) => console.warn('clipboard write failed:', err));
+                  }}
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                </button>
+              </span>
+            </span>
+          ),
+        }
+      );
+    },
+    [t]
+  );
+
   const checkForUpdates = useEffectEvent(async (manual: boolean) => {
     // Guard against concurrent checks (rapid clicks, overlapping auto+manual)
     if (busy) {
@@ -178,6 +231,18 @@ export function UpdateChecker({ checkSignal, openDialogSignal, onAnnouncement }:
       }
 
       if (update) {
+        // Read-only result from a Homebrew-managed install: report the version
+        // facts, but never open the dialog — its download button is refused by
+        // the backend, and no MenuBar pill should advertise an in-app install.
+        if (update.managed) {
+          applyAnnouncement(null);
+          latestUpdateRef.current = null;
+          setStatus('idle');
+          if (manual) {
+            showHomebrewGuidance(update);
+          }
+          return;
+        }
         setUpdateInfo(update);
         latestUpdateRef.current = update;
         // A ready announcement (update installed, relaunch pending) survives
@@ -242,35 +307,12 @@ export function UpdateChecker({ checkSignal, openDialogSignal, onAnnouncement }:
             : t('updateChecker.checkFailedFallback');
 
       if (raw === HOMEBREW_MANAGED_MARKER) {
-        // Homebrew Caskroom install: brew owns updates, guide instead of
-        // letting the in-app updater clobber the managed .app bundle.
+        // Homebrew Caskroom install without a newer release to advertise (or a
+        // check that could not complete): guide instead of letting the in-app
+        // updater clobber the managed .app bundle.
         setStatus('idle');
         if (manual) {
-          const brewCommand = t('settings.updates.homebrewManaged.command');
-          notify.info(t('updateChecker.homebrewManaged'), {
-            description: (
-              <span className="flex flex-col gap-1.5">
-                <span>{t('updateChecker.homebrewManagedDesc')}</span>
-                <span className="flex items-center gap-1.5">
-                  <code className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-xs">
-                    {brewCommand}
-                  </code>
-                  <button
-                    type="button"
-                    aria-label={t('settings.updates.homebrewManaged.copyCommand')}
-                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-                    onClick={() => {
-                      void writeClipboardText(brewCommand)
-                        .then(() => notify.success(t('updateChecker.homebrewCommandCopied')))
-                        .catch((err: unknown) => console.warn('clipboard write failed:', err));
-                    }}
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                  </button>
-                </span>
-              </span>
-            ),
-          });
+          showHomebrewGuidance();
         }
         return;
       }

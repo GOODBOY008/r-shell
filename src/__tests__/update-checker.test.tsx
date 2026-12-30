@@ -85,6 +85,7 @@ function makeUpdateMeta(version = '9.9.9', body?: string) {
     version,
     currentVersion: '1.0.0',
     body: body ?? null,
+    managed: false,
   };
 }
 
@@ -497,6 +498,74 @@ describe('UpdateChecker', () => {
       // Let the rejection handler drain before asserting no success feedback.
       await act(async () => { await Promise.resolve(); });
       expect(mockToast.success).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── Managed (Homebrew) read-only checks ────────────────────────────────
+
+  describe('homebrew managed read-only check', () => {
+    function setupManagedCheck(result: unknown) {
+      localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ checkUpdates: false }));
+      mockInvoke.mockImplementation((cmd: string) =>
+        cmd === 'get_update_context'
+          ? Promise.resolve(makeContext({ homebrewManaged: true }))
+          : cmd === 'updater_check'
+            ? Promise.resolve(result)
+            : Promise.reject(new Error(`unexpected command: ${cmd}`))
+      );
+      const { rerender } = render(<UpdateChecker checkSignal={0} />);
+      rerender(<UpdateChecker checkSignal={1} />);
+    }
+
+    it('reports the version of a newer release without offering an in-app install', async () => {
+      setupManagedCheck({ ...makeUpdateMeta('3.8.0'), currentVersion: '3.7.2', managed: true });
+
+      await waitFor(() => expect(mockToast.info).toHaveBeenCalled());
+
+      // The user learns both the advertised and the installed version, which a
+      // managed install could not do before (issue #158).
+      expect(mockToast.info.mock.calls[0][0]).toBe('New version 3.8.0 available (current 3.7.2)');
+
+      const { description } = mockToast.info.mock.calls[0][1];
+      render(<>{description}</>);
+      expect(screen.getByText('brew upgrade --cask r-shell')).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Copy update command' }));
+      await waitFor(() => expect(mockWriteText).toHaveBeenCalledWith('brew upgrade --cask r-shell'));
+
+      // brew owns the bundle: no dialog, no Download button, no error.
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(mockToast.error).not.toHaveBeenCalled();
+    });
+
+    it('falls back to the plain brew guidance when nothing newer exists', async () => {
+      // The backend answers with the marker, not Ok(null): "up to date" is not
+      // something the app can promise for a brew-owned bundle.
+      localStorage.setItem(APP_SETTINGS_STORAGE_KEY, JSON.stringify({ checkUpdates: false }));
+      mockInvoke.mockImplementation((cmd: string) =>
+        cmd === 'get_update_context'
+          ? Promise.resolve(makeContext({ homebrewManaged: true }))
+          : cmd === 'updater_check'
+            ? Promise.reject('HOMEBREW_MANAGED_INSTALL')
+            : Promise.reject(new Error(`unexpected command: ${cmd}`))
+      );
+      const { rerender } = render(<UpdateChecker checkSignal={0} />);
+      rerender(<UpdateChecker checkSignal={1} />);
+
+      await waitFor(() => expect(mockToast.info).toHaveBeenCalled());
+
+      expect(mockToast.info.mock.calls[0][0]).toBe('Updates are managed by Homebrew');
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(mockToast.success).not.toHaveBeenCalled();
+    });
+
+    it('keeps the normal install dialog for unmanaged results', async () => {
+      // The backend flag decides, not a stale cached context: a normal update
+      // payload still opens the dialog with its Download button.
+      setupManagedCheck(makeUpdateMeta('3.8.0'));
+
+      await waitFor(() => expect(screen.getByRole('dialog')).toBeTruthy());
+      expect(screen.getByText('Download update')).toBeTruthy();
+      expect(mockToast.info).not.toHaveBeenCalled();
     });
   });
 

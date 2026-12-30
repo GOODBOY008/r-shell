@@ -1243,6 +1243,8 @@
     "installFailedFallback": "更新安装失败。",
     "homebrewManaged": "更新由 Homebrew 管理",
     "homebrewManagedDesc": "此副本通过 Homebrew 安装，应用内更新已停用。",
+    "homebrewAvailable": "有新版本 {{version}}（当前 {{current}}）",
+    "homebrewAvailableDesc": "此副本由 Homebrew 管理，应用内更新已停用。请运行以下命令升级：",
     "homebrewCommandCopied": "升级命令已复制，请在终端中运行。",
     "autoToastTitle": "发现新版本 {{version}}",
     "autoToastDesc": "点击「下载更新」即可下载并安装。"

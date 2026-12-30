@@ -1257,6 +1257,8 @@
     "installFailedFallback": "Falha ao instalar a atualização.",
     "homebrewManaged": "As atualizações são gerenciadas pelo Homebrew",
     "homebrewManagedDesc": "Esta cópia foi instalada pelo Homebrew. As atualizações pelo aplicativo estão desativadas.",
+    "homebrewAvailable": "Nova versão {{version}} disponível (atual {{current}})",
+    "homebrewAvailableDesc": "Esta cópia é gerenciada pelo Homebrew, portanto as atualizações pelo aplicativo estão desativadas. Atualize com:",
     "homebrewCommandCopied": "Comando de atualização copiado. Execute-o no terminal.",
     "autoToastTitle": "Nova versão {{version}} disponível",
     "autoToastDesc": "Clique em “Baixar atualização” para baixar e instalar."

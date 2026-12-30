@@ -256,7 +256,8 @@ bump-official-cask:
 
 #[tauri::command] async fn updater_check(channel: String, proxy: Option<String>) -> Result<Option<UpdateMeta>, String>
 // UpdaterExt::updater_builder(app) → .endpoints(vec![按 channel 选 URL]) → .proxy(...) → .check()
-// 托管安装直接返回特殊错误码/标志，前端据此弹引导
+// 托管安装：只读拉取 manifest 到一次性槽位（不写 PendingUpdate），有新版本时返回
+// UpdateMeta{managed:true} 供前端显示版本号；否则返回特殊标记，前端据此弹 brew 引导
 
 #[tauri::command] async fn updater_download_and_install(app: AppHandle) -> Result<(), String>
 // 持有 updater_check 返回的 Update（进程内缓存于 State），download_and_install 回调里
@@ -272,14 +273,16 @@ bump-official-cask:
 | 状态 | 自动检查 | 手动检查 | 通道选择 |
 |---|---|---|---|
 | 直接下载安装 | 按 `checkUpdates` | ✓ | stable/current 任选（current 需 macOS≥26 且 arm64） |
-| Caskroom 安装（官方或 tap） | 强制关 | 改为 brew 引导 toast | 隐藏 |
+| Caskroom 安装（官方或 tap） | 强制关 | 只读检查：有新版本时提示版本号 + brew 引导；无更新或检查失败时仅 brew 引导 toast | 隐藏 |
 | 非 macOS 且选 current | — | — | 选项禁用（win/linux 跟随 stable 通道的版本演进，current.json 含 win/linux 条目时不特殊处理，默认 stable） |
+
+托管安装的"只读检查"（issue #158）：`updater_check` 在 `homebrew_managed()` 为真时同样拉取 manifest，但结果写入一次性槽位，不写 `PendingUpdate`（`updater_download_and_install` 仍然拒绝托管安装）。返回 `UpdateMeta { managed: true }` 时前端只弹带版本号的 brew 引导 toast，不打开更新对话框、不显示 MenuBar 角标；没有更新或拉取失败时仍返回 `HOMEBREW_MANAGED_MARKER`，行为与改造前一致。
 
 补充：**通道只升不降**——已装 `3.0.0-current.x` 的用户把通道切回 stable 后，更新器不会自动降级到 `2.9.x`（tauri updater 默认不安装低版本），需手动下载稳定版覆盖安装；`current` 选项的说明文案应提示这一点。
 
 ### 4.4 i18n 与测试
 
-- 新增 key（示例）：`settings.updates.channel.label`、`settings.updates.channel.stable`、`settings.updates.channel.current`、`settings.updates.channel.currentUnavailable`、`settings.updates.homebrewManaged.title/.desc/.command` —— 同步 **en / zh-CN / pl** 三份 locale，`pnpm i18n:check` 过 parity。
+- 新增 key（示例）：`settings.updates.channel.label`、`settings.updates.channel.stable`、`settings.updates.channel.current`、`settings.updates.channel.currentUnavailable`、`settings.updates.homebrewManaged.title/.desc/.command`、`updateChecker.homebrewAvailable/.homebrewAvailableDesc` —— 同步 **en / zh-CN / pl / pt-BR / ar-EG** 五份 locale，`pnpm i18n:check` 过 parity。
 - 扩展 `src/__tests__/update-checker.test.tsx`：通道 → endpoint 断言（mock invoke）、托管安装禁用自动检查、macOS<26 时 current 不可选。
 
 ---

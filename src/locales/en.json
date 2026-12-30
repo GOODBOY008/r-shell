@@ -1245,6 +1245,8 @@
     "installFailedFallback": "Failed to install update.",
     "homebrewManaged": "Updates are managed by Homebrew",
     "homebrewManagedDesc": "This copy was installed with Homebrew, so in-app updates are disabled.",
+    "homebrewAvailable": "New version {{version}} available (current {{current}})",
+    "homebrewAvailableDesc": "This copy is managed by Homebrew, so in-app updates are disabled. Upgrade with:",
     "homebrewCommandCopied": "Upgrade command copied — run it in your terminal.",
     "autoToastTitle": "New version {{version}} available",
     "autoToastDesc": "Click \"Download update\" to download and install it."

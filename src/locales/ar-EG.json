@@ -1293,6 +1293,8 @@
     "installFailedFallback": "فشل تثبيت التحديث.",
     "homebrewManaged": "تُدار التحديثات بواسطة Homebrew",
     "homebrewManagedDesc": "ثُبِّت هذا التطبيق باستخدام Homebrew، لذا تحديثات التطبيق معطلة.",
+    "homebrewAvailable": "الإصدار {{version}} متاح (الحالي {{current}})",
+    "homebrewAvailableDesc": "تُدار هذه النسخة بواسطة Homebrew، لذا تحديثات التطبيق معطلة. قم بالترقية باستخدام:",
     "homebrewCommandCopied": "تم نسخ أمر الترقية — شغّله في طرفيتك.",
     "autoToastTitle": "يتوفر الإصدار الجديد {{version}}",
     "autoToastDesc": "انقر «تنزيل التحديث» لتنزيله وتثبيته."
