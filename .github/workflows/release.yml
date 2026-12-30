@@ -515,7 +515,9 @@ jobs:
   # replace the stable cask, and the tap's `r-shell` cask tracks the stable
   # line only (current-line tags must not bump it to a prerelease version).
   update-homebrew:
-    needs: generate-checksums
+    # Advertise self-updating builds only after the stable catalog and DMG
+    # checksums exist. The tap also uses this capability on the first rollout.
+    needs: [generate-checksums, upload-updater-json]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')
     steps:
@@ -525,4 +527,4 @@ jobs:
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           repository: GOODBOY008/homebrew-tap
           event-type: update-cask
-          client-payload: '{"version": "${{ github.ref_name }}", "repository": "${{ github.repository }}"}'
+          client-payload: '{"version": "${{ github.ref_name }}", "repository": "${{ github.repository }}", "auto_updates": true}'
