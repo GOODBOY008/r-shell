@@ -50,11 +50,7 @@ import { normalizeUpdateProxy } from '@/lib/update-proxy';
 import { normalizeConnectionListAppearance } from '@/lib/connection-list-appearance';
 import { isTauri, invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
-import {
-  DEFAULT_UPDATE_CONTEXT,
-  isCurrentChannelEligible,
-  type UpdateContext,
-} from '@/lib/update-channel';
+import type { UpdateContext } from '@/lib/update-channel';
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
 import {
   DEFAULT_SETTINGS,
@@ -131,12 +127,8 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
   // settings) while the modal is open — the OS state query must not clobber it.
   const autostartTouchedRef = useRef(false);
 
-  // Backend facts for the update group: Homebrew detection hides the channel/
-  // auto-check/proxy controls (brew owns updates), platform/arch/macOS major
-  // gate the `current` channel. Null in browser dev mode → gating stays off.
+  // While the context loads, only the effective channel falls back to stable.
   const [updateContext, setUpdateContext] = useState<UpdateContext | null>(null);
-
-  const currentChannelEligible = isCurrentChannelEligible(updateContext ?? DEFAULT_UPDATE_CONTEXT);
 
   // Running app version for the update group; null in browser dev mode → dash.
   const [appVersion, setAppVersion] = useState<string | null>(null);
@@ -318,9 +310,6 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
       ...settings,
       ...normalizeConnectionListAppearance(settings),
       updateProxy: updateProxy ?? '',
-      // A stored `current` preference that no longer qualifies (e.g. the app
-      // moved to a Homebrew install or an older macOS) falls back to stable.
-      updateChannel: settings.updateChannel === 'current' && currentChannelEligible ? 'current' : 'stable',
       shortcutBindings: shortcutOverrides,
       shortcutBindingsVersion: SHORTCUT_BINDINGS_VERSION,
     }));

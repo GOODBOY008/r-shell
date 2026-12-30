@@ -1,4 +1,9 @@
 //! Check both release catalogs independently; keep the chosen artifact and signature pinned across downloads.
+#[cfg(target_os = "macos")]
+mod macos;
+mod session;
+pub(crate) use session::{InstallRequest, PendingUpdate, UpdateMeta};
+
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use std::time::Duration;
 use tauri::Url;
@@ -116,25 +121,6 @@ impl Sources {
             alternate,
             source,
         })
-    }
-
-    pub(crate) async fn refresh(
-        &self,
-        slot: &mut Option<SelectedUpdate>,
-        channel: Channel,
-        builder: impl FnMut() -> UpdaterBuilder,
-        on_switch: impl Fn(Source),
-    ) -> Result<(), String> {
-        // Keep an already announced update across a transient check failure
-        // only while the user stays on the channel that supplied it.
-        if slot
-            .as_ref()
-            .is_some_and(|s| !channel.accepts(&s.update.version))
-        {
-            *slot = None;
-        }
-        *slot = self.check(channel, builder, on_switch).await?;
-        Ok(())
     }
 
     async fn check(

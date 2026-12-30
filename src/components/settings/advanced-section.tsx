@@ -4,7 +4,6 @@ import { useTranslation } from 'react-i18next';
 import { LoginPolicyReviewError, type LoginPolicyChange } from '@/lib/login-policy-review';
 import { LoginPolicyWarning } from '../login-policy-warning';
 import { notify } from '@/lib/notifications';
-import { writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-manager';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { Label } from '../ui/label';
@@ -22,7 +21,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '../ui/dialog';
-import { Monitor, Upload, Download, RefreshCw, Copy, Info } from 'lucide-react';
+import { Monitor, Upload, Download, RefreshCw, Info } from 'lucide-react';
 import {
   applyConfigBundle,
   bundleHasCredentials,
@@ -132,7 +131,6 @@ export function AdvancedSection({
   };
 
   const currentChannelEligible = isCurrentChannelEligible(updateContext ?? DEFAULT_UPDATE_CONTEXT);
-  const homebrewManaged = updateContext?.homebrewManaged ?? false;
   const channelValue =
     updateChannel === 'current' && currentChannelEligible ? 'current' : 'stable';
 
@@ -266,103 +264,75 @@ export function AdvancedSection({
             <div className="flex items-center justify-between gap-4">
               <div className="space-y-0.5">
                 <Label>{t('settings.advanced.version')}</Label>
-                <p className="text-sm text-muted-foreground font-mono">{appVersion ?? '—'}</p>
+                <p className="text-sm text-muted-foreground font-mono"><bdi dir="ltr">{appVersion ?? '—'}</bdi></p>
               </div>
             </div>
 
             <Separator />
 
-            {homebrewManaged ? (
-              <div className="space-y-2 rounded-lg border border-border bg-muted/50 p-3">
-                <p className="text-sm font-medium">
-                  {t('settings.updates.homebrewManaged.title')}
-                </p>
+            <div className="space-y-2">
+              <Label>{t('settings.updates.channel.label')}</Label>
+              <Select
+                value={channelValue}
+                onValueChange={(value) => onChange('updateChannel', value)}
+              >
+                <SelectTrigger aria-label={t('settings.updates.channel.label')}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="stable">{t('settings.updates.channel.stable')}</SelectItem>
+                  <SelectItem value="current" disabled={!currentChannelEligible}>
+                    {t('settings.updates.channel.current')}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-sm text-muted-foreground">
+                {currentChannelEligible
+                  ? t('settings.updates.channel.currentHint')
+                  : t('settings.updates.channel.currentUnavailable')}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 flex-1 basis-48 space-y-0.5">
+                <Label>{t('settings.advanced.checkUpdates')}</Label>
                 <p className="text-sm text-muted-foreground">
-                  {t('settings.updates.homebrewManaged.desc')}
+                  {t('settings.advanced.checkUpdatesDesc')}
                 </p>
-                <div className="flex items-center gap-2">
-                  <code className="flex-1 rounded border border-border bg-background px-2 py-1.5 font-mono text-xs">
-                    {t('settings.updates.homebrewManaged.command')}
-                  </code>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="h-7 w-7 shrink-0 p-0"
-                    aria-label={t('settings.updates.homebrewManaged.copyCommand')}
-                    onClick={() => {
-                      void writeClipboardText(t('settings.updates.homebrewManaged.command'))
-                        .then(() => notify.success(t('settings.updates.homebrewManaged.commandCopied')))
-                        .catch((err: unknown) => console.warn('clipboard write failed:', err));
-                    }}
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
               </div>
-            ) : (
-              <>
-                <div className="space-y-2">
-                  <Label>{t('settings.updates.channel.label')}</Label>
-                  <Select
-                    value={channelValue}
-                    onValueChange={(value) => onChange('updateChannel', value)}
-                  >
-                    <SelectTrigger aria-label={t('settings.updates.channel.label')}>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="stable">{t('settings.updates.channel.stable')}</SelectItem>
-                      <SelectItem value="current" disabled={!currentChannelEligible}>
-                        {t('settings.updates.channel.current')}
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <p className="text-sm text-muted-foreground">
-                    {currentChannelEligible
-                      ? t('settings.updates.channel.currentHint')
-                      : t('settings.updates.channel.currentUnavailable')}
-                  </p>
-                </div>
+              <div className="flex max-w-full items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={onSaveAndCheckForUpdates}
+                  className="h-auto min-h-8 min-w-0 gap-1.5 whitespace-normal"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {t('settings.advanced.checkNow')}
+                </Button>
+                <Switch
+                  dir="ltr"
+                  aria-label={t('settings.advanced.checkUpdates')}
+                  checked={checkUpdates}
+                  onCheckedChange={(checked) => onChange('checkUpdates', checked)}
+                />
+              </div>
+            </div>
 
-                <div className="flex items-center justify-between gap-4">
-                  <div className="space-y-0.5">
-                    <Label>{t('settings.advanced.checkUpdates')}</Label>
-                    <p className="text-sm text-muted-foreground">
-                      {t('settings.advanced.checkUpdatesDesc')}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={onSaveAndCheckForUpdates}
-                      className="gap-1.5"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      {t('settings.advanced.checkNow')}
-                    </Button>
-                    <Switch aria-label={t('settings.advanced.checkUpdates')}
-                      checked={checkUpdates}
-                      onCheckedChange={(checked) => onChange('checkUpdates', checked)}
-                    />
-                  </div>
-                </div>
-
-                <div className="space-y-2">
-                  <Label htmlFor="update-proxy">{t('settings.advanced.updateProxy')}</Label>
-                  <Input
-                    id="update-proxy"
-                    type="url"
-                    placeholder={t('settings.advanced.updateProxyPlaceholder')}
-                    value={updateProxy}
-                    onChange={(event) => onChange('updateProxy', event.target.value)}
-                  />
-                  <p className="text-sm text-muted-foreground">
-                    {t('settings.advanced.updateProxyDesc')}
-                  </p>
-                </div>
-              </>
-            )}
+            <div className="space-y-2">
+              <Label htmlFor="update-proxy">{t('settings.advanced.updateProxy')}</Label>
+              <Input
+                id="update-proxy"
+                dir="ltr"
+                type="url"
+                placeholder={t('settings.advanced.updateProxyPlaceholder')}
+                value={updateProxy}
+                onChange={(event) => onChange('updateProxy', event.target.value)}
+              />
+              <p className="text-sm text-muted-foreground">
+                {t('settings.advanced.updateProxyDesc')}
+              </p>
+            </div>
           </>
         )}
 

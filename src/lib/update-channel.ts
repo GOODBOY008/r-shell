@@ -2,12 +2,18 @@ import { APP_SETTINGS_STORAGE_KEY } from '@/lib/keyboard-shortcuts';
 
 export type UpdateChannel = 'stable' | 'current';
 
-/** Mirror of `HOMEBREW_MANAGED_MARKER` in src-tauri/src/commands.rs. */
-export const HOMEBREW_MANAGED_MARKER = 'HOMEBREW_MANAGED_INSTALL';
+/** An opaque selection, bound to the Rust-side update until installation. */
+export interface UpdateMeta {
+  selectionId: string;
+  version: string;
+  currentVersion: string;
+  body: string | null;
+  ready: boolean;
+}
 
 /** Mirror of the `UpdateContext` struct returned by `get_update_context`. */
 export interface UpdateContext {
-  homebrewManaged: boolean;
+  readyUpdate?: UpdateMeta | null;
   platform: string;
   arch: string;
   macosMajor: number | null;
@@ -23,20 +29,14 @@ export interface UpdateContext {
 
 /** Assumed context before `get_update_context` resolves (or in browser dev). */
 export const DEFAULT_UPDATE_CONTEXT: UpdateContext = {
-  homebrewManaged: false,
   platform: '',
   arch: '',
   macosMajor: null,
 };
 
-/**
- * The `current` channel requires the evolution-line baseline: macOS 26+
- * (Tahoe minimum system version) on Apple Silicon, and is never offered to
- * Homebrew-managed installs (brew owns those updates).
- */
+/** Match the native architecture and minimum OS of the Current build. */
 export function isCurrentChannelEligible(context: UpdateContext): boolean {
   return (
-    !context.homebrewManaged &&
     context.platform === 'macos' &&
     context.arch === 'aarch64' &&
     context.macosMajor !== null &&

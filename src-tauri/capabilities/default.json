@@ -145,7 +145,6 @@
     "fs:allow-write-text-file",
     "fs:allow-read-text-file",
     "fs:allow-read-file",
-    "updater:default",
     "process:allow-restart",
     "process:allow-exit",
     "clipboard-manager:allow-read-text",
