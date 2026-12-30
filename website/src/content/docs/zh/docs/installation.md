@@ -39,8 +39,10 @@ brew tap GOODBOY008/tap
 brew install --cask r-shell
 ```
 
-更新这类安装请运行 `brew upgrade --cask r-shell`。
+支持应用内更新的 Homebrew 版本也可以使用「检查更新」。如果仍看到由 Homebrew 管理更新的提示，请等待首个支持该功能的稳定版同步到 Tap，然后执行一次 `brew upgrade --cask r-shell`。以后仍可用这条命令升级稳定版。
+
+点击「下载并安装」后，可以等会话和传输结束再重启。请避免同时运行两种安装程序。如果 Homebrew 已替换应用，请重新打开 R-Shell 再检查。锁定 Cask 只会限制 Homebrew。若要固定版本，还需关闭应用内自动检查并跳过手动安装。
 
 ## Current 通道
 
-下载页单独列出 **current** 预发布版，各标签支持的平台以该版本的下载列表为准。macOS 的 current 构建需要 Apple Silicon 和 macOS 26 或更高版本。符合条件的手动安装用户可以在「设置 → 高级 → 更新通道」中切换。在 Mac 上返回稳定版时，下载最新稳定版 DMG，覆盖安装现有应用。
+下载页单独列出 **current** 预发布版，各标签支持的平台以该版本的下载列表为准。macOS 的 current 构建需要 Apple Silicon 和 macOS 26 或更高版本。符合条件的设备可以在「设置 → 高级 → 更新通道」中切换。应用内更新只安装更高版本。切回稳定版后，应用会等待更高的稳定版本。如需立即切回，请先退出应用，再手动安装稳定版 DMG。Homebrew 始终跟踪稳定版，可能独立安装更新的正式版本。

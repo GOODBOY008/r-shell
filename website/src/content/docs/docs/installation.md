@@ -39,8 +39,10 @@ brew tap GOODBOY008/tap
 brew install --cask r-shell
 ```
 
-To update that installation, run `brew upgrade --cask r-shell`.
+You can also use **Check for Updates** on macOS when the installed cask supports in-app updates. If you still see the Homebrew notice, run `brew upgrade --cask r-shell` once after a self-updating release reaches the tap. Homebrew continues to provide stable releases.
+
+Choose **Download and install**, then restart when your sessions and transfers are finished. Use one installer at a time. If Homebrew replaced the app while an update was pending, reopen R-Shell and check again. Pinning a cask only affects Homebrew. To keep a fixed version, also turn off automatic checks and skip manual installs.
 
 ## Current channel
 
-The downloads page lists **current** prereleases separately. Look at the platforms available for each tag. On macOS, current builds require Apple Silicon and macOS 26 or newer. Eligible direct installations offer **Settings → Advanced → Update Channel**. To return to stable on macOS, install the latest stable DMG over your current copy.
+The downloads page lists **current** prereleases separately. Look at the platforms available for each tag. On macOS, current builds require Apple Silicon and macOS 26 or newer. Choose **Settings → Advanced → Update Channel** on eligible Macs. The app only installs newer versions. Switching back to Stable waits for a higher stable version. To switch back immediately, quit the app and install the stable DMG. Homebrew can install a newer stable build independently of your in-app choice.

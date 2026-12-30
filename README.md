@@ -245,13 +245,13 @@ brew tap GOODBOY008/tap
 brew install --cask r-shell
 ```
 
-**Update:**
+Use **Check for Updates** in R-Shell to review a release, download and install it, then restart when your sessions are finished. If your version still says Homebrew manages updates (including v3.7.2), run the command below once after the first self-updating release reaches the tap. You can keep using it for stable upgrades.
 
 ```bash
 brew upgrade --cask r-shell
 ```
 
-Homebrew-managed installs update exclusively through brew — the in-app updater detects them and stands down automatically.
+Homebrew tracks Stable independently of your in-app channel. [Pinning the cask](https://docs.brew.sh/FAQ#how-do-i-stop-certain-formulae-from-being-updated) only affects Homebrew. To stay on a specific version, also turn off automatic checks under **Settings → Advanced** and skip manual installs. Avoid running both installers at once.
 
 ### 📥 Download Releases (stable)
 
@@ -285,7 +285,7 @@ The evolution line carries all new features and requires **macOS 26 or later on 
 - Get it from the [current-channel release page](https://github.com/GOODBOY008/r-shell/releases/tag/current), or
 - from `3.0.0-current.1` onward, switch in-app: **Settings → Advanced → Update Channel → Current** (offered only on eligible machines).
 
-⚠️ The current channel only moves forward — the updater never downgrades. To return to stable, download the latest stable `.dmg` and install it over the app.
+Switching back to **Stable** waits for a newer stable release. R-Shell only installs higher versions. To return immediately, quit R-Shell and install the stable DMG manually.
 
 ---
 
