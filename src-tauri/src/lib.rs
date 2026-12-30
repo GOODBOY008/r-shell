@@ -548,7 +548,7 @@ pub fn run() {
         .manage(local_shells)
         .manage(connection_manager)
         .manage(quit_guard::QuitGuard::default())
-        .manage(commands::PendingUpdate::default())
+        .manage(update_sources::PendingUpdate::default())
         .manage(config_sync::SyncService::default())
         .invoke_handler(tauri::generate_handler![
             config_sync::config_sync_status,
@@ -681,7 +681,7 @@ pub fn run() {
             session_logs::open_ssh_session_logs,
             commands::list_ssh_key_passphrases,
             commands::forget_ssh_key_passphrase,
-            // In-app updater (channel endpoints + Homebrew detection)
+            // In-app updater (channel selection and verified installation)
             commands::get_update_context,
             commands::updater_check,
             commands::updater_download_and_install,

@@ -58,7 +58,10 @@ fn capability_permissions(file: &str) -> BTreeSet<String> {
         rest = &rest[idx + 1..];
         if let Some(end) = rest.find('"') {
             let value = &rest[..end];
-            if value.starts_with("allow-") || value.starts_with("deny-") {
+            if value.starts_with("allow-")
+                || value.starts_with("deny-")
+                || value.starts_with("updater:")
+            {
                 permissions.insert(value.to_string());
             }
             rest = &rest[end + 1..];
@@ -187,6 +190,9 @@ fn file_viewer_does_not_grant_sensitive_or_font_mutation_commands() {
         .any(|permission| permission.starts_with("allow-config-sync-")
             || permission.starts_with("allow-managed-")));
     for forbidden in [
+        "allow-get-update-context",
+        "allow-updater-check",
+        "allow-updater-download-and-install",
         "allow-local-shell-start",
         "allow-local-shell-close",
         "allow-ssh-connect",
@@ -204,5 +210,14 @@ fn file_viewer_does_not_grant_sensitive_or_font_mutation_commands() {
             !permissions.contains(forbidden),
             "the file-viewer popup must not be able to call `{forbidden}`"
         );
+    }
+}
+
+#[test]
+fn update_installation_only_runs_through_app_commands() {
+    for capability in ["default.json", "file-viewer.json"] {
+        assert!(!capability_permissions(capability)
+            .iter()
+            .any(|permission| permission.starts_with("updater:")));
     }
 }

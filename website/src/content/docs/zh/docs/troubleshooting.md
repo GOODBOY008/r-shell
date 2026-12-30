@@ -19,7 +19,7 @@ sidebar:
 
 ## 安装包或更新下载失败
 
-从 **v3.4.2** 起，直接安装的版本在 GitHub 无法提供有效更新时会自动尝试 Cloudflare。如果两个来源均失败，且网络需要 HTTP 或 HTTPS 代理，可核对「设置 → 高级 → 更新代理」后再重试。**v3.4.1** 通过 GitHub 检查更新，连不上 GitHub 时可从[下载页](/zh/download/)的 Cloudflare 链接下载最新稳定版，核对 SHA-256 后安装。Homebrew 安装请运行 `brew upgrade --cask r-shell`。各平台的安装包与校验命令见[安装与更新指南](/zh/docs/installation/)。
+从 **v3.4.2** 起，直接安装的版本在 GitHub 无法提供有效更新时会自动尝试 Cloudflare。如果两个来源均失败，且网络需要 HTTP 或 HTTPS 代理，可核对「设置 → 高级 → 更新代理」后再重试。**v3.4.1** 通过 GitHub 检查更新，连不上 GitHub 时可从[下载页](/zh/download/)的 Cloudflare 链接下载最新稳定版，核对 SHA-256 后安装。旧版若提示更新由 Homebrew 管理，请运行 `brew upgrade --cask r-shell`。各平台的安装包与校验命令见[安装与更新指南](/zh/docs/installation/)。
 
 校验值不一致表示本地文件与发布文件有差异。请丢弃这份文件，重新下载正确的安装包，核对校验值后再打开。
 

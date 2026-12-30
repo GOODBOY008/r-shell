@@ -19,7 +19,7 @@ Expand the transfer queue, select the entry for the affected host and inspect it
 
 ## An installer or update won't download
 
-Direct installations starting with **v3.4.2** try Cloudflare if GitHub cannot supply a valid update. If both sources fail and your network requires an HTTP or HTTPS proxy, check **Settings → Advanced → Update Proxy**, then retry. On **v3.4.1**, which checks GitHub for updates, use the [downloads page](/download/) to get the latest stable installer from Cloudflare and verify its SHA-256. For Homebrew installations, use `brew upgrade --cask r-shell`. See the [installation and update guide](/docs/installation/) for the package and verification command for your platform.
+Direct installations starting with **v3.4.2** try Cloudflare if GitHub cannot supply a valid update. If both sources fail and your network requires an HTTP or HTTPS proxy, check **Settings → Advanced → Update Proxy**, then retry. On **v3.4.1**, which checks GitHub for updates, use the [downloads page](/download/) to get the latest stable installer from Cloudflare and verify its SHA-256. If an older build shows the Homebrew notice, use `brew upgrade --cask r-shell`. See the [installation and update guide](/docs/installation/) for the package and verification command for your platform.
 
 A checksum mismatch means the local file differs from the published release. Discard it, download the intended file again and confirm the checksum before opening it.
 

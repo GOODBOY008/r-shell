@@ -5727,6 +5727,7 @@ dependencies = [
  "open",
  "openssl",
  "percent-encoding",
+ "plist",
  "png 0.18.1",
  "portable-pty",
  "quick-xml 0.42.0",

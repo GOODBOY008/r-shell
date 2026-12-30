@@ -35,8 +35,7 @@ export interface NotificationsSnapshot {
 /**
  * Sonner's own options, passed through unchanged so call sites keep their
  * existing behavior (description, duration, …). Only the string subset is
- * recorded into the history — a ReactNode description (rare, e.g. the
- * Homebrew-managed update hint) still toasts but isn't stored.
+ * recorded into the history — a ReactNode description still toasts but isn't stored.
  */
 export type NotifyOptions = ExternalToast;
 

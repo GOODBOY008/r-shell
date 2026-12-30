@@ -252,7 +252,8 @@ Every 4–6 weeks the current line is frozen and promoted to a stable release:
 
 - [ ] **macOS 27 (latest major) manual QA** — no GitHub runner exists yet, and "works on the latest major macOS" is a hard requirement for any future Homebrew-official cask: launch the app, connect over SSH, type in a terminal, transfer a file over SFTP.
 - [ ] `releases/latest` points at the new stable tag and `latest.json` reports the new version on all four platforms (stable channel intact).
-- [ ] The Homebrew tap dispatch succeeded (`update-homebrew` job) and `brew info` shows the new version.
+- [ ] For stable tags, verify the Tap workflow completed after `update-homebrew` dispatched. Read back the Cask version, both DMG checksums and `auto_updates true`. Confirm that a newer Current build also supports in-app updates before offering it to users of the first self-updating stable build.
+- [ ] For the first self-updating stable release, include the one-time `brew upgrade --cask r-shell` migration in release notes. Exercise a subsequent signed in-app upgrade and verify that a pending update refuses to overwrite an externally replaced app.
 
 > Homebrew-official cask bump automation is **shelved** until notarization is in place — see the [dual-baseline design](../../../docs/superpowers/specs/2026-09-12-homebrew-official-dual-baseline-design.md) §3.5.
 

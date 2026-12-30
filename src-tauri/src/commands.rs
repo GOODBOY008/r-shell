@@ -13,6 +13,7 @@ use crate::ssh::{
     AuthMethod, HostKeyChanged, HostKeyPolicy, SshConfig, TunnelConfig,
     DEFAULT_COMMAND_TIMEOUT_SECS,
 };
+use crate::update_sources::{Channel, InstallRequest, PendingUpdate, Source, Sources, UpdateMeta};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -6008,21 +6009,8 @@ mod credential_key_tests {
     }
 }
 
-// ========== In-App Updater (channel selection + Homebrew detection) ==========
+// ========== In-App Updater ==========
 
-/// Error marker returned by `updater_check` when this install is managed by
-/// Homebrew. The frontend recognizes it and shows `brew upgrade` guidance
-/// instead of an error — the in-app updater must never replace a
-/// brew-managed .app (it would break the receipt/sha256 tracking).
-pub const HOMEBREW_MANAGED_MARKER: &str = "HOMEBREW_MANAGED_INSTALL";
-
-/// Cask tokens that install this app: the stable-line `r-shell` cask and the
-/// evolution-line `r-shell@current` cask. A receipt for either marks the
-/// install as brew-managed.
-const HOMEBREW_CASK_TOKENS: [&str; 2] = ["r-shell", "r-shell@current"];
-
-/// Environment facts the update settings UI gates on. `current` channel is
-/// only offered for macOS ≥ 26 on Apple Silicon outside Homebrew.
 /// `auto_check_disabled` suppresses the frontend's startup auto-check: dev
 /// builds (same gate as the keychain bypass) and `RSHELL_DISABLE_AUTO_UPDATE=1`
 /// must not fetch release manifests or pop an update dialog mid-run during
@@ -6030,7 +6018,7 @@ const HOMEBREW_CASK_TOKENS: [&str; 2] = ["r-shell", "r-shell@current"];
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateContext {
-    pub homebrew_managed: bool,
+    pub(crate) ready_update: Option<UpdateMeta>,
     pub platform: String,
     pub arch: String,
     pub macos_major: Option<u32>,
@@ -6054,75 +6042,6 @@ fn macos_major_version() -> Option<u32> {
     None
 }
 
-/// True when this install is managed by Homebrew. `brew install --cask`
-/// moves the .app out to /Applications and leaves only a symlink plus a
-/// receipt in the Caskroom, so the executable path normally contains no
-/// "Caskroom" — the receipt (`<prefix>/Caskroom/<token>/.metadata/
-/// INSTALL_RECEIPT.json`, present for every cask install) is the reliable
-/// marker. Requiring the receipt file (not just the Caskroom dir) keeps a
-/// stale uninstalled-cask directory from counting.
-fn cask_receipt_exists(prefixes: &[std::path::PathBuf]) -> bool {
-    prefixes.iter().any(|prefix| {
-        HOMEBREW_CASK_TOKENS.iter().any(|token| {
-            prefix
-                .join("Caskroom")
-                .join(token)
-                .join(".metadata")
-                .join("INSTALL_RECEIPT.json")
-                .exists()
-        })
-    })
-}
-
-fn homebrew_prefixes() -> Vec<std::path::PathBuf> {
-    // Both default prefixes (Apple Silicon / Intel) plus custom installs via
-    // HOMEBREW_PREFIX (unset for GUI apps launched from Finder/Dock).
-    let mut prefixes: Vec<std::path::PathBuf> = vec!["/opt/homebrew".into(), "/usr/local".into()];
-    if let Ok(custom) = std::env::var("HOMEBREW_PREFIX") {
-        if !custom.is_empty() {
-            prefixes.push(custom.into());
-        }
-    }
-    prefixes
-}
-
-/// The innermost `.app` bundle containing `exe`, if any (a dev build's
-/// `target/debug/r-shell` binary has none).
-fn app_bundle_dir(exe: &std::path::Path) -> Option<&std::path::Path> {
-    exe.ancestors().skip(1).find(|p| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".app"))
-    })
-}
-
-fn bundle_in_applications(bundle: &std::path::Path, home: Option<&std::path::Path>) -> bool {
-    bundle.starts_with("/Applications")
-        || home.is_some_and(|h| bundle.starts_with(h.join("Applications")))
-}
-
-fn homebrew_managed() -> bool {
-    // Fast path: running straight out of a Caskroom (e.g. Homebrew staging
-    // or a hand-copied bundle kept in place).
-    if std::env::current_exe()
-        .map(|exe| exe.to_string_lossy().contains("/Caskroom/"))
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    // Standard layout: app moved to /Applications, receipt in the Caskroom.
-    // The /Applications qualifier keeps an unrelated copy on the same machine
-    // (e.g. a `tauri dev` build) from being classified as managed.
-    if !cask_receipt_exists(&homebrew_prefixes()) {
-        return false;
-    }
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let home = std::env::var("HOME").ok().map(std::path::PathBuf::from);
-    app_bundle_dir(&exe).is_some_and(|bundle| bundle_in_applications(bundle, home.as_deref()))
-}
-
 /// True when the startup auto-check for updates must be skipped. Dev/e2e
 /// builds never auto-check; `RSHELL_DISABLE_AUTO_UPDATE=1` extends the
 /// suppression to packaged builds. Manual checks are never affected.
@@ -6133,115 +6052,112 @@ fn update_auto_check_disabled() -> bool {
             .unwrap_or(false)
 }
 
-/// Async per Tauri guidance — resolving the context spawns `sw_vers` on
-/// macOS and stats Caskroom dirs, which must not block the main thread.
 #[tauri::command]
-pub async fn get_update_context() -> UpdateContext {
-    UpdateContext {
-        homebrew_managed: homebrew_managed(),
+pub(crate) async fn get_update_context(
+    pending: State<'_, PendingUpdate>,
+) -> Result<UpdateContext, String> {
+    Ok(UpdateContext {
+        ready_update: pending.session.lock().await.ready(),
         platform: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         macos_major: macos_major_version(),
         auto_check_disabled: update_auto_check_disabled(),
-    }
+    })
 }
 
-/// Projection of `tauri_plugin_updater::Update` for the frontend. The real
-/// `Update` (not serializable) is cached in [`PendingUpdate`] for the
-/// download-and-install step.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateMeta {
-    pub version: String,
-    pub current_version: String,
-    pub body: Option<String>,
+fn current_channel_eligible(platform: &str, arch: &str, major: Option<u32>) -> bool {
+    platform == "macos" && arch == "aarch64" && major.is_some_and(|version| version >= 26)
 }
 
-/// Serialize checks and installations so concurrent IPC calls cannot install twice.
-#[derive(Default)]
-pub struct PendingUpdate(tokio::sync::Mutex<Option<crate::update_sources::SelectedUpdate>>);
-
-fn update_source_changed(app: &tauri::AppHandle, source: crate::update_sources::Source) {
+fn update_source_changed(app: &tauri::AppHandle, source: Source, selection_id: Option<&str>) {
     let _ = app.emit(
         "updater://progress",
         serde_json::json!({
-            "downloaded": 0, "total": null, "fallbackSource": source.label()
+            "downloaded": 0, "total": null, "fallbackSource": source.label(),
+            "selectionId": selection_id,
         }),
     );
 }
 
 #[tauri::command]
-pub async fn updater_check(
+pub(crate) async fn updater_check(
     app: tauri::AppHandle,
     channel: String,
     proxy: Option<String>,
     pending: State<'_, PendingUpdate>,
 ) -> Result<Option<UpdateMeta>, String> {
-    use crate::update_sources::{Channel, Sources};
-    if homebrew_managed() {
-        return Err(HOMEBREW_MANAGED_MARKER.to_string());
-    }
     let channel = Channel::parse(&channel)?;
+    if channel == Channel::Current
+        && !current_channel_eligible(
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            macos_major_version(),
+        )
+    {
+        return Err("CURRENT_UNAVAILABLE".into());
+    }
     let proxy = proxy
         .map(|v| {
             v.parse::<tauri::Url>()
-                .map_err(|_| "Invalid update proxy URL".to_owned())
+                .map_err(|_| "Invalid update proxy URL")
         })
         .transpose()?;
     if proxy
         .as_ref()
-        .is_some_and(|u| !matches!(u.scheme(), "http" | "https"))
+        .is_some_and(|u| !matches!(u.scheme(), "http" | "https") || !u.has_host())
     {
         return Err("Invalid update proxy URL".into());
     }
-    let mut slot = pending.0.lock().await;
-    Sources::official()
+    pending
+        .session
+        .lock()
+        .await
         .refresh(
-            &mut slot,
+            &Sources::official(),
             channel,
-            || {
-                let builder = app.updater_builder();
-                match &proxy {
-                    Some(url) => builder.proxy(url.clone()),
-                    None => builder,
-                }
-            },
-            |source| update_source_changed(&app, source),
+            proxy,
+            || app.updater_builder(),
+            |source| update_source_changed(&app, source, None),
         )
-        .await?;
-    Ok(slot.as_ref().map(|s| UpdateMeta {
-        version: s.update.version.clone(),
-        current_version: s.update.current_version.clone(),
-        body: s.update.body.clone(),
-    }))
+        .await
 }
 
 #[tauri::command]
-pub async fn updater_download_and_install(
+pub(crate) async fn updater_download_and_install(
     app: tauri::AppHandle,
+    selection_id: String,
+    channel: String,
+    version: String,
     pending: State<'_, PendingUpdate>,
 ) -> Result<(), String> {
-    if homebrew_managed() {
-        return Err(HOMEBREW_MANAGED_MARKER.to_string());
-    }
-    let mut slot = pending.0.lock().await;
-    let selected = slot
-        .as_ref()
-        .ok_or("No update available — run updater_check first")?;
-    selected
-        .apply(
+    let request = InstallRequest {
+        selection_id: &selection_id,
+        channel: Channel::parse(&channel)?,
+        version: &version,
+    };
+    pending
+        .session
+        .lock()
+        .await
+        .install(
+            request,
+            || pending.verify_target(),
             |downloaded, total| {
                 let _ = app.emit(
                     "updater://progress",
-                    serde_json::json!({ "downloaded": downloaded, "total": total }),
+                    serde_json::json!({
+                        "downloaded": downloaded, "total": total, "selectionId": selection_id
+                    }),
                 );
             },
-            |source| update_source_changed(&app, source),
-            |update, bytes| update.install(bytes).map_err(|e| e.to_string()),
+            |source| update_source_changed(&app, source, Some(&selection_id)),
+            |update, bytes| {
+                update
+                    .install(bytes)
+                    .map_err(|error| format!("INSTALL_FAILED: {error}"))
+            },
         )
-        .await?;
-    *slot = None;
-    Ok(())
+        .await
 }
 
 // ========== Updater Tests ==========
@@ -6261,79 +6177,12 @@ mod updater_tests {
     }
 
     #[test]
-    fn cask_receipt_marks_homebrew_managed() {
-        let prefix = tempfile::tempdir().unwrap();
-        for token in HOMEBREW_CASK_TOKENS {
-            let receipt = prefix
-                .path()
-                .join("Caskroom")
-                .join(token)
-                .join(".metadata")
-                .join("INSTALL_RECEIPT.json");
-            std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
-            std::fs::write(&receipt, "{}").unwrap();
-            assert!(
-                cask_receipt_exists(&[prefix.path().to_path_buf()]),
-                "receipt for {token} should mark the install as managed"
-            );
-        }
-    }
-
-    #[test]
-    fn no_receipt_means_unmanaged() {
-        let prefix = tempfile::tempdir().unwrap();
-        assert!(!cask_receipt_exists(&[prefix.path().to_path_buf()]));
-
-        // A Caskroom dir without the receipt (e.g. stale leftovers after a
-        // manual delete) must not count as a managed install.
-        let stale = prefix.path().join("Caskroom").join("r-shell").join("2.9.2");
-        std::fs::create_dir_all(&stale).unwrap();
-        assert!(!cask_receipt_exists(&[prefix.path().to_path_buf()]));
-    }
-
-    #[test]
-    fn other_casks_receipts_do_not_count() {
-        let prefix = tempfile::tempdir().unwrap();
-        let receipt = prefix
-            .path()
-            .join("Caskroom")
-            .join("some-other-app")
-            .join(".metadata")
-            .join("INSTALL_RECEIPT.json");
-        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
-        std::fs::write(&receipt, "{}").unwrap();
-        assert!(!cask_receipt_exists(&[prefix.path().to_path_buf()]));
-    }
-
-    #[test]
-    fn app_bundle_detection_distinguishes_installed_from_dev_builds() {
-        let installed = std::path::Path::new("/Applications/r-shell.app/Contents/MacOS/r-shell");
-        let bundle = app_bundle_dir(installed).unwrap();
-        assert_eq!(bundle, std::path::Path::new("/Applications/r-shell.app"));
-        assert!(bundle_in_applications(
-            bundle,
-            Some(std::path::Path::new("/Users/dev"))
-        ));
-
-        let user_apps =
-            std::path::Path::new("/Users/dev/Applications/r-shell.app/Contents/MacOS/r-shell");
-        assert!(bundle_in_applications(
-            app_bundle_dir(user_apps).unwrap(),
-            Some(std::path::Path::new("/Users/dev"))
-        ));
-
-        // A tauri-dev binary is not inside any .app bundle at all, so a
-        // receipt on the machine must not classify it as managed.
-        let dev_build = std::path::Path::new("/repo/src-tauri/target/debug/r-shell");
-        assert!(app_bundle_dir(dev_build).is_none());
-
-        // An .app bundle outside /Applications (e.g. run from a mounted dmg)
-        // is not the brew-managed copy either.
-        let from_dmg = std::path::Path::new("/Volumes/R-Shell/r-shell.app/Contents/MacOS/r-shell");
-        assert!(!bundle_in_applications(
-            app_bundle_dir(from_dmg).unwrap(),
-            Some(std::path::Path::new("/Users/dev"))
-        ));
+    fn current_requires_native_apple_silicon_on_macos_26() {
+        assert!(current_channel_eligible("macos", "aarch64", Some(26)));
+        assert!(!current_channel_eligible("macos", "aarch64", Some(25)));
+        assert!(!current_channel_eligible("macos", "aarch64", None));
+        assert!(!current_channel_eligible("macos", "x86_64", Some(27)));
+        assert!(!current_channel_eligible("linux", "aarch64", Some(26)));
     }
 }
 

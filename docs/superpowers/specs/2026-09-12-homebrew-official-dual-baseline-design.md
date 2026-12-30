@@ -68,18 +68,11 @@ Package-Acceptance-Policy 的量化门槛（满足任一即可）：
 
 即：**star 涨到 225 而账号未办，提交仍会被拒**——Gatekeeper 检查是收录审核的硬条件，与 star 数无关。§5 的 cask 草案保留，两个条件都齐备后直接可用。
 
-### 1.6 `auto_updates`  stanza 的决策：不加，改为"应用内更新器对 Caskroom 安装自动禁用"
+### 1.6 应用内更新与 Homebrew 共存
 
-Cask Cookbook：仅当应用自带更新（菜单里有真正执行下载安装的 "Check for Updates…"）时声明 `auto_updates true`；若只是跳转网页则不声明。
+旧方案根据 Caskroom 收据禁用应用内更新。方案 A 取代这一限制。两种安装方式共用 Tauri 更新流程，支持自更新的稳定版在 Tap 中声明 `auto_updates true`，保留明确的版本和双架构校验和。
 
-而 brew 侧语义：声明了 `auto_updates` 的 cask **默认不被 `brew upgrade` 升级**（需 `--greedy`）。我们希望 brew 用户走 `brew upgrade --cask r-shell`，因此：
-
-- 官方 cask **不含 `auto_updates`**；
-- 应用内更新器检测到 Homebrew cask receipt 时（`<prefix>/Caskroom/r-shell{,@current}/.metadata/INSTALL_RECEIPT.json`，prefix 覆盖 `/opt/homebrew`、`/usr/local` 与 `HOMEBREW_PREFIX`），禁用自动检查与下载安装，UI 引导用户执行 `brew upgrade`（§4）。注意 **不能靠可执行文件路径包含 `Caskroom` 判定**：`brew install --cask` 会把 .app 移出到 /Applications，Caskroom 里只剩符号链接与 receipt，运行路径不含 "Caskroom"（2026-09-13 在本机 `/opt/homebrew/Caskroom/r-shell/2.9.2/` 实测确认）。
-
-这同时**取代了此前"给私有 tap 加 `auto_updates true`"的方案**：既然 Caskroom 安装一律停用应用内更新，两条 tap 都应省略该 stanza，冲突从根上消失，且 `brew upgrade` 对两个 cask 都直接生效。
-
-> 注意方向：不要反过来（声明 auto_updates + 让更新器在 Caskroom 内就地替换 .app）——Tauri 更新器整包替换 app bundle 会破坏 brew 的 receipt/sha256 追踪，是已知的"更新器 vs brew"冲突根因。
+[Homebrew 的版本判断](https://docs.brew.sh/FAQ#how-does-brew-upgrade-handle-apps-that-update-themselves)取决于版本格式和实际应用包。收据可能暂时落后。R-Shell 不读取或改写收据，也不查询 `brew pin`。应用只在用户确认后安装，重启时间由用户决定。
 
 ### 1.7 其他条款核对
 
@@ -206,22 +199,11 @@ bump-official-cask:
 
 `bump-cask-pr` 会自动 fork homebrew/cask、更新 version/sha256（从 checksums 或 Livecheck 抓取）、按模板开 PR。sha256 建议在 cask 中直接写死（见 §5），bump 工具会替换。
 
-### 3.6 私有 tap（`GOODBOY008/homebrew-tap`）：长期作为 brew 唯一通道
+### 3.6 私有 Tap 与稳定版发布
 
-官方收录搁置后，私有 tap 不再是过渡方案，而是 brew 用户的正式渠道，按以下规则运行：
+`GOODBOY008/homebrew-tap` 的 `r-shell` 只跟踪稳定版。主仓库等待校验和与 `latest.json` 均上传成功后再触发 `update-cask`。支持应用内更新的版本传递 `auto_updates: true`，由 Tap 验证稳定标签、两个 DMG 和版本信息，再生成对应的 Cask。3.7.2 等旧版不提前变更声明。
 
-1. **`r-shell` cask 只跟踪稳定线，且这是双基线改造中 tap 侧唯一必须的变更**：现有 dispatch 机制（release.yml:251–262）在全部 `v*` tag 上触发，必须给 `update-homebrew` job 加过滤 `!contains(github.ref, '-current.')`，否则演进线 tag 会把 tap 上的 `r-shell` 更新到 prerelease 版本。
-2. tap cask 维持无 `auto_updates` stanza（§1.6），配合应用内 Caskroom 检测。
-3. **演进线不进 tap（首期决策）**：`r-shell@current` cask 暂缓——solo 维护成本考量，演进线用户走直接下载 + 应用内通道切换即可；日后 brew 侧尝鲜需求真实出现再补。
-4. 官方收录重启（§7 P4）时，再执行"私有 tap `r-shell` 弃用迁移 + 可选转 `r-shell@current`"的原方案。
-
-### 3.6-旧稿（官方合并后迁移方案，搁置备查）
-
-1. **现在（阶段 0 即做）**：tap 内 cask 去掉/不添加 `auto_updates`；新版本继续 dispatch 更新（现 release.yml:251–262 机制不动），但 README 安装指引加一段"官方源上线后请迁移"。
-2. **官方 cask 合并后**：私有 tap 的 `r-shell` cask 停止更新并加 `deprecation` 块（deprecate_date + reason 指向官方 cask）；同时新增 `r-shell@current` cask 跟踪演进线（channel 不同，不违反 duplicate 条款），继续由 dispatch 事件驱动，只消费 `-current.*` tag 的产物。
-3. **迁移命令写进 README 与 release notes**：
-   `brew uninstall --cask GOODBOY008/tap/r-shell && brew install --cask r-shell`
-   （应用内更新器检测到 Caskroom 安装会自动让位，见 §4，用户无感知冲突。）
+Current 仍只更新 `current.json`，不分发独立的 Current Cask。切换应用内渠道不改变 Homebrew 的版本选择。
 
 ### 3.7 checksums 与测试
 
@@ -230,59 +212,25 @@ bump-official-cask:
 
 ---
 
-## 4. 应用内设置与更新器改造
+## 4. 应用内更新与安装保护
 
-### 4.1 设置 UI（`src/components/settings-modal.tsx`）
+### 4.1 设置和入口
 
-现有 "Check for Updates" / "Update Proxy" 所在的 Advanced 区（settings-modal.tsx:1339–1376）改造为一个明确的 **"更新" 组**：
+DMG 和 Homebrew 安装共用设置、菜单与通知。保留代理和用户的自动检查开关。默认 Stable，macOS 26 及以上的原生 ARM64 版本可以选择 Current。切回 Stable 后等待更高版本，应用不会自动降级。
 
-1. **更新通道**（新增，key `updateChannel`，默认 `'stable'`，与 `checkUpdates` 同一 localStorage 容器 `sshClientSettings`、同一读写模式）：
-   - `stable`：稳定版（推荐）；
-   - `current`：最新版（仅 macOS 26+ Apple Silicon）——**不满足条件时选项禁用 + tooltip 说明**（门控数据来自 §4.2 的 `get_update_context`）。
-2. **Homebrew 托管横幅**：当 `homebrewManaged == true` 时，隐藏"更新通道/自动检查/代理"三个控件，替换为说明文案 + 命令提示：
-   `此副本由 Homebrew 管理，请运行 brew upgrade --cask r-shell 获取更新`。
-3. `checkUpdates`、`updateProxy` 两个现有 key 与行为保留（非托管安装下）。
+### 4.2 Rust 命令
 
-### 4.2 Rust 侧新增（`src-tauri/src/commands.rs` + `lib.rs` 注册）
+- `get_update_context` 提供系统、架构、自动检查限制及已安装待重启的更新。
+- `updater_check` 校验渠道和代理，返回与后端候选绑定的 `selectionId`、版本和说明。GitHub 与 Cloudflare 同渠道回退，安装包须通过签名和版本验证。
+- `updater_download_and_install` 在互斥锁内匹配编号、版本和渠道。下载前和安装前核对启动时记录的 macOS 应用包身份。若目标变化或无法确认，停止安装并提示用户。外部升级无法共享应用内的锁，需避免并行安装。
 
-```rust
-#[tauri::command] fn get_update_context() -> UpdateContext
-// { homebrewManaged: bool, platform: String, arch: String, macosMajor: Option<u32> }
-// homebrewManaged = 可执行文件路径含 "/Caskroom/"（staging 直跑）
-//   或（receipt 存在 且当前运行副本是 /Applications|~/Applications 下的 .app）：
-//   receipt = {/opt/homebrew, /usr/local, $HOMEBREW_PREFIX}/Caskroom/r-shell{,@current}/.metadata/INSTALL_RECEIPT.json
-//   （/Applications 限定用于排除同机上的 tauri-dev 构建——receipt 是机器级标记）
-// macosMajor 用 sysinfo/os_info 或简单解析 `sw_vers`（已有系统信息采集代码可复用）
+### 4.3 操作与状态
 
-#[tauri::command] async fn updater_check(channel: String, proxy: Option<String>) -> Result<Option<UpdateMeta>, String>
-// UpdaterExt::updater_builder(app) → .endpoints(vec![按 channel 选 URL]) → .proxy(...) → .check()
-// 托管安装直接返回特殊错误码/标志，前端据此弹引导
+关闭自动检查或设置 `RSHELL_DISABLE_AUTO_UPDATE=1` 不影响手动检查。更换渠道或代理后，旧提示与迟到的检查结果失效。下载失败可重试，安装失败不能换源重复写入。成功写入后可稍后重启。在旧进程中再次检查只显示重启入口。
 
-#[tauri::command] async fn updater_download_and_install(app: AppHandle) -> Result<(), String>
-// 持有 updater_check 返回的 Update（进程内缓存于 State），download_and_install 回调里
-// app.emit("updater://progress", { downloaded, total }) 供前端进度条
-```
+### 4.4 验收
 
-**为什么必须走 Rust 命令而不是现有 JS `check()`**：JS 端 `CheckOptions` 只有 `headers/timeout/proxy/target/version`，**没有 endpoint 覆盖**；endpoints 覆盖只存在于 Rust `UpdaterBuilder::endpoints()`（docs.rs 已确认）。通道选择在 JS 层无法表达，故把 check/download/install 三步迁到 Rust，前端只保留 UI 与状态机。
-
-前端 `src/components/update-checker.tsx`：`check(proxy)` → `invoke('updater_check', {...})`；进度事件监听 `updater://progress`；安装后仍走 `relaunch()`（quit_guard.rs:15 已放行更新器重启，无需改）。菜单 "check_updates" 事件链路（App.tsx:1766, 2124）不变，托管安装下改为 toast 引导 `brew upgrade`。
-
-### 4.3 门控规则汇总
-
-| 状态 | 自动检查 | 手动检查 | 通道选择 |
-|---|---|---|---|
-| 直接下载安装 | 按 `checkUpdates` | ✓ | stable/current 任选（current 需 macOS≥26 且 arm64） |
-| Caskroom 安装（官方或 tap） | 强制关 | 改为 brew 引导 toast | 隐藏 |
-| 非 macOS 且选 current | — | — | 选项禁用（win/linux 跟随 stable 通道的版本演进，current.json 含 win/linux 条目时不特殊处理，默认 stable） |
-
-补充：**通道只升不降**——已装 `3.0.0-current.x` 的用户把通道切回 stable 后，更新器不会自动降级到 `2.9.x`（tauri updater 默认不安装低版本），需手动下载稳定版覆盖安装；`current` 选项的说明文案应提示这一点。
-
-### 4.4 i18n 与测试
-
-- 新增 key（示例）：`settings.updates.channel.label`、`settings.updates.channel.stable`、`settings.updates.channel.current`、`settings.updates.channel.currentUnavailable`、`settings.updates.homebrewManaged.title/.desc/.command` —— 同步 **en / zh-CN / pl** 三份 locale，`pnpm i18n:check` 过 parity。
-- 扩展 `src/__tests__/update-checker.test.tsx`：通道 → endpoint 断言（mock invoke）、托管安装禁用自动检查、macOS<26 时 current 不可选。
-
----
+分别验证旧版经 Brew 迁移、应用内连续升级、Brew 先升级、锁定 Cask、切换渠道、双源失败和延迟重启。检查五种语言的设置与提示。线上首个支持自更新的版本同步到 Tap 后，旧用户先执行一次 `brew upgrade --cask r-shell`。
 
 ## 5. 官方 cask 草案与提交
 
@@ -300,7 +248,7 @@ cask "r-shell" do
   homepage "https://github.com/GOODBOY008/r-shell"
 
   # 不设 depends_on macos（稳定线按 Tauri 默认 10.13 兼容）
-  # 不设 auto_updates：Caskroom 安装下应用内更新器自动禁用，更新交由 brew 管理
+  # 支持应用内更新的稳定版才声明 auto_updates true
 
   app "R-Shell.app"
   zap trash: [
@@ -337,7 +285,7 @@ end
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| **P0 更新器与 brew 和解 + 通道设置** | Caskroom 检测、设置改造（§4，含 `updateChannel`）、Rust updater 命令、i18n/测试 | 待实施——**下个版本前必须合入** |
+| **P0 更新器与 brew 和解 + 通道设置** | 应用内更新与 Homebrew 共存（§4）、Rust updater 命令、i18n/测试 | 待实施——**下个版本前必须合入** |
 | **P1 双基线 CI** | 矩阵分线（§3.1/3.2）、`current.json` 滚动 tag（§3.4）、`update-homebrew` 加 `-current.` 过滤（§3.6）、bump-version `--channel`（§6） | 待实施——**下个版本前必须合入** |
 | **P2 演进线首发** | 下一个版本 = `v3.0.0-current.1`（mac arm64 min26 + linux + windows，GitHub prerelease），此后演进线 4–6 周一个 current 版、定期晋升 | 依赖 P0+P1 |
 | **P3 签名公证** | Apple Developer Program + CI secrets（§3.3） | **搁置**——owner 决定暂不申请；改变主意即可独立启动，直接下载用户即刻受益 |

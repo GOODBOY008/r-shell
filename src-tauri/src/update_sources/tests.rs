@@ -344,31 +344,172 @@ async fn manifest_deadline_is_independent_of_download_idle_limit() {
     assert!(selected.source == Source::Cloudflare);
 }
 
+async fn announce(
+    session: &mut session::UpdateSession,
+    app: &App<MockRuntime>,
+    s: &Sources,
+) -> UpdateMeta {
+    session
+        .refresh(s, Channel::Stable, None, || builder(app), |_| {})
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn request(meta: &UpdateMeta) -> InstallRequest<'_> {
+    InstallRequest {
+        selection_id: &meta.selection_id,
+        channel: Channel::Stable,
+        version: &meta.version,
+    }
+}
+
 #[tokio::test]
-async fn failed_refresh_preserves_only_the_announced_channel() {
+async fn failed_refresh_preserves_only_the_announced_channel_and_proxy() {
+    use session::UpdateSession;
     let app = application();
     let primary = Server::start(Source::Github, Manifest::Version("2.0.0"), Package::Good).await;
     let failed = Server::start(Source::Cloudflare, Manifest::HttpError, Package::Missing).await;
-    let mut slot = None;
-    sources(&primary, &failed)
-        .refresh(&mut slot, Channel::Stable, || builder(&app), |_| {})
-        .await
-        .unwrap();
-    for channel in [Channel::Stable, Channel::Current] {
-        assert!(sources(&failed, &failed)
-            .refresh(&mut slot, channel, || builder(&app), |_| {})
+    let mut session = UpdateSession::default();
+    let good = sources(&primary, &failed);
+    let bad = sources(&failed, &failed);
+    for (channel, proxy) in [
+        (Channel::Stable, None),
+        (Channel::Current, None),
+        (Channel::Stable, Some(failed.base.clone())),
+    ] {
+        let meta = announce(&mut session, &app, &good).await;
+        let same = channel == Channel::Stable && proxy.is_none();
+        assert!(session
+            .refresh(&bad, channel, proxy, || builder(&app), |_| {})
             .await
             .is_err());
-        if channel == Channel::Stable {
-            let bytes = slot
-                .as_ref()
-                .unwrap()
-                .download(|_, _| {}, |_| {})
-                .await
-                .unwrap();
-            assert_eq!(bytes, GOOD);
+        if same {
+            assert!(
+                matches!(&session, UpdateSession::Available { id, .. } if id == &meta.selection_id)
+            );
         } else {
-            assert!(slot.is_none());
+            assert!(matches!(session, UpdateSession::Idle));
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_the_latest_announced_artifact_can_install_once() {
+    let app = application();
+    let a = Server::start(Source::Github, Manifest::Version("2.0.0"), Package::Good).await;
+    let s = sources(&a, &a);
+    let mut session = session::UpdateSession::default();
+    let old = announce(&mut session, &app, &s).await;
+    let current = announce(&mut session, &app, &s).await;
+    for stale in [
+        request(&old),
+        InstallRequest {
+            channel: Channel::Current,
+            ..request(&current)
+        },
+        InstallRequest {
+            version: "2.1.0",
+            ..request(&current)
+        },
+    ] {
+        assert_eq!(
+            session
+                .install(stale, || Ok(()), |_, _| {}, |_| {}, |_, _| panic!())
+                .await
+                .unwrap_err(),
+            "STALE_UPDATE"
+        );
+    }
+    assert_eq!(a.hits.lock().unwrap().len(), 2);
+    let mut calls = 0;
+    session
+        .install(
+            request(&current),
+            || Ok(()),
+            |_, _| {},
+            |_| {},
+            |_, bytes| {
+                calls += 1;
+                assert_eq!(bytes, GOOD);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert!(session.ready().unwrap().ready);
+    let next = announce(&mut session, &app, &s).await;
+    assert!(next.ready);
+    assert_eq!(next.selection_id, current.selection_id);
+    assert_eq!(
+        session
+            .install(
+                request(&next),
+                || Ok(()),
+                |_, _| {},
+                |_| {},
+                |_, _| panic!()
+            )
+            .await
+            .unwrap_err(),
+        "STALE_UPDATE"
+    );
+    assert_eq!(a.hits.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn an_external_upgrade_before_or_during_download_retires_the_selection() {
+    let app = application();
+    for changed_at in [1, 2] {
+        let a = Server::start(Source::Github, Manifest::Version("2.0.0"), Package::Good).await;
+        let mut session = session::UpdateSession::default();
+        let meta = announce(&mut session, &app, &sources(&a, &a)).await;
+        let checks = std::cell::Cell::new(0);
+        let result = session
+            .install(
+                request(&meta),
+                || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == changed_at {
+                        Err("APP_CHANGED".to_string())
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_, _| {},
+                |_| {},
+                |_, _| panic!("changed app must never be overwritten"),
+            )
+            .await;
+        assert_eq!(result.unwrap_err(), "APP_CHANGED");
+        assert!(matches!(session, session::UpdateSession::Idle));
+        assert_eq!(a.hits.lock().unwrap().len(), changed_at);
+    }
+}
+
+#[tokio::test]
+async fn failed_download_is_retryable_but_local_install_failure_is_not_replayed() {
+    let app = application();
+    for package in [Package::Bad, Package::Good] {
+        let a = Server::start(Source::Github, Manifest::Version("2.0.0"), package).await;
+        let mut session = session::UpdateSession::default();
+        let meta = announce(&mut session, &app, &sources(&a, &a)).await;
+        let err = session
+            .install(
+                request(&meta),
+                || Ok(()),
+                |_, _| {},
+                |_| {},
+                |_, _| Err("install failed".into()),
+            )
+            .await
+            .unwrap_err();
+        if matches!(package, Package::Good) {
+            assert_eq!(err, "install failed");
+            assert!(matches!(session, session::UpdateSession::Idle));
+        } else {
+            assert!(matches!(session, session::UpdateSession::Available { .. }));
         }
     }
 }
