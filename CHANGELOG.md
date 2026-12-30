@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.7.3] - 2026-12-30
+
+### 🔖 R-Shell 3.7.3 — In-app updates for Homebrew and SSH login fixes
+
+**Installed with Homebrew?** If R-Shell still says Homebrew manages updates, run `brew upgrade --cask r-shell` once after 3.7.3 reaches the tap. From 3.7.3 onward, use **Check for Updates** in R-Shell to review and install a new version. You can finish active sessions and transfers before restarting.
+
+Homebrew continues to track Stable. Pinning the cask only affects Homebrew. To stay on a fixed version, also turn off automatic checks in R-Shell and skip manual installs. Run one installer at a time.
+
+**Cloud sync users** who disable the SSH agent or default identity files with `IdentityAgent none` or `IdentityFile none` should update every device before approving [sync format v8](https://github.com/GOODBOY008/r-shell/blob/v3.7.3/docs/cloud-sync.md). File paths and agent sockets stay local.
+
+### New Features 🎉
+
+- feat(updater): let Homebrew users install signed updates in R-Shell and stop a pending installation if another installer has replaced the app by @GOODBOY008 and @sunxiaobin89 in #454
+
+### Bug Fixes 🐛
+
+- fix(ssh): preserve disabled credential sources when routes change, honor gateway IP restrictions and try available keys before retrying RSA signatures on each hop by @GOODBOY008 in #442
+
+### Contributors
+
+Thanks to [@sunxiaobin89](https://github.com/sunxiaobin89) for reporting [#158](https://github.com/GOODBOY008/r-shell/issues/158) and contributing to the Homebrew update flow, and to [@GOODBOY008](https://github.com/GOODBOY008) for the updater and SSH fixes.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.7.2...v3.7.3
+
 ## [3.7.2] - 2026-12-27
 
 ### 🔖 R-Shell 3.7.2 — Background Terminal Output on macOS
