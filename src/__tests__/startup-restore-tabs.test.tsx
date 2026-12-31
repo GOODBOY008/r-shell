@@ -17,7 +17,7 @@
  */
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from '../App';
 import { ConnectionStorageManager } from '../lib/connection-storage';
 import { closeTerminalStream } from '../lib/terminal-stream';
@@ -230,42 +230,57 @@ describe('"Reconnect Sessions on Startup" setting', () => {
   }
 
   async function workspaceAction(name: string, label: string) {
-    fireEvent.keyDown(screen.getByRole('button', { name: 'Actions for ' + name }), { key: 'ArrowDown' });
+    fireEvent.keyDown(screen.getByLabelText('Actions for ' + name, { selector: 'button' }), { key: 'ArrowDown' });
     fireEvent.click(await screen.findByRole('menuitem', { name: label }));
   }
 
-  it('saves a named workspace, reopens with fresh runtime IDs, and keeps running tabs when deleting the snapshot', async () => {
+  it('saves a named workspace and preserves its layout and chosen icon across a rename', async () => {
     ConnectionStorageManager.initialize();
     seedLayout();
     render(<App />);
-    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
+    await waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
     openSidebar();
     expect(screen.getByText('Save your tabs and split layout to reopen them together.')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Save current workspace' }));
-    fireEvent.change(screen.getByLabelText('Workspace name'), { target: { value: '  Build  ' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Workspace icon' }));
-    const terminal = screen.getByRole('radio', { name: 'Terminal' });
+    const sidebar = within(screen.getByRole('tabpanel', { name: 'Workspaces' }));
+    const dialog = () => within(screen.getByRole('dialog'));
+    fireEvent.click(sidebar.getByRole('button', { name: 'Save current workspace' }));
+    fireEvent.change(dialog().getByLabelText('Workspace name'), { target: { value: '  Build  ' } });
+    fireEvent.click(dialog().getByLabelText('Workspace icon', { selector: 'button' }));
+    const terminal = screen.getByLabelText('Terminal', { selector: 'input[type="radio"]' });
     fireEvent.click(terminal);
     fireEvent.keyDown(terminal, { key: 'Escape' });
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    fireEvent.click(dialog().getByRole('button', { name: 'Save' }));
     expect(readWorkspaces()).toMatchObject([{ name: 'Build', icon: 'terminal' }]);
     expect(screen.getByText('Click a workspace to open it alongside your current tabs.')).toBeTruthy();
 
     await workspaceAction('Build', 'Rename');
-    fireEvent.change(screen.getByLabelText('Workspace name'), { target: { value: 'Release' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-    expect(readWorkspaces()[0].icon).toBe('terminal');
-    fireEvent.click(screen.getByRole('button', { name: 'Open Release' }));
-    await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(2));
+    fireEvent.change(dialog().getByLabelText('Workspace name'), { target: { value: 'Release' } });
+    fireEvent.click(dialog().getByRole('button', { name: 'Save' }));
+    const layout = captureWorkspace(makeSavedLayout(), { connections: ConnectionStorageManager.getConnections(), boards: [] });
+    expect(readWorkspaces()[0]).toMatchObject({ name: 'Release', icon: 'terminal', layout });
+  });
+
+  it('reopens a stored workspace with fresh runtime IDs and keeps running tabs when deleting the snapshot', async () => {
+    ConnectionStorageManager.initialize();
+    seedLayout();
+    const layout = captureWorkspace(makeSavedLayout(), { connections: ConnectionStorageManager.getConnections(), boards: [] })!;
+    saveWorkspaces([{ id: 'ws', name: 'Release', icon: 'terminal', layout }]);
+    const { container } = render(<App />);
+    await waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
+    openSidebar();
+    const sidebar = within(screen.getByRole('tabpanel', { name: 'Workspaces' }));
+    const dialog = () => within(screen.getByRole('dialog'));
+    fireEvent.click(sidebar.getByRole('button', { name: 'Open Release' }));
+    await waitFor(() => expect(sshConnectCalls()).toHaveLength(2));
     const id = sshConnectCalls()[1][1].request.connection_id;
     expect(id).toMatch(/^conn-1-dup-/);
     expect(loadState()?.tabToGroupMap['conn-1']).toBe('group-1');
     expect(loadState()?.tabToGroupMap[id]).toBe('2');
     await workspaceAction('Release', 'Update from current tabs');
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    fireEvent.click(dialog().getByRole('button', { name: 'Save' }));
     expect(readWorkspaces()[0]).toMatchObject({ icon: 'terminal', layout: { type: 'branch' } });
     await workspaceAction('Release', 'Delete');
-    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    fireEvent.click(dialog().getByRole('button', { name: 'Delete' }));
     expect(readWorkspaces()).toEqual([]);
     expect(screen.getAllByTestId('pty')).toHaveLength(2);
     expect(lifecycle.invoke.mock.calls.some(([command]) => command === 'ssh_disconnect')).toBe(false);
@@ -275,7 +290,8 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     expect(loadState()?.activeGroupId).toBe('2');
     expect(screen.getByRole('tab', { name: 'Workspaces', selected: true })).toBeTruthy();
     fireEvent.mouseDown(screen.getByRole('tab', { name: 'Connections' }), { button: 0 });
-    expect(screen.getByRole('button', { name: 'Server 1', current: true, pressed: false })).toBeTruthy();
+    const tree = within(container.querySelector<HTMLElement>('[data-conn-tree-container]')!);
+    expect(tree.getByRole('button', { name: 'Server 1', current: true, pressed: false })).toBeTruthy();
   });
 
   it('changes just one workspace icon with no open tabs, and restores the default after a restart', async () => {
