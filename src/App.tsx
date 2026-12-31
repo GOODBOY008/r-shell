@@ -1,17 +1,18 @@
 import { buildDesktopConnectRequest, desktopConnect, desktopTabDisplay, DesktopConnectCancelledError } from '@/lib/desktop-connect';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { Layers, LayoutDashboard, Server } from 'lucide-react';
+import { Layers, LayoutDashboard, Server, Settings } from 'lucide-react';
 import type { PanelImperativeHandle } from 'react-resizable-panels';
 import { useTranslation } from 'react-i18next';
 import { folderPathFromArg } from './lib/connection-folder';
 import { rememberWebAddress, useWebLauncher } from './lib/use-web-launcher';
 import { useRecentConnections } from './lib/use-recent-connections';
 import { useLazyTabs } from './lib/use-lazy-tabs';
-import { isSshTerminalTab, reconcileSessionHealth } from './lib/session-health';
+import { isSshTerminalTab, reconcileSessionHealth, sessionStatusForDisplay } from './lib/session-health';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type EventCallback, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { TerminalBroadcastDialog } from '@/components/terminal/terminal-broadcast-dialog';
+import type { SshDraft } from './lib/quick-connect';
 import { MenuBar } from './components/menu-bar';
 import { ConnectionManager } from './components/connection-manager';
 import { DashboardSidebar } from './components/dashboard-sidebar';
@@ -204,8 +205,9 @@ function AppContent() {
   }, []);
   // The panel wrapper uses percentages. Resolve readable sidebar widths before
   // the first layout, and cap them so small windows still have a main area.
-  const leftSidebarMinSize = Math.min(35, 220 / Math.max(windowWidth - 12, 1) * 100);
-  const rightSidebarMinSize = Math.min(35, 260 / Math.max(windowWidth - 12, 1) * 100);
+  const leftSidebarMinSize = Math.min(35, 214 / Math.max(windowWidth - 56, 1) * 100);
+  const rightSidebarMinSize = Math.min(35, 238 / Math.max(windowWidth - 56, 1) * 100);
+  const leftSidebarRef = useRef<PanelImperativeHandle | null>(null);
   const rightSidebarRef = useRef<PanelImperativeHandle | null>(null);
   const [selectedConnection, setSelectedConnection] = useState<ConnectionNode | null>(null);
 
@@ -239,6 +241,7 @@ function AppContent() {
 
   // Modal states
   const [broadcastOpen, setBroadcastOpen] = useState(false);
+  const [sshDraft, setSshDraft] = useState<SshDraft>();
   const [connectionDialogOpen, setConnectionDialogOpen] = useState(false);
   const [connectionInitialFolder, setConnectionInitialFolder] = useState<string | undefined>();
   const [showLocalShellSettings, setShowLocalShellSettings] = useState(false);
@@ -290,7 +293,9 @@ function AppContent() {
   }, [monitorHost]);
   const handleMonitorColumnsChange = useCallback((columns: MonitorColumns) => {
     const panel = rightSidebarRef.current;
-    const width = columns * 260 + (columns - 1) * 16 + 8;
+    // Grid breakpoints measure the content box inside p-2 on both sides.
+    // Include both paddings and allow a pixel for panel-size rounding.
+    const width = columns * 260 + (columns - 1) * 16 + 17;
     if (columns > 1 && panel && panel.getSize().inPixels < width) panel.resize(`${width}px`);
   }, []);
   const [externalLogPath, setExternalLogPath] = useState<string | undefined>();
@@ -360,8 +365,35 @@ function AppContent() {
     if (next['right-sidebar'] !== undefined) setRightSidebarSize(next['right-sidebar'] * workspaceFraction);
   }, [setRightSidebarSize, workspaceFraction]);
 
+  const revealFileRef = useRef<((path: string) => void) | null>(null);
+  const [filesTarget, setFilesTarget] = useState<{ id: string; path: string }>();
+  useEffect(() => {
+    if (!filesTarget) return;
+    // PTY activation fits the xterm in its first frame. Explicit return to the
+    // list takes focus afterwards, only while this exact session is active.
+    const frame = requestAnimationFrame(() => {
+      if (activeTab?.id === filesTarget.id) revealFileRef.current?.(filesTarget.path);
+      setFilesTarget(undefined);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activeTab?.id, filesTarget]);
+
   const filePanelRef = useRef<PanelImperativeHandle | null>(null);
   const previousFileSize = useRef<number>(FILE_PANEL.initial);
+  function handleApplyPreset(name: string) {
+    const preset = applyPreset(name);
+    // defaultSize only seeds newly mounted panels. Apply the same preset to
+    // dividers that survived the change, without remounting their sessions.
+    requestAnimationFrame(() => {
+      const width = document.getElementById('workspace-layout')?.clientWidth ?? 0;
+      if (width) {
+        leftSidebarRef.current?.resize(`${width * preset.leftSidebarSize / 100}px`);
+        rightSidebarRef.current?.resize(`${width * preset.rightSidebarSize / 100}px`);
+      }
+      previousFileSize.current = FILE_PANEL.initial;
+      filePanelRef.current?.resize(`${preset.bottomPanelSize}%`);
+    });
+  }
   const toggleFilePanelHeight = () => {
     const panel = filePanelRef.current;
     if (!panel) return;
@@ -383,8 +415,10 @@ function AppContent() {
   }, [state.groups]);
 
   useEffect(() => {
-    pruneFileSessions(new Set(allTabs.map(tab => tab.id)));
-  }, [allTabs]);
+    const liveIds = new Set(allTabs.map(tab => tab.id));
+    for (const session of detachedSessions) liveIds.add(session.connectionId);
+    pruneFileSessions(liveIds);
+  }, [allTabs, detachedSessions]);
 
   // Forwarding runs belong to terminal sessions. An editor can also point
   // at a duplicate session, whose saved connection ID differs from its tab ID.
@@ -400,7 +434,9 @@ function AppContent() {
   // Memoized set of active connection IDs — stable reference prevents
   // ConnectionManager from rebuilding its tree on every parent render.
   const activeConnectionIds = useMemo(
-    () => new Set(allTabs.map(tab => tab.id)),
+    () => new Set(allTabs.filter(tab => tab.connectionStatus === 'connected'
+      && tab.tabType !== 'editor' && tab.tabType !== 'local-terminal' && tab.tabType !== 'dashboard')
+      .map(tab => tab.originalConnectionId ?? tab.id)),
     [allTabs],
   );
 
@@ -518,6 +554,20 @@ function AppContent() {
       const groupId = stateRef.current.tabToGroupMap[tab.id];
       dispatch({ type: 'REMOVE_TAB', groupId, tabId: tab.id });
       disconnectTabBackend(tab, remaining, released);
+    }
+    const activeId = stateRef.current.groups[stateRef.current.activeGroupId]?.activeTabId;
+    const closingEditor = currentTabs.find(tab => tab.id === activeId && closing.has(tab.id) && tab.tabType === 'editor');
+    const ownerId = closingEditor?.editorConnectionId;
+    const owner = ownerId && remaining.find(tab => tab.id === ownerId);
+    if (ownerId && owner && !remaining.some(tab => tab.editorConnectionId === ownerId)) {
+      const groupId = stateRef.current.tabToGroupMap[ownerId];
+      dispatch({ type: 'ACTIVATE_GROUP', groupId });
+      dispatch({ type: 'ACTIVATE_TAB', groupId, tabId: ownerId });
+      // Reveal only when the panel is already open. Closing a tab must
+      // preserve a hidden panel or Zen mode.
+      if (closingEditor.editorFilePath && isSshTerminalTab(owner)) {
+        setFilesTarget({ id: ownerId, path: closingEditor.editorFilePath });
+      }
     }
     if (remaining.length === 0) ActiveConnectionsManager.clearActiveConnections();
   }, [dispatch, disconnectTabBackend]);
@@ -2259,12 +2309,21 @@ function AppContent() {
     return () => window.removeEventListener(QUICK_CONNECT_EVENT, handler);
   }, [handleQuickConnect]);
 
+  const rememberWorkspaceTarget = (id: string, endpoint: string, source: ConnectionData) => {
+    workspaceTargetsRef.current.set(id, endpoint);
+    if (!holdManualRoute(id, source)) lazyRestoreTabIdsRef.current.add(id);
+  };
+  const showSection = (value: string) => {
+    setLeftSidebarTab(value);
+    if (!layout.leftSidebarVisible) toggleLeftSidebar();
+  };
+
   // Derive active connection info for StatusBar (compatible format)
   const statusBarConnection = activeConnection ? {
     name: activeConnection.name,
     protocol: activeConnection.protocol || 'SSH',
     host: activeConnection.host,
-    status: activeConnection.status,
+    status: sessionStatusForDisplay(activeTab, activeConnection),
   } : undefined;
 
   // Check if there are any tabs across all groups
@@ -2299,6 +2358,7 @@ function AppContent() {
 
       {/* Web menu bar – on macOS shows only layout controls (native system menu handles File/Edit); on Windows/Linux shows full menus */}
       <MenuBar
+        quickConnect={{ onSaved: id => { void handleQuickConnect(id); }, onDraft: draft => { handleNewTab(); setSshDraft(draft); } }}
         onBroadcast={() => setBroadcastOpen(true)}
         onNewConnection={() => { dispatchShortcutCommand('newSession'); }}
         onRecentConnectionSelect={connection => void handleQuickConnect(connection.id)}
@@ -2331,14 +2391,49 @@ function AppContent() {
         onToggleRightSidebar={toggleRightSidebar}
         onToggleBottomPanel={toggleBottomPanel}
         onToggleZenMode={toggleZenMode}
-        onApplyPreset={applyPreset}
+        onApplyPreset={handleApplyPreset}
         leftSidebarVisible={layout.leftSidebarVisible}
         rightSidebarVisible={showRightSidebar}
         bottomPanelVisible={layout.bottomPanelVisible && !hideExtraPanels}
         zenMode={layout.zenMode}
       />
 
-      <div className="relative z-10 flex-1 flex overflow-hidden">
+      <Tabs orientation="vertical" activationMode="manual" value={layout.leftSidebarVisible ? leftSidebarTab : ''} onValueChange={showSection}
+        className="relative z-10 flex-1 min-h-0 flex-row gap-0 overflow-hidden">
+        {!layout.zenMode && (
+          <nav className="workbench-rail" aria-label={t('dashboard.workspaceSections')}>
+            <TabsList aria-label={t('dashboard.workspaceSections')}>
+              {[
+                { value: 'connections', label: t('dashboard.connections'), Icon: Server },
+                { value: 'dashboards', label: t('dashboard.title'), Icon: LayoutDashboard },
+                { value: 'workspaces', label: t('namedWorkspaces.title'), Icon: Layers },
+              ].map(({ value, label, Icon }) => (
+                <TabsTrigger key={value} value={value} title={label} aria-label={label}
+                  onMouseDown={event => {
+                    // Radix activates an inactive tab on mouse-down. A click
+                    // handler would see the new value and hide it immediately.
+                    if (event.button === 0 && !event.ctrlKey && layout.leftSidebarVisible && value === leftSidebarTab) {
+                      event.preventDefault();
+                      event.currentTarget.focus();
+                      toggleLeftSidebar();
+                    }
+                  }}
+                  onKeyDown={event => {
+                    if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ') &&
+                        !event.repeat && layout.leftSidebarVisible && value === leftSidebarTab) {
+                      event.preventDefault();
+                      toggleLeftSidebar();
+                    }
+                  }}>
+                  <Icon aria-hidden />
+                </TabsTrigger>
+              ))}
+            </TabsList>
+            <button type="button" onClick={handleOpenSettings} title={t('welcome.preferences')} aria-label={t('welcome.preferences')}>
+              <Settings size={17} aria-hidden />
+            </button>
+          </nav>
+        )}
         {/* The outer divider belongs to navigation. Changing terminal tabs only
             changes the inner group's panels, so the navigation width stays put. */}
         <ResizablePanelGroup id="workspace-layout" direction="horizontal" onLayout={handleNavigationLayout}>
@@ -2347,35 +2442,14 @@ function AppContent() {
             <>
               <ResizablePanel
                 id="left-sidebar"
+                panelRef={leftSidebarRef}
+                groupResizeBehavior="preserve-pixel-size"
                 order={1}
                 defaultSize={leftSidebarSize}
                 minSize={leftSidebarMinSize}
                 maxSize={35}
               >
-                <Tabs value={leftSidebarTab} onValueChange={setLeftSidebarTab} className="h-full min-h-0 min-w-0 flex flex-col gap-0 bg-sidebar @container/sidebar">
-                  <div className="shrink-0 border-b px-1 py-2 @[256px]/sidebar:px-2">
-                    <TabsList aria-label={t('dashboard.workspaceSections')} className="grid h-auto w-full grid-cols-3 items-stretch">
-                      {[
-                        { value: 'connections', label: t('dashboard.connections'), Icon: Server },
-                        { value: 'dashboards', label: t('dashboard.title'), Icon: LayoutDashboard },
-                        { value: 'workspaces', label: t('namedWorkspaces.title'), Icon: Layers },
-                      ].map(({ value, label, Icon }) => (
-                        <TabsTrigger
-                          key={value}
-                          value={value}
-                          title={label}
-                          className="h-auto min-h-9 min-w-0 flex-col gap-1 px-0 py-1.5 text-[11px] leading-tight tracking-tight whitespace-normal
-                            @[256px]/sidebar:text-xs @[256px]/sidebar:tracking-normal
-                            @[420px]/sidebar:flex-row @[420px]/sidebar:gap-1.5"
-                        >
-                          <Icon aria-hidden="true" className="size-4" />
-                          <span className="min-w-0 max-w-full grow content-center text-balance @max-[220px]/sidebar:sr-only @[420px]/sidebar:grow-0">
-                            {label}
-                          </span>
-                        </TabsTrigger>
-                      ))}
-                    </TabsList>
-                  </div>
+                <div className="h-full min-h-0 min-w-0 flex flex-col bg-sidebar @container/sidebar">
                   <TabsContent value="connections" forceMount className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden">
                 <ConnectionManager
                   onConnectionSelect={handleConnectionSelect}
@@ -2394,13 +2468,10 @@ function AppContent() {
                 />
                   </TabsContent>
                   <TabsContent value="workspaces" className="flex-1 min-h-0 mt-0">
-                    <NamedWorkspacesSidebar onPending={(id, endpoint, source) => {
-                      workspaceTargetsRef.current.set(id, endpoint);
-                      if (!holdManualRoute(id, source)) lazyRestoreTabIdsRef.current.add(id);
-                    }} />
+                    <NamedWorkspacesSidebar onPending={rememberWorkspaceTarget} />
                   </TabsContent>
                   <TabsContent value="dashboards" forceMount className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden"><DashboardSidebar /></TabsContent>
-                </Tabs>
+                </div>
               </ResizablePanel>
 
               <ResizableHandle />
@@ -2419,6 +2490,8 @@ function AppContent() {
                   <div className="flex min-h-0 flex-1 flex-col">
                     {showWelcomeInMainArea ? (
                       <WelcomeScreen
+                        onBrowseConnections={() => showSection('connections')}
+                        workspaces={<NamedWorkspacesSidebar overview onPending={rememberWorkspaceTarget} />}
                         onNewConnection={handleNewTab}
                         onNewLocalTerminal={() => openLocalTerminal()}
                         onOpenSettings={handleOpenSettings}
@@ -2428,6 +2501,10 @@ function AppContent() {
                         {/* Terminal Grid Panel */}
                         <ResizablePanel id="terminal-grid" order={1} defaultSize={showFilePanel ? 100 - layout.bottomPanelSize : 100} minSize={30}>
                           <TerminalCallbacksProvider value={{
+                            onShowFiles: (id, path) => {
+                              if (!layout.bottomPanelVisible) toggleBottomPanel();
+                              setFilesTarget({ id, path });
+                            },
                             onDuplicateTab: handleDuplicateTab,
                             onNewTab: handleNewTab,
                             onNewLocalTerminal: openLocalTerminal,
@@ -2466,6 +2543,7 @@ function AppContent() {
                             >
                               <ErrorBoundary label={t('app.fileBrowser')}>
                                 <IntegratedFileBrowser
+                                  revealFileRef={revealFileRef}
                                   connectionId={activeConnection.connectionId}
                                   host={connectionNames[activeConnection.connectionId] ?? activeConnection.host}
                                   isConnected={activeConnection.status === 'connected'}
@@ -2498,7 +2576,15 @@ function AppContent() {
                     defaultSize={rightSizeInGroup}
                     minSize={rightSidebarMinSize / workspaceFraction}
                   >
-                    <Tabs value={rightSidebar.active} onValueChange={selectRightTab} className="h-full min-w-0 flex flex-col bg-sidebar">
+                    <Tabs value={rightSidebar.active} onValueChange={selectRightTab} className="inspector h-full min-w-0 min-h-0 flex flex-col bg-sidebar gap-0">
+                      {activeConnection && <header className="inspector-identity">
+                        <Server className="size-4 shrink-0 text-info" aria-hidden />
+                        <div className="min-w-0">
+                          <strong className="block truncate">{connectionNames[activeConnection.connectionId] ?? activeConnection.name}</strong>
+                          <bdi className="block truncate font-mono text-muted-foreground">{activeConnection.username && activeConnection.username + '@'}{activeConnection.host}</bdi>
+                        </div>
+                        <span className="ms-auto text-info">{activeConnection.protocol}</span>
+                      </header>}
                       <TabsList className="flex w-auto shrink-0 justify-start overflow-x-auto mx-2 mt-2">
                         <TabsTrigger value="monitor" className="text-xs px-2">{t('app.monitor')}</TabsTrigger>
                         <TabsTrigger value="logs" className="text-xs px-2">{t('app.logs')}</TabsTrigger>
@@ -2564,7 +2650,7 @@ function AppContent() {
             </ResizablePanelGroup>
           </ResizablePanel>
         </ResizablePanelGroup>
-      </div>
+      </Tabs>
 
       <SessionMonitors
         host={monitorHost}
@@ -2572,13 +2658,18 @@ function AppContent() {
         visibleConnectionId={showRightSidebar && rightSidebar.active === 'monitor' ? activeConnection?.connectionId : undefined}
         onColumnsChange={handleMonitorColumnsChange}
       />
-      <StatusBar activeConnection={statusBarConnection} />
+      <StatusBar
+        activeConnection={statusBarConnection}
+        dashboard={activeTab?.tabType === 'dashboard' && activeTab.dashboardId
+          ? { id: activeTab.dashboardId, name: activeTab.name } : undefined}
+      />
 
       {/* Modals */}
       <HostKeyChangedDialog />
       <SshKeyUnlockDialog />
       {webConfirmation}
       <ConnectionDialog
+        sshDraft={sshDraft}
         onWebSaved={rememberWebAddress}
         onOpenWeb={openWeb}
         editingWebConnection={editingWebConnection}
@@ -2586,6 +2677,7 @@ function AppContent() {
         onOpenChange={(open) => {
           setConnectionDialogOpen(open);
           if (!open) {
+            setSshDraft(undefined);
             setPendingConnectionId(null);
             setPendingReconnectTabId(null);
             setConnectionInitialFolder(undefined);

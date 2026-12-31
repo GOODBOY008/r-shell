@@ -255,6 +255,28 @@ describe('right sidebar tab panels mount on first activation', () => {
     vi.restoreAllMocks();
   });
 
+  it('opens, closes and restores a rail section with a full pointer click', async () => {
+    render(<App />);
+    await waitFor(() => expect(overview()).toBeTruthy());
+    const rail = within(screen.getByRole('tablist', { name: 'Workspace sections' }));
+    const connections = rail.getByRole('tab', { name: 'Connections' });
+    const dashboards = rail.getByRole('tab', { name: 'Dashboards' });
+    const clickTab = (target: HTMLElement) => {
+      fireEvent.mouseDown(target, { button: 0, ctrlKey: false });
+      fireEvent.mouseUp(target, { button: 0 });
+      fireEvent.click(target, { detail: 1, button: 0 });
+      return document.getElementById(target.getAttribute('aria-controls')!)?.getAttribute('data-state');
+    };
+    expect(clickTab(dashboards)).toBe('active');
+    expect(clickTab(connections)).toBe('active');
+    expect(clickTab(connections)).toBeUndefined();
+    expect(clickTab(connections)).toBe('active');
+    fireEvent.keyDown(connections, { key: 'Enter' });
+    expect(connections.getAttribute('aria-selected')).toBe('false');
+    fireEvent.keyDown(dashboards, { key: 'Enter' });
+    expect(dashboards.getAttribute('aria-selected')).toBe('true');
+  });
+
   it('mounts the Monitor panel (the default tab) but not the Logs panel', async () => {
     render(<App />);
 

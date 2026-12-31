@@ -229,6 +229,8 @@ export function SystemOverview({ state, emptyMessage }: { state: OverviewState; 
     memory && memory.total !== null && memory.total > 0 && memory.used !== null
       ? t('systemMonitor.overview.capacity', { used: formatMemoryMiB(memory.used, locale), total: formatMemoryMiB(memory.total, locale) })
       : reading ? unavailable : '—';
+  // Preserve samples across a disconnect without advertising them as live.
+  const displayStatus = emptyMessage ? 'paused' : status;
   const updatedText = updatedAt === null ? '' : t('systemMonitor.overview.updatedAt', { time: timeFormat.format(updatedAt) });
   const diskCapacity = reading?.disk.percent !== null && reading?.disk.used && reading.disk.total
     ? t('systemMonitor.overview.capacity', { used: reading.disk.used, total: reading.disk.total })
@@ -237,16 +239,16 @@ export function SystemOverview({ state, emptyMessage }: { state: OverviewState; 
     <section className="system-overview" aria-labelledby={headingId}>
       <header className="overview-heading">
         <h3 id={headingId}>{t('systemMonitor.systemOverview')}</h3>
-        <span className="overview-status" data-status={status} role="status" aria-live={status === 'ready' ? 'off' : 'polite'} title={updatedText || undefined}>
+        <span className="overview-status" data-status={displayStatus} role="status" aria-live={displayStatus === 'ready' ? 'off' : 'polite'} title={updatedText || undefined}>
           <span className="overview-status-dot" aria-hidden="true" />
-          {status === 'error' ? t('systemMonitor.overview.refreshFailed')
+          {emptyMessage ?? (status === 'error' ? t('systemMonitor.overview.refreshFailed')
             : updatedAt !== null ? <time dateTime={new Date(updatedAt).toISOString()} aria-label={updatedText}>{timeFormat.format(updatedAt)}</time>
-              : emptyMessage ?? t('systemMonitor.overview.loading')}
+              : t('systemMonitor.overview.loading'))}
         </span>
       </header>
       <Card className="gap-0 overflow-hidden rounded-none border-0 bg-transparent py-0 shadow-none">
         <CardContent className="px-0 py-0 last:pb-0">
-          <div className="overview-metrics" aria-busy={status === 'loading'}>
+          <div className="overview-metrics" aria-busy={displayStatus === 'loading'}>
             <div className="overview-cpu">
               <MetricRow label={t('systemMonitor.cpu')} value={reading?.cpu ?? null}
                 detail={reading?.cpuCount ? t('systemMonitor.overview.cpuSummary', { count: reading.cpuCount, formattedCount: numberFormat.format(reading.cpuCount) }) : t('systemMonitor.overview.cpuOverall')}

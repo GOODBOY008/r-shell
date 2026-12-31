@@ -233,6 +233,9 @@ describe('main layout reports panel sizes through onLayout, not onResize', () =>
       expect(panels.has(id), `expected panel ${id} to render`).toBe(true);
     }
 
+    expect(panels.get('left-sidebar')?.groupResizeBehavior).toBe('preserve-pixel-size');
+    expect(panels.get('right-sidebar')?.groupResizeBehavior).toBe('preserve-pixel-size');
+
     // A per-move write back into `defaultSize` is exactly what froze the drag.
     for (const [id, props] of panels) {
       expect(props.onResize, `panel ${id} must not wire onResize`).toBeUndefined();

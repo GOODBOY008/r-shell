@@ -1,3 +1,5 @@
+import { useShortcutBindings } from '@/lib/shortcut-registry';
+import { formatKeyboardShortcut } from '@/lib/keyboard-shortcut-model';
 import { useCommandShortcuts } from '@/lib/keyboard-shortcuts';
 import { useState, useEffect, useEffectEvent, useLayoutEffect, useCallback, useRef } from "react";
 import { useTranslation } from 'react-i18next';
@@ -329,6 +331,7 @@ function FileBrowserSession({
     };
   }, [connectionId]);
 
+  const switchBinding = useShortcutBindings().switchFilePane;
   useCommandShortcuts({
     switchFilePane: () => switchPane(activePanel === 'local' ? 'remote' : 'local'),
     syncFiles: canTransfer ? () => setSyncDialogOpen(true) : undefined,
@@ -352,7 +355,11 @@ function FileBrowserSession({
           <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
           {t(isConnected ? 'fileBrowser.workspace.connected' : 'fileBrowser.notConnected')}
         </span>
-        <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setSyncDialogOpen(true)} disabled={!canTransfer}
+        <Button variant="ghost" size="sm" className="file-switch-action" onClick={() => switchPane(activePanel === 'local' ? 'remote' : 'local')}>
+          {t('fileBrowser.workspace.switchPane')}
+          {switchBinding && <kbd>{formatKeyboardShortcut(switchBinding)}</kbd>}
+        </Button>
+        <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setSyncDialogOpen(true)} disabled={!canTransfer}
           title={t('fileBrowser.toolbar.syncDirectories')}><ArrowRightLeft className="size-3.5" />{t('fileBrowser.workspace.compareSync')}</Button>
       </header>
       {!isConnected && <div role="status" className="flex shrink-0 items-center gap-2 px-3 py-2 text-xs bg-muted/50 border-b border-border">

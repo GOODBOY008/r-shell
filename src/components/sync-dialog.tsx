@@ -389,7 +389,7 @@ function SyncDialogContent({
 
   return (
     <Dialog open={open} onOpenChange={isBusy ? undefined : onOpenChange}>
-      <DialogContent aria-describedby={undefined} className={`top-0! left-0! translate-x-0! translate-y-0! inset-0! m-auto! flex! flex-col! sm:max-w-3xl! max-h-[calc(100dvh-2rem)]! overflow-y-auto ${compared ? "h-[min(720px,calc(100dvh-2rem))]!" : "h-fit!"}`}>
+      <DialogContent aria-describedby={undefined} className={`sync-preview top-0! left-0! translate-x-0! translate-y-0! inset-0! m-auto! flex! flex-col! sm:max-w-3xl! max-h-[calc(100dvh-2rem)]! overflow-y-auto ${compared ? "h-[min(720px,calc(100dvh-2rem))]!" : "h-fit!"}`}>
         <DialogHeader className="shrink-0">
           <DialogTitle className="flex items-center gap-2">
             <ArrowRightLeft className="h-5 w-5" />

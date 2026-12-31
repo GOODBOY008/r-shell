@@ -1,4 +1,16 @@
 {
+  "workbench": {
+    "filesOnly": "Tylko połączenie plików",
+    "allColumns": "Pokaż wszystkie kolumny",
+    "pasteSkipped": "Pominięto {{failed}} z {{total}}. {{name}} — {{reason}}",
+    "unfavorite": "Usuń z ulubionych",
+    "nameTaken": "Ta nazwa jest już używana.",
+    "quick": "Znajdź zapisany host lub wpisz ssh user@host[:port]",
+    "favorites": "Ulubione",
+    "tags": "Wszystkie tagi",
+    "input": "Cel wpisywania",
+    "saveOnly": "Tylko zapisz"
+  },
   "sshLoginPolicy": {
     "label": "Automatyczne logowanie",
     "default": "Domyślnie ({{policy}})",

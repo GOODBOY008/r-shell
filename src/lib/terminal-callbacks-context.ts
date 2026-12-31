@@ -8,6 +8,7 @@ export interface TerminalCallbacks {
   sshLogin?: import('./ssh-login').LoginActions;
   onDuplicateTab?: (tabId: string) => void | Promise<void>;
   onNewTab?: () => void;
+  onShowFiles?: (ownerId: string, filePath: string) => void;
   onNewLocalTerminal?: (groupId: string) => void;
   closeTabShortcut?: string;
   /** Full reconnect: re-establishes the backend connection then remounts the terminal. */

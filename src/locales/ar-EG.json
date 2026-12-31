@@ -1,4 +1,16 @@
 {
+  "workbench": {
+    "filesOnly": "اتصال الملفات فقط",
+    "allColumns": "عرض كل الأعمدة",
+    "pasteSkipped": "تم تخطي {{failed}} من {{total}}. {{name}} — {{reason}}",
+    "unfavorite": "إزالة من المفضلة",
+    "nameTaken": "هذا الاسم مستخدم بالفعل.",
+    "quick": "ابحث عن مضيف محفوظ أو اكتب ssh user@host[:port]",
+    "favorites": "المفضلة",
+    "tags": "كل الوسوم",
+    "input": "هدف الإدخال",
+    "saveOnly": "حفظ فقط"
+  },
   "sshLoginPolicy": {
     "label": "تسجيل الدخول التلقائي",
     "default": "الافتراضي ({{policy}})",

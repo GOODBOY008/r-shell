@@ -457,7 +457,7 @@ export function GroupTabBar({
 
   return (
     <>
-      <div className="bg-sidebar border-b border-border flex h-10 items-center">
+      <div className="workbench-tabs bg-sidebar border-b border-border flex h-9 shrink-0 items-center">
         <div
           ref={tabBarRef}
           data-tab-bar-group={groupId}

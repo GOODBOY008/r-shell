@@ -2,7 +2,7 @@ import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render } from '@testing-library/react';
 import { PtyTerminal } from '../components/pty-terminal';
-import { TerminalSection } from '../components/settings/terminal-section';
+import { TerminalPreview } from '../components/settings/appearance-preview';
 import { APP_SETTINGS_STORAGE_KEY } from '../lib/keyboard-shortcuts';
 import { getThemeAwareTerminalOptions, loadAppearanceSettings, type TerminalAppearanceSettings } from '../lib/terminal-config';
 
@@ -270,13 +270,7 @@ describe('PtyTerminal workspace background', () => {
     };
     const { container: terminal } = renderTerminal();
     const { container: preview, getByText } = render(
-      <TerminalSection
-        appearance={loadAppearanceSettings()}
-        onChange={vi.fn()}
-        customFonts={[]}
-        onRemoveFont={vi.fn()}
-        query=""
-      />,
+      <TerminalPreview appearance={loadAppearanceSettings()} />,
     );
     const sample = getByText('$ ls -la');
     const previewGroup = sample.closest<HTMLElement>('div[style*="opacity:"]');

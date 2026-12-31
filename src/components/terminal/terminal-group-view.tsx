@@ -41,6 +41,7 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
   if (!group) return null;
 
   const isLastGroup = Object.keys(state.groups).length === 1;
+  const selected = group.tabs.find(tab => tab.id === group.activeTabId);
   const showWelcome = group.tabs.length === 0 && isLastGroup;
 
   // Keep the terminal's dimensions stable when focus moves between groups.
@@ -51,6 +52,7 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
   return (
     <section
       data-group-id={groupId}
+      data-input-target={isActive && !isLastGroup || undefined}
       data-testid={`terminal-group-view-${groupId}`}
       className={containerClass}
       onMouseDownCapture={handleMouseDown}
@@ -73,6 +75,15 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
         closeTabShortcut={closeTabShortcut}
         onDetachTab={onDetachTab}
       />
+      {!isLastGroup && selected && (!selected.tabType || selected.tabType === 'terminal' || selected.tabType === 'local-terminal') && (
+        <div className="pane-identity">
+          <bdi className="truncate font-mono" dir="ltr">
+            {selected.username ? selected.username + '@' : ''}{selected.host || selected.name}
+            {selected.protocol && ' · ' + selected.protocol}
+          </bdi>
+          {isActive && <span>{t('workbench.input')}</span>}
+        </div>
+      )}
       <div className="flex-1 relative overflow-hidden">
         {showWelcome ? (
           <WelcomeScreen

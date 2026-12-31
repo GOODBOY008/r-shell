@@ -5,6 +5,7 @@ import {
   fireEvent,
   render,
   screen,
+  within,
   waitFor,
 } from "@testing-library/react";
 import {
@@ -150,12 +151,32 @@ describe("CodeEditor", () => {
     );
   });
 
+  it("keeps the active draft and selection while zooming or toggling the gutter from the toolbar", async () => {
+    const { container } = render(<CodeEditor value="draft" />);
+    await act(async () => {});
+    const view = viewIn(container);
+    act(() => view.dispatch({ changes: { from: 5, insert: " 42" }, selection: { anchor: 6, head: 8 } }));
+    const toolbar = within(screen.getByRole("toolbar", { name: "Editor tools" }));
+    fireEvent.click(toolbar.getByRole("button", { name: "Increase font size" }));
+    const lines = toolbar.getByRole("button", { name: "Line numbers" });
+    fireEvent.click(lines);
+    expect(lines.getAttribute("aria-pressed")).toBe("false");
+    expect(view.dom.querySelector(".cm-lineNumbers")).toBeNull();
+    expect(view.dom.parentElement!.style.fontSize).toBe("15px");
+    expect(viewIn(container)).toBe(view);
+    expect(view.state.sliceDoc()).toBe("draft 42");
+    expect(view.state.selection.main.from).toBe(6);
+    expect(view.state.selection.main.to).toBe(8);
+    fireEvent.click(toolbar.getByRole("button", { name: "Undo" }));
+    expect(view.state.sliceDoc()).toBe("draft");
+  });
+
   it("applies quick settings in place and uses the configured indentation width", async () => {
     const { container } = render(<CodeEditor value="hello" />);
     await act(async () => {});
     const view = viewIn(container);
     fireEvent.click(screen.getByRole("button", { name: "Editor options" }));
-    fireEvent.click(screen.getByRole("button", { name: "Increase font size" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Increase font size" }));
     fireEvent.change(screen.getByRole("combobox", { name: "Indent width" }), {
       target: { value: "4" },
     });
@@ -178,7 +199,7 @@ describe("CodeEditor", () => {
     const { container, unmount } = render(<CodeEditor value="hello" />);
     await act(async () => {});
     fireEvent.click(screen.getByRole("button", { name: "Editor options" }));
-    const increase = screen.getByRole("button", { name: "Increase font size" });
+    const increase = within(screen.getByRole("dialog")).getByRole("button", { name: "Increase font size" });
     for (const fontSize of [29, 30, 31, 32]) {
       fireEvent.click(increase);
       expect(viewIn(container).dom.parentElement!.style.fontSize).toBe(`${fontSize}px`);

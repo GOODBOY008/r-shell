@@ -22,7 +22,28 @@ function load() {
 
 type Action = { mode: 'create' } | { mode: 'rename' | 'changeIcon' | 'update' | 'delete'; item: NamedWorkspace };
 
-export function NamedWorkspacesSidebar({ onPending }: {
+function LayoutPreview({ node }: { node: NamedWorkspace['layout'] }) {
+  const { t } = useTranslation();
+  if (node.type === 'leaf') return (
+    <span className="workspace-pane" data-focused={node.focused}>
+      {node.tabs.map((tab, index) => (
+        <i key={index} data-active={node.active === index}>
+          {tab.kind === 'connection' ? tab.protocol : t(tab.kind === 'local' ? 'localShell.title' : 'dashboard.title')}
+        </i>
+      ))}
+    </span>
+  );
+  return (
+    <span className="workspace-split" style={{ flexDirection: node.direction === 'horizontal' ? 'row' : 'column' }}>
+      {node.children.map((child, i) => (
+        <span key={i} style={{ flex: node.sizes[i] }}><LayoutPreview node={child} /></span>
+      ))}
+    </span>
+  );
+}
+
+export function NamedWorkspacesSidebar({ onPending, overview = false }: {
+  overview?: boolean;
   onPending: (id: string, endpoint: string, source: ConnectionData) => void;
 }) {
   const { t } = useTranslation();
@@ -47,7 +68,14 @@ export function NamedWorkspacesSidebar({ onPending }: {
     return () => window.removeEventListener('storage', refresh);
   }, [action, t]);
 
-  const capture = captureWorkspace(state, catalog);
+  useEffect(() => {
+    if (!overview) return;
+    const refresh = () => setItems(load());
+    window.addEventListener(WORKSPACES_KEY, refresh);
+    return () => window.removeEventListener(WORKSPACES_KEY, refresh);
+  }, [overview]);
+
+  const capture = overview ? undefined : captureWorkspace(state, catalog);
   const tabs = capture ? workspaceTabs(capture).length : 0;
   const omitted = Object.keys(state.tabToGroupMap).length - tabs;
   const hint = items?.length ? t('namedWorkspaces.openHint')
@@ -115,6 +143,46 @@ export function NamedWorkspacesSidebar({ onPending }: {
       dispatch({ type: 'ACTIVATE_TAB', groupId, tabId: existingBoard });
     }
     if (skipped) notify.error(t('namedWorkspaces.skipped', { skipped }));
+  }
+
+  if (overview) {
+    // Only display current names. The snapshot stores references, so a
+    // renamed profile is reflected here without copying any account data.
+    const connections = new Map(catalog.connections.map(row => [row.id, row.name]));
+    const boards = new Map(catalog.boards.map(row => [row.id, row.name]));
+    return (
+      <section className="workspace-presets">
+        <h2>{t('namedWorkspaces.title')} {items && <span className="text-muted-foreground">({items.length})</span>}</h2>
+        {!items?.length ? <p className="text-xs text-muted-foreground">{t(items ? 'namedWorkspaces.emptyHint' : 'namedWorkspaces.readError')}</p> :
+          <div className="workspace-grid">
+            {items.map(item => {
+              const tabs = workspaceTabs(item.layout);
+              const names = new Set(tabs.map(tab => {
+                if (tab.kind === 'local') return t('localShell.title');
+                if (tab.kind === 'dashboard') return boards.get(tab.id);
+                return connections.get(tab.id);
+              }).filter(Boolean));
+              const summary = [...names].join(' · ');
+              return (
+                <button key={item.id} aria-label={t('namedWorkspaces.open', { name: item.name })}
+                  onClick={event => { if (event.detail < 2) open(item); }}>
+                  <span className="workspace-preview" aria-hidden><LayoutPreview node={item.layout} /></span>
+                  <span className="flex items-center gap-2 px-2 py-2 text-start">
+                    <SidebarIcon kind="workspace" icon={item.icon} className="size-4 shrink-0 text-info" />
+                    <span className="min-w-0 flex-1">
+                      <strong className="block truncate">{item.name}</strong>
+                      <span className="block truncate text-xs text-muted-foreground" title={summary}>
+                        {t('namedWorkspaces.tabs', { count: tabs.length })}{summary && ' · ' + summary}
+                      </span>
+                    </span>
+                    <span className="workspace-open">{t('fileBrowser.contextMenu.open')}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>}
+      </section>
+    );
   }
 
   return (

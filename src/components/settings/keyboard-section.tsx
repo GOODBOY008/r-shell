@@ -32,7 +32,15 @@ export function KeyboardSection({ overrides, onOverrideChange, onResetAll, query
   const defaults = defaultShortcutBindings(isMac);
   const bindings = resolveShortcutBindings(overrides, isMac);
   const conflicts = findConflicts(overrides, isMac);
+  // A conflict is one pair in the summary. Mark either side when the other
+  // row is outside the current search, scope or "modified only" filter.
   const conflictsByCommand = new Map(conflicts.map(conflict => [conflict.commandId, conflict]));
+  for (const conflict of conflicts) {
+    const other = conflict.otherCommandId;
+    if (other && !conflictsByCommand.has(other)) {
+      conflictsByCommand.set(other, { ...conflict, commandId: other, otherCommandId: conflict.commandId });
+    }
+  }
   const scopeName = (value: ShortcutScope | 'all') => tt(`settings.shortcuts.scope.${value}`);
   const conflictMessage = (conflict: ShortcutConflict) => tt(`settings.shortcuts.conflict.${conflict.kind}`, {
     chord: formatKeyboardShortcut(conflict.chord, isMac) || conflict.chord,
@@ -47,7 +55,7 @@ export function KeyboardSection({ overrides, onOverrideChange, onResetAll, query
 
   return <Card className="gap-4 rounded-lg shadow-none">
     <CardHeader className="px-4 pt-4">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <CardTitle className="flex items-center gap-2"><Keyboard className="size-4" />{t('settings.keyboard.title')}</CardTitle>
         <Button variant="outline" size="sm" onClick={onResetAll} disabled={Object.keys(overrides).length === 0}>
           <RotateCcw className="size-3.5" />{tt('settings.shortcuts.resetAll')}
@@ -73,6 +81,11 @@ export function KeyboardSection({ overrides, onOverrideChange, onResetAll, query
         </select>
         <Button variant={modifiedOnly ? 'secondary' : 'outline'} size="sm" aria-pressed={modifiedOnly} onClick={() => setModifiedOnly(!modifiedOnly)}>{tt('settings.shortcuts.modifiedOnly')}</Button>
       </div>
+      {conflicts.length > 0 && <div role="alert" className="space-y-1 rounded border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
+        <p className="font-medium">{t('settings.shortcuts.conflictSummary', { count: conflicts.length })}</p>
+        <ul className="list-disc pl-4 text-xs">{conflicts.map((conflict, index) => <li key={`${conflict.commandId}-${index}`}>{tt(`settings.shortcuts.command.${conflict.commandId}`)}: {conflictMessage(conflict)}</li>)}</ul>
+        <p className="text-xs">{t('settings.shortcuts.conflictSaveBlocked')}</p>
+      </div>}
       <Table>
         <TableHeader><TableRow>
           <TableHead>{t('settings.shortcuts.actionColumn')}</TableHead>
@@ -117,11 +130,6 @@ export function KeyboardSection({ overrides, onOverrideChange, onResetAll, query
           {rows.length === 0 && <TableRow><TableCell colSpan={4} className="py-8 text-center text-muted-foreground">{tt('settings.shortcuts.noMatches')}</TableCell></TableRow>}
         </TableBody>
       </Table>
-      {conflicts.length > 0 && <div role="alert" className="space-y-1 rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
-        <p className="font-medium">{t('settings.shortcuts.conflictSummary', { count: conflicts.length })}</p>
-        <ul className="list-disc pl-4 text-xs">{conflicts.map((conflict, index) => <li key={`${conflict.commandId}-${index}`}>{tt(`settings.shortcuts.command.${conflict.commandId}`)}: {conflictMessage(conflict)}</li>)}</ul>
-        <p className="text-xs">{t('settings.shortcuts.conflictSaveBlocked')}</p>
-      </div>}
       <p className="text-xs leading-relaxed text-muted-foreground">{tt('settings.shortcuts.recordingHelp')}</p>
     </CardContent>
   </Card>;

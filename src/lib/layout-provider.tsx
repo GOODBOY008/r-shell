@@ -59,6 +59,7 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
   const applyPreset = useCallback((presetName: string) => {
     const newLayout = LayoutManager.applyPreset(presetName);
     setLayout(newLayout);
+    return newLayout;
   }, []);
 
   const resetLayout = useCallback(() => {

@@ -542,6 +542,28 @@ describe('IntegratedFileBrowser copy and paste menus', () => {
     expect(await list.findByText('release.txt')).toBeTruthy();
   });
 
+  it('skips occupied destinations and keeps only unsuccessful moves in the clipboard', async () => {
+    const moved = { ...source, name: 'ready.txt' };
+    mockInvoke(async (command, { path, oldPath }) => {
+      if (command === 'rename_file') {
+        if (oldPath.endsWith('/release.txt')) throw new Error('Destination already exists');
+        return true;
+      }
+      if (path === '/') return [{ ...dist, name: 'home' }];
+      return path === '/home' ? [source, moved, dist] : [];
+    });
+    render(<IntegratedFileBrowser connectionId="paste-partial" isConnected onClose={vi.fn()} />);
+    const list = within(screen.getByRole('region', { name: 'Remote files' }));
+    fireEvent.click(await list.findByText('release.txt'));
+    fireEvent.click(list.getByText('ready.txt'), { ctrlKey: true });
+    fireEvent.keyDown(list.getByText('ready.txt'), { key: 'x', ctrlKey: true });
+    await chooseMenuItem(list.getByText('dist'), 'Paste into Folder');
+    await waitFor(() => expect(mocks.error).toHaveBeenCalledWith('Failed to Paste Files',
+      { description: expect.stringContaining('release.txt — Destination already exists') }));
+    expect(mocks.invoke).toHaveBeenCalledWith('rename_file', expect.objectContaining({ oldPath: '/home/ready.txt' }));
+    expect(await screen.findByRole('button', { name: 'Paste 1 item' })).toBeTruthy();
+  });
+
   it('keeps a cut scoped to its SSH session and consumes it after a successful paste', async () => {
     const view = render(<IntegratedFileBrowser connectionId="paste-source" isConnected onClose={() => {}} />);
     const list = within(screen.getByRole('region', { name: 'Remote files' }));
@@ -833,6 +855,50 @@ describe('SSH file panel navigation', () => {
     expect(raised).toHaveBeenCalledOnce();
   });
 
+  it('reveals an editor source after browsing elsewhere, preserving its filter and focus', async () => {
+    const revealFileRef = React.createRef<((path: string) => void) | null>();
+    mockInvoke(async (cmd, { path }) => cmd === 'list_files' && path === '/home'
+      ? [{ name: 'site.ini', file_type: 'File', size: 1 }, folder('other')] : [folder('data')]);
+    render(<IntegratedFileBrowser connectionId="editor-reveal" isConnected onClose={vi.fn()} revealFileRef={revealFileRef} />);
+    const list = screen.getByRole('region', { name: 'Remote files' });
+    const filter = screen.getByRole('textbox', { name: /search files/i });
+    await screen.findByTitle('site.ini');
+    fireEvent.change(filter, { target: { value: 'site' } });
+    fireEvent.click(screen.getByTitle('site.ini'));
+    fireEvent.click(screen.getByTitle('Edit path'));
+    const path = screen.getByRole('textbox', { name: 'Edit path' });
+    fireEvent.change(path, { target: { value: '/home/other' } });
+    fireEvent.keyDown(path, { key: 'Enter' });
+    await screen.findByTitle('/home/other');
+    await act(async () => revealFileRef.current?.('/home/site.ini'));
+    expect(screen.getByTitle('/home')).toBeTruthy();
+    expect(filter).toHaveProperty('value', 'site');
+    expect(screen.getByTitle('site.ini').closest('[data-selected]')?.getAttribute('data-selected')).toBe('true');
+    expect(document.activeElement).toBe(list);
+    fireEvent.change(filter, { target: { value: 'other' } });
+    act(() => revealFileRef.current?.('/home/site.ini'));
+    expect(filter).toHaveProperty('value', '');
+    expect(screen.getByTitle('site.ini').closest('[data-selected]')?.getAttribute('data-selected')).toBe('true');
+  });
+
+  it('restores multiple selections on Back without replacing them with the child folder', async () => {
+    mockInvoke(async (cmd, { path }) => cmd === 'list_files' && path === '/home'
+      ? [folder('projects'), folder('reports'), folder('data')] : []);
+    render(panel('ssh-selection'));
+    fireEvent.click(await screen.findByTitle('projects'));
+    fireEvent.click(screen.getByTitle('reports'), { ctrlKey: true });
+    fireEvent.click(screen.getByTitle('Edit path'));
+    const address = screen.getByRole('textbox', { name: 'Edit path' });
+    fireEvent.change(address, { target: { value: '/home/data' } });
+    fireEvent.keyDown(address, { key: 'Enter' });
+    await screen.findByTitle('/home/data');
+    fireEvent.click(screen.getByTitle('Back'));
+    await screen.findByText('2 selected');
+    for (const name of ['projects', 'reports']) {
+      expect(screen.getByTitle(name).closest('[data-selected]')?.getAttribute('data-selected')).toBe('true');
+    }
+  });
+
   it('does not move to another directory or lose selection when the request fails', async () => {
     mockInvoke(async (cmd, { path }) => {
       if (path === '/missing') throw new Error('No such directory');
@@ -854,6 +920,47 @@ describe('SSH file panel navigation', () => {
     fireEvent.click(screen.getByTitle('Back'));
     await screen.findByTitle('project');
     expect(screen.getByTitle('Back')).toHaveProperty('disabled', true);
+  });
+
+  it('windows long listings without losing a distant selection when filtering', async () => {
+    const entries = Array.from({ length: 2500 }, (_, i) => folder('dir-' + String(i).padStart(4, '0')));
+    mockInvoke(async (cmd, { path }) => cmd === 'list_files' ? (path === '/' ? [folder('home')] : entries) : []);
+    render(panel('long-list'));
+    await screen.findByTitle('dir-0000');
+    const list = screen.getByRole('region', { name: 'Remote files' });
+    const scroller = list.closest<HTMLElement>('[data-file-list-scroll]')!;
+    expect(list.querySelectorAll('[data-file-path]').length).toBeLessThan(100);
+    // The full extent must survive an unmount of every visible row. WebKit
+    // otherwise clamps a scrollbar thumb jump to the previous window's end.
+    expect(list.style.minHeight).toBe((entries.length + 1) * 28 + 'px');
+    scroller.scrollTop = 28 * 2000;
+    fireEvent.scroll(scroller);
+    fireEvent.click(await screen.findByTitle('dir-2000'));
+    expect(list.style.minHeight).toBe((entries.length + 1) * 28 + 'px');
+    fireEvent.change(screen.getByRole('textbox', { name: /search files/i }), { target: { value: 'dir-2000' } });
+    expect(screen.getByTitle('dir-2000').closest('[data-selected]')?.getAttribute('data-selected')).toBe('true');
+    expect(scroller.scrollTop).toBe(0);
+    expect(list.style.minHeight).toBe('');
+  });
+
+  it('ignores a late rename after switching runtime sessions', async () => {
+    let finish!: (ok: boolean) => void;
+    mockInvoke(async (cmd, { connectionId, path }) => cmd === 'rename_file' ?
+      new Promise(resolve => { finish = resolve; }) : path === '/' ? [folder('home')] : [folder(connectionId)]);
+    const view = render(panel('rename-a'));
+    // The host chip and the directory can legitimately have the same label.
+    const list = () => within(screen.getByRole('region', { name: 'Remote files' }));
+    fireEvent.click(await list().findByTitle('rename-a'));
+    await screen.findByText('1 selected');
+    fireEvent.keyDown(document.querySelector('[data-shortcut-scope="files"]')!, { key: 'F2' });
+    const input = screen.getByDisplayValue('rename-a');
+    fireEvent.change(input, { target: { value: 'changed' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    view.rerender(panel('rename-b'));
+    fireEvent.click(await list().findByTitle('rename-b'));
+    await act(async () => finish(true));
+    expect(list().queryByTitle('rename-a')).toBeNull();
+    expect(screen.getByText('1 selected')).toBeTruthy();
   });
 
   it('discards stale listings after a switch or a canceled path edit', async () => {

@@ -1,4 +1,16 @@
 {
+  "workbench": {
+    "filesOnly": "File connection only",
+    "allColumns": "Show all columns",
+    "pasteSkipped": "Skipped {{failed}} of {{total}}. {{name}} — {{reason}}",
+    "unfavorite": "Remove from favorites",
+    "nameTaken": "This name is already in use.",
+    "quick": "Find a saved host or enter ssh user@host[:port]",
+    "favorites": "Favorites",
+    "tags": "All tags",
+    "input": "Input target",
+    "saveOnly": "Save only"
+  },
   "sshLoginPolicy": {
     "label": "Automatic login",
     "default": "Default ({{policy}})",

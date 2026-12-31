@@ -1,4 +1,16 @@
 {
+  "workbench": {
+    "filesOnly": "仅文件已连接",
+    "allColumns": "显示所有列",
+    "pasteSkipped": "共 {{total}} 项，跳过 {{failed}} 项。{{name}} — {{reason}}",
+    "unfavorite": "取消收藏",
+    "nameTaken": "当前目录中已有同名项目。",
+    "quick": "查找已保存的主机或输入 ssh user@host[:port]",
+    "favorites": "收藏",
+    "tags": "全部标签",
+    "input": "当前输入",
+    "saveOnly": "仅保存"
+  },
   "sshLoginPolicy": {
     "label": "自动登录",
     "default": "跟随默认（{{policy}}）",

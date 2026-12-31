@@ -1,6 +1,6 @@
 // Terminal configuration and utilities
 import { ITerminalOptions, ITheme } from '@xterm/xterm';
-import { normalizeFontFamily, TERMINAL_FONT_FAMILIES } from './font-families';
+import { normalizeFontFamily, terminalDisplayFont, TERMINAL_FONT_FAMILIES } from './font-families';
 import { enumSetting, numberSetting, withSettingDefaults } from './settings-validation';
 
 export interface TerminalConfig {
@@ -383,7 +383,7 @@ export function getTerminalOptions(appearance: TerminalAppearanceSettings): ITer
     // The command-output view receives plain LF-delimited text.
     convertEol: true,
     fontSize: appearance.fontSize,
-    fontFamily: appearance.fontFamily,
+    fontFamily: terminalDisplayFont(appearance.fontFamily),
     lineHeight: appearance.lineHeight,
     letterSpacing: appearance.letterSpacing,
     cursorStyle: appearance.cursorStyle,
@@ -495,7 +495,7 @@ export function getThemeAwareTerminalOptions(appearance: TerminalAppearanceSetti
   return {
     ...defaultTerminalOptions,
     fontSize: appearance.fontSize,
-    fontFamily: appearance.fontFamily,
+    fontFamily: terminalDisplayFont(appearance.fontFamily),
     lineHeight: appearance.lineHeight,
     letterSpacing: appearance.letterSpacing,
     cursorStyle: appearance.cursorStyle,

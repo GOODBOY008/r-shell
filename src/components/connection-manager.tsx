@@ -43,6 +43,7 @@ import { SshConfigImportDialog } from './ssh-config-import-dialog';
 import { SharedCredentialManager } from './shared-credential-manager';
 import { FolderCredentialMenu } from './folder-credential-menu';
 import { ConnectionProtocolIcon } from './connection-protocol-icon';
+import { parseTagInput } from '@/lib/snippet-storage';
 import { ConnectionNotes } from './connection-notes';
 import {
   applyCollapsedState,
@@ -222,7 +223,21 @@ export function ConnectionManager({
   const firstClickId = useRef<string | null>(null);
 
   const query = searchQuery.trim().toLocaleLowerCase();
-  const searching = !!query;
+  const [tagEdit, setTagEdit] = useState<{ id: string; name: string; before: string; draft: string }>();
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [tag, setTag] = useState('');
+  const tags = useMemo(() => {
+    const values = new Set<string>();
+    function collect(nodes: ConnectionNode[]) {
+      for (const node of nodes) {
+        if (node.children) collect(node.children);
+        if (Array.isArray(node.tags)) for (const value of node.tags) if (value) values.add(value);
+      }
+    }
+    collect(connections);
+    return [...values].sort((a, b) => a.localeCompare(b));
+  }, [connections]);
+  const searching = !!query || favoritesOnly || !!tag;
   const currentConnectionId = currentSession?.savedConnectionId ?? currentSession?.connectionId;
   const currentAncestors = useMemo(
     () => currentConnectionId ? connectionAncestorIds(connections, currentConnectionId) : null,
@@ -732,25 +747,58 @@ export function ConnectionManager({
     setConnections(next);
   };
 
+  function toggleFavorite(id: string) {
+    try {
+      const current = ConnectionStorageManager.getConnection(id);
+      if (!current || !ConnectionStorageManager.updateConnection(id, { favorite: !current.favorite })) {
+        notify.error(t('settings.saveError'));
+        return;
+      }
+      setConnections(loadConnections());
+    } catch { notify.error(t('settings.saveError')); }
+  }
+
+  function editTags(node: ConnectionNode) {
+    const before = node.tags?.join(', ') ?? '';
+    setTagEdit({ id: node.id, name: node.name, before, draft: before });
+  }
+
+  function commitTags(event: React.FormEvent) {
+    event.preventDefault();
+    if (!tagEdit) return;
+    try {
+      const current = ConnectionStorageManager.getConnection(tagEdit.id);
+      if (!current || (current.tags?.join(', ') ?? '') !== tagEdit.before) {
+        notify.error(t('settings.saveError'));
+        return;
+      }
+      const next = parseTagInput(tagEdit.draft.replace(/[，،]/g, ','));
+      if (!ConnectionStorageManager.updateConnection(tagEdit.id, { tags: next })) {
+        notify.error(t('settings.saveError'));
+        return;
+      }
+      setConnections(loadConnections());
+      setTagEdit(undefined);
+    } catch { notify.error(t('settings.saveError')); }
+  }
+
   const nodeLabel = (node: ConnectionNode) =>
     node.type === 'folder' && node.path === 'All Connections'
       ? t('connectionManager.folder.allConnections')
       : node.name;
 
   // Filter a derived tree so searching never overwrites saved folder expansion.
-  const filterNodes = (nodes: ConnectionNode[]): ConnectionNode[] => nodes.flatMap(node => {
-    const tags = Array.isArray(node.tags) ? node.tags : [];
-    const matches = [nodeLabel(node), node.name, node.host, node.username, connectionProtocolHint(node), node.webOrigin, ...tags]
+  const filterNodes = (nodes: ConnectionNode[], parentMatch = false): ConnectionNode[] => nodes.flatMap(node => {
+    const labels = Array.isArray(node.tags) ? node.tags : [];
+    const matches = parentMatch || !query || [nodeLabel(node), node.name, node.host, node.username, connectionProtocolHint(node), node.webOrigin, ...labels]
       .some(value => typeof value === 'string' && value.toLocaleLowerCase().includes(query));
-    const children = node.children ? filterNodes(node.children) : undefined;
-    if (matches) return [{ ...node, children: node.children?.map(expandForSearch), isExpanded: true }];
-    if (children?.length) return [{ ...node, children, isExpanded: true }];
-    return [];
+    if (node.type === 'connection') {
+      return matches && (!favoritesOnly || node.favorite) && (!tag || labels.includes(tag)) ? [node] : [];
+    }
+    const children = filterNodes(node.children ?? [], matches);
+    return children.length || (matches && !favoritesOnly && !tag) ? [{ ...node, children, isExpanded: true }] : [];
   });
-  function expandForSearch(node: ConnectionNode): ConnectionNode {
-    return { ...node, isExpanded: true, children: node.children?.map(expandForSearch) };
-  }
-  const visibleConnections = query ? filterNodes(connections) : connections;
+  const visibleConnections = searching ? filterNodes(connections) : connections;
 
   const renderNode = (source: ConnectionNode, level: number = 0) => {
     // Reveal only the current path in the view, never in the persisted tree.
@@ -815,7 +863,7 @@ export function ConnectionManager({
           if (event.detail === 2 && firstClickId.current !== node.id) return;
           handleOpenNode();
         }}
-        onPointerDown={(e) => { if (!query) handleNodePointerDown(e, node); }}
+        onPointerDown={(e) => { if (!searching) handleNodePointerDown(e, node); }}
         draggable={false}
         onDragStart={(e) => e.preventDefault()}
       >
@@ -835,7 +883,7 @@ export function ConnectionManager({
             className="p-0 h-5 w-5 shrink-0"
             aria-label={t(node.isExpanded ? 'connectionManager.collapseFolder' : 'connectionManager.expandFolder', { name: label })}
             aria-expanded={node.isExpanded}
-            disabled={!!query}
+            disabled={searching}
             onClick={(e) => {
               e.stopPropagation();
               toggleExpanded(node);
@@ -863,7 +911,9 @@ export function ConnectionManager({
           }}
         >
           {node.type === 'connection' && (
-            <span className="flex w-5 shrink-0 justify-center" aria-hidden="true">
+            <span className="flex w-3 shrink-0 flex-col items-center gap-1">
+              {!isWeb && <span role="img" aria-label={t(isConnected ? 'statusBar.connected' : 'statusBar.disconnected')}
+                className={cn('size-1.5 rounded-full', isConnected ? 'bg-success' : 'border border-muted-foreground')} />}
               {node.favorite && <Star className="size-3 fill-current text-amber-500" />}
             </span>
           )}
@@ -921,6 +971,11 @@ export function ConnectionManager({
                   {t('webConnection.tree.copyUrl')}
                 </ContextMenuItem>
               )}
+              <ContextMenuItem onSelect={() => toggleFavorite(node.id)}>
+                <Star className="size-4" fill={node.favorite ? 'currentColor' : 'none'} />
+                {t(node.favorite ? 'workbench.unfavorite' : 'webConnection.form.favorite')}
+              </ContextMenuItem>
+              <ContextMenuItem onSelect={() => editTags(node)}>{t('webConnection.form.tags')}</ContextMenuItem>
               {onEditConnection && (
                 <ContextMenuItem
                   onClick={() => onEditConnection(node)}
@@ -1011,11 +1066,11 @@ export function ConnectionManager({
     <>
     {sshImportOpen && <SshConfigImportDialog initialFolder={selectedConnectionId ? ConnectionStorageManager.getConnection(selectedConnectionId)?.folder ?? ConnectionStorageManager.getFolders().find(f => f.id === selectedConnectionId)?.path : undefined} onClose={() => setSshImportOpen(false)} onImported={() => setConnections(loadConnections())} />}
     <SharedCredentialManager open={credentialsOpen} onOpenChange={setCredentialsOpen} />
-    <div className="bg-sidebar text-sidebar-foreground h-full flex flex-col">
+    <div className="resource-tree bg-sidebar text-sidebar-foreground h-full flex flex-col">
       {/* Connection Browser */}
       <div className="flex-1 min-h-0 flex flex-col">
-        <div className="px-3 pt-4 pb-3 flex items-center gap-1">
-          <h3 className="min-w-0 flex-1 truncate text-xs font-semibold" title={t('connectionManager.connectionsHeader')}>{t('connectionManager.connectionsHeader')}</h3>
+        <div className="resource-heading">
+          <h3 className="min-w-0 flex-1 text-xs font-semibold" title={t('connectionManager.connectionsHeader')}>{t('connectionManager.connectionsHeader')}</h3>
           <TooltipProvider>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -1110,7 +1165,7 @@ export function ConnectionManager({
             </Tooltip>
           </TooltipProvider>
         </div>
-        <div className="relative mx-3 mb-3">
+        <div className="relative mx-2 mb-1">
           <Search className="pointer-events-none absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" aria-hidden="true" />
           <Input
             type="search"
@@ -1126,6 +1181,17 @@ export function ConnectionManager({
               <X className="size-3" />
             </button>
           )}
+        </div>
+        <div className="resource-filters">
+          <button type="button" aria-pressed={favoritesOnly} onClick={() => setFavoritesOnly(!favoritesOnly)}
+            title={t('workbench.favorites')} aria-label={t('workbench.favorites')}>
+            <Star size={13} fill={favoritesOnly ? 'currentColor' : 'none'} /><span>{t('workbench.favorites')}</span>
+          </button>
+          <select value={tag} onChange={event => setTag(event.target.value)} aria-label={t('workbench.tags')}>
+            <option value="">{t('workbench.tags')}</option>
+            {tag && !tags.includes(tag) && <option value={tag}>{tag}</option>}
+            {tags.map(value => <option key={value} value={value}>{value}</option>)}
+          </select>
         </div>
         {detachedSessions.length > 0 && (
           <div className="border-b border-border px-3 py-2">
@@ -1207,7 +1273,7 @@ export function ConnectionManager({
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium">{t('connectionDetails.name')}</span>
-                  <span className="text-xs">{selectedConnection.name}</span>
+                  <span className="min-w-0 truncate text-xs" title={selectedConnection.name}>{selectedConnection.name}</span>
                 </div>
 
                 <div className="flex items-center justify-between">
@@ -1218,6 +1284,18 @@ export function ConnectionManager({
                   </Badge>
                 </div>
 
+                <div className="flex items-center gap-2">
+                  <button type="button" className="shrink-0 text-primary" aria-pressed={!!selectedConnection.favorite}
+                    title={t(selectedConnection.favorite ? 'workbench.unfavorite' : 'webConnection.form.favorite')}
+                    aria-label={t(selectedConnection.favorite ? 'workbench.unfavorite' : 'webConnection.form.favorite')}
+                    onClick={() => toggleFavorite(selectedConnection.id)}>
+                    <Star size={15} fill={selectedConnection.favorite ? 'currentColor' : 'none'} />
+                  </button>
+                  <button type="button" className="truncate text-xs text-info hover:underline" onClick={() => editTags(selectedConnection)}
+                    title={t('webConnection.form.tags')}>
+                    {selectedConnection.tags?.join(' · ') || t('webConnection.form.tags')}
+                  </button>
+                </div>
                 {selectedConnection.lastConnected && (
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-medium">{t(selectedWeb ? 'webConnection.tree.lastOpened' : 'connectionDetails.lastConnected')}</span>
@@ -1295,6 +1373,22 @@ export function ConnectionManager({
     </div>
     
     {/* New Folder Dialog */}
+    {tagEdit && <Dialog open onOpenChange={open => { if (!open) setTagEdit(undefined); }}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{t('webConnection.form.tags')}</DialogTitle>
+          <DialogDescription className="break-all">{tagEdit.name}</DialogDescription>
+        </DialogHeader>
+        <form className="space-y-4" onSubmit={commitTags}>
+          <Input aria-label={t('webConnection.form.tags')} placeholder={t('webConnection.form.tagsHint')}
+            value={tagEdit.draft} onChange={e => setTagEdit({ ...tagEdit, draft: e.target.value })} />
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={() => setTagEdit(undefined)}>{t('common.cancel')}</Button>
+            <Button type="submit">{t('common.save')}</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>}
     <Dialog open={newFolderDialogOpen} onOpenChange={setNewFolderDialogOpen}>
       <DialogContent>
         <DialogHeader>

@@ -224,6 +224,15 @@ describe('SystemMonitor overview', () => {
     expect(overview.textContent).not.toContain('0%');
   });
 
+  it('omits an empty GPU chart on hosts with no detected graphics device', async () => {
+    setupInvoke();
+    render(<SystemMonitor connectionId="no-gpu" />);
+    const message = await screen.findByText('No GPU detected or drivers not installed.');
+    expect(message.getAttribute('title')).toContain('NVIDIA');
+    expect(screen.queryByLabelText('GPU Monitor history')).toBeNull();
+    expect(screen.getByRole('heading', { name: 'Running Processes' })).toBeTruthy();
+  });
+
   it('keeps compact bottom padding on the monitor cards', async () => {
     setupInvoke();
     const { container } = render(<SystemMonitor connectionId="conn-1" />);
@@ -523,6 +532,8 @@ describe('SystemMonitor sampling controls', () => {
 
       rerender(<SystemMonitor connectionId="conn-1" connectionStatus="disconnected" />);
       const callsAtDisconnect = mocks.invoke.mock.calls.length;
+      expect(document.querySelector('.overview-status')?.getAttribute('data-status')).toBe('paused');
+      expect(document.querySelector('.overview-status')?.textContent).toContain('Paused');
 
       // Well past the 5 s stats/process/GPU interval and the 10 s latency one.
       await act(() => vi.advanceTimersByTimeAsync(30_000));

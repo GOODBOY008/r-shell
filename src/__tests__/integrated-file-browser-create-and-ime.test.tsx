@@ -57,8 +57,10 @@ afterEach(cleanup);
 describe('IntegratedFileBrowser IME handling', () => {
   it('waits for IME confirmation before navigating to a typed path', async () => {
     const connectionId = 'ime-path';
-    render(<IntegratedFileBrowser connectionId={connectionId} isConnected onClose={vi.fn()} />);
-    await screen.findByText('..', { exact: true });
+    await act(async () => {
+      render(<IntegratedFileBrowser connectionId={connectionId} isConnected onClose={vi.fn()} />);
+    });
+    expect(screen.getByText('..', { exact: true })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Edit path' }));
     const input = screen.getByRole('textbox', { name: 'Edit path' });
     const path = '/srv/项目';
@@ -70,7 +72,8 @@ describe('IntegratedFileBrowser IME handling', () => {
     expect(mocks.invoke).not.toHaveBeenCalledWith('list_files', { connectionId, path });
 
     fireEvent.keyDown(input, { key: 'Enter', keyCode: 13 });
-    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('list_files', { connectionId, path }));
+    await screen.findByTitle(path);
+    expect(mocks.invoke).toHaveBeenCalledWith('list_files', { connectionId, path });
     expect(screen.queryByRole('textbox', { name: 'Edit path' })).toBeNull();
   });
 
@@ -147,7 +150,7 @@ describe('IntegratedFileBrowser remote create dialogs', () => {
 
     fireEvent.click(submit);
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'New File' })).toBeNull());
-    expect(mocks.invoke).toHaveBeenCalledWith('create_file', { connectionId, path: '/配置 1.txt', content: '' });
+    expect(mocks.invoke).toHaveBeenCalledWith('create_file', { connectionId, path: '/配置 1.txt', content: '', createOnly: true });
     expect(mocks.invoke).toHaveBeenCalledWith('list_files', { connectionId, path: '/' });
     await waitFor(() => expect(document.activeElement).toBe(list));
   });

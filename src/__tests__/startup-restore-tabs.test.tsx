@@ -549,7 +549,8 @@ describe('"Reconnect Sessions on Startup" setting', () => {
       new Promise(resolve => { finish = () => resolve({ success: true }); }));
     render(<App />);
     await vi.waitFor(() => expect(sshConnectCalls()).toHaveLength(1));
-    const header = screen.getByText('Server 3').closest<HTMLElement>('[data-tab-id]')!;
+    // The split-pane identity strip also shows the selected host name.
+    const header = screen.getByRole('button', { name: 'Server 3', pressed: true }).closest<HTMLElement>('[data-tab-id]')!;
     fireEvent.click(within(header).getByRole('button', { name: 'Close' }));
     await vi.waitFor(() => expect(screen.queryByText('Server 3')).toBeNull());
     await act(async () => { finish(); });

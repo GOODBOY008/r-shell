@@ -2,7 +2,7 @@ export interface FileItem {
   name: string;
   type: 'file' | 'directory';
   size: number;
-  modified: Date;
+  modified: Date | null;
   permissions: string;
   owner: string;
   group: string;
@@ -42,9 +42,13 @@ export function visitDirectory(
     file.name !== '..' && file.name.toLowerCase().includes(searchTerm.toLowerCase()),
   ).map(file => file.name));
   const child = previous.path.slice(previous.path.lastIndexOf('/') + 1);
-  const selectedFiles = returning && visible.has(child)
-    ? new Set([child])
-    : new Set([...saved?.selectedFiles ?? []].filter(name => visible.has(name)));
+  const selectedFiles = new Set([...saved?.selectedFiles ?? []].filter(name => visible.has(name)));
+  // Explicit Back/Forward should restore a multi-selection as it was. Going
+  // up without a history target instead highlights the folder we just left.
+  if (returning && visible.has(child) && (at === undefined || !selectedFiles.size)) {
+    selectedFiles.clear();
+    selectedFiles.add(child);
+  }
   const view = {
     path, selectedFiles, searchTerm,
     scrollTop: saved?.scrollTop ?? 0, scrollLeft: saved?.scrollLeft ?? 0,

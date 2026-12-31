@@ -44,6 +44,43 @@ type CommonProps = {
   dark: boolean;
 };
 
+function FontSizeStepper({ config, onConfigChange }: Pick<CommonProps, "config" | "onConfigChange">) {
+  const { t } = useTranslation();
+  return (
+    <div className="editor-stepper" role="group" aria-label={t("codeEditor.fontSize")}>
+      <button
+        type="button"
+        className="editor-tool"
+        aria-label={t("codeEditor.decreaseFontSize")}
+        title={t("codeEditor.decreaseFontSize")}
+        disabled={config.fontSize <= MIN_EDITOR_FONT_SIZE}
+        onClick={() =>
+          onConfigChange({
+            fontSize: Math.max(MIN_EDITOR_FONT_SIZE, config.fontSize - 1),
+          })
+        }
+      >
+        <Minus />
+      </button>
+      <output>{config.fontSize} px</output>
+      <button
+        type="button"
+        className="editor-tool"
+        aria-label={t("codeEditor.increaseFontSize")}
+        title={t("codeEditor.increaseFontSize")}
+        disabled={config.fontSize >= MAX_EDITOR_FONT_SIZE}
+        onClick={() =>
+          onConfigChange({
+            fontSize: Math.min(MAX_EDITOR_FONT_SIZE, config.fontSize + 1),
+          })
+        }
+      >
+        <Plus />
+      </button>
+    </div>
+  );
+}
+
 export function EditorToolbar({
   view,
   state,
@@ -107,6 +144,18 @@ export function EditorToolbar({
         {bindings.findInEditor && <kbd>{formatKeyboardShortcut(bindings.findInEditor)}</kbd>}
       </button>
       <div className="editor-toolbar-spacer" />
+      <FontSizeStepper config={config} onConfigChange={onConfigChange} />
+      <button
+        type="button"
+        className="editor-tool editor-line-numbers"
+        aria-label={t("codeEditor.lineNumbers")}
+        title={t("codeEditor.lineNumbers")}
+        aria-pressed={config.lineNumbers}
+        onClick={() => onConfigChange({ lineNumbers: !config.lineNumbers })}
+      >
+        <ListOrdered />
+        <span className="editor-wide-label">{t("codeEditor.lineNumbers")}</span>
+      </button>
       <button
         type="button"
         className="editor-tool"
@@ -116,6 +165,7 @@ export function EditorToolbar({
         onClick={() => onConfigChange({ wordWrap: !config.wordWrap })}
       >
         <WrapText />
+        <span className="editor-wide-label">{t("codeEditor.wordWrap")}</span>
       </button>
       <Popover>
         <PopoverTrigger asChild>
@@ -126,6 +176,7 @@ export function EditorToolbar({
             title={t("codeEditor.settings")}
           >
             <Settings2 />
+            <span className="editor-wide-label">{t("codeEditor.settings")}</span>
           </button>
         </PopoverTrigger>
         <PopoverContent
@@ -154,35 +205,7 @@ export function EditorToolbar({
           </label>
           <div className="editor-setting-row">
             <span>{t("codeEditor.fontSize")}</span>
-            <div className="editor-stepper">
-              <button
-                type="button"
-                className="editor-tool"
-                aria-label={t("codeEditor.decreaseFontSize")}
-                disabled={config.fontSize <= MIN_EDITOR_FONT_SIZE}
-                onClick={() =>
-                  onConfigChange({
-                    fontSize: Math.max(MIN_EDITOR_FONT_SIZE, config.fontSize - 1),
-                  })
-                }
-              >
-                <Minus />
-              </button>
-              <output>{config.fontSize} px</output>
-              <button
-                type="button"
-                className="editor-tool"
-                aria-label={t("codeEditor.increaseFontSize")}
-                disabled={config.fontSize >= MAX_EDITOR_FONT_SIZE}
-                onClick={() =>
-                  onConfigChange({
-                    fontSize: Math.min(MAX_EDITOR_FONT_SIZE, config.fontSize + 1),
-                  })
-                }
-              >
-                <Plus />
-              </button>
-            </div>
+            <FontSizeStepper config={config} onConfigChange={onConfigChange} />
           </div>
           <label className="editor-setting-row">
             <span>{t("codeEditor.indentSize")}</span>

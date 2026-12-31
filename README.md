@@ -178,6 +178,8 @@ Close a terminal tab to cancel a pending connection or release its socket or ser
 - **Config backup** — Export and import your full configuration
 - **Encrypted cloud sync** — Synchronize connections, preferences, snippets and monitor/dashboard definitions across macOS, Windows and Linux using WebDAV or S3-compatible storage, with conflict review and optional credential sync. [Setup and recovery](docs/cloud-sync.md)
 
+[Night Shift 工作台指南（简体中文）](docs/night-shift.md)
+
 ### ⌨️ Keyboard Shortcuts
 
 `Mod` means Command on macOS and Control on Windows/Linux. `Ctrl` always means

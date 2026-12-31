@@ -63,7 +63,7 @@
   border: 1px solid color-mix(in srgb, var(--primary) 24%, transparent);
 }
 .ssh-host-chip {
-  max-width: 100px;
+  max-width: 136px;
   min-width: 36px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -89,6 +89,7 @@
 .ssh-tool-label { display: none; }
 .ssh-files [data-file-list-scroll] { scroll-padding-top: 26px; }
 .ssh-files [data-file-list-header] { background: var(--sidebar); }
+.ssh-files [data-file-list-header] button { font-size: 11px; }
 .ssh-files [data-file-path] {
   font: 12px/18px var(--font-mono);
   min-height: 27px;
@@ -101,8 +102,21 @@
   box-shadow: inset 2px 0 var(--primary);
 }
 .ssh-files [data-file-path] svg { width: 14px; height: 14px; flex: none; }
+/* A zero-width, hidden CJK action otherwise wraps and doubles the row height. */
+.ssh-files .ssh-open-action {
+  max-width: 48%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .ssh-files [data-file-path]:not(:hover, :focus-within, [data-selected="true"]) .ssh-open-action {
   opacity: 0;
+  /* A hidden shortcut must not steal width or clicks from the name. */
+  width: 0;
+  margin-inline: 0;
+  padding-inline: 0;
+  overflow: hidden;
+  pointer-events: none;
 }
 @container ssh-files (min-width: 960px) {
   .ssh-tool-label { display: inline-block; max-width: 86px; overflow: hidden; text-overflow: ellipsis; }
@@ -123,6 +137,6 @@
   .ssh-file-tools .ssh-path { min-width: 80px; }
   .ssh-file-status { gap: 2px; padding: 0 4px; }
 }
-@container ssh-files (max-width: 312px) {
+@container ssh-files (max-width: 350px) {
   .ssh-file-tools { overflow-x: auto; }
 }

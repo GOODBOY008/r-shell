@@ -585,7 +585,8 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
                     }
                   >
                     <Icon className="h-4 w-4 shrink-0" />
-                    <span className="truncate">{t(`settings.tab.${section}`)}</span>
+                    <span className="text-start break-words">{t(`settings.tab.${section}`)}</span>
+                    {section === 'keyboard' && hasShortcutConflicts && <span aria-hidden className="size-2 rounded-full bg-destructive" />}
                   </button>
                 );
               })}
@@ -615,6 +616,10 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
           <Button variant="ghost" onClick={handleReset}>
             {t('settings.button.resetToDefaults')}
           </Button>
+          {hasShortcutConflicts && <button type="button" className="text-xs text-destructive underline"
+            onClick={() => { setSearchQuery(''); setActiveSection('keyboard'); }}>
+            {t('settings.shortcuts.conflictSaveBlocked')}
+          </button>}
           <div className="flex gap-2">
             <Button variant="ghost" onClick={closeWithoutSaving}>
               {t('common.cancel')}

@@ -9,6 +9,7 @@ import { Checkbox } from '../ui/checkbox';
 import { configureSync, getSyncView, subscribeSync, testSyncConnection } from '@/lib/config-sync/controller';
 import { DEFAULT_S3_TARGET, DEFAULT_SYNC_OPTIONS, sameCredentialScope, sameVault, type SyncOptions, type SyncTarget } from '@/lib/config-sync/types';
 import { MASK } from '../stored-secret-input';
+import { SyncChangeList } from '../config-sync-review';
 import { CloudSyncTargetFields } from './cloud-sync-target-fields';
 import { settingMatchesQuery } from './shared';
 
@@ -62,7 +63,7 @@ export function CloudSyncSection({ query, onSync }: { query: string; onSync: () 
   const disabled = working || state.busy || !isTauri();
   const visibleError = error ?? state.error;
   return (
-    <section aria-labelledby="cloud-sync-heading" className="space-y-5 min-w-0">
+    <section aria-labelledby="cloud-sync-heading" className="cloud-settings min-w-0">
       <div className="flex items-start gap-3">
         <Cloud className="size-5 shrink-0 mt-1" aria-hidden="true" />
         <div><h2 id="cloud-sync-heading" className="text-lg font-semibold">{t('cloudSync.title')}</h2>
@@ -124,11 +125,12 @@ export function CloudSyncSection({ query, onSync }: { query: string; onSync: () 
         {visibleError && <p role="alert" className="text-sm text-destructive">{errorMessage(visibleError)}</p>}
         <p role="status" className="text-sm">{working ? t('cloudSync.busy') : message}</p>
       </form>
-      <div className="rounded-lg border p-4 space-y-3">
+      <div className="cloud-status rounded border bg-sidebar p-3 space-y-3">
         <p className="text-sm font-medium">{translate(`cloudSync.status.${state.phase}`)}</p>
         <p className="text-xs text-muted-foreground">{t('cloudSync.lastSuccess', { time: state.lastSuccess ? new Date(state.lastSuccess).toLocaleString() : t('cloudSync.never') })}</p>
+        {state.preview && !draft && <SyncChangeList preview={state.preview} />}
         <Button type="button" variant="outline" disabled={disabled || !options.enabled} onClick={() => { void perform('sync'); }}>
-          <RefreshCw className="size-4 mr-2" aria-hidden="true" />{state.preview ? t('cloudSync.review') : t('cloudSync.syncNow')}
+          <RefreshCw className="size-4 mr-2" aria-hidden="true" />{state.preview && !draft ? t('cloudSync.review') : t('cloudSync.syncNow')}
         </Button>
       </div>
     </section>

@@ -263,6 +263,25 @@ describe('PtyTerminal renderer lifecycle (issue #87)', () => {
     expect(mocks.WebglAddon).not.toHaveBeenCalled();
   });
 
+  it('adds and removes a wallpaper without replacing the PTY, websocket or scrollback', async () => {
+    const props = { connectionId: 'live', connectionName: 'Live' };
+    const plain = loadAppearanceSettings();
+    const view = render(<PtyTerminal {...props} appearance={plain} />);
+    await flushFrames(3);
+    const terminal = mocks.terminals[0];
+    const first = mocks.webglInstances[0];
+    view.rerender(<PtyTerminal {...props} appearance={{ ...plain, backgroundImage: 'data:image/png;base64,AAAA' }} />);
+    await flushFrames(2);
+    expect(first.dispose).toHaveBeenCalledOnce();
+    view.rerender(<PtyTerminal {...props} themeKey={1} appearance={plain} />);
+    await flushFrames(2);
+    expect(mocks.terminals).toHaveLength(1);
+    expect(mocks.webSockets).toHaveLength(1);
+    expect(mocks.webglInstances).toHaveLength(2);
+    expect(terminal.reset).not.toHaveBeenCalled();
+    expect(terminal.dispose).not.toHaveBeenCalled();
+  });
+
   it('does not create a WebGL context for a terminal that mounts inactive', async () => {
     render(
       <PtyTerminal

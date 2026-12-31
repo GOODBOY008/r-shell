@@ -158,7 +158,8 @@ export function BuiltinMonitorModules({ connectionId, active, visible, enabled, 
   // Do not paint the previous host's reading while the new effect is starting.
   const visibleOverview = overview.connectionId === connectionId ? overview : createOverviewState(connectionId);
   const [processes, setProcesses] = useState<Process[]>([]);
-  const [processToKill, setProcessToKill] = useState<Process | null>(null);
+  const [processToKill, setProcessToKill] = useState<(Process & { connectionId: string }) | null>(null);
+  if (processToKill && (!processesActive || processToKill.connectionId !== connectionId)) setProcessToKill(null);
   const [processSortBy, setProcessSortBy] = useState<'cpu' | 'mem'>('cpu');
   const [disks, setDisks] = useState<DiskUsage[]>([]);
 
@@ -239,7 +240,7 @@ export function BuiltinMonitorModules({ connectionId, active, visible, enabled, 
 
   // Kill a process
   const handleKillProcess = async (process: Process) => {
-    if (!connectionId) return;
+    if (!connectionId || !processesActive) return;
 
     try {
       const result = await invoke<{
@@ -506,15 +507,18 @@ export function BuiltinMonitorModules({ connectionId, active, visible, enabled, 
               )}
             </div>
             <Card className="rounded-lg shadow-none">
-              <CardContent className="space-y-3 p-3 last:pb-3">
-                <MonitorHistoryChart data={gpuDetection?.available ? gpuHistory : []} series={gpuSeries}
-                  heading={t(selectedGpuIndex === 'all' && detectedGpus.length > 1 ? 'systemMonitor.combinedUsageHistory' : 'systemMonitor.usageHistory')}
-                  label={t('monitor.chartLabel', { name: t('systemMonitor.gpuMonitor') })}
-                  emptyMessage={emptyMessage ?? (gpuDetection !== undefined && !gpuDetection?.available
-                    ? t(gpuDetection ? 'systemMonitor.noGpuDetected' : 'systemMonitor.overview.unavailable')
-                    : chartEmpty(gpuHistory))}
-                  yDomain={PERCENT_DOMAIN} yTicks={PERCENT_TICKS} formatValue={formatPercent} formatTick={formatPercent} />
-                {gpuDetection && !gpuDetection.available && <p className="text-[11px] text-muted-foreground">{t('systemMonitor.supportedGpus')}</p>}
+              <CardContent className={gpuDetection && !gpuDetection.available ? 'px-2 py-1.5 last:pb-1.5' : 'space-y-3 p-3 last:pb-3'}>
+                {gpuDetection && !gpuDetection.available ? (
+                  <p className="text-[11px] leading-4 text-muted-foreground" title={t('systemMonitor.supportedGpus')}>
+                    {emptyMessage ?? t('systemMonitor.noGpuDetected')}
+                  </p>
+                ) : (
+                  <MonitorHistoryChart data={gpuDetection?.available ? gpuHistory : []} series={gpuSeries}
+                    heading={t(selectedGpuIndex === 'all' && detectedGpus.length > 1 ? 'systemMonitor.combinedUsageHistory' : 'systemMonitor.usageHistory')}
+                    label={t('monitor.chartLabel', { name: t('systemMonitor.gpuMonitor') })}
+                    emptyMessage={emptyMessage ?? (gpuDetection === null ? t('systemMonitor.overview.unavailable') : chartEmpty(gpuHistory))}
+                    yDomain={PERCENT_DOMAIN} yTicks={PERCENT_TICKS} formatValue={formatPercent} formatTick={formatPercent} />
+                )}
                 {gpuDetection?.available && (selectedGpuIndex === 'all' ? (
                   <div className="space-y-2">
                     {gpuStats.map(gpu => {
@@ -737,7 +741,8 @@ export function BuiltinMonitorModules({ connectionId, active, visible, enabled, 
                             variant="ghost"
                             size="icon"
                             className="h-6 w-6"
-                            onClick={() => setProcessToKill(process)}
+                            disabled={!connectionId || !processesActive}
+                            onClick={() => { if (connectionId) setProcessToKill({ ...process, connectionId }); }}
                             title={t('systemMonitor.killProcess')}
                           >
                             <X className="h-3 w-3" />

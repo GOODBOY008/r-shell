@@ -36,6 +36,19 @@ export interface HealthCheckedTab {
   connectionStatus: 'connected' | 'connecting' | 'disconnected' | 'pending';
 }
 
+/** The editor polls the file transport independently. A missing PTY does
+ * not preclude an editor from saving through its retained connection. */
+export function sessionStatusForDisplay(
+  tab: Pick<TerminalTab, 'tabType' | 'editorConnectionId' | 'connectionStatus'> | null | undefined,
+  owner: { connectionId: string; status: TerminalTab['connectionStatus'] },
+) {
+  if (owner.status === 'disconnected' && tab?.tabType === 'editor'
+    && tab.editorConnectionId === owner.connectionId && tab.connectionStatus === 'connected') {
+    return 'files-only' as const;
+  }
+  return owner.status;
+}
+
 /** Only SSH terminal tabs have a PTY pipeline to health-check. Desktop
  *  protocols (RDP/VNC) are excluded here even though their tabs may be
  *  terminal-typed, so the check is explicit rather than "anything that isn't

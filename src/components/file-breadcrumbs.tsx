@@ -46,8 +46,19 @@ export function FileBreadcrumbs({ segments, onNavigate, onEdit }: {
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="max-w-[min(24rem,80vw)] font-mono text-xs" onClick={e => e.stopPropagation()}>
             {collapsed.map(item => (
-              <DropdownMenuItem key={item.path} title={item.path} onSelect={() => onNavigate(item.path)}>
-                <span dir="ltr" className="truncate">{item.path}</span>
+              <DropdownMenuItem
+                key={item.path}
+                title={item.path}
+                aria-label={item.path}
+                textValue={item.label}
+                onSelect={() => onNavigate(item.path)}
+              >
+                {/* Truncate the shared prefix first. Keep the final separator
+                    with the directory name, including backslashes on Windows. */}
+                <span dir="ltr" className="flex w-full min-w-0 items-baseline">
+                  <span className="truncate text-muted-foreground">{item.path.slice(0, -item.label.length - 1)}</span>
+                  <span className="max-w-[75%] shrink-0 truncate font-medium">{item.path.slice(-item.label.length - 1)}</span>
+                </span>
               </DropdownMenuItem>
             ))}
           </DropdownMenuContent>

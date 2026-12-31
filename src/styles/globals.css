@@ -77,6 +77,7 @@
   --chart-3: #c99036;
   --chart-4: #c46379;
   --chart-5: #8373be;
+  --chart-6: #097989;
 
   /* Sidebar */
   --sidebar: #f0f2f5;
@@ -166,6 +167,7 @@
   --chart-3: #fbbf24;
   --chart-4: #df91a5;
   --chart-5: #b4a2de;
+  --chart-6: #60d6e4;
 
   /* Sidebar */
   --sidebar: #1a1d21;
@@ -379,17 +381,6 @@ html {
 
 /* Workspace surfaces use container queries because panels can be resized. */
 .workspace-home { container-type: inline-size; }
-.workspace-home-inner { max-width: 1120px; margin-inline: auto; padding: 36px 32px 24px; }
-.workspace-home-columns { display: grid; grid-template-columns: minmax(0, 1fr); gap: 28px; }
-.workspace-home-heading { font-size: clamp(28px, 4.5cqi, 44px); line-height: 1.15; letter-spacing: -0.045em; }
-@container (min-width: 760px) {
-  .workspace-home-inner { padding: 48px 48px 28px; }
-  .workspace-home-columns { grid-template-columns: minmax(0, 1fr) 250px; gap: 36px; }
-}
-@container (max-width: 480px) {
-  .workspace-home-inner { padding: 24px 20px; }
-  .workspace-recent-time { display: none; }
-}
 
 /*
   App-wide wallpaper: the shell sets data-wallpaper when a background image is

@@ -1,3 +1,4 @@
+import { terminalDisplayFont } from '@/lib/font-families';
 import { lazy, Suspense, useId, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CheckCircle2, FileCode2, Terminal } from 'lucide-react';
@@ -123,15 +124,17 @@ export function TerminalPreview({ appearance }: { appearance: TerminalAppearance
         />}
         <div className="relative overflow-x-auto p-3" style={{
           opacity: appearance.allowTransparency ? appearance.opacity / 100 : 1,
+          backgroundColor: image ? 'transparent' : colors.background,
           color: colors.foreground,
-          fontFamily: appearance.fontFamily,
+          fontFamily: terminalDisplayFont(appearance.fontFamily),
           fontSize: appearance.fontSize,
           letterSpacing: appearance.letterSpacing,
           lineHeight: appearance.lineHeight,
         }}>
-          <div className="pointer-events-none absolute inset-0" style={{ background: colors.background, opacity: image ? 0.85 : 1 }} />
+          {image && <div aria-hidden="true" className="pointer-events-none absolute inset-0"
+            style={{ backgroundColor: colors.background, opacity: 0.85 }} />}
           <div className="relative whitespace-pre-wrap break-all">
-            <div><span style={{ color: colors.green }}>user@host</span><span style={{ color: colors.blue }}> ~/srv</span> $ ls -la</div>
+            <div><span style={{ color: colors.green }}>user@host</span><span style={{ color: colors.blue }}> ~/srv</span> <span>$ ls -la</span></div>
             <div><span style={{ color: colors.yellow }}>drwxr-xr-x</span>  conf.d/</div>
             <div><span style={{ color: colors.cyan }}>-rw-r--r--</span>  gateway.yaml</div>
             <div><span style={{ color: colors.green }}>user@host</span> $ <span
@@ -172,7 +175,7 @@ export function AppearancePreview({ section, appearance, config, onEditorTheme }
         </div>
       )}
       <div className="text-xs text-muted-foreground" dir="ltr">
-        <bdi>{(section === 'editor' ? config : appearance).fontFamily.split(',')[0].replace(/["']/g, '')}</bdi>
+        <bdi>{(section === 'editor' ? config.fontFamily : terminalDisplayFont(appearance.fontFamily)).split(',')[0].replace(/["']/g, '')}</bdi>
         {' · '}{section === 'editor' ? config.fontSize : appearance.fontSize} px
         {section !== 'editor' && ` · ${appearance.lineHeight}×`}
       </div>

@@ -840,7 +840,7 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
             </Button>}
           </div>
           {transferTarget && <p className="file-pane-destination flex items-baseline gap-2 text-xs text-muted-foreground">
-            <span className="shrink-0">{t('filePanel.destination')}</span><span className="min-w-0 break-all"><span>{transferTarget.label}</span> · <span className="font-mono text-foreground">{transferTarget.path ?? '—'}</span></span>
+            <span className="shrink-0">{t('filePanel.destination')}</span><span title={transferTarget.path} className="min-w-0 break-all"><span>{transferTarget.label}</span> · <span className="font-mono text-foreground">{transferTarget.path ?? '—'}</span></span>
           </p>}
           {transferTarget && selectionUnsupported && <p className="text-xs text-muted-foreground">{t('fileBrowser.directorySelectionHint')}</p>}
         </div>

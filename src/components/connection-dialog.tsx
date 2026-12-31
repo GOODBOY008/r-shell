@@ -57,7 +57,10 @@ import {
 } from '@/lib/protocol-config';
 import { normalizeRdpScalingPreference, type DesktopScalingMode, type RdpScalingPreference } from '@/lib/desktop-utils';
 
+import type { SshDraft } from '@/lib/quick-connect';
+
 interface ConnectionDialogProps {
+  sshDraft?: SshDraft;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onConnect: (config: ConnectionConfig, typed?: OpenSecretsOptions) => void;
@@ -329,8 +332,8 @@ export function ConnectionDialog(props: ConnectionDialogProps) {
   return <SessionConnectionDialog key={draft.revision} {...props} initialFolder={folder} />;
 }
 
-function loadSessionDraft(editingConnection?: ConnectionConfig | null, initialFolder?: string) {
-  const prefilledProtocol = editingConnection ? 'SSH' : getDefaultProtocolSetting();
+function loadSessionDraft(editingConnection?: ConnectionConfig | null, initialFolder?: string, sshDraft?: SshDraft) {
+  const prefilledProtocol = editingConnection || sshDraft ? 'SSH' : getDefaultProtocolSetting();
   const defaultConfig: ConnectionConfig = {
     name: '',
     protocol: prefilledProtocol,
@@ -371,7 +374,8 @@ function loadSessionDraft(editingConnection?: ConnectionConfig | null, initialFo
   const folders = ConnectionStorageManager.getValidFolders();
   const owner = !editingConnection && initialFolder && folders.find(f => f.path === initialFolder);
   const saved = editingConnection && savedSecretsSource(editingConnection);
-  const formConfig = editingConnection ? mergeWithDefaults(defaultConfig, editingConnection) : defaultConfig;
+  const formConfig = editingConnection ? mergeWithDefaults(defaultConfig, editingConnection) : sshDraft
+    ? { ...defaultConfig, ...sshDraft, name: sshDraft.host } : defaultConfig;
   const latest = editingConnection?.id ? ConnectionStorageManager.getConnection(editingConnection.id) : undefined;
   let savedTmuxRoute: string | undefined;
   if (editingConnection) {
@@ -407,7 +411,7 @@ function loadSessionDraft(editingConnection?: ConnectionConfig | null, initialFo
     availableFolders: folders.map(f => f.path).sort(),
     suggestion: owner ? folderSuggestion(owner.id) : undefined,
     displayValues: {
-      port: editingConnection?.port ?? defaultPortInput(formConfig.protocol),
+      port: editingConnection?.port ?? sshDraft?.port ?? defaultPortInput(formConfig.protocol),
       baudRate: editingConnection?.baudRate ?? DEFAULT_BAUD_RATE,
       proxyPort: editingConnection?.proxyPort ?? 8080,
       tunnelPort: editingConnection?.tunnelPort ?? 22,
@@ -426,9 +430,10 @@ function SessionConnectionDialog({
   onOpenWeb,
   editingConnection,
   pendingLogin = false,
-  initialFolder
+  initialFolder,
+  sshDraft,
 }: ConnectionDialogProps) {
-  const [initial] = useState(() => loadSessionDraft(editingConnection, initialFolder));
+  const [initial] = useState(() => loadSessionDraft(editingConnection, initialFolder, sshDraft));
   const { defaultConfig, savedTmuxRoute, availableFolders } = initial;
   const [webMode, setWebMode] = useState(false);
   const [formConfig, setConfig] = useState(initial.formConfig);
@@ -788,8 +793,8 @@ function SessionConnectionDialog({
     return true;
   }
 
-  const handleConnect = async () => {
-    if (isConnecting || !canSubmit) {
+  const handleConnect = async (saveOnly = false) => {
+    if (isConnecting || !canSubmit || (saveOnly && (!saveAsConnection || editingConnection))) {
       return;
     }
 
@@ -799,12 +804,19 @@ function SessionConnectionDialog({
     const connectionId = editingConnection?.id || crypto.randomUUID();
     connectionIdRef.current = connectionId;
 
+    // A saved draft is not a successful login. Keep it out of the recent list.
+    const persistNew = (profile: Parameters<typeof ConnectionStorageManager.saveConnection>[0]) => {
+      if (saveOnly) return ConnectionStorageManager.saveConnection(profile).id;
+      ConnectionStorageManager.saveConnectionWithId(connectionId, profile);
+      return connectionId;
+    };
+
     if (streamProfile) {
       try {
         if (saveAsConnection) {
-          ConnectionStorageManager.saveConnectionWithId(connectionId, { ...streamProfile, folder: connectionFolder });
+          persistNew({ ...streamProfile, folder: connectionFolder });
         }
-        onConnect({ ...streamProfile, id: connectionId });
+        if (!saveOnly) onConnect({ ...streamProfile, id: connectionId });
         onOpenChange(false);
       } finally {
         resetConnectionState();
@@ -823,11 +835,11 @@ function SessionConnectionDialog({
       resetConnectionState();
       return;
     }
-    if (!validateVncLogin(true)) {
+    if (!validateVncLogin(!saveOnly)) {
       resetConnectionState();
       return;
     }
-    if (config.protocol !== 'SSH' && config.askForPassword && !config.password) {
+    if (!saveOnly && config.protocol !== 'SSH' && config.askForPassword && !config.password) {
       notify.error(t('connectionDialog.toast.passwordRequired'), {
         description: t('connectionDialog.toast.passwordRequiredDesc'),
       });
@@ -863,32 +875,33 @@ function SessionConnectionDialog({
       ),
     };
     if (config.protocol !== 'SSH') {
-      try {
-        await openConnectionSecrets(connectConfig as unknown as Record<string, unknown>);
-      } catch {
-        notify.error(t('sharedCredentials.unavailable'));
-        resetConnectionState();
-        return;
-      }
-      for (const field of CONNECT_SECRET_FIELDS) {
-        if (field === 'password' && (targetCredential || config.askForPassword)) continue;
-        if (connectConfig[field] === '' && keptSecret(field)) {
-          try {
-            connectConfig[field] = await openSecret(keptSecret(field));
-          } catch (error) {
-            // Decrypt failed (keychain hiccup etc.) — leave blank; auth will
-            // fail with a clear error rather than a wrong password.
-            console.error(`[Credential] Failed to decrypt ${field} for connect:`, error);
+      if (!saveOnly) {
+        try {
+          await openConnectionSecrets(connectConfig as unknown as Record<string, unknown>);
+        } catch {
+          notify.error(t('sharedCredentials.unavailable'));
+          resetConnectionState();
+          return;
+        }
+        for (const field of CONNECT_SECRET_FIELDS) {
+          if (field === 'password' && (targetCredential || config.askForPassword)) continue;
+          if (connectConfig[field] === '' && keptSecret(field)) {
+            try {
+              connectConfig[field] = await openSecret(keptSecret(field));
+            } catch (error) {
+              // Decrypt failed (keychain hiccup etc.) — leave blank; auth will
+              // fail with a clear error rather than a wrong password.
+              console.error(`[Credential] Failed to decrypt ${field} for connect:`, error);
+            }
           }
         }
-      }
 
-      if (mac && !validMacLogin(connectConfig)) {
-        notify.error(t('connectionDialog.vnc.macosCredentials'));
-        resetConnectionState();
-        return;
+        if (mac && !validMacLogin(connectConfig)) {
+          notify.error(t('connectionDialog.vnc.macosCredentials'));
+          resetConnectionState();
+          return;
+        }
       }
-
       if (connectionIdRef.current !== connectionId) return;
       try {
         // Save connection if requested
@@ -937,7 +950,7 @@ function SessionConnectionDialog({
             lastConnected: new Date().toISOString(),
           });
         } else if (saveAsConnection) {
-          ConnectionStorageManager.saveConnectionWithId(connectionId, {
+          persistNew({
             name: config.name,
             host: config.host,
             port: config.port || getDefaultPort(config.protocol),
@@ -983,7 +996,7 @@ function SessionConnectionDialog({
         }
 
         // Delegate actual connection to App.tsx handler
-        onConnect({ ...connectConfig, id: connectionId });
+        if (!saveOnly) onConnect({ ...connectConfig, id: connectionId });
         onOpenChange(false);
 
         if (!editingConnection) {
@@ -995,6 +1008,7 @@ function SessionConnectionDialog({
       return;
     }
 
+    let profileId = connectionId;
     // Save connection config FIRST (consistent with SFTP/FTP/Desktop),
     // so the config is preserved even if the remote server is temporarily unreachable.
     if (editingConnection?.id) {
@@ -1040,7 +1054,7 @@ function SessionConnectionDialog({
         lastConnected: new Date().toISOString(),
       });
     } else if (saveAsConnection) {
-      ConnectionStorageManager.saveConnectionWithId(connectionId, {
+      profileId = persistNew({
         name: config.name,
         host: config.host,
         port: config.port || 22,
@@ -1077,7 +1091,7 @@ function SessionConnectionDialog({
       });
     }
 
-    if (!saveTmuxEdit(connectionId)) {
+    if (!saveTmuxEdit(profileId) || saveOnly) {
       // The new profile was already saved. Retrying here would duplicate it.
       if (!editingConnection) onOpenChange(false);
       resetConnectionState();
@@ -1356,7 +1370,7 @@ function SessionConnectionDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="inset-0! m-auto! translate-x-0! translate-y-0! w-[min(900px,calc(100vw-2rem))] max-w-none h-[min(720px,calc(100dvh-2rem))] flex flex-col overflow-hidden p-0 gap-0">
+      <DialogContent className="session-dialog inset-0! m-auto! translate-x-0! translate-y-0! w-[min(900px,calc(100vw-2rem))] max-w-none h-[min(720px,calc(100dvh-2rem))] flex flex-col overflow-hidden p-0 gap-0">
         <DialogHeader className="px-6 py-5 pr-14 border-b border-border bg-sidebar/50">
           <div className="flex items-start gap-3">
             <div className="p-2 bg-primary/10 rounded-lg">
@@ -1371,7 +1385,7 @@ function SessionConnectionDialog({
           </div>
         </DialogHeader>
 
-        <Tabs defaultValue={editingConnection?.askForPassword && !isStreamProtocol(editingConnection.protocol) ? 'authentication' : 'connection'} className="min-h-0 flex-1 flex flex-col overflow-hidden">
+        <Tabs defaultValue={editingConnection?.askForPassword && !isStreamProtocol(editingConnection.protocol) ? 'authentication' : 'connection'} className="session-sections min-h-0 flex-1 flex flex-col overflow-hidden">
           <TabsList className="w-full shrink-0 justify-start rounded-none border-b border-border bg-sidebar/30 h-auto p-0 px-4 overflow-x-auto">
             {CONNECTION_TABS.map(({ value, label, icon: Icon }) => {
               if (value !== 'connection' && (stream || !protocolSupported)) return null;
@@ -2418,9 +2432,13 @@ function SessionConnectionDialog({
                   {t(!stream && pendingLogin && (config.askForPassword || config.protocol === 'SSH' || isDesktopProtocol(config.protocol)) ? 'connectionDialog.button.connect' : 'connectionDialog.button.save')}
                 </Button>
               ) : (
-                <Button onClick={handleConnect} disabled={!canSubmit || isConnecting} className="min-w-[140px]">
-                  {isConnecting ? t('connectionDialog.button.connecting') : t('connectionDialog.button.connect')}
-                </Button>
+                <>
+                  {saveAsConnection && <Button variant="outline" onClick={() => void handleConnect(true)}
+                    disabled={!canSubmit || isConnecting}>{t('workbench.saveOnly')}</Button>}
+                  <Button onClick={() => void handleConnect()} disabled={!canSubmit || isConnecting} className="min-w-[140px]">
+                    {isConnecting ? t('connectionDialog.button.connecting') : t('connectionDialog.button.connect')}
+                  </Button>
+                </>
               )}
             </div>
           </div>

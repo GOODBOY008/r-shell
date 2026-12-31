@@ -101,7 +101,7 @@ function TerminalTabContent({ tab, themeKey, appearance }: {
   const { t } = useTranslation();
   const { state, dispatch } = useTerminalGroups();
   const editorTabs = useEditorTabs();
-  const { onReconnectTab, onDetachTab, onCloseTab, failedPendingTabIds, sshLogin } = useTerminalCallbacks();
+  const { onReconnectTab, onDetachTab, onCloseTab, onShowFiles, failedPendingTabIds, sshLogin } = useTerminalCallbacks();
   const login = sshLogin?.displays.get(tab.id);
   const savedConnectionId = tab.originalConnectionId || tab.id;
   const groupId = state.tabToGroupMap[tab.id];
@@ -246,6 +246,14 @@ function TerminalTabContent({ tab, themeKey, appearance }: {
       />
     );
   } else if (tab.tabType === 'editor' && tab.editorFilePath && tab.editorConnectionId) {
+    const ownerId = tab.editorConnectionId;
+    const sourcePath = tab.editorFilePath;
+    const ownerGroup = state.tabToGroupMap[ownerId];
+    const owner = state.groups[ownerGroup]?.tabs.find(item => item.id === ownerId);
+    const activateOwner = () => {
+      dispatch({ type: 'ACTIVATE_GROUP', groupId: ownerGroup });
+      dispatch({ type: 'ACTIVATE_TAB', groupId: ownerGroup, tabId: ownerId });
+    };
     content = (
       <Suspense
         fallback={
@@ -260,11 +268,10 @@ function TerminalTabContent({ tab, themeKey, appearance }: {
           isActive={isActive}
           host={tab.host}
           onClose={onCloseTab ? () => onCloseTab(tab.id) : undefined}
-          onBackToTerminal={tab.editorConnectionId && state.tabToGroupMap[tab.editorConnectionId] ? () => {
-            const ownerId = tab.editorConnectionId!;
-            const ownerGroup = state.tabToGroupMap[ownerId];
-            dispatch({ type: 'ACTIVATE_GROUP', groupId: ownerGroup });
-            dispatch({ type: 'ACTIVATE_TAB', groupId: ownerGroup, tabId: ownerId });
+          onBackToTerminal={owner ? activateOwner : undefined}
+          onBackToFiles={owner?.protocol === 'SSH' && !owner.terminalOnly && onShowFiles ? () => {
+            activateOwner();
+            onShowFiles(ownerId, sourcePath);
           } : undefined}
           connectionId={tab.editorConnectionId}
           filePath={tab.editorFilePath}
