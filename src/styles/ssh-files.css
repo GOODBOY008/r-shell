@@ -118,6 +118,14 @@
   overflow: hidden;
   pointer-events: none;
 }
+/* Base tree density on the resizable pane, independently of the terminal width. */
+.ssh-files #ssh-dir-tree { container: ssh-tree / inline-size; }
+@container ssh-tree (max-width: 160px) {
+  .ssh-files [role="tree"] { padding-inline: 2px; }
+  .ssh-files [role="tree"] > [role="none"] { min-width: 96px; }
+  .ssh-files [role="treeitem"] button:has(.lucide-folder) { padding-inline-end: 2px; }
+  .ssh-files [role="treeitem"] .lucide-folder { display: none; }
+}
 @container ssh-files (min-width: 960px) {
   .ssh-tool-label { display: inline-block; max-width: 86px; overflow: hidden; text-overflow: ellipsis; }
   .ssh-file-tools > button:has(.ssh-tool-label) { background: var(--muted); border-color: var(--border); padding-inline: 6px; }
