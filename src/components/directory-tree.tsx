@@ -218,7 +218,18 @@ export function DirectoryTree({
   }, [refreshPaths, loadChildren]);
 
   useEffect(() => {
-    for (const path of ancestorPaths(currentPath)) void loadChildren(path);
+    // list_files opens a new SSH channel. A direct jump into a deep path
+    // must leave capacity for the terminal, monitoring and file operations.
+    const parents = ancestorPaths(currentPath);
+    let cancelled = false;
+    const batchSize = 2;
+    async function loadParents() {
+      for (let i = 0; !cancelled && i < parents.length; i += batchSize) {
+        await Promise.all(parents.slice(i, i + batchSize).map(path => loadChildren(path)));
+      }
+    }
+    void loadParents();
+    return () => { cancelled = true; };
   }, [currentPath, loadChildren]);
 
   const { visibleRows, maxDepth } = useMemo(() => {

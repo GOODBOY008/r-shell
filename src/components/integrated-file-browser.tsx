@@ -642,18 +642,13 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
   /** SSH-specific directory loader for the DirectoryTree component. */
   const loadSSHDirectories = useCallback(async (path: string): Promise<string[]> => {
     if (!connectionId || !isConnected) return [];
-    try {
-      const entries = await invoke<Array<{ name: string; file_type: 'File' | 'Directory' | 'Symlink' }>>(
-        'list_files',
-        { connectionId, path },
-      );
-      // Backend already filters `.`/`..` and returns structured types.
-      return entries
-        .filter((e) => e.file_type === 'Directory')
-        .map((e) => e.name);
-    } catch {
-      return [];
-    }
+    // Let the tree report failures and keep the branch retryable. Only a
+    // successful listing can establish that a directory has no children.
+    const entries = await invoke<Array<{ name: string; file_type: 'File' | 'Directory' | 'Symlink' }>>(
+      'list_files',
+      { connectionId, path },
+    );
+    return entries.filter(entry => entry.file_type === 'Directory').map(entry => entry.name);
   }, [connectionId, isConnected]);
 
   // Stable callbacks for DirectoryTree to persist its state per connection.
