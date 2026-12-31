@@ -335,7 +335,7 @@ function AppContent() {
     toggleLeftSidebar,
     toggleRightSidebar,
     toggleBottomPanel,
-    toggleZenMode: toggleZenLayout,
+    toggleZenMode,
     setLeftSidebarSize,
     setRightSidebarSize,
     setBottomPanelSize,
@@ -351,19 +351,21 @@ function AppContent() {
   const mainMinSize = 30 / workspaceFraction;
   const rightSizeInGroup = Math.min(100 - mainMinSize, Math.max(layout.rightSidebarSize, rightSidebarMinSize) / workspaceFraction);
 
-  const toggleZenMode = useCallback(() => {
-    toggleZenLayout();
-    if (!layout.zenMode || !layout.beforeZen?.leftSidebarVisible || !layout.beforeZen.rightSidebarVisible) return;
+  // On the first exit from Zen the inner group can briefly span the
+  // entire window. Restore the saved share after navigation takes its
+  // space. Never feed a size back while dragging a separator.
+  const wasZen = useRef(layout.zenMode);
+  useEffect(() => {
+    const leavingZen = wasZen.current && !layout.zenMode;
+    wasZen.current = layout.zenMode;
+    if (!leavingZen || !layout.leftSidebarVisible || !layout.rightSidebarVisible) return;
 
-    // When both sidebars remount, the nested group may initially span the
-    // whole window. Reapply the saved fraction after navigation takes its
-    // share, before an oversized pixel width can become the next default.
     const saved = layout.rightSidebarSize;
     requestAnimationFrame(() => {
       const left = leftSidebarRef.current?.getSize().asPercentage;
       if (left !== undefined && left < 100) rightSidebarRef.current?.resize(`${saved * 100 / (100 - left)}%`);
     });
-  }, [layout.zenMode, layout.beforeZen, layout.rightSidebarSize, toggleZenLayout]);
+  }, [layout.zenMode, layout.leftSidebarVisible, layout.rightSidebarVisible, layout.rightSidebarSize]);
 
   // For drag-driven changes react-resizable-panels v4 defers `onLayout` until
   // the pointer is released (it also fires on mount and on constraint changes,
