@@ -814,18 +814,31 @@ impl ConnectionManager {
     /// Snapshot of each subsystem's state for a connection. Locks are taken
     /// sequentially (never nested) and unknown ids simply report all-false.
     pub async fn session_health(&self, connection_id: &str) -> SessionHealth {
-        let ssh_connected = self.connections.read().await.contains_key(connection_id);
-        let file_connected = ssh_connected
-            || self
+        let ssh = self.get_connection(connection_id).await;
+        let ssh_connected = ssh.is_some();
+        // The PTY may have closed while a shared file transport still works.
+        // Conversely a closed transport can remain in the map until reconnect.
+        // Never queue a health check behind an in-flight transport operation.
+        let file_connected = if let Some(client) = ssh {
+            client.try_read().map_or(true, |client| {
+                client
+                    .command_session()
+                    .is_ok_and(|session| !session.is_closed())
+            })
+        } else {
+            let sftp_connected = self
                 .sftp_connections
                 .read()
                 .await
-                .contains_key(connection_id)
-            || self
-                .ftp_connections
-                .read()
-                .await
-                .contains_key(connection_id);
+                .get(connection_id)
+                .is_some_and(StandaloneSftpClient::is_connected);
+            sftp_connected
+                || self
+                    .ftp_connections
+                    .read()
+                    .await
+                    .contains_key(connection_id)
+        };
         let has_pty = self
             .pty_sessions
             .read()
@@ -1675,6 +1688,7 @@ mod tests {
         // Unknown connection: everything false / None.
         let h = mgr.session_health("ghost").await;
         assert!(!h.ssh_connected);
+        assert!(!h.file_connected);
         assert!(!h.has_pty);
         assert!(!h.detached);
         assert_eq!(h.pty_generation, None);
@@ -1691,6 +1705,8 @@ mod tests {
         }
         let h = mgr.session_health("c-1").await;
         assert!(h.ssh_connected);
+        // A registered client with no live handle cannot save a file.
+        assert!(!h.file_connected);
         assert!(!h.has_pty);
         assert!(!h.detached);
         assert_eq!(h.pty_generation, Some(7));
