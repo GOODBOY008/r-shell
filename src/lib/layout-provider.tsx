@@ -32,7 +32,7 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const toggleZenMode = useCallback(() => {
-    setLayout(LayoutManager.toggleZen);
+    setLayout(prev => LayoutManager.toggleZen(prev));
   }, []);
 
   const setLeftSidebarSize = useCallback((size: number) => {
