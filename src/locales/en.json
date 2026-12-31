@@ -834,6 +834,11 @@
         "reserved": "{{chord}} is reserved for the system or text editing.",
         "invalid": "Use modifiers with a key, or a function key (F1–F24)."
       }
+    },
+    "appearance": {
+      "mapping": "Light mode uses the light variants of VS Code Dark and Solarized Dark.",
+      "independent": "Choose a terminal palette independently of the editor theme.",
+      "preview": "Live preview"
     }
   },
   "welcome": {
@@ -1105,7 +1110,15 @@
       "uploadFolder": "Upload folder",
       "download": "Download",
       "delete": "Delete",
-      "syncDirectories": "Sync Directories"
+      "syncDirectories": "Sync Directories",
+      "tree": "Directory tree",
+      "ancestors": "Parent folders",
+      "follow": "Follow",
+      "pathFailed": "Could not open {{path}} · {{error}}",
+      "resetHeight": "Double-click to reset panel height",
+      "raise": "Raise panel",
+      "restoreHeight": "Restore height",
+      "hide": "Hide file browser"
     },
     "selected": "{{count}} selected",
     "loading": "Loading…",

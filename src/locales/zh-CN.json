@@ -833,6 +833,11 @@
         "reserved": "{{chord}} 保留给系统或文本编辑。",
         "invalid": "请使用修饰键加按键，或功能键（F1–F24）。"
       }
+    },
+    "appearance": {
+      "mapping": "浅色界面会将 VS Code Dark 和 Solarized Dark 自动切换为对应的浅色版。",
+      "independent": "终端配色和编辑器主题可以分别设置。",
+      "preview": "实时预览"
     }
   },
   "welcome": {
@@ -1103,7 +1108,15 @@
       "uploadFolder": "上传文件夹",
       "download": "下载",
       "delete": "删除",
-      "syncDirectories": "同步目录"
+      "syncDirectories": "同步目录",
+      "tree": "目录树",
+      "ancestors": "上级目录列表",
+      "follow": "跟随终端",
+      "pathFailed": "无法打开 {{path}} · {{error}}",
+      "resetHeight": "双击恢复文件区默认高度",
+      "raise": "加高文件区",
+      "restoreHeight": "还原高度",
+      "hide": "隐藏文件浏览器"
     },
     "selected": "已选择 {{count}} 项",
     "loading": "加载中…",

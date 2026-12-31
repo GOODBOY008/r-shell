@@ -840,6 +840,11 @@
         "reserved": "{{chord}} jest zarezerwowany dla systemu lub edycji tekstu.",
         "invalid": "Użyj klawisza z modyfikatorem lub klawisza funkcyjnego (F1–F24)."
       }
+    },
+    "appearance": {
+      "mapping": "Jasny interfejs używa jasnych odmian VS Code Dark i Solarized Dark.",
+      "independent": "Paleta terminala jest niezależna od motywu edytora.",
+      "preview": "Podgląd na żywo"
     }
   },
   "welcome": {
@@ -1129,7 +1134,15 @@
       "uploadFolder": "Wyślij folder",
       "download": "Pobierz",
       "delete": "Usuń",
-      "syncDirectories": "Synchronizuj katalogi"
+      "syncDirectories": "Synchronizuj katalogi",
+      "tree": "Drzewo katalogów",
+      "ancestors": "Foldery nadrzędne",
+      "follow": "Śledź",
+      "pathFailed": "Nie można otworzyć {{path}} · {{error}}",
+      "resetHeight": "Kliknij dwukrotnie, aby przywrócić wysokość panelu",
+      "raise": "Powiększ panel",
+      "restoreHeight": "Przywróć wysokość",
+      "hide": "Ukryj przeglądarkę plików"
     },
     "selected": "Zaznaczono: {{count}}",
     "loading": "Ładowanie…",

@@ -26,7 +26,7 @@ interface SystemMonitorProps {
   visible?: boolean;
   onColumnsChange?: (columns: MonitorColumns) => void;
 }
-const TOOLBAR_BUTTON_CLASS = 'h-auto min-h-7 max-w-full whitespace-normal px-2 py-1 text-xs';
+const TOOLBAR_BUTTON_CLASS = 'h-auto min-h-6 max-w-full whitespace-normal border-border bg-muted px-1.5 py-1 text-[11px] leading-3.5';
 
 const TITLES = {
   overview: 'systemMonitor.systemOverview', gpu: 'systemMonitor.gpuMonitor', processes: 'systemMonitor.runningProcesses',
@@ -132,11 +132,11 @@ function MonitorDashboard({
       {action === 'add' && <DropdownMenuItem onSelect={() => setDockerDialog(true)}>{t('monitor.docker.title')}</DropdownMenuItem>}
     </DropdownMenuContent>
   </DropdownMenu>;
-  return <div className="@container/monitor h-full min-h-0 min-w-0 flex flex-col">
+  return <div className="monitor-panel @container/monitor h-full min-h-0 min-w-0 flex flex-col">
     <Activity mode={viewMode}>
-      <div className="shrink-0 mb-2 space-y-1">
+      <div className="shrink-0 mb-1.5 border-b pb-1.5 space-y-1">
         <div className="flex flex-wrap items-center justify-between gap-1">
-          <span className="text-[11px] text-muted-foreground" role="status">{scopeLabel}</span>
+          <span className="truncate text-[11px] text-muted-foreground" title={scopeLabel} role="status">{scopeLabel}</span>
           <div className="flex min-w-0 flex-wrap gap-1">
             {scopeMenu('add')}
             {!editing && scopeMenu('layout')}

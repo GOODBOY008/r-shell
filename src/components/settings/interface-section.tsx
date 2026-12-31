@@ -84,7 +84,7 @@ export function InterfaceSection({
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4 px-4 last:pb-4">
-        {show('settings.interface.appTheme', 'theme dark light auto appearance') && (
+        {searching && show('settings.interface.appTheme', 'theme dark light auto appearance') && (
           <div className="space-y-2">
             <Label>{t('settings.interface.appTheme')}</Label>
             <Select value={theme} onValueChange={onThemeChange}>
@@ -100,7 +100,7 @@ export function InterfaceSection({
           </div>
         )}
 
-        <Separator />
+        {searching && <Separator />}
 
         {showListFont && (
           <div className="space-y-2">

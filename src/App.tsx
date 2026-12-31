@@ -107,6 +107,8 @@ import {
 } from './lib/restore-timing';
 import { isRestoreSessionsOnStartupEnabled } from './lib/startup-restore';
 
+import { FILE_PANEL } from '@/lib/layout-config';
+import { pruneFileSessions } from '@/lib/file-browser-session';
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from './components/ui/resizable';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './components/ui/tabs';
 
@@ -358,6 +360,19 @@ function AppContent() {
     if (next['right-sidebar'] !== undefined) setRightSidebarSize(next['right-sidebar'] * workspaceFraction);
   }, [setRightSidebarSize, workspaceFraction]);
 
+  const filePanelRef = useRef<PanelImperativeHandle | null>(null);
+  const previousFileSize = useRef<number>(FILE_PANEL.initial);
+  const toggleFilePanelHeight = () => {
+    const panel = filePanelRef.current;
+    if (!panel) return;
+    const size = panel.getSize().asPercentage;
+    if (size >= FILE_PANEL.max - 0.1) {
+      panel.resize(`${previousFileSize.current}%`);
+    } else {
+      previousFileSize.current = size;
+      panel.resize(`${FILE_PANEL.max}%`);
+    }
+  };
   const handleVerticalLayout = useCallback((next: Record<string, number>) => {
     if (next['file-browser'] !== undefined) setBottomPanelSize(next['file-browser']);
   }, [setBottomPanelSize]);
@@ -366,6 +381,10 @@ function AppContent() {
   const allTabs = useMemo(() => {
     return Object.values(state.groups).flatMap(g => g.tabs);
   }, [state.groups]);
+
+  useEffect(() => {
+    pruneFileSessions(new Set(allTabs.map(tab => tab.id)));
+  }, [allTabs]);
 
   // Forwarding runs belong to terminal sessions. An editor can also point
   // at a duplicate session, whose saved connection ID differs from its tab ID.
@@ -2259,6 +2278,7 @@ function AppContent() {
   // Keep the file list available while editing so users can open the next file.
   const hideExtraPanels = activeSshTab?.connectionStatus === 'pending' || activeSshTab?.terminalOnly || activeTab?.tabType === 'local-terminal' || isFileBrowserTab || isDesktopTab || activeTab?.tabType === 'dashboard'
     || isStreamProtocol(activeConnection?.protocol) || activeConnection?.protocol === 'SFTP' || activeConnection?.protocol === 'FTP';
+  const showFilePanel = layout.bottomPanelVisible && !hideExtraPanels && !!activeConnection;
   const showRightSidebar = layout.rightSidebarVisible && hasAnyTabs && !hideExtraPanels;
 
   return (
@@ -2406,7 +2426,7 @@ function AppContent() {
                     ) : (
                       <ResizablePanelGroup direction="vertical" className="flex-1" onLayout={handleVerticalLayout}>
                         {/* Terminal Grid Panel */}
-                        <ResizablePanel id="terminal-grid" order={1} defaultSize={layout.bottomPanelVisible ? 70 : 100} minSize={30}>
+                        <ResizablePanel id="terminal-grid" order={1} defaultSize={showFilePanel ? 100 - layout.bottomPanelSize : 100} minSize={30}>
                           <TerminalCallbacksProvider value={{
                             onDuplicateTab: handleDuplicateTab,
                             onNewTab: handleNewTab,
@@ -2428,28 +2448,34 @@ function AppContent() {
                           </TerminalCallbacksProvider>
                         </ResizablePanel>
 
-                        {layout.bottomPanelVisible && !hideExtraPanels && activeConnection && (
+                        {showFilePanel && activeConnection && (
                           <>
-                            <ResizableHandle />
-
-                            {/* File Browser Panel - uses activeConnection from context */}
+                            <ResizableHandle
+                              aria-label={t('app.fileBrowser')}
+                              title={t('fileBrowser.toolbar.resetHeight')}
+                              onDoubleClick={() => filePanelRef.current?.resize(`${FILE_PANEL.initial}%`)}
+                              className="file-panel-resizer"
+                            />
                             <ResizablePanel
                               id="file-browser"
+                              panelRef={filePanelRef}
                               order={2}
                               defaultSize={layout.bottomPanelSize}
-                              minSize={20}
-                              maxSize={50}
+                              minSize={FILE_PANEL.min}
+                              maxSize={FILE_PANEL.max}
                             >
                               <ErrorBoundary label={t('app.fileBrowser')}>
                                 <IntegratedFileBrowser
-                                connectionId={activeConnection.connectionId}
-                                host={activeConnection.host}
-                                isConnected={activeConnection.status === 'connected'}
-                                terminalWorkingDirectory={terminalWorkingDirectories[activeConnection.connectionId]}
-                                onClose={() => {}}
-                                onOpenInLogMonitor={handleOpenInLogMonitor}
-                                onOpenInEditor={handleOpenInEditor}
-                              />
+                                  connectionId={activeConnection.connectionId}
+                                  host={connectionNames[activeConnection.connectionId] ?? activeConnection.host}
+                                  isConnected={activeConnection.status === 'connected'}
+                                  terminalWorkingDirectory={terminalWorkingDirectories[activeConnection.connectionId]}
+                                  raised={layout.bottomPanelSize >= FILE_PANEL.max - 0.1}
+                                  onToggleHeight={toggleFilePanelHeight}
+                                  onClose={toggleBottomPanel}
+                                  onOpenInLogMonitor={handleOpenInLogMonitor}
+                                  onOpenInEditor={handleOpenInEditor}
+                                />
                               </ErrorBoundary>
                             </ResizablePanel>
                           </>

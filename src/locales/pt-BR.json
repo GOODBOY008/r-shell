@@ -837,6 +837,11 @@
         "reserved": "{{chord}} está reservado para o sistema ou para edição de texto.",
         "invalid": "Use uma tecla com modificadores ou uma tecla de função (F1–F24)."
       }
+    },
+    "appearance": {
+      "mapping": "O modo claro usa as versões claras de VS Code Dark e Solarized Dark.",
+      "independent": "A paleta do terminal é independente do tema do editor.",
+      "preview": "Prévia em tempo real"
     }
   },
   "welcome": {
@@ -1117,7 +1122,15 @@
       "uploadFolder": "Enviar pasta",
       "download": "Baixar",
       "delete": "Excluir",
-      "syncDirectories": "Sincronizar diretórios"
+      "syncDirectories": "Sincronizar diretórios",
+      "tree": "Árvore de diretórios",
+      "ancestors": "Pastas superiores",
+      "follow": "Seguir",
+      "pathFailed": "Falha ao abrir {{path}} · {{error}}",
+      "resetHeight": "Clique duas vezes para restaurar a altura padrão",
+      "raise": "Ampliar painel",
+      "restoreHeight": "Restaurar altura",
+      "hide": "Ocultar navegador de arquivos"
     },
     "selected": "Seleção: {{count}}",
     "loading": "Carregando…",

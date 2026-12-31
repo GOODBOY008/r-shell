@@ -98,7 +98,8 @@ describe('SystemMonitor overview', () => {
     const load = within(screen.getByRole('group', { name: 'Load average' }));
     expect(load.queryByRole('meter')).toBeNull();
     await load.findByText('5.25');
-    expect(load.getByText('Load')).toBeTruthy();
+    expect(load.getByText('Load average').classList.contains('sr-only')).toBe(false);
+    expect(load.getByText('Full bar at 4')).toBeTruthy();
     expect(screen.getByTitle('Full bar at 4')).toBe(screen.getByRole('group', { name: 'Load average' }));
     expect(load.getAllByRole('definition').map(item => item.textContent)).toEqual(['0.00', '3.00', '5.25']);
     for (const [minutes, value, text, width, severity] of [
@@ -131,6 +132,18 @@ describe('SystemMonitor overview', () => {
     expect(screen.getByRole('meter', { name: 'CPU' }).getAttribute('aria-valuenow')).toBe('50');
     expect(screen.getByRole('meter', { name: 'Logical CPU 0: 100%' }).getAttribute('aria-valuenow')).toBe('100');
     expect(screen.getByRole('meter', { name: 'Logical CPU 1: 0%' }).getAttribute('aria-valuenow')).toBe('0');
+  });
+
+  it('renders numeric usage above each real CPU ID and shows remote uptime', async () => {
+    setupInvoke({ cpu_logical_count: 3, uptime: 'up 2 days', cpu_cores: [
+      { id: 17, percent: 99.6 }, { id: 0, percent: 0 }, { id: 4, percent: null },
+    ] });
+    render(<SystemMonitor connectionId="host-numeric" />);
+    await screen.findByText('Uptime: up 2 days');
+    const grid = screen.getByRole('group', { name: 'Per-CPU usage' });
+    expect([...grid.querySelectorAll('.overview-cpu-index')].map(node => node.textContent)).toEqual(['0', '4', '17']);
+    expect([...grid.querySelectorAll('.overview-cpu-number')].map(node => node.textContent)).toEqual(['0', '—', '100']);
+    expect(within(grid).getByRole('meter', { name: 'Logical CPU 17: 99.6%' }).getAttribute('data-severity')).toBe('critical');
   });
 
   it('labels hybrid logical CPUs by type even when an efficiency CPU is busier', async () => {

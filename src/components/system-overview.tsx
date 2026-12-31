@@ -7,7 +7,6 @@ import { Card, CardContent } from './ui/card';
 import { Tooltip as CoreTooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
 import {
   formatMemoryMiB,
-  CPU_CORE_KINDS,
   overviewChartData,
   OVERVIEW_WINDOW_MS,
   type OverviewSample,
@@ -43,19 +42,22 @@ function CpuCoreGrid({ reading, formatPercent }: {
     ? [...cores].sort((a, b) => (b.percent ?? -1) - (a.percent ?? -1) || a.id - b.id)
       .slice(0, CPU_PREVIEW_LIMIT)
     : cores;
-  const kindOrder = (kind?: CpuCoreKind) => kind ? CPU_CORE_KINDS.indexOf(kind) : CPU_CORE_KINDS.length;
-  const visibleCores = [...busiest].sort((a, b) => kindOrder(a.kind) - kindOrder(b.kind) || a.id - b.id);
+  const visibleCores = [...busiest].sort((a, b) => a.id - b.id);
+  const integer = new Intl.NumberFormat(i18n.resolvedLanguage || i18n.language, {
+    maximumFractionDigits: 0, useGrouping: false,
+  });
   const heading = t(hasMore && !expanded ? 'systemMonitor.overview.busiestCpus' : 'systemMonitor.overview.perCpuUsage');
   return (
     <div className="overview-cpu-cores">
-      <div className={hasMore ? 'overview-cpu-heading' : 'sr-only'}>
-        <span>{heading}</span>
+      <div className="overview-cpu-heading">
+        <span>{heading} (%)</span>
         {hasMore && <button type="button" className="overview-cpu-toggle" aria-expanded={expanded} aria-controls={gridId} onClick={() => setExpanded(value => !value)}>
           {expanded ? t('systemMonitor.overview.showFewerCpus') : t('systemMonitor.overview.showAllCpus', { count: cores.length, formattedCount: new Intl.NumberFormat(i18n.resolvedLanguage || i18n.language).format(cores.length) })}
         </button>}
       </div>
       <p id={helpId} className="sr-only">{t('systemMonitor.overview.cpuHelp')}</p>
-      <div id={gridId} className="overview-cpu-grid" role="group" aria-label={heading} aria-describedby={helpId} tabIndex={expanded ? 0 : undefined}>
+      <div id={gridId} className="overview-cpu-grid" dir="ltr"
+        style={{ '--cpu-columns': Math.min(8, visibleCores.length) } as CSSProperties} role="group" aria-label={heading} aria-describedby={helpId} tabIndex={expanded ? 0 : undefined}>
         {visibleCores.map(core => {
           const label = t('systemMonitor.overview.cpuIndex', { index: core.id });
           const kind = core.kind ? t(`systemMonitor.overview.cpuKind.${core.kind}`) : undefined;
@@ -70,8 +72,14 @@ function CpuCoreGrid({ reading, formatPercent }: {
                   aria-label={t(kind ? 'systemMonitor.overview.typedLogicalCpuLabel' : 'systemMonitor.overview.logicalCpuLabel', { index: core.id, kind, value: valueText })}
                   aria-valuemin={core.percent === null ? undefined : 0} aria-valuemax={core.percent === null ? undefined : 100}
                   aria-valuenow={core.percent ?? undefined} aria-valuetext={core.percent === null ? undefined : valueText}>
-                  {core.percent !== null && core.percent > 0 && <span className="overview-cpu-bar-fill" aria-hidden="true" />}
-                  {core.kind && <span className="overview-cpu-kind-mark" aria-hidden="true" />}
+                  <span className="overview-cpu-number" aria-hidden="true">
+                    {core.percent === null ? '—' : integer.format(core.percent)}
+                  </span>
+                  <span className="overview-cpu-track" aria-hidden="true">
+                    {core.percent !== null && core.percent > 0 && <span className="overview-cpu-bar-fill" />}
+                    {core.kind && <span className="overview-cpu-kind-mark" />}
+                  </span>
+                  <span className="overview-cpu-index" aria-hidden="true">{integer.format(core.id)}</span>
                 </div>
               </TooltipTrigger>
               <TooltipContent className="overview-cpu-tooltip">
@@ -169,15 +177,35 @@ function MetricRow({ label, value, detail, color, loading, children, formatPerce
       {formatPercent(value)}
     </span>
   );
-  return (
-    <div className={`overview-metric${children ? ' overview-metric-primary' : ''}`}>
-      <UsageGauge label={label} value={value} valueText={valueText} color={color} />
-      <div className="overview-metric-heading">
-        <span className="overview-metric-label">{label}</span>
-        {children && percentage}
+  if (children) {
+    return (
+      <div className="overview-primary">
+        <UsageGauge label={label} value={value} valueText={valueText} color={color} />
+        <div className="min-w-0">
+          <div className="overview-metric-label">{label}</div>
+          {detail && <div className="overview-capacity">{detail}</div>}
+        </div>
+        {children}
+        {percentage}
       </div>
-      {children || percentage}
-      {detail && <div className="overview-capacity">{detail}</div>}
+    );
+  }
+  return (
+    <div className="overview-resource">
+      <span className="overview-metric-label">{label}</span>
+      {detail && <span className="overview-capacity">{detail}</span>}
+      {percentage}
+      <span
+        className="overview-track"
+        role={value === null ? 'img' : 'meter'}
+        aria-label={value === null ? `${label}: ${valueText}` : label}
+        aria-valuemin={value === null ? undefined : 0}
+        aria-valuemax={value === null ? undefined : 100}
+        aria-valuenow={value ?? undefined}
+        aria-valuetext={valueText}
+      >
+        {value !== null && <span style={{ width: `${value}%`, background: severity ? `var(--${severity === 'critical' ? 'destructive' : 'warning'})` : color }} />}
+      </span>
     </div>
   );
 }
@@ -216,8 +244,8 @@ export function SystemOverview({ state, emptyMessage }: { state: OverviewState; 
               : emptyMessage ?? t('systemMonitor.overview.loading')}
         </span>
       </header>
-      <Card className="overflow-hidden rounded-lg shadow-none">
-        <CardContent className="px-3 py-0 last:pb-3">
+      <Card className="gap-0 overflow-hidden rounded-none border-0 bg-transparent py-0 shadow-none">
+        <CardContent className="px-0 py-0 last:pb-0">
           <div className="overview-metrics" aria-busy={status === 'loading'}>
             <div className="overview-cpu">
               <MetricRow label={t('systemMonitor.cpu')} value={reading?.cpu ?? null}
@@ -232,8 +260,10 @@ export function SystemOverview({ state, emptyMessage }: { state: OverviewState; 
             </div>
             <div className="overview-load" role="group" aria-labelledby={loadAverageId}
               title={loadScale === null ? undefined : t('systemMonitor.overview.loadAverageScale', { value: numberFormat.format(loadScale) })}>
-              <span id={loadAverageId} className="sr-only">{t('systemMonitor.overview.loadAverage')}</span>
-              <span className="overview-metric-label" aria-hidden="true">{t('systemMonitor.overview.loadAverageShort')}</span>
+              <div className="overview-load-label">
+                <span id={loadAverageId}>{t('systemMonitor.overview.loadAverage')}</span>
+                {loadScale !== null && <span>{t('systemMonitor.overview.loadAverageScale', { value: numberFormat.format(loadScale) })}</span>}
+              </div>
               <dl className="overview-load-values">
                 {LOAD_AVERAGE_WINDOWS.map((minutes, index) => {
                   const value = reading?.loadAverage?.[index];
@@ -257,14 +287,13 @@ export function SystemOverview({ state, emptyMessage }: { state: OverviewState; 
                 })}
               </dl>
             </div>
-            <MetricRow label={t('systemMonitor.memory')} value={reading?.memory.percent ?? null} detail={capacity(reading?.memory)} color={MEMORY_COLOR} loading={!reading} formatPercent={formatPercent}>
-              <Sparkline data={chartData} metric="memory" color={MEMORY_COLOR} domain={domain} />
-            </MetricRow>
-            <MetricRow label={t('systemMonitor.disk')} value={reading?.disk.percent ?? null} detail={diskCapacity} color={MEMORY_COLOR} loading={!reading} formatPercent={formatPercent} />
+            <MetricRow label={t('systemMonitor.memory')} value={reading?.memory.percent ?? null} detail={capacity(reading?.memory)} color={MEMORY_COLOR} loading={!reading} formatPercent={formatPercent} />
+            <MetricRow label={t('systemMonitor.disk')} value={reading?.disk.percent ?? null} detail={diskCapacity} color="var(--success)" loading={!reading} formatPercent={formatPercent} />
             {reading?.swap.total !== null && reading?.swap.total !== undefined && reading.swap.total > 0 && (
-              <MetricRow label={t('systemMonitor.swap')} value={reading.swap.percent} detail={capacity(reading.swap)} color="var(--chart-5)" loading={false} formatPercent={formatPercent} />
+              <MetricRow label={t('systemMonitor.swap')} value={reading.swap.percent} detail={capacity(reading.swap)} color="var(--warning)" loading={false} formatPercent={formatPercent} />
             )}
           </div>
+          {reading?.uptime && <div className="overview-uptime" dir="auto">{t('statusBar.uptime', { time: reading.uptime })}</div>}
           <div className="overview-history">
             <MonitorHistoryChart data={chartData}
               series={[

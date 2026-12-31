@@ -118,31 +118,31 @@ function pollHistory(intervalMs: number, name: string, fetch: (cancelled: () => 
 
 // GPU color thresholds
 const getGpuTempColor = (temp: number): string => {
-  if (temp >= 85) return 'text-red-500';
-  if (temp >= 75) return 'text-orange-500';
-  if (temp >= 60) return 'text-yellow-500';
-  return 'text-[var(--success)]';
+  if (temp >= 85) return 'text-destructive';
+  if (temp >= 75) return 'text-warning';
+  if (temp >= 60) return 'text-warning';
+  return 'text-success';
 };
 
 const _getGpuTempProgressColor = (temp: number): string => {
-  if (temp >= 85) return '[&>div]:bg-red-500';
-  if (temp >= 75) return '[&>div]:bg-orange-500';
-  if (temp >= 60) return '[&>div]:bg-yellow-500';
+  if (temp >= 85) return '[&>div]:bg-destructive';
+  if (temp >= 75) return '[&>div]:bg-warning';
+  if (temp >= 60) return '[&>div]:bg-warning';
   return '[&>div]:bg-primary';
 };
 
 // Global utility functions for percentage color coding
 const getUsageColor = (usage: number): string => {
-  if (usage >= 90) return 'text-red-500';
-  if (usage >= 75) return 'text-orange-500';
-  if (usage >= 50) return 'text-yellow-500';
-  return 'text-[var(--success)]';
+  if (usage >= 90) return 'text-destructive';
+  if (usage >= 75) return 'text-warning';
+  if (usage >= 50) return 'text-warning';
+  return 'text-success';
 };
 
 const getProgressColor = (usage: number): string => {
-  if (usage >= 90) return '[&>div]:bg-red-500';
-  if (usage >= 75) return '[&>div]:bg-orange-500';
-  if (usage >= 50) return '[&>div]:bg-yellow-500';
+  if (usage >= 90) return '[&>div]:bg-destructive';
+  if (usage >= 75) return '[&>div]:bg-warning';
+  if (usage >= 50) return '[&>div]:bg-warning';
   return '[&>div]:bg-primary';
 };
 

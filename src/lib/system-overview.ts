@@ -14,6 +14,7 @@ export interface SystemStatsResponse {
   cpu_logical_count?: number | null;
   cpu_cores?: { id: number; percent?: number | null; kind?: CpuCoreKind }[];
   cpu_core_groups?: { kind: CpuCoreKind; logical_count: number }[];
+  uptime?: string;
   load_average?: string | null;
   memory?: { total?: number; used?: number };
   swap?: { total?: number; used?: number };
@@ -31,6 +32,7 @@ export interface OverviewReading {
   cpuCount: number | null;
   cpuCores: { id: number; percent: number | null; kind?: CpuCoreKind }[];
   cpuCoreGroups: { kind: CpuCoreKind; count: number }[];
+  uptime?: string;
   loadAverage: [number, number, number] | null;
   memory: MemoryReading;
   swap: MemoryReading;
@@ -110,6 +112,7 @@ export function normalizeOverviewReading(response: SystemStatsResponse): Overvie
     cpuCount: Math.max(cpuCount, cpuCores.length) || null,
     cpuCores,
     cpuCoreGroups,
+    uptime: response.uptime && response.uptime !== 'Unknown' ? response.uptime.trim() : undefined,
     loadAverage: parseLoadAverage(response.load_average),
     memory: memoryReading(response.memory),
     swap: memoryReading(response.swap),

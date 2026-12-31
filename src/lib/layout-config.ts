@@ -19,13 +19,15 @@ export interface LayoutPreset {
   config: LayoutConfig;
 }
 
+export const FILE_PANEL = { min: 20, initial: 34, max: 50 } as const;
+
 const DEFAULT_LAYOUT: LayoutConfig = {
   leftSidebarVisible: true,
   leftSidebarSize: 15,
   rightSidebarVisible: true,
   rightSidebarSize: 20,
   bottomPanelVisible: true,
-  bottomPanelSize: 30,
+  bottomPanelSize: FILE_PANEL.initial,
   zenMode: false,
 };
 
@@ -44,7 +46,11 @@ export class LayoutManager {
         const layout = { ...DEFAULT_LAYOUT };
         for (const [key, value] of Object.entries(config)) {
           if (key === 'leftSidebarSize' || key === 'rightSidebarSize' || key === 'bottomPanelSize') {
-            if (typeof value === 'number' && Number.isFinite(value)) layout[key] = value;
+            if (typeof value === 'number' && Number.isFinite(value)) {
+              layout[key] = key === 'bottomPanelSize'
+                ? Math.min(FILE_PANEL.max, Math.max(FILE_PANEL.min, value))
+                : value;
+            }
           } else if (key === 'leftSidebarVisible' || key === 'rightSidebarVisible' || key === 'bottomPanelVisible' || key === 'zenMode') {
             if (typeof value === 'boolean') layout[key] = value;
           }

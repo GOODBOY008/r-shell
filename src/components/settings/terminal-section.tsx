@@ -1,3 +1,4 @@
+import { TerminalPreview } from './appearance-preview';
 import { useTranslation } from 'react-i18next';
 import { notify } from '@/lib/notifications';
 import { isTauri } from '@tauri-apps/api/core';
@@ -14,7 +15,7 @@ import { Slider } from '../ui/slider';
 import { Image as ImageIcon, Upload, X, Terminal as TerminalIcon } from 'lucide-react';
 import {
   TerminalAppearanceSettings,
-  getThemeAwareTerminalTheme,
+  TERMINAL_PALETTES,
   MIN_TERMINAL_SCROLLBACK,
   MAX_TERMINAL_SCROLLBACK,
 } from '../../lib/terminal-config';
@@ -54,7 +55,7 @@ interface TerminalSectionProps extends CustomFontPickerProps {
 
 export function TerminalSection({ appearance, onChange, query, customFonts, onRemoveFont, beginFontUpload }: TerminalSectionProps) {
   const { t } = useTranslation();
-  const previewTheme = getThemeAwareTerminalTheme(appearance);
+
 
   // t() is strictly keyed off en.json; the search helper takes dynamic keys,
   // so widen it once at this boundary.
@@ -77,7 +78,7 @@ export function TerminalSection({ appearance, onChange, query, customFonts, onRe
   const showImageOpacity = show('settings.terminal.imageOpacity', 'opacity');
   const showImageBlur = show('settings.terminal.imageBlur', 'blur');
   const showImagePosition = show('settings.terminal.imagePosition', 'position');
-  const showPreview = settingMatchesQuery(query, ['preview']);
+  const showPreview = !!query.trim() && settingMatchesQuery(query, [t('settings.appearance.preview'), 'preview']);
 
   // In search mode, hide the section entirely when nothing in it matches.
   const searching = query.trim().length > 0;
@@ -204,16 +205,9 @@ export function TerminalSection({ appearance, onChange, query, customFonts, onRe
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="vs-code-dark">VS Code Dark</SelectItem>
-                    <SelectItem value="monokai">Monokai</SelectItem>
-                    <SelectItem value="solarized-dark">Solarized Dark</SelectItem>
-                    <SelectItem value="solarized-light">Solarized Light</SelectItem>
-                    <SelectItem value="dracula">Dracula</SelectItem>
-                    <SelectItem value="one-dark">One Dark</SelectItem>
-                    <SelectItem value="nord">Nord</SelectItem>
-                    <SelectItem value="gruvbox-dark">Gruvbox Dark</SelectItem>
-                    <SelectItem value="tokyo-night">Tokyo Night</SelectItem>
-                    <SelectItem value="matrix">Matrix</SelectItem>
+                    {TERMINAL_PALETTES.map(([id, name]) => (
+                      <SelectItem key={id} value={id}>{name}</SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </div>
@@ -416,59 +410,7 @@ export function TerminalSection({ appearance, onChange, query, customFonts, onRe
           </div>
         )}
 
-        {showPreview && (
-          <div className="p-4 bg-muted rounded-lg">
-            <div
-              className="font-mono text-sm rounded relative overflow-hidden"
-              style={{
-                fontFamily: appearance.fontFamily,
-                fontSize: `${appearance.fontSize}px`,
-                lineHeight: appearance.lineHeight,
-                letterSpacing: `${appearance.letterSpacing}px`,
-                backgroundColor: 'var(--background)',
-                color: previewTheme.foreground,
-              }}
-            >
-              {/* Background image layer */}
-              {appearance.backgroundImage && (
-                <div
-                  className="absolute inset-0 pointer-events-none"
-                  style={{
-                    backgroundImage: `url(${appearance.backgroundImage})`,
-                    backgroundSize: appearance.backgroundImagePosition === 'tile' ? 'auto' : appearance.backgroundImagePosition,
-                    backgroundPosition: 'center',
-                    backgroundRepeat: appearance.backgroundImagePosition === 'tile' ? 'repeat' : 'no-repeat',
-                    opacity: appearance.backgroundImageOpacity / 100,
-                    filter: appearance.backgroundImageBlur > 0 ? `blur(${appearance.backgroundImageBlur}px)` : 'none',
-                  }}
-                />
-              )}
-              {/* Fade the backdrop and text together, just like PtyTerminal's
-                  container. The shell wallpaper stays outside this group. */}
-              <div
-                className="relative z-10 p-3"
-                style={{
-                  opacity: appearance.allowTransparency ? appearance.opacity / 100 : 1,
-                  backgroundColor: appearance.backgroundImage ? 'transparent' : previewTheme.background,
-                }}
-              >
-                {appearance.backgroundImage && (
-                  <div
-                    aria-hidden="true"
-                    className="absolute inset-0 pointer-events-none"
-                    style={{ backgroundColor: previewTheme.background, opacity: 0.85 }}
-                  />
-                )}
-                <div className="relative">
-                  <div style={{ color: previewTheme.green }}>user@host</div>
-                  <div>$ ls -la</div>
-                  <div style={{ color: previewTheme.blue }}>drwxr-xr-x</div>
-                  <div style={{ color: previewTheme.yellow }}>-rw-r--r--</div>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
+        {showPreview && <TerminalPreview appearance={appearance} />}
       </CardContent>
     </Card>
   );

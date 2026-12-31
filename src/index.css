@@ -9,6 +9,9 @@
   --radius-sm: calc(var(--radius) - 4px);
 
   --color-background: var(--background);
+  --color-canvas: var(--canvas);
+  --color-info: var(--info);
+  --color-line: var(--line);
   --color-foreground: var(--foreground);
 
   --color-card: var(--card);

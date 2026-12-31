@@ -255,7 +255,7 @@ describe('IntegratedFileBrowser terminal directory following', () => {
     });
   });
 
-  it('returns to the same terminal directory after manual navigation on the next prompt', async () => {
+  it('pauses follow after manual navigation until the user resumes it', async () => {
     const { rerender } = render(
       <IntegratedFileBrowser
         connectionId="conn-manual"
@@ -299,6 +299,13 @@ describe('IntegratedFileBrowser terminal directory following', () => {
       />,
     );
 
+    expect(screen.getByTitle('/home')).toBeTruthy();
+    expect(mocks.invoke.mock.calls.filter(([, args]) => args.path === '/srv/app')).toHaveLength(1);
+    expect(localStorage.getItem('rshell-follow-terminal-directory')).toBeNull();
+    const toggle = screen.getByTitle('Follow terminal directory');
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(toggle);
+    await screen.findByTitle('/srv/app');
     await waitFor(() => {
       expect(
         mocks.invoke.mock.calls.filter(([, args]) => args.path === '/srv/app'),
@@ -778,4 +785,92 @@ describe('file list to editor workflow', () => {
     expect(mocks.warning).toHaveBeenCalledWith('Close the editor tab for this file before renaming or deleting it.');
   });
 
+});
+
+
+describe('SSH file panel navigation', () => {
+  const folder = (name: string) => ({ name, file_type: 'Directory', size: 0 });
+  const panel = (id: string, onToggleHeight = vi.fn()) => (
+    <IntegratedFileBrowser connectionId={id} host={id} isConnected onClose={vi.fn()} onToggleHeight={onToggleHeight} />
+  );
+
+  it('preserves the panel and restores filters, selection, scroll and history across hosts', async () => {
+    mockInvoke(async (cmd, { path }) => cmd === 'list_files' && path === '/home'
+      ? [folder('applications'), folder('other')] : [folder('deeper')]);
+    const raised = vi.fn();
+    const view = render(panel('ssh-a', raised));
+    const filter = () => screen.getByRole('textbox', { name: /search files/i });
+    const list = () => screen.getByRole('region', { name: 'Remote files' });
+    const scroll = () => list().closest<HTMLElement>('[data-file-list-scroll]')!;
+    await screen.findByTitle('applications');
+    fireEvent.change(filter(), { target: { value: 'app' } });
+    fireEvent.click(screen.getByTitle('applications'));
+    scroll().scrollTop = 218;
+    fireEvent.scroll(scroll());
+    fireEvent.doubleClick(screen.getByTitle('applications'));
+    await screen.findByTitle('/home/applications');
+    expect(filter()).toHaveProperty('value', '');
+    expect(scroll().scrollTop).toBe(0);
+    fireEvent.keyDown(screen.getByTitle('deeper').closest('[data-file-path]')!, { key: 'Enter' });
+    await screen.findByTitle('/home/applications/deeper');
+    view.rerender(panel('ssh-b', raised));
+    await screen.findByTitle('other');
+    expect(screen.getByTitle('Back')).toHaveProperty('disabled', true);
+    view.rerender(panel('ssh-a', raised));
+    await screen.findByTitle('/home/applications/deeper');
+    fireEvent.keyDown(list(), { key: 'ArrowLeft', altKey: true });
+    await waitFor(() => expect(screen.queryByTitle('/home/applications/deeper')).toBeNull());
+    fireEvent.keyDown(list(), { key: 'ArrowLeft', altKey: true });
+    expect(await screen.findByTitle('applications')).toBeTruthy();
+    expect(filter()).toHaveProperty('value', 'app');
+    expect(screen.queryByTitle('other')).toBeNull();
+    expect(scroll().scrollTop).toBe(218);
+    expect(screen.getByTitle('applications').closest('[data-selected]')?.getAttribute('data-selected')).toBe('true');
+    fireEvent.keyDown(list(), { key: 'ArrowRight', altKey: true });
+    await screen.findByTitle('/home/applications');
+    expect(raised).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTitle('Raise panel'));
+    expect(raised).toHaveBeenCalledOnce();
+  });
+
+  it('does not move to another directory or lose selection when the request fails', async () => {
+    mockInvoke(async (cmd, { path }) => {
+      if (path === '/missing') throw new Error('No such directory');
+      if (cmd === 'list_files') return path === '/home' ? [folder('project')] : [folder('dir')];
+      return [];
+    });
+    render(panel('ssh-bad-path'));
+    fireEvent.doubleClick(await screen.findByTitle('project'));
+    fireEvent.click(await screen.findByTitle('dir'));
+    fireEvent.click(screen.getByTitle('Edit path'));
+    const input = screen.getByRole('textbox', { name: 'Edit path' });
+    fireEvent.change(input, { target: { value: '/missing' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect((await screen.findByRole('alert')).textContent).toContain('No such directory');
+    expect(screen.getByText('1 selected')).toBeTruthy();
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(screen.getByTitle('/home/project')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.click(screen.getByTitle('Back'));
+    await screen.findByTitle('project');
+    expect(screen.getByTitle('Back')).toHaveProperty('disabled', true);
+  });
+
+  it('discards stale listings after a switch or a canceled path edit', async () => {
+    let complete!: (files: unknown[]) => void;
+    mockInvoke(async (_, { path }) => path === '/slow' ? new Promise(resolve => { complete = resolve; }) : [folder('safe')]);
+    const view = render(panel('ssh-cancel'));
+    await screen.findByTitle('safe');
+    for (const action of ['escape', 'switch']) {
+      fireEvent.click(screen.getByTitle('Edit path'));
+      const input = screen.getByRole('textbox', { name: 'Edit path' });
+      fireEvent.change(input, { target: { value: '/slow' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      if (action === 'escape') fireEvent.keyDown(input, { key: 'Escape' });
+      else view.rerender(panel('ssh-second'));
+      await act(async () => complete([folder('stale')]));
+      expect(screen.queryByTitle('stale')).toBeNull();
+      expect(screen.getByTitle('safe')).toBeTruthy();
+    }
+  });
 });
