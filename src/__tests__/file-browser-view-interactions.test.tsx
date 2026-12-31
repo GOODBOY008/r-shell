@@ -271,6 +271,22 @@ describe('SFTP and FTP workspace interactions', () => {
     expect(mocks.enqueue).toHaveBeenCalledWith([expect.objectContaining({ connectionId: 'one', destinationPath: '/app.conf' })]);
   });
 
+  it('returns focus to the chosen pane after dismissing Compare so F6 works immediately', async () => {
+    render(<FileBrowserView {...props} />);
+    const local = screen.getByLabelText('Local');
+    const remote = screen.getByLabelText('one.example');
+    await within(remote).findByText('app.conf');
+    fireEvent.click(await within(local).findByText('app.conf'));
+    fireEvent.click(screen.getByRole('button', { name: 'Compare / sync' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(local).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: 'F6' });
+    expect(remote).toHaveFocus();
+    expect(within(local).getByRole('checkbox', { name: 'Select app.conf' })).toBeChecked();
+  });
+
   it('switches pane focus with F6 without losing either selection', async () => {
     render(<FileBrowserView {...props} />);
     const local = screen.getByLabelText('Local');

@@ -121,8 +121,10 @@ function FileBrowserSession({
     }
   });
   useEffect(() => {
-    if (isActive) focusActivePane();
-  }, [isActive]);
+    // Compare opens from a shortcut or a button. Closing its portal can
+    // leave focus on the document and strand pane shortcuts such as F6.
+    if (isActive && !syncDialogOpen) focusActivePane();
+  }, [isActive, syncDialogOpen]);
 
   const [editorStates, setEditorStates] = useState<Record<string, EditorFileStateEvent['state']>>({});
 
