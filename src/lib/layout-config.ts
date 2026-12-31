@@ -3,14 +3,18 @@
  * Provides VS Code-like layout functionality
  */
 
-export interface LayoutConfig {
+interface PanelVisibility {
   leftSidebarVisible: boolean;
-  leftSidebarSize: number;
   rightSidebarVisible: boolean;
-  rightSidebarSize: number;
   bottomPanelVisible: boolean;
+}
+
+export interface LayoutConfig extends PanelVisibility {
+  leftSidebarSize: number;
+  rightSidebarSize: number;
   bottomPanelSize: number;
   zenMode: boolean;
+  beforeZen?: PanelVisibility;
 }
 
 export interface LayoutPreset {
@@ -53,6 +57,19 @@ export class LayoutManager {
             }
           } else if (key === 'leftSidebarVisible' || key === 'rightSidebarVisible' || key === 'bottomPanelVisible' || key === 'zenMode') {
             if (typeof value === 'boolean') layout[key] = value;
+          }
+        }
+        if (layout.zenMode && 'beforeZen' in config) {
+          const saved = config.beforeZen;
+          if (saved && typeof saved === 'object'
+              && 'leftSidebarVisible' in saved && typeof saved.leftSidebarVisible === 'boolean'
+              && 'rightSidebarVisible' in saved && typeof saved.rightSidebarVisible === 'boolean'
+              && 'bottomPanelVisible' in saved && typeof saved.bottomPanelVisible === 'boolean') {
+            layout.beforeZen = {
+              leftSidebarVisible: saved.leftSidebarVisible,
+              rightSidebarVisible: saved.rightSidebarVisible,
+              bottomPanelVisible: saved.bottomPanelVisible,
+            };
           }
         }
         return layout;
@@ -147,10 +164,41 @@ export class LayoutManager {
     ];
   }
 
+  static toggleZen(layout: LayoutConfig): LayoutConfig {
+    if (layout.zenMode) {
+      const { beforeZen, ...rest } = layout;
+      // Older sessions only recorded sizes when entering Zen.
+      return {
+        ...rest,
+        zenMode: false,
+        ...(beforeZen ?? {
+          leftSidebarVisible: layout.leftSidebarSize > 0,
+          rightSidebarVisible: layout.rightSidebarSize > 0,
+          bottomPanelVisible: layout.bottomPanelSize > 0,
+        }),
+      };
+    }
+    const { leftSidebarVisible, rightSidebarVisible, bottomPanelVisible } = layout;
+    return {
+      ...layout,
+      beforeZen: { leftSidebarVisible, rightSidebarVisible, bottomPanelVisible },
+      zenMode: true,
+      leftSidebarVisible: false,
+      rightSidebarVisible: false,
+      bottomPanelVisible: false,
+    };
+  }
+
   /**
    * Apply a preset layout
    */
-  static applyPreset(presetName: string): LayoutConfig {
+  static applyPreset(presetName: string, current?: LayoutConfig): LayoutConfig {
+    if (presetName === 'Zen Mode') {
+      const layout = current ?? this.loadLayout();
+      const next = layout.zenMode ? layout : this.toggleZen(layout);
+      this.saveLayout(next);
+      return next;
+    }
     const preset = this.getPresets().find(p => p.name === presetName);
     if (preset) {
       this.saveLayout(preset.config);

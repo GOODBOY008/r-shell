@@ -382,6 +382,7 @@ function AppContent() {
   const previousFileSize = useRef<number>(FILE_PANEL.initial);
   function handleApplyPreset(name: string) {
     const preset = applyPreset(name);
+    if (preset.zenMode) return;
     // defaultSize only seeds newly mounted panels. Apply the same preset to
     // dividers that survived the change, without remounting their sessions.
     requestAnimationFrame(() => {
