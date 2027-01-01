@@ -1,0 +1,95 @@
+/* Balance variable-height modules without reparenting their live charts. */
+.monitor-columns { column-gap: 12px; }
+.monitor-columns > [data-monitor-id]:not([hidden]) {
+  display: inline-block;
+  width: 100%;
+  vertical-align: top;
+  break-inside: avoid;
+  margin-bottom: 12px;
+  border-radius: 3px;
+}
+.monitor-module-tools { background: var(--sidebar); border-radius: 3px; }
+.monitor-tools > div:first-child > div { margin-inline-start: auto; }
+.monitor-tools [aria-pressed=true], .monitor-scope {
+  background: color-mix(in srgb, var(--primary) 9%, var(--background));
+  color: var(--primary);
+  border: 1px solid color-mix(in srgb, var(--primary) 40%, transparent);
+  border-radius: 3px;
+}
+.monitor-scope { padding: 1px 5px; }
+@container monitor (min-width: 536px) {
+  .monitor-columns:is([data-monitor-columns="2"],[data-monitor-columns="3"]) { column-count: 2; }
+  .monitor-columns > [data-monitor-id] { background: var(--sidebar); border: 1px solid var(--border); padding: 8px; }
+  .monitor-module-tools { margin: -8px -8px 8px; border-width: 0 0 1px; }
+  .monitor-tools { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
+  .monitor-tools > div:first-child { width: 100%; }
+  .monitor-tools > div:last-child { margin-inline-start: auto; }
+}
+@container monitor (min-width: 812px) {
+  .monitor-columns[data-monitor-columns="3"] { column-count: 3; }
+}
+[data-slot=dialog-content].module-dialog {
+  padding: 0;
+  gap: 0;
+  border-radius: 6px;
+  background: var(--sidebar);
+  width: min(920px, calc(100vw - 32px));
+  max-height: min(718px, calc(100dvh - 32px));
+  box-shadow: none;
+}
+.module-dialog > [data-slot=dialog-header] {
+  padding: 12px 44px 12px 16px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.module-dialog [data-slot=dialog-title] { font-size: 14px; }
+.module-dialog [data-slot=dialog-description] { font-size: 12px; color: var(--primary); }
+.module-dialog > button.absolute { top: 6px; right: 8px; }
+.module-dialog .module-body { padding: 14px 16px; font-size: 12px; }
+.module-body :is(input:not([type=radio]), textarea) {
+  background-color: var(--canvas);
+  min-width: 0;
+  font: 12px var(--font-mono);
+  border-radius: 4px;
+}
+.module-body input:not([type=radio]) { height: 30px; }
+.module-body textarea { min-height: 60px; }
+.module-body label { font-size: 12px; }
+.module-trial details { border-top: 1px solid var(--border); padding-top: 8px; }
+.module-trial [data-trial=success] { color: var(--success); }
+.module-dialog [data-slot=dialog-footer] { align-items: center; padding: 10px 16px; background: var(--background); }
+@media (min-width: 900px) {
+  .module-dialog .module-body { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .module-dialog .module-trial { max-height: calc(min(718px, 100dvh - 32px) - 130px); }
+}
+
+.module-dialog [data-slot=dialog-header] { flex-wrap: wrap; gap: 4px 10px; }
+.module-dialog [data-slot=dialog-description] {
+  font-size: 11px;
+  line-height: 1.5;
+  padding: 1px 6px;
+  background: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--primary) 38%, transparent);
+  border-radius: 3px;
+  overflow-wrap: anywhere;
+}
+.module-body > div:first-child > :not(:last-child),
+.module-body .monitor-fields > :not(:last-child) { margin-bottom: 9px; }
+.module-dialog .module-body [data-slot=button] { font-size: 12px; padding-inline: 9px; }
+.module-trial pre { background: var(--background); border: 1px solid var(--border); padding: 8px; }
+.module-trial summary:hover, .monitor-mapping summary:hover { color: var(--primary); }
+.monitor-mapping { container: mapping / inline-size; }
+.monitor-field-head, .monitor-field-row { display: flex; gap: 4px; font-size: 11px; }
+.monitor-field-head span, .monitor-field-row [data-slot=input] { flex: 1; min-width: 0; }
+.monitor-mapping:has(.monitor-field-row > button) .monitor-field-head { padding-inline-end: 96px; }
+.monitor-mapping .monitor-field-row [data-slot=button] { height: 28px; width: 28px; padding-inline: 0; }
+.monitor-mapping details p { margin-block: 6px; }
+@container mapping (max-width: 270px) {
+  .monitor-mapping .monitor-field-row [data-slot=input] { flex-basis: calc(50% - 3px); }
+  .monitor-mapping .monitor-field-head { padding-inline-end: 0; }
+}
+.module-trial-host { margin-inline-start: auto; color: var(--muted-foreground); }
+.module-trial-host bdi { color: var(--foreground); font-family: var(--font-mono); }

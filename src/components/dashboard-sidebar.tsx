@@ -40,7 +40,7 @@ export function DashboardSidebar() {
       setDialog(undefined);
     } catch { setError(true); }
   };
-  return <div className="h-full min-h-0 flex flex-col bg-sidebar" data-testid="dashboard-sidebar">
+  return <div className="dashboard-sidebar h-full min-h-0 flex flex-col bg-sidebar" data-testid="dashboard-sidebar">
     <div className="p-3 space-y-3 shrink-0"><div className="flex items-center justify-between gap-2"><h2 className="text-sm font-semibold">{t('dashboard.title')}</h2>
       <Button size="icon" variant="ghost" className="size-7" disabled={storageError} aria-label={t('dashboard.new')} title={t('dashboard.new')} onClick={() => setCreating(true)}><Plus className="size-4" /></Button></div>
       <div className="relative min-w-0"><Search className="absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" /><Input aria-label={t('dashboard.search')} placeholder={t('dashboard.search')} className="h-9 pl-8 pr-8 text-xs" value={search} onChange={event => setSearch(event.target.value)} />{search && <Button size="icon" variant="ghost" className="absolute right-1 top-1 size-7" aria-label={t('dashboard.clearSearch')} onClick={() => setSearch('')}><X className="size-3" /></Button>}</div>
@@ -49,11 +49,16 @@ export function DashboardSidebar() {
     <div className="flex-1 min-h-0 overflow-auto px-2 space-y-1">
       {filtered.map(board => {
         const active = activeTab?.dashboardId === board.id;
+        const used = new Set(board.widgets.filter(widget => widget.enabled).map(widget => widget.sourceId));
+        const hosts = new Set(board.sources.filter(source => used.has(source.id)).flatMap(source => source.connectionIds));
+        const connected = [...hosts].filter(id => runtime.connectionState(id).status === 'connected').length;
         const iconColor = runtime.isRunning(board.id) ? 'text-emerald-600 dark:text-emerald-400' : active ? 'text-primary' : 'text-muted-foreground';
         return <div key={board.id} className={`group flex items-center rounded-lg border ${active ? 'bg-primary/8 border-primary/15 text-foreground' : 'border-transparent hover:bg-accent'}`}>
           <button title={board.name} aria-current={active ? 'page' : undefined} className="flex flex-1 min-w-0 items-center gap-2.5 p-2.5 text-left rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => openBoard(board)}>
             <SidebarIcon kind="dashboard" icon={board.icon} className={`size-4 shrink-0 ${iconColor}`} />
-            <span className="min-w-0"><span className="block truncate text-sm font-medium">{board.name}</span><span className="block text-xs text-muted-foreground">{t(`dashboard.states.${runtime.collectionState(board.id)}`)}</span></span>
+            <span className="min-w-0"><span className="block truncate text-sm font-medium">{board.name}</span><span className="block text-xs text-muted-foreground">{t(`dashboard.states.${runtime.collectionState(board.id)}`)}
+              {hosts.size > 0 && <span className="font-mono"> · {connected}/{hosts.size}</span>}
+            </span></span>
           </button>
           <DropdownMenu><DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="size-7 mr-1" aria-label={t('dashboard.actions', { name: board.name })}><MoreHorizontal className="size-4" /></Button></DropdownMenuTrigger>
             <DropdownMenuContent align="end">

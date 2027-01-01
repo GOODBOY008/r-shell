@@ -214,6 +214,30 @@ describe('monitor layout and editor', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Docker dashboard' }));
     expect((screen.getByRole('button', { name: 'Dashboard already added' }) as HTMLButtonElement).disabled).toBe(true);
   });
+  it('only offers horizontal scrolling when columns overflow the available width', async () => {
+    let measure!: () => void;
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private callback: () => void) {}
+      observe(element: HTMLElement) { if (element.tagName === 'TABLE') measure = this.callback; }
+      disconnect() {}
+    });
+    mocks.invoke.mockResolvedValue({ stdout: '[{"path":"/","size":"2 GiB"}]', stderr: '', exitCode: 0, durationMs: 8, status: 'success', error: null });
+    const initial = { ...newCommandMonitor(), display: 'table' as const, name: 'Mounts', command: 'snapshot', fields: [
+      { label: 'Name', path: 'path' }, { label: 'Size', path: 'size' },
+    ] };
+    render(<MonitorEditDialog initial={initial} connectionId="session" active scopeLabel="Default" onSave={vi.fn()} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Test command' }));
+    const viewport = await screen.findByRole('region', { name: 'Mounts' });
+    await waitFor(() => expect(measure).toBeTypeOf('function'));
+    let width = 450;
+    Object.defineProperties(viewport, { clientWidth: { get: () => width }, scrollWidth: { value: 450 } });
+    act(() => measure());
+    expect(screen.queryByRole('button', { name: 'Next columns' })).toBeNull();
+    width = 220;
+    act(() => measure());
+    expect(screen.getByRole('button', { name: 'Next columns' })).toBeTruthy();
+  });
+
   it('fills Docker field mappings from a trial without rerunning the command', async () => {
     mocks.invoke.mockResolvedValue({ stdout: '{"Name":"api","CPUPerc":"12.5%"}\n{"Name":"db","CPUPerc":"0%"}\n', stderr: '', exitCode: 0, durationMs: 1, status: 'success', error: null });
     const initial = { ...newCommandMonitor(), name: 'Docker resources', command: "docker stats --no-stream --format '{{json .}}'", display: 'table' as const, tableFormat: 'jsonl' as const };

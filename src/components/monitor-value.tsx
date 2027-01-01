@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight } from 'lucide-react';
 import { MONITOR_CHART_COLORS } from '@/lib/monitor-history';
 import { MonitorHistoryChart } from './monitor-history-chart';
@@ -42,12 +42,23 @@ export function MonitorValue({ module, data, samples = [], emptyMessage }: { mod
 function MonitorTable({ module, data }: { module: MonitorDisplayConfig & { name: string }; data: Extract<MonitorData, { kind: 'table' }> }) {
   const { t } = useTranslation();
   const viewport = useRef<HTMLDivElement>(null);
+  const [overflow, setOverflow] = useState(true);
+  useEffect(() => {
+    const element = viewport.current;
+    if (!element || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (element.clientWidth) setOverflow(element.scrollWidth > element.clientWidth + 1);
+    });
+    observer.observe(element);
+    if (element.firstElementChild) observer.observe(element.firstElementChild);
+    return () => observer.disconnect();
+  }, []);
   const scroll = (direction: number) => {
     const element = viewport.current;
     if (element) element.scrollBy({ left: direction * Math.max(120, element.clientWidth * 0.6), behavior: 'smooth' });
   };
   return <div className="space-y-1 min-w-0">
-    {data.total > 0 && module.fields.length > 1 && <div className="flex items-center justify-between gap-2">
+    {overflow && data.total > 0 && module.fields.length > 1 && <div className="flex items-center justify-between gap-2">
       <span className="text-[10px] text-muted-foreground">{t('monitor.tableColumns')}</span>
       <div className="flex gap-1">
         <Button type="button" variant="ghost" size="icon" className="size-6" aria-label={t('monitor.previousColumns')} onClick={() => scroll(-1)}><ArrowLeft className="size-3" /></Button>

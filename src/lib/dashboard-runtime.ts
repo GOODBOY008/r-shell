@@ -125,7 +125,10 @@ export class DashboardRuntime {
     this.clock = this.now(); this.revision++;
     const changed = [...this.dirty]; this.dirty.clear();
     for (const id of changed) this.boardRevisions.set(id, (this.boardRevisions.get(id) ?? 0) + 1);
-    const signature = JSON.stringify([...this.boards.keys()].map(id => [id, this.collectionState(id)]));
+    const signature = JSON.stringify([
+      [...this.boards.keys()].map(id => [id, this.collectionState(id)]),
+      [...this.sessions].map(([id, session]) => [id, session.status]),
+    ]);
     if (signature !== this.statusSignature) {
       this.statusSignature = signature; this.statusRevision++; this.statusListeners.forEach(listener => listener());
     }
@@ -269,6 +272,17 @@ export class DashboardRuntime {
     if (!this.started.has(id)) return 'waiting';
     return this.isRunning(id) ? this.visible.has(id) ? 'running' : 'background' : 'idle';
   }
+  /** Earliest scheduled sample, respecting per-source cadence and retry backoff. */
+  nextSampleSeconds(boardId: string): number | undefined {
+    let next = Infinity;
+    for (const job of this.jobs.values()) {
+      if (!job.disposed && job.boardId === boardId && job.session?.status === 'connected' && !job.session.retired) {
+        next = Math.min(next, job.nextAt);
+      }
+    }
+    return Number.isFinite(next) ? Math.max(0, Math.ceil((next - this.now()) / 1000)) : undefined;
+  }
+
   hasStarted(id: string) { return this.started.has(id); }
   connectionState(id: string): DashboardConnectionState {
     if (!this.connections.has(id)) return { status: 'missing' };

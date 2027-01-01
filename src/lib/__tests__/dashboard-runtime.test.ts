@@ -30,6 +30,19 @@ beforeEach(() => {
 afterEach(() => { runtime.stop(); vi.useRealTimers(); });
 
 describe('dashboard collection ownership', () => {
+  it('only counts down to scheduled samples of a live board and respects its cadence', async () => {
+    const board = fixture();
+    board.sources[0].intervalSeconds = 15;
+    runtime.configure([board], profiles, [board.id], []);
+    expect(runtime.nextSampleSeconds(board.id)).toBeUndefined();
+    runtime.configure([board], profiles, [board.id], [board.id]);
+    await tick();
+    expect(runtime.nextSampleSeconds(board.id)).toBe(15);
+    await tick(4000);
+    expect(runtime.nextSampleSeconds(board.id)).toBe(11);
+    runtime.configure([{ ...board, paused: true }], profiles, [board.id], [board.id]);
+    expect(runtime.nextSampleSeconds(board.id)).toBeUndefined();
+  });
   it('borrows a published terminal with the repaired credentials and no new login', async () => {
     const board = fixture();
     deps.fingerprint = connection => connection.id;
