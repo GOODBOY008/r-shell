@@ -95,6 +95,40 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe('IntegratedFileBrowser narrow pane', () => {
+  it('overlays the tree, restores focus and leaves the wide tree preference untouched', async () => {
+    let measure!: () => void;
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private callback: () => void) {}
+      observe(el: HTMLElement) { if (el.matches('.ssh-files')) measure = this.callback; }
+      disconnect() {}
+    });
+    try {
+      localStorage.setItem('rshell-file-tree', 'true');
+      const { container } = render(<IntegratedFileBrowser connectionId="compact-navigation" isConnected onClose={vi.fn()} />);
+      const pane = container.querySelector<HTMLElement>('.ssh-files')!;
+      let width = 220;
+      Object.defineProperty(pane, 'clientWidth', { get: () => width });
+      await act(async () => measure());
+      expect(screen.queryByRole('tree')).toBeNull();
+      const toggle = screen.getByTitle('Directory tree');
+      fireEvent.click(toggle);
+      const tree = screen.getByRole('tree');
+      expect(document.activeElement).toBe(tree);
+      expect(pane.querySelector('[inert] [data-file-list-scroll]')).toBeTruthy();
+      fireEvent.keyDown(tree, { key: 'Escape' });
+      expect(document.activeElement).toBe(toggle);
+      expect(screen.queryByRole('tree')).toBeNull();
+      expect(localStorage.getItem('rshell-file-tree')).toBe('true');
+      width = 720;
+      await act(async () => measure());
+      expect(screen.getByRole('tree')).toBeTruthy();
+      expect(pane.querySelector('[inert]')).toBeNull();
+      expect(screen.getByRole('textbox', { name: /search files/i })).toBeTruthy();
+    } finally { vi.unstubAllGlobals(); }
+  });
+});
+
 describe('IntegratedFileBrowser loading cleanup', () => {
   it.each([false, true])('leaves no overlay timer after unmount (load completed: %s)', async completed => {
     vi.useFakeTimers();

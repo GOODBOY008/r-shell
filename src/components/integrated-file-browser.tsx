@@ -260,6 +260,9 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
   const [firstRow, setFirstRow] = useState(0);
   const [rowCount, setRowCount] = useState(32);
   const [listWidth, setListWidth] = useState(0);
+  const [compactPane, setCompactPane] = useState(false);
+  const [treeOverlay, setTreeOverlay] = useState(false);
+  const treeToggleRef = useRef<HTMLButtonElement>(null);
   const [showAllColumns, setShowAllColumns] = useState(false);
   useLayoutEffect(() => {
     const element = scrollRef.current;
@@ -267,14 +270,27 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
     const measure = () => {
       setRowCount(Math.max(12, Math.ceil(element.clientHeight / ROW_HEIGHT)));
       setListWidth(element.clientWidth);
+      const width = browserRef.current?.clientWidth;
+      if (width) {
+        setCompactPane(width < 460);
+        if (width >= 460) setTreeOverlay(false);
+      }
     };
     const observer = new ResizeObserver(measure);
     observer.observe(element);
+    if (browserRef.current) observer.observe(browserRef.current);
     measure();
     return () => observer.disconnect();
   }, [isConnected]);
   const [pathError, setPathError] = useState('');
-  const [showTree, setShowTree] = useState(() => localStorage.getItem('rshell-file-tree') !== 'false');
+  const [treePreference, setTreePreference] = useState(() => localStorage.getItem('rshell-file-tree') !== 'false');
+  // In a narrow pane the same tree temporarily covers the list. Keep both
+  // the saved split and the wide-window visibility preference untouched.
+  const showTree = compactPane ? treeOverlay : treePreference;
+  const inlineTree = showTree && !compactPane;
+  useLayoutEffect(() => {
+    if (treeOverlay) browserRef.current?.querySelector<HTMLElement>('[role=tree]')?.focus({ preventScroll: true });
+  }, [treeOverlay]);
   const [showFilter, setShowFilter] = useState(false);
   const filterRef = useRef<HTMLInputElement>(null);
   const manualLoad = useRef(false);
@@ -330,6 +346,7 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
   const showModified = !compact || listWidth >= 380;
   const showPermissions = !compact || listWidth >= 474;
   const columns = (Object.keys(columnWidths) as SortField[]).filter(field => {
+    if (field === 'size') return !compact || listWidth >= 216;
     if (field === 'modified') return showModified;
     if (field === 'permissions') return showPermissions;
     if (field === 'owner') return !compact;
@@ -364,6 +381,7 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
     setFollowTerminalDirectory(cached?.follow ?? (localStorage.getItem(FOLLOW_TERMINAL_DIRECTORY_KEY) !== 'false'));
     setPathError('');
     setShowFilter(!!cached?.searchTerm);
+    setTreeOverlay(false);
     setIsLoading(false);
     setShowLoadingOverlay(false);
     setIsEditingPath(false);
@@ -489,6 +507,7 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
   }, [connectionId, isConnected, homeReady, followTerminalDirectory, terminalWorkingDirectory?.path, terminalWorkingDirectory?.sequence]);
 
   const focusFilter = () => {
+    setTreeOverlay(false);
     setShowFilter(true);
     requestAnimationFrame(() => filterRef.current?.focus());
   };
@@ -807,6 +826,10 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
   }
 
   const navigateTo = (path: string, at?: number) => {
+    if (treeOverlay) {
+      setTreeOverlay(false);
+      requestAnimationFrame(() => fileListRef.current?.focus({ preventScroll: true }));
+    }
     // Retain the path typed by the user. Normalization is only for comparisons.
     const target = path;
     if (target === currentPath) {
@@ -1601,12 +1624,39 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
     );
   }
 
+  const directoryTree = showTree && (
+    <DirectoryTree
+      key={connectionId}
+      loadDirectory={loadSSHDirectories}
+      currentPath={currentPath}
+      currentDirectories={files === UNLOADED_LISTING ? undefined : currentDirectories}
+      onNavigate={navigateTo}
+      disabled={!isConnected}
+      initialExpanded={treeInitialExpanded}
+      initialNodes={treeInitialNodes}
+      initialScrollTop={treeInitialScrollTop}
+      onSaveState={handleSaveTreeState}
+      onSaveScroll={handleSaveTreeScroll}
+      refreshPaths={treeRefresh?.connectionId === connectionId ? treeRefresh.paths : undefined}
+      renderContextMenu={path => (
+        <ContextMenuContent>
+          <ContextMenuItem onSelect={() => navigateTo(path)}>
+            <Folder className="h-4 w-4" />
+            {t('fileBrowser.contextMenu.openFolder')}
+          </ContextMenuItem>
+          {pasteMenuItem(path, t('fileBrowser.contextMenu.pasteIntoFolder'))}
+        </ContextMenuContent>
+      )}
+    />
+  );
+
   return (
     <div ref={browserRef} data-shortcut-scope="files" className={`ssh-files h-full min-h-0 flex flex-col bg-canvas ${resizingColumn ? 'cursor-col-resize select-none' : ''}`}>
       <div className="ssh-file-tools" role="toolbar" aria-label={t('app.fileBrowser')}>
-        <button type="button" title={t('fileBrowser.toolbar.tree')} aria-pressed={showTree} onClick={() => {
+        <button ref={treeToggleRef} type="button" title={t('fileBrowser.toolbar.tree')} aria-pressed={showTree} onClick={() => {
+          if (compactPane) { setTreeOverlay(!treeOverlay); return; }
           localStorage.setItem('rshell-file-tree', String(!showTree));
-          setShowTree(!showTree);
+          setTreePreference(!showTree);
         }}><FolderTree /></button>
         <button type="button" title={t('fileBrowser.toolbar.back')} disabled={!canGoBack} onClick={goBack}><ArrowLeft /></button>
         <button type="button" title={t('fileBrowser.toolbar.forward')} disabled={!canGoForward} onClick={goForward}><ArrowRight /></button>
@@ -1665,8 +1715,7 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
         <button type="button" className="ssh-secondary-tool" title={pasteLabel} aria-label={pasteLabel} disabled={!canPasteHere} onClick={() => void handlePasteFiles(currentPath)}>
           <ClipboardPaste />
         </button>
-        <button type="button" className="ssh-filter-trigger" title={t('fileBrowser.searchFiles')} aria-pressed={!!searchTerm} onClick={focusFilter}><Search /></button>
-        <div className="ssh-filter" data-open={showFilter}>
+        <div className="ssh-filter">
           <Search className="size-3.5 shrink-0 text-muted-foreground" />
           <input
             ref={filterRef}
@@ -1717,13 +1766,21 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
       )}
 
       {/* File List + Directory Tree */}
-      <div className="min-h-0 flex-1">
+      <div className="relative min-h-0 flex-1">
+        {treeOverlay && <div className="absolute inset-0 z-30 bg-canvas" onKeyDown={event => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            setTreeOverlay(false);
+            treeToggleRef.current?.focus();
+          }
+        }}>{directoryTree}</div>}
         <ResizablePanelGroup
           direction="horizontal"
-          autoSaveId={showTree ? 'integrated-file-browser-split' : undefined}
+          autoSaveId={inlineTree ? 'integrated-file-browser-split' : undefined}
           className="h-full"
         >
-          {showTree && <>
+          {inlineTree && <>
           <ResizablePanel
             id="ssh-dir-tree"
             order={1}
@@ -1731,37 +1788,16 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
             minSize={14}
             maxSize={40}
           >
-            <DirectoryTree
-              key={connectionId}
-              loadDirectory={loadSSHDirectories}
-              currentPath={currentPath}
-              currentDirectories={files === UNLOADED_LISTING ? undefined : currentDirectories}
-              onNavigate={navigateTo}
-              disabled={!isConnected}
-              initialExpanded={treeInitialExpanded}
-              initialNodes={treeInitialNodes}
-              initialScrollTop={treeInitialScrollTop}
-              onSaveState={handleSaveTreeState}
-              onSaveScroll={handleSaveTreeScroll}
-              refreshPaths={treeRefresh?.connectionId === connectionId ? treeRefresh.paths : undefined}
-              renderContextMenu={path => (
-                <ContextMenuContent>
-                  <ContextMenuItem onSelect={() => navigateTo(path)}>
-                    <Folder className="h-4 w-4" />
-                    {t('fileBrowser.contextMenu.openFolder')}
-                  </ContextMenuItem>
-                  {pasteMenuItem(path, t('fileBrowser.contextMenu.pasteIntoFolder'))}
-                </ContextMenuContent>
-              )}
-            />
+            {directoryTree}
           </ResizablePanel>
 
           <ResizableHandle />
           </>}
 
           {/* File list panel */}
-          <ResizablePanel id="ssh-file-list" order={2} defaultSize={showTree ? 78 : 100} minSize={40}>
+          <ResizablePanel id="ssh-file-list" order={2} defaultSize={inlineTree ? 78 : 100} minSize={40}>
             <div
+              inert={treeOverlay}
               ref={dropZoneRef}
               className="relative flex flex-col h-full min-h-0 overflow-hidden bg-canvas"
               // Required on Linux/WebKit2GTK: without preventDefault the browser
