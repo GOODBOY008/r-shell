@@ -29,6 +29,23 @@ function getTabEl(name: string): HTMLElement {
 }
 
 describe('GroupTabBar custom drag', () => {
+  it('keeps natural tab widths in a mixed transfer and terminal strip', () => {
+    const tabs: TerminalTab[] = [
+      { ...makeTab('site'), tabType: 'file-browser', protocol: 'FTP' },
+      { ...makeTab('site-2'), tabType: 'file-browser', protocol: 'SFTP' },
+      { ...makeTab('shell'), tabType: 'local-terminal' },
+      { ...makeTab('node'), tabType: 'terminal', protocol: 'SSH' },
+    ];
+    const { container } = render(<GroupTabBar groupId="1" tabs={tabs} activeTabId="site" />);
+    const strip = container.querySelector('[data-tab-bar-group]')!;
+    expect(strip.classList.contains('overflow-x-auto')).toBe(true);
+    for (const tab of tabs) {
+      const heading = strip.querySelector(`[data-tab-id="${tab.id}"]`)!;
+      expect(heading.classList.contains('shrink-0')).toBe(true);
+      expect(heading.querySelector('button[aria-pressed]')?.getAttribute('aria-label')).toBeTruthy();
+    }
+  });
+
   it('ends the drag on a no-button move when pointerup was missed', () => {
     const tabs = [makeTab('a'), makeTab('b'), makeTab('c')];
     const { container } = render(<GroupTabBar groupId="1" tabs={tabs} activeTabId="a" />);

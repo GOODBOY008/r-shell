@@ -77,6 +77,7 @@ describe('SyncDialog', () => {
     expect(await screen.findByText('Only on remote · kept (1)')).toBeTruthy();
     expect(screen.getByText('only-remote.txt')).toBeTruthy();
     expect(screen.getByText('No changes needed in this direction')).toBeTruthy();
+    expect(screen.getByText('0 B total')).toBeTruthy();
     expect(screen.queryByText(/All files are identical/)).toBeNull();
     click('Select all');
     expect(screen.getByRole('button', { name: 'Sync (0 items)' })).toHaveProperty('disabled', true);

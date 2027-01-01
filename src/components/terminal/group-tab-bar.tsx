@@ -481,9 +481,7 @@ export function GroupTabBar({
                   <div
                     ref={tab.id === activeTabId ? activeHeaderRef : undefined}
                     data-tab-id={tab.id}
-                    className={`relative flex items-center gap-2 self-stretch px-3 border-r border-border/60 cursor-pointer group min-w-[clamp(3.75rem,48%,7rem)] max-w-[min(16rem,100%)] @max-sm:gap-1 @max-sm:px-1.5 @max-[10rem]:gap-0.5 @max-[10rem]:px-0.5 select-none transition-colors ${
-                      tab.tabType === 'file-browser' ? 'shrink-0' : ''
-                    } ${
+                    className={`relative flex items-center gap-2 self-stretch px-3 border-r border-border/60 cursor-pointer group min-w-[clamp(3.75rem,48%,7rem)] max-w-[min(16rem,100%)] @max-sm:gap-1 @max-sm:px-1.5 @max-[10rem]:gap-0.5 @max-[10rem]:px-0.5 shrink-0 select-none transition-colors ${
                       tab.id === activeTabId ? 'bg-background text-foreground shadow-[inset_0_2px_0_var(--primary)]' : 'text-muted-foreground hover:bg-background/60'
                     } ${dragGhost?.tabId === tab.id ? 'opacity-40' : ''}`}
                     onPointerDown={(e) => handlePointerDown(e, tab.id, tabLabels[index])}

@@ -140,7 +140,12 @@ function SyncDialogContent({
   onDeleteRemoteItem,
   onSyncComplete,
 }: SyncDialogProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const zeroBytes = `${(0).toLocaleString(i18n.resolvedLanguage)} B`;
+  const comparedSize = (size?: number, directory = false) => {
+    if (size == null) return "—";
+    return size === 0 && !directory ? zeroBytes : formatSize(size);
+  };
   // Config
   const [config, setConfig] = useState<SyncConfig>({ ...DEFAULT_SYNC_CONFIG });
   const [excludeInput, setExcludeInput] = useState(
@@ -586,7 +591,7 @@ function SyncDialogContent({
                 </Badge>
               )}
               <span className="text-muted-foreground text-[11px] ml-auto">
-                {t('syncDialog.badgeTotal', { size: formatSize(summary.totalBytes) })}
+                {t('syncDialog.badgeTotal', { size: comparedSize(summary.totalBytes) })}
               </span>
             </div>
 
@@ -709,14 +714,10 @@ function SyncDialogContent({
                         </div>
                       </td>
                       <td className="text-right px-2 py-0.5 text-muted-foreground">
-                        {entry.localSize != null
-                          ? formatSize(entry.localSize)
-                          : "—"}
+                        {comparedSize(entry.localSize, entry.isDirectory)}
                       </td>
                       <td className="text-right px-2 py-0.5 text-muted-foreground">
-                        {entry.remoteSize != null
-                          ? formatSize(entry.remoteSize)
-                          : "—"}
+                        {comparedSize(entry.remoteSize, entry.isDirectory)}
                       </td>
                     </tr>
                   ))}
