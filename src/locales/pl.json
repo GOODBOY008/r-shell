@@ -1216,6 +1216,7 @@
     "downloadDestination": "Pobierz do {{path}}",
     "workspace": {
       "connected": "Połączono",
+      "fullWidth": "Przeglądarka plików na pełną szerokość",
       "compareSync": "Porównaj / synchronizuj",
       "switchPane": "Wybierz panel plików"
     }
@@ -1557,6 +1558,10 @@
     "navigation": "Nawigacja: {{name}}",
     "viewOptions": "Opcje widoku",
     "compactRows": "Zwarte wiersze",
+    "transferCount": "{{count}}",
+    "filterLocal": "Filtruj lokalne pliki według nazwy",
+    "filterRemote": "Filtruj zdalne pliki według nazwy",
+    "switchFocus": "Zmień panel",
     "filterCurrentDirectory": "Filtruj bieżący katalog",
     "destination": "Cel",
     "selectAll": "Zaznacz wszystkie pliki",
@@ -1662,6 +1667,11 @@
     "openFile": "Otwórz plik",
     "showInFolder": "Pokaż w folderze",
     "show": "Pokaż",
+    "all": "Wszystkie",
+    "onlyCurrent": "Tylko bieżące połączenie",
+    "removeFile": "Usuń {{name}} z kolejki",
+    "uploading": "Wysyłanie",
+    "downloading": "Pobieranie",
     "allConnections": "Wszystkie połączenia",
     "currentConnection": "Bieżące połączenie",
     "fileProgress": "Postęp przesyłania: {{name}}",

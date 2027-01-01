@@ -1240,6 +1240,7 @@
     "downloadDestination": "تنزيل إلى {{path}}",
     "workspace": {
       "connected": "متصل",
+      "fullWidth": "متصفح الملفات بالعرض الكامل",
       "compareSync": "مقارنة / مزامنة",
       "switchPane": "اختيار جزء الملفات"
     }
@@ -1605,6 +1606,10 @@
     "navigation": "التنقل في {{name}}",
     "viewOptions": "خيارات العرض",
     "compactRows": "صفوف مدمجة",
+    "transferCount": "{{count}}",
+    "filterLocal": "تصفية الملفات المحلية بالاسم",
+    "filterRemote": "تصفية الملفات البعيدة بالاسم",
+    "switchFocus": "تبديل اللوحة",
     "filterCurrentDirectory": "تصفية هذا المجلد",
     "destination": "الوجهة",
     "selectAll": "تحديد جميع الملفات",
@@ -1721,6 +1726,11 @@
     "openFile": "فتح الملف",
     "showInFolder": "إظهار في المجلد",
     "show": "إظهار",
+    "all": "الكل",
+    "onlyCurrent": "الاتصال الحالي فقط",
+    "removeFile": "إزالة {{name}} من قائمة الانتظار",
+    "uploading": "جارٍ الرفع",
+    "downloading": "جارٍ التنزيل",
     "allConnections": "جميع الاتصالات",
     "currentConnection": "الاتصال الحالي",
     "fileProgress": "تقدم نقل {{name}}",

@@ -91,7 +91,7 @@ export type TransferAction =
   | { type: "CANCEL"; id: string }
   | { type: "RETRY"; id: string }
   | { type: "CLEAR_COMPLETED" }
-  | { type: "CLEAR_SUCCEEDED"; connectionId?: string }
+  | { type: "CLEAR_SUCCEEDED"; connectionId?: string; id?: string }
   | { type: "CLEAR_ALL" };
 
 let nextId = 1;
@@ -223,7 +223,9 @@ export function transferQueueReducer(
     }
 
     case "CLEAR_SUCCEEDED": {
-      return state.filter(item => item.status !== 'completed' || (action.connectionId !== undefined && item.connectionId !== action.connectionId));
+      return state.filter(item => item.status !== 'completed'
+        || (action.id !== undefined && item.id !== action.id)
+        || (action.connectionId !== undefined && item.connectionId !== action.connectionId));
     }
 
     case "CLEAR_COMPLETED": {

@@ -1,6 +1,6 @@
 import { buildDesktopConnectRequest, desktopConnect, desktopTabDisplay, DesktopConnectCancelledError } from '@/lib/desktop-connect';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { Layers, LayoutDashboard, Server, Settings } from 'lucide-react';
+import { Folders, Layers, LayoutDashboard, Server, Settings } from 'lucide-react';
 import type { PanelImperativeHandle } from 'react-resizable-panels';
 import { useTranslation } from 'react-i18next';
 import { folderPathFromArg } from './lib/connection-folder';
@@ -164,6 +164,10 @@ async function prepareSavedConnection(connection: ConnectionData, interactive = 
   if (isMacScreenSharing(opened) && !validMacLogin(opened)) return false;
   Object.assign(connection, opened);
   return true;
+}
+
+function fileEndpoint({ port, protocol, ftpsEnabled }: Pick<ConnectionData, 'port' | 'protocol' | 'ftpsEnabled'>) {
+  return { port: port || (protocol === 'SFTP' ? 22 : 21), ftps: protocol === 'FTP' && !!ftpsEnabled };
 }
 
 function tabConnection({ name, host, username, protocol, terminalOnly }: ConnectionConfig) {
@@ -331,8 +335,8 @@ function AppContent() {
 
   // Layout management
   const {
-    layout,
-    toggleLeftSidebar,
+    layout: savedLayout,
+    toggleLeftSidebar: toggleSavedNavigation,
     toggleRightSidebar,
     toggleBottomPanel,
     toggleZenMode,
@@ -341,6 +345,19 @@ function AppContent() {
     setBottomPanelSize,
     applyPreset,
   } = useLayout();
+
+  // Standalone transfers use the full width by default. Opening the tree
+  // here must not overwrite the user's terminal layout or move a split.
+  const isFileBrowserTab = activeTab?.tabType === 'file-browser';
+  const standaloneFiles = isFileBrowserTab && state.gridLayout.type === 'leaf' && activeTab.connectionStatus !== 'pending';
+  const [fileNavigation, setFileNavigation] = useState(false);
+  const layout = standaloneFiles
+    ? { ...savedLayout, leftSidebarVisible: fileNavigation && !savedLayout.zenMode }
+    : savedLayout;
+  const toggleLeftSidebar = useCallback(() => {
+    if (standaloneFiles) setFileNavigation(visible => !visible);
+    else toggleSavedNavigation();
+  }, [standaloneFiles, toggleSavedNavigation]);
 
   const leftSidebarSize = layout.leftSidebarVisible
     ? Math.min(35, Math.max(layout.leftSidebarSize, leftSidebarMinSize))
@@ -399,6 +416,7 @@ function AppContent() {
   function handleApplyPreset(name: string) {
     const preset = applyPreset(name);
     if (preset.zenMode) return;
+    if (standaloneFiles) setFileNavigation(preset.leftSidebarVisible);
     // defaultSize only seeds newly mounted panels. Apply the same preset to
     // dividers that survived the change, without remounting their sessions.
     requestAnimationFrame(() => {
@@ -978,6 +996,7 @@ function AppContent() {
         tabId: tab.id,
         status: isDesktop || isFileBrowser ? 'connected' : 'connecting',
         ...(isDesktop ? desktopTabDisplay(connectionData) : {}),
+        ...(isFileBrowser && { fileEndpoint: fileEndpoint(connectionData) }),
         terminalOnly: !isDesktop && !isFileBrowser && !!connectionData.terminalOnly,
       });
       return true;
@@ -1342,7 +1361,7 @@ function AppContent() {
             });
           }
           ConnectionStorageManager.updateLastConnected(connection.id);
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId: sessionId, status: 'connected' });
+          dispatch({ type: 'UPDATE_TAB_STATUS', tabId: sessionId, status: 'connected', fileEndpoint: fileEndpoint(connectionData) });
         } catch (error) {
           dispatch({ type: 'UPDATE_TAB_STATUS', tabId: sessionId, status: 'disconnected' });
           if (error instanceof SshConnectionError && error.result.cancelled) return;
@@ -1475,7 +1494,7 @@ function AppContent() {
               request: buildFtpConnectRequest(duplicateId, connectionData),
             });
           }
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId: duplicateId, status: 'connected' });
+          dispatch({ type: 'UPDATE_TAB_STATUS', tabId: duplicateId, status: 'connected', fileEndpoint: fileEndpoint(connectionData) });
           notify.success(t('app.tabDuplicated'), {
             description: t('app.tabDuplicatedDesc', { name: tabToDuplicate.name }),
           });
@@ -1670,7 +1689,7 @@ function AppContent() {
         if (!tabToReconnect.originalConnectionId) {
           ConnectionStorageManager.updateLastConnected(originalConnectionId);
         }
-        dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'connected' });
+        dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'connected', fileEndpoint: fileEndpoint(connectionData) });
         notify.success(t('app.reconnected'), {
           description: t('app.reconnectedDesc', { name: tabToReconnect.name }),
         });
@@ -1947,7 +1966,7 @@ function AppContent() {
               request: buildFtpConnectRequest(tabId, config),
             });
           }
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'connected' });
+          dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'connected', fileEndpoint: fileEndpoint(config) });
         } catch (error) {
           dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'disconnected' });
           notify.error(t('app.connectionFailed'), {
@@ -1983,7 +2002,7 @@ function AppContent() {
             });
           }
           ConnectionStorageManager.updateLastConnected(config.id || tabId);
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'connected' });
+          dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'connected', fileEndpoint: fileEndpoint(config) });
         } catch (error) {
           dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'disconnected' });
           notify.error(t('app.connectionFailed'), {
@@ -2226,7 +2245,7 @@ function AppContent() {
             });
           }
           ConnectionStorageManager.updateLastConnected(config.id);
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId: sessionId, status: 'connected' });
+          dispatch({ type: 'UPDATE_TAB_STATUS', tabId: sessionId, status: 'connected', fileEndpoint: fileEndpoint(config) });
         } catch (error) {
           dispatch({ type: 'UPDATE_TAB_STATUS', tabId: sessionId, status: 'disconnected' });
           if (error instanceof SshConnectionError && error.result.cancelled) return;
@@ -2338,7 +2357,7 @@ function AppContent() {
   // Derive active connection info for StatusBar (compatible format)
   const statusBarConnection = activeConnection ? {
     name: activeConnection.name,
-    protocol: activeConnection.protocol || 'SSH',
+    protocol: activeTab?.fileEndpoint?.ftps ? 'FTPS' : activeConnection.protocol || 'SSH',
     host: activeConnection.host,
     status: sessionStatusForDisplay(activeTab, activeConnection),
   } : undefined;
@@ -2348,7 +2367,6 @@ function AppContent() {
   // Check if the grid has only one empty group (show welcome screen)
   const showWelcomeInMainArea = !hasAnyTabs && Object.keys(state.groups).length <= 1;
   // File-browser tabs don't need right sidebar (system monitor) or bottom panel (integrated file browser)
-  const isFileBrowserTab = activeTab?.tabType === 'file-browser';
   // Desktop tabs (RDP/VNC) also don't need right sidebar or bottom panel
   const isDesktopTab = activeTab?.tabType === 'desktop';
   // Keep the file list available while editing so users can open the next file.
@@ -2419,33 +2437,39 @@ function AppContent() {
         className="relative z-10 flex-1 min-h-0 flex-row gap-0 overflow-hidden">
         {!layout.zenMode && (
           <nav className="workbench-rail" aria-label={t('dashboard.workspaceSections')}>
-            <TabsList aria-label={t('dashboard.workspaceSections')}>
-              {[
-                { value: 'connections', label: t('dashboard.connections'), Icon: Server },
-                { value: 'dashboards', label: t('dashboard.title'), Icon: LayoutDashboard },
-                { value: 'workspaces', label: t('namedWorkspaces.title'), Icon: Layers },
-              ].map(({ value, label, Icon }) => (
-                <TabsTrigger key={value} value={value} title={label} aria-label={label}
-                  onMouseDown={event => {
-                    // Radix activates an inactive tab on mouse-down. A click
-                    // handler would see the new value and hide it immediately.
-                    if (event.button === 0 && !event.ctrlKey && layout.leftSidebarVisible && value === leftSidebarTab) {
-                      event.preventDefault();
-                      event.currentTarget.focus();
-                      toggleLeftSidebar();
-                    }
-                  }}
-                  onKeyDown={event => {
-                    if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ') &&
-                        !event.repeat && layout.leftSidebarVisible && value === leftSidebarTab) {
-                      event.preventDefault();
-                      toggleLeftSidebar();
-                    }
-                  }}>
-                  <Icon aria-hidden />
-                </TabsTrigger>
-              ))}
-            </TabsList>
+            <div>
+              <TabsList aria-label={t('dashboard.workspaceSections')}>
+                {[
+                  { value: 'connections', label: t('dashboard.connections'), Icon: Server },
+                  { value: 'dashboards', label: t('dashboard.title'), Icon: LayoutDashboard },
+                  { value: 'workspaces', label: t('namedWorkspaces.title'), Icon: Layers },
+                ].map(({ value, label, Icon }) => (
+                  <TabsTrigger key={value} value={value} title={label} aria-label={label}
+                    onMouseDown={event => {
+                      // Radix activates an inactive tab on mouse-down. A click
+                      // handler would see the new value and hide it immediately.
+                      if (event.button === 0 && !event.ctrlKey && layout.leftSidebarVisible && value === leftSidebarTab) {
+                        event.preventDefault();
+                        event.currentTarget.focus();
+                        toggleLeftSidebar();
+                      }
+                    }}
+                    onKeyDown={event => {
+                      if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ') &&
+                          !event.repeat && layout.leftSidebarVisible && value === leftSidebarTab) {
+                        event.preventDefault();
+                        toggleLeftSidebar();
+                      }
+                    }}>
+                    <Icon aria-hidden />
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+              {standaloneFiles && <button type="button" aria-pressed={!layout.leftSidebarVisible}
+                aria-label={t('fileBrowser.workspace.fullWidth')} title={t('fileBrowser.workspace.fullWidth')} onClick={toggleLeftSidebar}>
+                <Folders size={17} aria-hidden />
+              </button>}
+            </div>
             <button type="button" onClick={handleOpenSettings} title={t('welcome.preferences')} aria-label={t('welcome.preferences')}>
               <Settings size={17} aria-hidden />
             </button>

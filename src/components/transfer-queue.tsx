@@ -260,7 +260,18 @@ interface FileWorkspaceQueueProps {
   isConnected: boolean;
 }
 
-function WorkspaceQueueRow({ item, owner, dispatch, retryDisabled }: {
+function TransferError({ error }: { error: string }) {
+  if (error.length <= 32) return <span className="file-transfer-error">{error}</span>;
+  // Keep the full server response available without pushing other jobs
+  // below the fold. FTP errors often repeat both the path and reply code.
+  const reply = error.match(/\[(\d{3})\]\s*(\1\b[^\r\n]+)/)?.[2];
+  return <details className="file-transfer-error">
+    <summary title={error}>{reply ?? error}</summary>
+    <p>{error}</p>
+  </details>;
+}
+
+const WorkspaceQueueRow = React.memo(function WorkspaceQueueRow({ item, owner, dispatch, retryDisabled }: {
   item: TransferItem;
   owner: string;
   dispatch: React.Dispatch<TransferAction>;
@@ -268,94 +279,115 @@ function WorkspaceQueueRow({ item, owner, dispatch, retryDisabled }: {
 }) {
   const { t } = useTranslation();
   const DirectionIcon = item.direction === 'upload' ? Upload : Download;
-  const status = item.status === 'transferring' ? 'inProgress' : item.status;
-  return <li className="file-transfer-row text-xs">
-    <div className="min-w-0">
-      <div className="flex items-start gap-1.5">{statusIcon(item.status)}<span className="min-w-0 break-all">{item.fileName}</span></div>
-      <div className="mt-1 text-muted-foreground break-all" title={item.connectionId}>{owner} · {formatSize(item.totalBytes || item.bytesTransferred)}</div>
+  const running = item.status === 'transferring';
+  const completed = item.status === 'completed';
+  const status = item.status === 'transferring'
+    ? t(item.direction === 'upload' ? 'transferQueue.uploading' : 'transferQueue.downloading')
+    : t(`fileBrowser.transfer.${item.status}`);
+  const phase = running && item.directoryProgress
+    ? t(`directoryTransferDialog.phase.${item.directoryProgress.phase}`)
+    : undefined;
+  const progress = completed ? 100 : item.totalBytes && (!item.directoryProgress || item.directoryProgress.phase === 'transferring')
+    ? item.progress : undefined;
+  const detail = [
+    t(`transferQueue.${item.direction}`),
+    phase,
+    item.directoryProgress && t(`directoryTransferDialog.method.${item.directoryProgress.method}`),
+    running && t('transferQueue.eta', { time: formatEta(item) }),
+  ].filter(Boolean).join(' · ');
+
+  return <li className="file-transfer-row" data-status={item.status}>
+    <div className="file-transfer-status" title={detail}>
+      {running ? <DirectionIcon className="size-3.5" /> : statusIcon(item.status)}
+      <span>{phase ?? status}</span>
     </div>
-    <div className="file-transfer-route min-w-0">
-      <div className="flex items-center gap-1.5"><DirectionIcon className="size-3.5" />{t(`transferQueue.${item.direction}`)}</div>
-      <p className="mt-1 text-muted-foreground break-all font-mono">{item.destinationPath}</p>
+    <bdi className="file-transfer-owner truncate" title={owner}>{owner}</bdi>
+    <div className="file-transfer-route" dir="ltr">
+      <span title={item.sourcePath}><bdi dir="ltr">{item.sourcePath}</bdi></span>
+      <span aria-hidden="true">→</span>
+      <span title={item.destinationPath}><bdi dir="ltr">{item.destinationPath}</bdi></span>
     </div>
-    <div className="file-transfer-state min-w-0 space-y-1">
-      <span>{item.status === 'transferring' && item.directoryProgress
-        ? t(`directoryTransferDialog.phase.${item.directoryProgress.phase}`) : t(`fileBrowser.transfer.${status}`)}</span>
-      {item.directoryProgress && <p className="text-muted-foreground">{t(`directoryTransferDialog.method.${item.directoryProgress.method}`)}</p>}
-      {item.status === 'transferring' && <>
-        <progress className="file-transfer-progress" max={100} value={item.totalBytes ? item.progress : undefined}
+    <div className="file-transfer-state" title={item.status === 'failed' ? item.error : detail}>
+      {(running || completed) && <>
+        <progress className="file-transfer-progress" max={100} value={progress}
           aria-label={t('transferQueue.fileProgress', { name: item.fileName })} />
-        <span className="block text-muted-foreground tabular-nums">
-          {item.totalBytes > 0 && <>{item.progress}% · </>}{formatSpeed(item.speed)} · {t('transferQueue.eta', { time: formatEta(item) })}
-        </span>
+        <span>{progress === undefined ? '—' : `${progress}%`}</span>
       </>}
-      {item.status === 'failed' && <p className="text-destructive break-all">{item.error}</p>}
+      {item.status === 'failed' && item.error && <TransferError error={item.error} />}
     </div>
-    <div className="file-transfer-actions flex items-center justify-end gap-1">
+    <span className="file-transfer-speed" dir="ltr">
+      {running ? formatSpeed(item.speed) : completed ? formatSize(item.totalBytes || item.bytesTransferred) : '—'}
+    </span>
+    <div className="file-transfer-actions">
       <TransferActions item={item} dispatch={dispatch} retryDisabled={retryDisabled} />
+      {completed && <Button variant="ghost" size="sm" className="h-7 px-2 text-xs text-muted-foreground"
+        aria-label={t('transferQueue.removeFile', { name: item.fileName })}
+        onClick={() => dispatch({ type: 'CLEAR_SUCCEEDED', id: item.id })}>{t('common.remove')}</Button>}
     </div>
   </li>;
-}
+});
 
 // Subscribe here so progress updates do not re-render both directory listings.
 export function FileWorkspaceQueue({ connectionId, connectionName, isConnected }: FileWorkspaceQueueProps) {
   const { t } = useTranslation();
   const { transfers, dispatch } = useTransferQueue();
   const id = useId();
-  const [expanded, setExpanded] = useState(false);
+  // Show the first arriving job automatically, then respect an explicit choice.
+  const [open, setOpen] = useState<boolean>();
+  const expanded = open ?? transfers.length > 0;
   const [currentOnly, setCurrentOnly] = useState(false);
-  // Transfers from older producers carry only the session ID. Refresh their
-  // fallback display names when the user opens the drawer.
   const savedNames = useMemo(() => expanded
     ? new Map(ConnectionStorageManager.getConnections().map(connection => [connection.id, connection.name]))
     : new Map<string, string>(), [expanded]);
-  const visible = currentOnly ? transfers.filter(item => item.connectionId === connectionId) : transfers;
-  const running = visible.find(item => item.status === 'transferring');
-  const queued = visible.filter(item => item.status === 'queued').length;
-  const failed = visible.filter(item => item.status === 'failed').length;
-  const completed = visible.filter(item => item.status === 'completed').length;
+  // Show work in progress and actionable failures before older history,
+  // preserving insertion order within each group and in the shared queue.
+  const groups: Record<TransferItem['status'], TransferItem[]> = {
+    transferring: [], failed: [], queued: [], cancelled: [], completed: [],
+  };
+  for (const item of transfers) {
+    if (!currentOnly || item.connectionId === connectionId) groups[item.status].push(item);
+  }
+  const visible = [...groups.transferring, ...groups.failed, ...groups.queued, ...groups.cancelled, ...groups.completed];
+  const running = groups.transferring[0];
+  const queued = groups.queued.length;
+  const failed = groups.failed.length;
+  const completed = groups.completed.length;
   const summary = [
     running && t('fileBrowser.transfer.inProgress'),
+    running && running.speed > 0 && formatSpeed(running.speed),
     queued > 0 && t('transferQueue.queuedCount', { count: queued }),
     completed > 0 && t('transferQueue.done', { count: completed }),
+    failed > 0 && t('transferQueue.failedCount', { count: failed }),
   ].filter(Boolean).join(' · ');
 
-  return <section className="file-transfer-queue shrink-0 border-t border-border bg-muted/20" aria-label={t('transferQueue.title')}>
-    <div className="file-transfer-summary flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1">
-      <button type="button" className="inline-flex min-h-7 items-center gap-2 text-xs font-medium rounded hover:bg-muted"
-        aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(!expanded)}>
+  return <section className="file-transfer-queue" aria-label={t('transferQueue.title')} data-expanded={expanded}>
+    <div className="file-transfer-summary">
+      <button type="button" className="file-transfer-toggle" aria-expanded={expanded} aria-controls={id} onClick={() => setOpen(!expanded)}>
         {expanded ? <ChevronDown className="size-3.5" /> : <ChevronUp className="size-3.5" />}{t('transferQueue.title')}
       </button>
-      <span className="text-xs text-muted-foreground" role="status">
-        {summary || (!failed && t('transferQueue.empty'))}
-        {failed > 0 && <span className="text-destructive">{summary && ' · '}{t('transferQueue.failedCount', { count: failed })}</span>}
-      </span>
-      {currentOnly && <span className="text-xs text-muted-foreground">{t('transferQueue.currentConnection')}</span>}
-      {running && running.speed > 0 && <span className="ml-auto text-xs tabular-nums text-muted-foreground">{formatSpeed(running.speed)}</span>}
+      <div className="file-transfer-options" role="group" aria-label={t('transferQueue.show')}>
+        <button type="button" aria-pressed={!currentOnly} onClick={() => setCurrentOnly(false)}>
+          {t('transferQueue.all')} ({transfers.length})
+        </button>
+        <button type="button" aria-pressed={currentOnly} onClick={() => setCurrentOnly(true)}>
+          {t('transferQueue.onlyCurrent')}
+        </button>
+      </div>
+      {!expanded && <span className="file-transfer-counts" role="status">{summary || t('transferQueue.empty')}</span>}
+      <button type="button" className="file-transfer-clear" disabled={!completed}
+        onClick={() => dispatch({ type: 'CLEAR_SUCCEEDED', connectionId: currentOnly ? connectionId : undefined })}>
+        {t('transferQueue.clearCompleted')}
+      </button>
     </div>
-    <div id={id} className="file-transfer-details" role="region" aria-label={t('transferQueue.transfers')} tabIndex={0} hidden={!expanded}>{expanded && <>
-      <div className="file-transfer-options flex flex-wrap items-center gap-2 px-3 py-1.5 border-t border-border text-xs">
-        <label htmlFor={`${id}-scope`} className="text-muted-foreground">{t('transferQueue.show')}</label>
-        <select id={`${id}-scope`} className="min-h-7 rounded border border-input bg-background px-2 text-xs"
-          value={currentOnly ? 'current' : 'all'} onChange={event => setCurrentOnly(event.target.value === 'current')}>
-          <option value="all">{t('transferQueue.allConnections')}</option>
-          <option value="current">{t('transferQueue.currentConnection')}</option>
-        </select>
-        {completed > 0 && <Button variant="ghost" size="sm" className="ml-auto h-7 text-xs"
-          onClick={() => dispatch({ type: 'CLEAR_SUCCEEDED', connectionId: currentOnly ? connectionId : undefined })}>
-          {t('transferQueue.clearCompleted')}
-        </Button>}
-      </div>
-      <div className="file-transfer-list border-t border-border bg-background">
-        {visible.length === 0
-          ? <p className="p-4 text-center text-xs text-muted-foreground">{t('transferQueue.noTransfers')}</p>
-          : <ul className="divide-y divide-border">{visible.map(item => {
-            const savedId = item.connectionId.replace(/-dup-\d+$/, '');
-            const owner = item.connectionName ?? (item.connectionId === connectionId ? connectionName : savedNames.get(savedId)) ?? item.connectionId;
-            return <WorkspaceQueueRow key={item.id} item={item} owner={owner} dispatch={dispatch}
-              retryDisabled={item.connectionId === connectionId && !isConnected} />;
-          })}</ul>}
-      </div>
-    </>}</div>
+    <div id={id} className="file-transfer-details" role="region" aria-label={t('transferQueue.transfers')} tabIndex={0} hidden={!expanded}>
+      {expanded && (visible.length === 0
+        ? <p className="p-4 text-center text-xs text-muted-foreground">{t('transferQueue.noTransfers')}</p>
+        : <ul>{visible.map(item => {
+          const savedId = item.connectionId.replace(/-dup-\d+$/, '');
+          const owner = item.connectionName ?? (item.connectionId === connectionId ? connectionName : savedNames.get(savedId)) ?? item.connectionId;
+          return <WorkspaceQueueRow key={item.id} item={item} owner={owner} dispatch={dispatch}
+            retryDisabled={item.connectionId === connectionId && !isConnected} />;
+        })}</ul>)}
+    </div>
   </section>;
 }

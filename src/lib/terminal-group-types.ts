@@ -25,6 +25,8 @@ export interface TerminalTab {
   protocol?: string;
   /** Captured at login so editing a saved profile cannot change a live session. */
   terminalOnly?: boolean;
+  /** Captured on a successful transfer login, never read back from an edited profile. */
+  fileEndpoint?: { port: number; ftps: boolean };
   /** Display mode used by this desktop session, including unsaved connections. */
   rdpResolution?: string;
   rdpScalingMode?: DesktopScalingMode;
@@ -84,7 +86,7 @@ export type TerminalGroupAction =
   | { type: 'MOVE_TAB_TO_NEW_GROUP'; groupId: string; tabId: string; direction: SplitDirection }
   | { type: 'MARK_TAB_UNREAD_OUTPUT'; tabId: string; reconnectCount: number }
   | { type: 'ACKNOWLEDGE_TAB_OUTPUT'; tabId: string }
-  | { type: 'UPDATE_TAB_STATUS'; tabId: string; status: TerminalTab['connectionStatus']; terminalOnly?: boolean; rdpResolution?: string; rdpScalingMode?: DesktopScalingMode }
+  | { type: 'UPDATE_TAB_STATUS'; tabId: string; status: TerminalTab['connectionStatus']; fileEndpoint?: TerminalTab['fileEndpoint']; terminalOnly?: boolean; rdpResolution?: string; rdpScalingMode?: DesktopScalingMode }
   | { type: 'UPDATE_TAB_NAME'; tabId: string; name: string }
   | { type: 'UPDATE_TAB_CONNECTION'; tabId: string; connection: Pick<TerminalTab, 'name' | 'host' | 'username' | 'protocol' | 'tabType' | 'terminalOnly' | 'workspacePending'> }
   | { type: 'RECONNECT_TAB'; tabId: string; terminalOnly?: boolean }

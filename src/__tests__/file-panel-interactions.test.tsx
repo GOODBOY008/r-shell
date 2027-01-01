@@ -156,17 +156,44 @@ describe('file panel interactions', () => {
     expect(input).toHaveValue('/etc/nginx');
     await act(async () => { fireEvent.submit(input.closest('form')!); });
     expect(ref.current?.getCurrentPath()).toBe('/etc/nginx');
-    expect(screen.queryByRole('textbox', { name: 'Filter…' })).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Filter…' }));
-    const filter = screen.getByRole('textbox', { name: 'Filter…' });
+    const filter = screen.getByRole('textbox', { name: 'Filter remote files by name' });
+    expect(filter).toBeVisible();
+    fireEvent.keyDown(screen.getByLabelText('Server'), { key: 'f', ctrlKey: true });
     expect(filter).toHaveFocus();
     fireEvent.change(filter, { target: { value: 'b.conf' } });
     act(() => { ref.current?.selectAll(); });
     expect(ref.current?.getSelectedEntries()).toEqual([entries[2]]);
     fireEvent.keyDown(filter, { key: 'Escape' });
-    expect(screen.queryByRole('textbox', { name: 'Filter…' })).toBeNull();
+    expect(filter).toBeVisible();
+    expect(filter).toHaveValue('');
     expect(screen.getByText('a.conf')).toBeVisible();
     expect(screen.getByLabelText('Server')).toHaveFocus();
+  });
+
+  it('keeps a filter during refresh and failed navigation, clearing it only when the folder changes', async () => {
+    const ref = createRef<FilePanelRef>();
+    render(<FilePanel {...base} ref={ref} onLoadDirectory={async path => {
+      if (path === '/denied') throw new Error('Denied');
+      return entries;
+    }} />);
+    await screen.findByText('a.conf');
+    const filter = screen.getByRole('textbox', { name: 'Filter remote files by name' });
+    fireEvent.change(filter, { target: { value: 'CONFIG' } });
+    await act(async () => { ref.current?.refresh(); });
+    expect(filter).toHaveValue('CONFIG');
+    expect(screen.queryByText('b.conf')).toBeNull();
+    await act(async () => { ref.current?.navigateTo('/denied'); });
+    expect(filter).toHaveValue('CONFIG');
+    expect(ref.current?.getCurrentPath()).toBe('/');
+    fireEvent.keyDown(filter, { key: 'Escape', isComposing: true });
+    expect(filter).toHaveValue('CONFIG');
+    fireEvent.keyDown(filter, { key: 'ArrowDown' });
+    const row = screen.getByText('config').closest('tr')!;
+    expect(row).toHaveFocus();
+    await act(async () => { fireEvent.keyDown(row, { key: 'Enter' }); });
+    expect(ref.current?.getCurrentPath()).toBe('/config');
+    expect(filter).toHaveValue('');
+    expect(screen.getByText('b.conf')).toBeVisible();
   });
 
   it('protects an open file and its parent directory from rename or deletion', async () => {

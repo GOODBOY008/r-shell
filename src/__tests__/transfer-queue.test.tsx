@@ -87,7 +87,25 @@ describe('TransferQueue', () => {
 describe('file workspace queue', () => {
   afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
-  it('keeps incoming transfers folded and scopes feedback, retries and clearing to the chosen session', () => {
+  it('puts live transfers and errors before completed history without changing service order', () => {
+    const error = "Failed to upload file '/site/a.conf': Invalid response: [550] 550 Permission denied.";
+    const transfers = [
+      makeTransfer('done'),
+      { ...makeTransfer('bad'), status: 'failed' as const, error },
+      { ...makeTransfer('live'), status: 'transferring' as const, progress: 34 },
+    ];
+    vi.spyOn(queue, 'useTransferQueue').mockReturnValue({ transfers, dispatch: vi.fn() });
+    render(<FileWorkspaceQueue connectionId="conn-1" connectionName="QA" isConnected />);
+    expect(screen.getAllByRole('listitem').map(row => row.dataset.status)).toEqual(['transferring', 'failed', 'completed']);
+    expect(transfers.map(item => item.id)).toEqual(['done', 'bad', 'live']);
+    const summary = screen.getByText('550 Permission denied.');
+    expect(summary).toHaveAttribute('title', error);
+    fireEvent.click(summary);
+    expect(summary.parentElement).toHaveAttribute('open');
+    expect(screen.getByText(error)).toBeVisible();
+  });
+
+  it('shows arriving transfers, respects manual collapse and scopes feedback, retries and clearing to the chosen session', () => {
     const dispatch = vi.fn();
     const state = vi.spyOn(queue, 'useTransferQueue').mockReturnValue({ transfers: [], dispatch });
     const props = { connectionId: 'conn-1', connectionName: 'Release', isConnected: true };
@@ -99,15 +117,23 @@ describe('file workspace queue', () => {
       { ...makeTransfer('other'), connectionId: 'conn-2', connectionName: 'Archive', status: 'queued' },
     ], dispatch });
     view.rerender(<FileWorkspaceQueue {...props} />);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText('Write denied')).toBeVisible();
+    fireEvent.click(toggle);
+    view.rerender(<FileWorkspaceQueue {...props} />);
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(screen.getByRole('status')).toHaveTextContent('1 failed');
     expect(screen.queryByText('Write denied')).toBeNull();
     fireEvent.click(toggle);
     expect(screen.getByText(/Archive/)).toBeVisible();
-    fireEvent.change(screen.getByRole('combobox', { name: 'Show' }), { target: { value: 'current' } });
+    expect(screen.getByRole('button', { name: 'All (3)' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByRole('button', { name: 'Current connection only' }));
     expect(screen.queryByText(/Archive/)).toBeNull();
     const row = within(screen.getByText('Write denied').closest('li')!);
+    expect(row.getByText(failed.sourcePath)).toBeVisible();
     expect(row.getByText(failed.destinationPath)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove rule-view.svg from queue' }));
+    expect(dispatch).toHaveBeenCalledWith({ type: 'CLEAR_SUCCEEDED', id: 'completed' });
     fireEvent.click(row.getByRole('button', { name: 'Retry rule-view.svg' }));
     expect(dispatch).toHaveBeenCalledWith({ type: 'RETRY', id: 'mine' });
     fireEvent.click(screen.getByRole('button', { name: 'Clear Completed' }));

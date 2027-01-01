@@ -1190,6 +1190,7 @@
     "downloadDestination": "下载到 {{path}}",
     "workspace": {
       "connected": "已连接",
+      "fullWidth": "双栏文件全宽显示",
       "compareSync": "比较 / 同步",
       "switchPane": "选择文件面板"
     }
@@ -1438,7 +1439,7 @@
     "itemsSelected_other": "已选择 {{count}} 项",
     "panel": {
       "local": "本地",
-      "remote": "远程"
+      "remote": "远端"
     },
     "toolbar": {
       "goUp": "上一级",
@@ -1454,9 +1455,9 @@
       "emptyDirectory": "空目录"
     },
     "column": {
-      "name": "名称",
+      "name": "文件名",
       "size": "大小",
-      "modified": "修改时间",
+      "modified": "修改日期",
       "permissions": "权限"
     },
     "contextMenu": {
@@ -1507,6 +1508,10 @@
     "navigation": "{{name}}导航",
     "viewOptions": "显示选项",
     "compactRows": "紧凑行高",
+    "transferCount": "{{count}} 项",
+    "filterLocal": "筛选本地文件名",
+    "filterRemote": "筛选远端文件名",
+    "switchFocus": "切换焦点",
     "filterCurrentDirectory": "筛选当前目录",
     "destination": "目标",
     "selectAll": "选择所有文件",
@@ -1583,7 +1588,7 @@
     "title": "传输队列",
     "empty": "暂无活动传输",
     "clearAll": "清除全部",
-    "clearCompleted": "清除已完成",
+    "clearCompleted": "清空已完成",
     "retry": "重试",
     "cancel": "取消",
     "retryAll": "全部重试",
@@ -1599,13 +1604,18 @@
     "queued": "已排队",
     "paused": "已暂停",
     "transfers": "传输",
-    "active": "{{count}} 个活跃",
+    "active": "{{count}} 进行中",
     "done": "{{count}} 个完成",
     "noTransfers": "暂无传输",
     "clear": "清除",
     "openFile": "打开文件",
     "showInFolder": "在文件夹中显示",
     "show": "显示",
+    "all": "全部",
+    "onlyCurrent": "仅当前连接",
+    "removeFile": "从队列移除 {{name}}",
+    "uploading": "上传中",
+    "downloading": "下载中",
     "allConnections": "所有连接",
     "currentConnection": "当前连接",
     "fileProgress": "{{name}} 的传输进度",

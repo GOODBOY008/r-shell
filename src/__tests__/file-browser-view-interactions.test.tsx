@@ -63,6 +63,28 @@ function FileTabs({ isConnected = true }: { isConnected?: boolean }) {
 }
 
 describe('SFTP and FTP workspace interactions', () => {
+  it('places comparison in the live tab strip, retaining the actual signed-in identity and the local filter', async () => {
+    const actionsHost = document.createElement('div');
+    document.body.appendChild(actionsHost);
+    try {
+      render(<FileBrowserView {...props} protocol="FTPS" host="::1" port={2100} username="qa" actionsHost={actionsHost} />);
+      const local = within(screen.getByLabelText('Local'));
+      await local.findByText('app.conf');
+      await within(screen.getByLabelText('::1')).findByText('app.conf');
+      const input = local.getByRole('textbox', { name: 'Filter local files by name' });
+      fireEvent.change(input, { target: { value: '.conf' } });
+      expect(actionsHost).toHaveTextContent('FTPS Connected');
+      expect(actionsHost).toHaveTextContent('qa@One ([::1]:2100)');
+      const compare = within(actionsHost).getByRole('button', { name: 'Compare / sync' });
+      expect(compare).toBeEnabled();
+      fireEvent.click(compare);
+      expect(await screen.findByRole('dialog')).toBeVisible();
+      expect(input).toHaveValue('.conf');
+    } finally {
+      actionsHost.remove();
+    }
+  });
+
   it('waits for the SFTP login directory before listing files or enabling uploads', async () => {
     let resolveHome!: (path: string) => void;
     const home = new Promise<string>(resolve => { resolveHome = resolve; });
@@ -182,7 +204,7 @@ describe('SFTP and FTP workspace interactions', () => {
     expect(remote).toHaveFocus();
     act(() => { screen.getByRole('button', { name: 'Menu' }).focus(); });
     act(() => { expect(dispatchShortcutCommand('filterFiles')).toBe(true); });
-    const filter = within(remote).getByRole('textbox', { name: 'Filter…' });
+    const filter = within(remote).getByRole('textbox', { name: 'Filter remote files by name' });
     expect(filter).toHaveFocus();
 
     fireEvent.keyDown(filter, { key: 'Tab', ctrlKey: true });
@@ -225,6 +247,45 @@ describe('SFTP and FTP workspace interactions', () => {
     expect(screen.getByRole('button', { name: /^Upload\s*1$/ })).toBeEnabled();
   });
 
+  it.each(['SFTP', 'FTP', 'FTPS'])('keeps both %s filters visible and limits transfers to visible selections', async protocol => {
+    render(<FileBrowserView {...props} protocol={protocol} />);
+    const left = screen.getByLabelText('Local');
+    const right = screen.getByLabelText('one.example');
+    const local = within(left);
+    const remote = within(right);
+    await local.findByText('app.conf');
+    await remote.findByText('app.conf');
+    const localFilter = local.getByRole('textbox', { name: 'Filter local files by name' });
+    const remoteFilter = remote.getByRole('textbox', { name: 'Filter remote files by name' });
+    expect(localFilter).toBeVisible();
+    expect(remoteFilter).toBeVisible();
+    expect(localFilter.closest('.file-pane-heading')).toContainElement(local.getByRole('button', { name: 'Upload' }));
+    expect(remoteFilter.closest('.file-pane-heading')).toContainElement(remote.getByRole('button', { name: 'Download' }));
+    expect(left).toHaveTextContent('One:/');
+    expect(right).toHaveTextContent('Local /home/local');
+    fireEvent.click(local.getByText('config'));
+    fireEvent.change(localFilter, { target: { value: '.CONF' } });
+    expect(local.getByRole('button', { name: 'Upload' })).toBeDisabled();
+    expect(local.queryByText('config')).toBeNull();
+    expect(remote.getByText('config')).toBeVisible();
+    act(() => { localFilter.focus(); });
+    fireEvent.keyDown(localFilter, { key: 'F6' });
+    expect(right).toHaveFocus();
+    fireEvent.keyDown(right, { key: 'f', ctrlKey: true });
+    expect(remoteFilter).toHaveFocus();
+    fireEvent.change(remoteFilter, { target: { value: 'ig' } });
+    expect(remote.queryByText('app.conf')).toBeNull();
+    expect(localFilter).toHaveValue('.CONF');
+    fireEvent.click(local.getByRole('checkbox', { name: 'Select all files' }));
+    fireEvent.click(local.getByRole('button', { name: /^Upload\s*1$/ }));
+    expect(mocks.enqueue).toHaveBeenCalledWith([expect.objectContaining({ sourcePath: '/home/local/app.conf' })]);
+    fireEvent.click(local.getByRole('button', { name: 'Clear filter' }));
+    expect(localFilter).toHaveFocus();
+    expect(localFilter).toHaveValue('');
+    expect(remoteFilter).toHaveValue('ig');
+    expect(local.getByRole('button', { name: 'Upload' })).toBeDisabled();
+  });
+
   it.each(['SFTP', 'FTP', 'FTPS'])('shows current selections and enqueues %s files with the displayed destinations', async protocol => {
     const open = vi.fn();
     render(<FileBrowserView {...props} protocol={protocol} onOpenInEditor={open} />);
@@ -244,8 +305,8 @@ describe('SFTP and FTP workspace interactions', () => {
     })]);
     fireEvent.doubleClick(remote.getByText('app.conf'));
     expect(open).toHaveBeenCalledWith('/app.conf', 'app.conf');
-    fireEvent.click(local.getByRole('button', { name: 'Filter…' }));
-    const filter = local.getByRole('textbox', { name: 'Filter…' });
+    const filter = local.getByRole('textbox', { name: 'Filter local files by name' });
+    act(() => { filter.focus(); });
     const before = mocks.enqueue.mock.calls.length;
     fireEvent.keyDown(filter, { key: 'F5' });
     expect(mocks.enqueue).toHaveBeenCalledTimes(before);
@@ -299,6 +360,33 @@ describe('SFTP and FTP workspace interactions', () => {
     expect(local).toHaveFocus();
     expect(within(local).getByRole('checkbox', { name: 'Select app.conf' })).toBeChecked();
     expect(within(remote).getByRole('checkbox', { name: 'Select config' })).toBeChecked();
+  });
+
+  it.each(['resolve', 'reject'])('blocks transfer to a changing FTP target until its listing settles (%s)', async outcome => {
+    let finish!: () => void;
+    const listing = new Promise<typeof files>((resolve, reject) => {
+      finish = () => outcome === 'resolve' ? resolve(files) : reject(new Error('Permission denied'));
+    });
+    mocks.invoke.mockImplementation(async (command: string, request?: { path?: string }) =>
+      command === 'list_remote_files' && request?.path === '/config' ? listing : defaultInvoke(command));
+    render(<FileBrowserView {...props} protocol="FTP" />);
+    const local = within(screen.getByLabelText('Local'));
+    const remote = within(screen.getByLabelText('one.example'));
+    fireEvent.click(await local.findByText('app.conf'));
+    const upload = local.getByRole('button', { name: /^Upload\s*1$/ });
+    expect(upload).toBeEnabled();
+    fireEvent.doubleClick(await remote.findByText('config'));
+    expect(local.getByText('/config')).toBeVisible();
+    expect(upload).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Compare / sync' })).toBeDisabled();
+    fireEvent.click(upload);
+    expect(mocks.enqueue).not.toHaveBeenCalled();
+    await act(async () => { finish(); });
+    expect(upload).toBeEnabled();
+    fireEvent.click(upload);
+    expect(mocks.enqueue).toHaveBeenCalledWith([expect.objectContaining({
+      destinationPath: outcome === 'resolve' ? '/config/app.conf' : '/app.conf',
+    })]);
   });
 
   it('waits for a listed destination and uses that directory even after browsing elsewhere', async () => {

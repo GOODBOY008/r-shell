@@ -1,6 +1,8 @@
 import { LayoutDashboard, Terminal } from 'lucide-react';
 import { DashboardTabStatus } from './dashboard-tab-status';
 import { useTranslation } from 'react-i18next';
+import { useTransferQueue } from '@/lib/transfer-queue-service';
+import { getActiveTransferCount } from '@/lib/transfer-queue-reducer';
 import { Badge } from './ui/badge';
 import { Separator } from './ui/separator';
 import { NotificationCenter } from './notification-center';
@@ -13,6 +15,19 @@ interface StatusBarProps {
     host?: string;
     status: 'connected' | 'connecting' | 'disconnected' | 'pending' | 'files-only';
   };
+}
+
+function FileQueueStatus() {
+  const { t } = useTranslation();
+  const { transfers } = useTransferQueue();
+  const active = getActiveTransferCount(transfers);
+  const failed = transfers.filter(item => item.status === 'failed').length;
+  if (!active && !failed) return <>{t('statusBar.ready')}</>;
+  return <span className="inline-flex gap-2">
+    <span className="hidden md:inline">{t('transferQueue.title')}</span>
+    {active > 0 && <span className="text-primary">{t('transferQueue.active', { count: active })}</span>}
+    {failed > 0 && <span className="text-destructive">{t('transferQueue.failedCount', { count: failed })}</span>}
+  </span>;
 }
 
 export function StatusBar({ activeConnection, dashboard }: StatusBarProps) {
@@ -68,7 +83,8 @@ export function StatusBar({ activeConnection, dashboard }: StatusBarProps) {
       
       <div className="flex shrink-0 items-center gap-3">
         <div className="text-muted-foreground">
-          {t('statusBar.ready')}
+          {activeConnection && ['SFTP', 'FTP', 'FTPS'].includes(activeConnection.protocol)
+            ? <FileQueueStatus /> : t('statusBar.ready')}
         </div>
         <NotificationCenter />
       </div>

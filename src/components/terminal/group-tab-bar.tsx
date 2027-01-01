@@ -84,6 +84,7 @@ interface GroupTabBarProps {
   groupId: string;
   tabs: TerminalTab[];
   activeTabId: string | null;
+  actions?: React.ReactNode;
   onNewTab?: () => void;
   onNewLocalTerminal?: (groupId: string) => void;
   onDuplicateTab?: (tabId: string) => void;
@@ -101,6 +102,7 @@ export function GroupTabBar({
   groupId,
   tabs,
   activeTabId,
+  actions,
   onNewTab,
   onNewLocalTerminal,
   onDuplicateTab,
@@ -519,6 +521,9 @@ export function GroupTabBar({
                       />}
                       {tab.tabType === 'dashboard' && tab.dashboardId && <DashboardTabStatus id={tab.dashboardId} />}
                       <span className="text-xs font-medium truncate">{tabLabels[index]}</span>
+                      {tab.tabType === 'file-browser' && tab.protocol && (
+                        <span className="shrink-0 rounded-sm bg-muted px-1 text-[10px] font-mono text-muted-foreground @max-sm:hidden">{tab.fileEndpoint?.ftps ? 'FTPS' : tab.protocol}</span>
+                      )}
                       {editorTabs?.dirtyTabIds.has(tab.id) && (
                         <span
                           role="img"
@@ -677,6 +682,7 @@ export function GroupTabBar({
           )}
         </div>
 
+        {actions}
         {onNewLocalTerminal && (
           <Button
             variant="ghost"

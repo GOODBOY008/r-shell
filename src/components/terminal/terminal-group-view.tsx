@@ -65,6 +65,9 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
         groupId={groupId}
         tabs={group.tabs}
         activeTabId={group.activeTabId}
+        actions={selected?.tabType === 'file-browser' && selected.connectionStatus !== 'pending'
+          ? <TerminalTabPortalHost tabId={selected.id} slot="file-actions" isActive />
+          : undefined}
         onReconnect={handleReconnect}
         onDuplicateTab={onDuplicateTab}
         onNewTab={onNewTab}

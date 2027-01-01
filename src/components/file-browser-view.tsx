@@ -3,6 +3,7 @@ import { formatKeyboardShortcut } from '@/lib/keyboard-shortcut-model';
 import { useCommandShortcuts } from '@/lib/keyboard-shortcuts';
 import { useState, useEffect, useEffectEvent, useLayoutEffect, useCallback, useRef } from "react";
 import { useTranslation } from 'react-i18next';
+import { createPortal } from 'react-dom';
 import { emit, listen } from "@tauri-apps/api/event";
 import { EDITOR_FILE_SAVED_EVENT, EDITOR_FILE_STATE_EVENT, EDITOR_FILE_STATE_REQUEST_EVENT, type EditorFileSavedEvent, type EditorFileStateEvent } from "@/lib/editor-windows-store";
 import { invoke } from "@tauri-apps/api/core";
@@ -42,6 +43,10 @@ export interface FileBrowserViewProps {
   connectionId: string;
   connectionName: string;
   host?: string;
+  username?: string;
+  port?: number;
+  isConnecting?: boolean;
+  actionsHost?: HTMLElement;
   protocol?: string;
   isConnected: boolean;
   isActive?: boolean;
@@ -59,6 +64,10 @@ function FileBrowserSession({
   connectionId,
   connectionName,
   host,
+  username,
+  port,
+  isConnecting = false,
+  actionsHost,
   protocol = "SFTP",
   isConnected,
   isActive = true,
@@ -85,6 +94,8 @@ function FileBrowserSession({
   const rootRef = useRef<HTMLDivElement>(null);
   const [localPath, setLocalPath] = useState<string>();
   const [remotePath, setRemotePath] = useState<string>();
+  const [localPending, setLocalPending] = useState<string>();
+  const [remotePending, setRemotePending] = useState<string>();
   const localPanelRef = useRef<FilePanelRef>(null);
   const remotePanelRef = useRef<FilePanelRef>(null);
   const [wasActive, setWasActive] = useState(isActive);
@@ -96,7 +107,10 @@ function FileBrowserSession({
 
   const drag = useRef<FilePanelDrag | null>(null);
   const focusAfterSwitch = useRef(false);
-  const canTransfer = isConnected && localPath !== undefined && remotePath !== undefined;
+  // A LIST request can wait behind a long FTP transfer. Keep the last good
+  // listing, but never send a new job to a destination that is changing.
+  const canTransfer = isConnected && localPath !== undefined && remotePath !== undefined
+    && localPending === undefined && remotePending === undefined;
 
   const switchPane = (mode: "local" | "remote") => {
     if (mode === activePanel) {
@@ -340,6 +354,25 @@ function FileBrowserSession({
     transferFiles: canTransfer ? () => (activePanel === 'local' ? localPanelRef : remotePanelRef).current?.transferSelected() : undefined,
   }, { enabled: isActive, element: () => rootRef.current });
 
+  // Keep one set of controls per live session, including when a split moves.
+  const address = host && port
+    ? `${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${port}`
+    : host;
+  const identity = `${username ? username + '@' : ''}${connectionName}${address && address !== connectionName ? ' (' + address + ')' : ''}`;
+  const actions = (
+    <header className="file-workspace-header" data-shortcut-scope="files">
+      <span className={`file-connection-status ${isConnected ? 'text-success' : 'text-muted-foreground'}`}>
+        <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
+        {protocol} {t(isConnected ? 'fileBrowser.workspace.connected' : isConnecting ? 'statusBar.connecting' : 'fileBrowser.notConnected')}
+      </span>
+      <bdi className="file-connection-name" dir="ltr" title={identity}>{identity}</bdi>
+      <Button variant="outline" size="sm" className="file-compare" onClick={() => setSyncDialogOpen(true)} disabled={!canTransfer}
+        aria-label={t('fileBrowser.workspace.compareSync')} title={t('fileBrowser.toolbar.syncDirectories')}>
+        <ArrowRightLeft className="size-3.5" /><span>{t('fileBrowser.workspace.compareSync')}</span>
+      </Button>
+    </header>
+  );
+
   // ------ Render ------
   return (
     <div
@@ -348,23 +381,8 @@ function FileBrowserSession({
       className="file-workspace h-full w-full min-w-0 flex flex-col bg-background text-foreground"
       tabIndex={-1}
     >
-      <header className="file-workspace-header flex shrink-0 flex-wrap items-center gap-2 px-3 py-2 border-b border-border bg-muted/20">
-        <Server className="size-4 text-muted-foreground" />
-        <span className="text-sm font-medium truncate">{connectionName}</span>
-        <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground">{protocol}</span>
-        <span className="text-xs text-muted-foreground truncate mr-auto">{host}</span>
-        <span className={`inline-flex items-center gap-1.5 text-xs ${isConnected ? 'text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground'}`}>
-          <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
-          {t(isConnected ? 'fileBrowser.workspace.connected' : 'fileBrowser.notConnected')}
-        </span>
-        <Button variant="ghost" size="sm" className="file-switch-action" onClick={() => switchPane(activePanel === 'local' ? 'remote' : 'local')}>
-          {t('fileBrowser.workspace.switchPane')}
-          {switchBinding && <kbd>{formatKeyboardShortcut(switchBinding)}</kbd>}
-        </Button>
-        <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setSyncDialogOpen(true)} disabled={!canTransfer}
-          title={t('fileBrowser.toolbar.syncDirectories')}><ArrowRightLeft className="size-3.5" />{t('fileBrowser.workspace.compareSync')}</Button>
-      </header>
-      {!isConnected && <div role="status" className="flex shrink-0 items-center gap-2 px-3 py-2 text-xs bg-muted/50 border-b border-border">
+      {actionsHost ? createPortal(actions, actionsHost) : actions}
+      {!isConnected && !isConnecting && <div role="status" className="flex shrink-0 items-center gap-2 px-3 py-2 text-xs bg-muted/50 border-b border-border">
         <WifiOff className="size-3.5" /><span className="flex-1">{t('fileBrowser.disconnected', { name: connectionName })}</span>
         {onReconnect && <Button variant="outline" size="sm" className="h-7" onClick={onReconnect}><RotateCcw className="size-3.5" />{t('common.reconnect')}</Button>}
       </div>}
@@ -394,6 +412,8 @@ function FileBrowserSession({
               ref={localPanelRef}
               mode="local"
               label={t('fileBrowser.local')}
+              switchShortcut={switchBinding ? formatKeyboardShortcut(switchBinding) : undefined}
+              onSwitchPane={() => switchPane('remote')}
               isActive={isActive && activePanel === "local"}
               initialPath={localHomePath}
               onLoadDirectory={loadLocalDirectory}
@@ -402,7 +422,8 @@ function FileBrowserSession({
               onCreateDirectory={createLocalDirectory}
               onOpenInOS={openInOS}
               onPathChange={setLocalPath}
-              transferTarget={{ label: connectionName, path: remotePath }}
+              onNavigationPending={setLocalPending}
+              transferTarget={{ label: connectionName, path: remotePath, pendingPath: isConnected ? remotePending : undefined }}
               drag={drag}
               onTransferToOther={canTransfer ? (files, source) => transferSelection('upload', files, source) : undefined}
               onReceiveFiles={canTransfer ? (files, source) => transferSelection('download', files, source) : undefined}
@@ -432,7 +453,8 @@ function FileBrowserSession({
               onOpenFile={onOpenInEditor}
               editorStates={editorStates}
               onPathChange={setRemotePath}
-              transferTarget={{ label: t('fileBrowser.local'), path: localPath }}
+              onNavigationPending={setRemotePending}
+              transferTarget={{ label: t('fileBrowser.local'), path: localPath, pendingPath: localPending }}
               onDelete={deleteRemoteItem}
               onRename={renameRemoteItem}
               onCreateDirectory={createRemoteDirectory}
@@ -442,7 +464,7 @@ function FileBrowserSession({
               onFocus={() => setActivePanel("remote")}
               showPermissions={true}
               disabled={!isConnected}
-              onOsFilesDropped={isActive && remotePath !== undefined ? handleOsFilesDropped : undefined}
+              onOsFilesDropped={isActive && canTransfer ? handleOsFilesDropped : undefined}
             />
           </ResizablePanel>
         </ResizablePanelGroup>

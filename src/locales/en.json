@@ -1192,6 +1192,7 @@
     "downloadDestination": "Download to {{path}}",
     "workspace": {
       "connected": "Connected",
+      "fullWidth": "Full-width file browser",
       "compareSync": "Compare / sync",
       "switchPane": "Choose file pane"
     }
@@ -1509,6 +1510,10 @@
     "navigation": "{{name}} navigation",
     "viewOptions": "View options",
     "compactRows": "Compact rows",
+    "transferCount": "{{count}}",
+    "filterLocal": "Filter local files by name",
+    "filterRemote": "Filter remote files by name",
+    "switchFocus": "Switch panes",
     "filterCurrentDirectory": "Filter this directory",
     "destination": "Destination",
     "selectAll": "Select all files",
@@ -1610,6 +1615,11 @@
     "openFile": "Open file",
     "showInFolder": "Show in folder",
     "show": "Show",
+    "all": "All",
+    "onlyCurrent": "Current connection only",
+    "removeFile": "Remove {{name}} from queue",
+    "uploading": "Uploading",
+    "downloading": "Downloading",
     "allConnections": "All connections",
     "currentConnection": "Current connection",
     "fileProgress": "Transfer progress for {{name}}",
