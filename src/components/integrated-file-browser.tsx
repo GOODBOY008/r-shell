@@ -69,11 +69,11 @@ import {
   SearchX,
   LocateFixed,
 } from 'lucide-react';
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger, ContextMenuSeparator } from './ui/context-menu';
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger, ContextMenuSeparator, ContextMenuShortcut } from './ui/context-menu';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "./ui/alert-dialog";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
 import { notify } from '@/lib/notifications';
-import { isEditableTarget, getShortcutContext, useCommandShortcuts } from '@/lib/keyboard-shortcuts';
+import { formatKeyboardShortcut, isEditableTarget, getShortcutContext, useCommandShortcuts } from '@/lib/keyboard-shortcuts';
 
 import {
   type FileItem, type DirectoryView, newFileHistory, visitDirectory,
@@ -89,6 +89,14 @@ interface FileClipboard {
 interface FileListChange {
   connectionId: string;
   directories: string[];
+}
+
+function FileMenuShortcut({ keys }: { keys: string }) {
+  return (
+    <ContextMenuShortcut aria-hidden="true" dir="ltr" className="shrink-0 font-mono text-[11px] tracking-normal">
+      {formatKeyboardShortcut(keys)}
+    </ContextMenuShortcut>
+  );
 }
 
 function normalizePathSeparators(path: string) {
@@ -1356,6 +1364,7 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
       <ContextMenuItem disabled={!enabled} onSelect={() => { void handlePasteFiles(path); }}>
         <ClipboardPaste className="h-4 w-4" />
         {label}
+        {path === currentPath && <FileMenuShortcut keys="Mod+V" />}
       </ContextMenuItem>
     );
   }
@@ -1989,13 +1998,14 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
                             </div>
                           </ContextMenuTrigger>
 
-                          <ContextMenuContent className="w-64">
+                          <ContextMenuContent className="ssh-file-menu" collisionPadding={8}>
                   {/* File-specific actions */}
                   {file.type === 'file' && (
                     <>
                       <ContextMenuItem onClick={() => handleFileDoubleClick(file)}>
                         {classifyFileByExtension(file.name) === 'text' ? <Edit className="mr-2 h-4 w-4" /> : <Eye className="mr-2 h-4 w-4" />}
                         {openActionLabel(file)}
+                        <FileMenuShortcut keys="Enter" />
                       </ContextMenuItem>
                       {onOpenInLogMonitor && (
                         <ContextMenuItem onClick={() => {
@@ -2018,6 +2028,7 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
                       <ContextMenuItem onClick={() => handleFileDoubleClick(file)}>
                         <Folder className="mr-2 h-4 w-4" />
                         {t('fileBrowser.contextMenu.openFolder')}
+                        <FileMenuShortcut keys="Enter" />
                       </ContextMenuItem>
                       {pasteMenuItem(file.path, t('fileBrowser.contextMenu.pasteIntoFolder'))}
                       {!isParent && (
@@ -2038,10 +2049,12 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
                       <ContextMenuItem disabled={isLoading} onSelect={() => handleCopyFiles(selectedFiles.has(file.name) && selectedFiles.size > 1 ? files.filter(f => selectedFiles.has(f.name) && f.name !== '..') : [file])}>
                         <Copy className="mr-2 h-4 w-4" />
                         {t('fileBrowser.contextMenu.copy')}
+                        <FileMenuShortcut keys="Mod+C" />
                       </ContextMenuItem>
                       <ContextMenuItem disabled={isLoading} onSelect={() => handleCutFiles(selectedFiles.has(file.name) && selectedFiles.size > 1 ? files.filter(f => selectedFiles.has(f.name) && f.name !== '..') : [file])}>
                         <Scissors className="mr-2 h-4 w-4" />
                         {t('fileBrowser.contextMenu.cut')}
+                        <FileMenuShortcut keys="Mod+X" />
                       </ContextMenuItem>
                       {file.type === 'file' && clipboard && pasteMenuItem(currentPath, pasteLabel, canPasteHere)}
                       <ContextMenuSeparator />
@@ -2049,6 +2062,7 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
                       <ContextMenuItem onClick={() => handleRenameFile(file)}>
                         <FileEdit className="mr-2 h-4 w-4" />
                         {t('fileBrowser.contextMenu.rename')}
+                        {selectedFiles.size === 1 && <FileMenuShortcut keys="F2" />}
                       </ContextMenuItem>
                       <ContextMenuItem disabled={isLoading} onSelect={() => { void handleDuplicateFile(file); }}>
                         <Layers className="mr-2 h-4 w-4" />
@@ -2088,13 +2102,14 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
                     <>
                       <ContextMenuSeparator />
                       <ContextMenuItem
-                        className="text-destructive focus:text-destructive"
+                        variant="destructive"
                         onClick={() => selectedFiles.size > 1 && selectedFiles.has(file.name)
                           ? handleDeleteSelected()
                           : handleDeleteFile(file)}
                       >
                         <Trash2 className="mr-2 h-4 w-4" />
                         {t('fileBrowser.contextMenu.delete')}
+                        <FileMenuShortcut keys="Delete" />
                       </ContextMenuItem>
                     </>
                   )}
@@ -2106,7 +2121,7 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
                   </ContextMenuTrigger>
 
                   {/* Empty space context menu */}
-                  <ContextMenuContent className="w-48">
+                  <ContextMenuContent className="ssh-file-menu" collisionPadding={8}>
               {pasteMenuItem(currentPath, pasteLabel, canPasteHere)}
               <ContextMenuSeparator />
               <ContextMenuItem onSelect={() => openCreateDialog('file', fileListRef.current)}>
@@ -2136,6 +2151,7 @@ export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isCon
               <ContextMenuItem disabled={selectedFiles.size === 0} onSelect={clearFileSelection}>
                 <X className="mr-2 h-4 w-4" />
                 {t('fileBrowser.clearSelection')}
+                <FileMenuShortcut keys="Escape" />
               </ContextMenuItem>
                   </ContextMenuContent>
                 </ContextMenu>

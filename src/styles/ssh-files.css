@@ -168,3 +168,23 @@
 }
 .ssh-file-tools .ssh-raise { border-color: color-mix(in srgb, var(--primary) 55%, transparent); color: var(--primary); }
 .ssh-file-tools > button[data-state=on] { color: var(--primary); border-color: var(--primary); background: var(--accent); }
+
+/* Radix mounts the file menu outside the SSH pane. Keep room for key hints
+   without forcing long translations past the available window edge. */
+.ssh-file-menu {
+  width: max-content;
+  min-width: min(224px, 100vw - 16px);
+  max-width: min(360px, 100vw - 16px);
+  padding: 4px;
+  border-radius: 5px;
+}
+.ssh-file-menu [role=menuitem] {
+  min-height: 28px;
+  padding: 5px 8px;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.ssh-file-menu [role=menuitem] > svg { width: 14px; height: 14px; margin: 0; }
+.ssh-file-menu [data-slot=context-menu-shortcut] { padding-inline-start: 12px; }

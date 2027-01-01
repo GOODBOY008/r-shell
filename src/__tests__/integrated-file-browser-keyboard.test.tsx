@@ -2,6 +2,7 @@ import React from 'react';
 import { act, cleanup, configure, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IntegratedFileBrowser } from '../components/integrated-file-browser';
+import { formatKeyboardShortcut } from '../lib/keyboard-shortcut-model';
 
 // These integration tests perform several renders and async waits. Keep the
 // total test budget above the per-wait budget: CI can finish an individual
@@ -461,6 +462,30 @@ describe('IntegratedFileBrowser copy and paste menus', () => {
     const menu = await screen.findByRole('menu');
     fireEvent.click(within(menu).getByRole('menuitem', { name }));
   }
+
+  it('labels file actions with their keys and distinguishes paste here from paste into a folder', async () => {
+    render(<IntegratedFileBrowser connectionId="file-menu-keys" isConnected onClose={() => {}} />);
+    const list = within(screen.getByRole('region', { name: 'Remote files' }));
+    fireEvent.contextMenu(await list.findByText('release.txt'));
+    const menu = within(await screen.findByRole('menu'));
+    const shortcut = (name: string) => menu.getByRole('menuitem', { name })
+      .querySelector('[data-slot="context-menu-shortcut"]')?.textContent;
+    expect(shortcut('Edit')).toBe('Enter');
+    expect(shortcut('Copy')).toBe(formatKeyboardShortcut('Mod+C'));
+    expect(shortcut('Cut')).toBe(formatKeyboardShortcut('Mod+X'));
+    expect(shortcut('Rename')).toBe('F2');
+    expect(shortcut('Delete')).toBe('Delete');
+    fireEvent.click(menu.getByRole('menuitem', { name: 'Copy' }));
+    fireEvent.contextMenu(list.getByText('dist'));
+    const folder = within(await screen.findByRole('menu'));
+    expect(folder.getByRole('menuitem', { name: 'Open Folder' }).textContent).toContain('Enter');
+    expect(folder.getByRole('menuitem', { name: 'Paste into Folder' }).textContent).not.toContain(formatKeyboardShortcut('Mod+V'));
+    fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
+    fireEvent.doubleClick(list.getByText('dist'));
+    await list.findByText('This folder is empty');
+    fireEvent.contextMenu(screen.getByRole('region', { name: 'Remote files' }));
+    expect((await screen.findByRole('menuitem', { name: 'Paste 1 item' })).textContent).toContain(formatKeyboardShortcut('Mod+V'));
+  });
 
   it('keeps the PDF extension, avoids an existing copy, and shows the server error', async () => {
     const connectionId = 'duplicate-pdf';
