@@ -39,8 +39,10 @@ const FileEditorView = lazy(() =>
   import('../file-editor-view').then((module) => ({ default: module.FileEditorView })),
 );
 
+type PortalSlot = 'content' | 'file-actions';
+
 interface TerminalTabPortalContextValue {
-  getPortalNode: (tabId: string) => HTMLDivElement;
+  getPortalNode: (tabId: string, slot?: PortalSlot) => HTMLDivElement;
 }
 
 const TerminalTabPortalContext = createContext<TerminalTabPortalContextValue | null>(null);
@@ -101,7 +103,8 @@ function TerminalTabContent({ tab, themeKey, appearance }: {
   const { t } = useTranslation();
   const { state, dispatch } = useTerminalGroups();
   const editorTabs = useEditorTabs();
-  const { onReconnectTab, onDetachTab, onCloseTab, failedPendingTabIds, sshLogin } = useTerminalCallbacks();
+  const portals = useContext(TerminalTabPortalContext);
+  const { onReconnectTab, onDetachTab, onCloseTab, onShowFiles, failedPendingTabIds, sshLogin } = useTerminalCallbacks();
   const login = sshLogin?.displays.get(tab.id);
   const savedConnectionId = tab.originalConnectionId || tab.id;
   const groupId = state.tabToGroupMap[tab.id];
@@ -230,6 +233,10 @@ function TerminalTabContent({ tab, themeKey, appearance }: {
   } else if (tab.tabType === 'file-browser' && tab.connectionStatus !== 'pending') {
     content = (
       <FileBrowserView
+        actionsHost={portals?.getPortalNode(tab.id, 'file-actions')}
+        port={tab.fileEndpoint?.port}
+        isConnecting={tab.connectionStatus === 'connecting'}
+        username={tab.username}
         onOpenInEditor={(path, name) => {
           const editor = createEditorTab({ connectionId: tab.id, savedConnectionId, name: tab.name, host: tab.host,
             username: tab.username, protocol: tab.protocol, status: tab.connectionStatus }, path, name);
@@ -239,13 +246,21 @@ function TerminalTabContent({ tab, themeKey, appearance }: {
         connectionId={tab.id}
         connectionName={tab.name}
         host={tab.host}
-        protocol={tab.protocol}
+        protocol={tab.fileEndpoint?.ftps ? 'FTPS' : tab.protocol}
         isConnected={tab.connectionStatus === 'connected'}
         isActive={isActive}
         onReconnect={handleReconnect}
       />
     );
   } else if (tab.tabType === 'editor' && tab.editorFilePath && tab.editorConnectionId) {
+    const ownerId = tab.editorConnectionId;
+    const sourcePath = tab.editorFilePath;
+    const ownerGroup = state.tabToGroupMap[ownerId];
+    const owner = state.groups[ownerGroup]?.tabs.find(item => item.id === ownerId);
+    const activateOwner = () => {
+      dispatch({ type: 'ACTIVATE_GROUP', groupId: ownerGroup });
+      dispatch({ type: 'ACTIVATE_TAB', groupId: ownerGroup, tabId: ownerId });
+    };
     content = (
       <Suspense
         fallback={
@@ -260,11 +275,10 @@ function TerminalTabContent({ tab, themeKey, appearance }: {
           isActive={isActive}
           host={tab.host}
           onClose={onCloseTab ? () => onCloseTab(tab.id) : undefined}
-          onBackToTerminal={tab.editorConnectionId && state.tabToGroupMap[tab.editorConnectionId] ? () => {
-            const ownerId = tab.editorConnectionId!;
-            const ownerGroup = state.tabToGroupMap[ownerId];
-            dispatch({ type: 'ACTIVATE_GROUP', groupId: ownerGroup });
-            dispatch({ type: 'ACTIVATE_TAB', groupId: ownerGroup, tabId: ownerId });
+          onBackToTerminal={owner ? activateOwner : undefined}
+          onBackToFiles={owner?.protocol === 'SSH' && !owner.terminalOnly && onShowFiles ? () => {
+            activateOwner();
+            onShowFiles(ownerId, sourcePath);
           } : undefined}
           connectionId={tab.editorConnectionId}
           filePath={tab.editorFilePath}
@@ -346,7 +360,7 @@ function TerminalTabContent({ tab, themeKey, appearance }: {
  */
 export function TerminalTabPortalProvider({ children }: { children: React.ReactNode }) {
   const { state } = useTerminalGroups();
-  const [portalNodes] = useState(() => new Map<string, HTMLDivElement>());
+  const [portalNodes] = useState(() => new Map<string, { tabId: string; node: HTMLDivElement }>());
   const themeKey = useThemeKey();
   const appearance = useTerminalAppearance();
 
@@ -355,23 +369,28 @@ export function TerminalTabPortalProvider({ children }: { children: React.ReactN
     [state.groups],
   );
 
-  const getPortalNode = useCallback((tabId: string): HTMLDivElement => {
-    const existing = portalNodes.get(tabId);
-    if (existing) return existing;
+  const getPortalNode = useCallback((tabId: string, slot: PortalSlot = 'content'): HTMLDivElement => {
+    const key = `${slot}:${tabId}`;
+    const existing = portalNodes.get(key);
+    if (existing) return existing.node;
 
     const node = document.createElement('div');
-    node.className = 'h-full w-full';
-    node.dataset.terminalTabPortal = tabId;
-    portalNodes.set(tabId, node);
+    if (slot === 'content') {
+      node.className = 'h-full w-full';
+      node.dataset.terminalTabPortal = tabId;
+    } else {
+      node.dataset.fileActions = tabId;
+    }
+    portalNodes.set(key, { tabId, node });
     return node;
   }, [portalNodes]);
 
   useEffect(() => {
     const liveTabIds = new Set(allTabs.map((tab) => tab.id));
-    for (const [tabId, node] of portalNodes) {
+    for (const [key, { tabId, node }] of portalNodes) {
       if (!liveTabIds.has(tabId)) {
         node.remove();
-        portalNodes.delete(tabId);
+        portalNodes.delete(key);
       }
     }
   }, [allTabs, portalNodes]);
@@ -395,7 +414,9 @@ export function TerminalTabPortalProvider({ children }: { children: React.ReactN
 export function TerminalTabPortalHost({
   tabId,
   isActive,
+  slot = 'content',
 }: {
+  slot?: PortalSlot;
   tabId: string;
   isActive: boolean;
 }) {
@@ -412,7 +433,7 @@ export function TerminalTabPortalHost({
     const host = hostRef.current;
     if (!host) return;
 
-    const portalNode = getPortalNode(tabId);
+    const portalNode = getPortalNode(tabId, slot);
     host.appendChild(portalNode);
 
     return () => {
@@ -420,7 +441,9 @@ export function TerminalTabPortalHost({
         host.removeChild(portalNode);
       }
     };
-  }, [getPortalNode, tabId]);
+  }, [getPortalNode, slot, tabId]);
+
+  if (slot === 'file-actions') return <div ref={hostRef} className="file-actions-slot" />;
 
   return (
     <div

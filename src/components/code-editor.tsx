@@ -101,6 +101,8 @@ interface CodeEditorProps {
   isActive?: boolean;
   /** Use dark theme (defaults to true). Ignored when the user has chosen a theme via editor settings. */
   dark?: boolean;
+  /** Read-only settings sample, independent of persisted preferences. */
+  previewConfig?: EditorConfig;
   /** Additional CSS class for the wrapper */
   className?: string;
 }
@@ -110,6 +112,7 @@ export function CodeEditor({
   onChange,
   filename = "",
   readOnly = false,
+  previewConfig,
   autoFocus = false,
   isActive = true,
   dark = true,
@@ -137,9 +140,10 @@ export function CodeEditor({
     },
     goToLine: () => setGoToLineOpen(true),
   }, { enabled: isActive, element: () => containerRef.current?.parentElement ?? null });
-  const [editorConfig, setEditorConfig] = useState<EditorConfig>(() =>
+  const [storedConfig, setEditorConfig] = useState<EditorConfig>(() =>
     loadEditorConfig(),
   );
+  const editorConfig = previewConfig ?? storedConfig;
   const [compartments] = useState(() => ({
     options: new Compartment(),
     language: new Compartment(),
@@ -333,15 +337,15 @@ export function CodeEditor({
     <div
       className={`code-editor h-full min-h-0 flex flex-col overflow-hidden ${className}`}
       data-editor-theme={isDark ? "dark" : "light"}
-      data-shortcut-scope="editor"
+      data-shortcut-scope={previewConfig ? undefined : "editor"}
     >
-      <EditorToolbar
+      {!previewConfig && <EditorToolbar
         view={editorView}
         state={editorState}
         config={editorConfig}
         onConfigChange={updateConfig}
         dark={isDark}
-      />
+      />}
       <div
         ref={containerRef}
         className="flex-1 min-h-0 overflow-hidden"
@@ -350,7 +354,7 @@ export function CodeEditor({
           fontFamily: editorConfig.fontFamily,
         }}
       />
-      <EditorStatusBar
+      {!previewConfig && <EditorStatusBar
         view={editorView}
         state={editorState}
         config={editorConfig}
@@ -363,7 +367,7 @@ export function CodeEditor({
         }
         goToLineOpen={goToLineOpen}
         onGoToLineOpenChange={setGoToLineOpen}
-      />
+      />}
       {searchHost &&
         editorState &&
         createPortal(

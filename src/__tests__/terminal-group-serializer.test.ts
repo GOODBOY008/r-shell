@@ -38,6 +38,23 @@ function makeState(): TerminalGroupState {
 // ── Tests ──
 
 describe('serialize / deserialize', () => {
+  it('does not persist live SSH port metadata or mutate the active tab', () => {
+    const state = makeState();
+    const tab = state.groups['1'].tabs[0];
+    tab.sshPort = 2202;
+    expect(serialize(state)).not.toContain('sshPort');
+    expect(tab.sshPort).toBe(2202);
+  });
+
+  it('does not persist live transfer endpoints in a saved layout', () => {
+    const state = makeState();
+    const tab = state.groups['1'].tabs[0];
+    tab.tabType = 'file-browser';
+    tab.fileEndpoint = { port: 2100, ftps: true };
+    expect(serialize(state)).not.toContain('fileEndpoint');
+    expect(tab.fileEndpoint).toEqual({ port: 2100, ftps: true });
+  });
+
   it('round-trips a valid state', () => {
     const state = makeState();
     const json = serialize(state);

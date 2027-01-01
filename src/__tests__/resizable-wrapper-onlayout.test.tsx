@@ -59,12 +59,12 @@ function renderGroup(props: Record<string, unknown> = {}) {
 }
 
 /** Drive the callback the wrapper handed the library. */
-function fireLibraryLayoutChanged(layout: Record<string, number>) {
+function fireLibraryLayoutChanged(layout: Record<string, number>, isUserInteraction = true) {
   const onChange = captured.groupProps?.onLayoutChanged as
     | ((layout: Record<string, number>, meta: unknown) => void)
     | undefined;
   expect(typeof onChange).toBe('function');
-  onChange?.(layout, { isUserInteraction: true });
+  onChange?.(layout, { isUserInteraction });
 }
 
 describe('ResizablePanelGroup forwards the library onLayoutChanged to onLayout', () => {
@@ -73,6 +73,15 @@ describe('ResizablePanelGroup forwards the library onLayoutChanged to onLayout',
     vi.clearAllMocks();
     captured.groupProps = null;
     captured.defaultLayout = undefined;
+  });
+
+  it('can ignore narrow window constraint reports without suppressing keyboard or pointer resizes', () => {
+    const onLayout = vi.fn();
+    renderGroup({ onLayout, userResizeOnly: true });
+    fireLibraryLayoutChanged({ left: 30, right: 70 }, false);
+    expect(onLayout).not.toHaveBeenCalled();
+    fireLibraryLayoutChanged({ left: 25, right: 75 });
+    expect(onLayout).toHaveBeenCalledWith({ left: 25, right: 75 });
   });
 
   it('forwards the layout when no autoSaveId is set', () => {

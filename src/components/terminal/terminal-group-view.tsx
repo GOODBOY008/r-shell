@@ -1,4 +1,5 @@
 import { useCallback } from 'react';
+import { Plus, Terminal, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useTerminalGroups } from '../../lib/terminal-group-context';
 import { useTerminalCallbacks } from '../../lib/terminal-callbacks-context';
@@ -14,7 +15,7 @@ interface TerminalGroupViewProps {
 export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
   const { t } = useTranslation();
   const { state, dispatch } = useTerminalGroups();
-  const { onDuplicateTab, onNewTab, onNewLocalTerminal, onReconnectTab, onCloseTab, onCloseAllTabs, onCloseTabs, closeTabShortcut, onDetachTab } = useTerminalCallbacks();
+  const { workingDirectories, onDuplicateTab, onNewTab, onNewLocalTerminal, onReconnectTab, onCloseTab, onCloseAllTabs, onCloseTabs, closeTabShortcut, onDetachTab } = useTerminalCallbacks();
   const group = state.groups[groupId];
   const isActive = state.activeGroupId === groupId;
 
@@ -41,7 +42,10 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
   if (!group) return null;
 
   const isLastGroup = Object.keys(state.groups).length === 1;
+  const selected = group.tabs.find(tab => tab.id === group.activeTabId);
   const showWelcome = group.tabs.length === 0 && isLastGroup;
+  const ssh = selected?.protocol === 'SSH' && selected.connectionStatus === 'connected' && (!selected.tabType || selected.tabType === 'terminal');
+  const currentDirectory = ssh && selected ? workingDirectories?.[selected.id]?.path : undefined;
 
   // Keep the terminal's dimensions stable when focus moves between groups.
   // The active-group marker is an overlay instead of a border so it neither
@@ -51,6 +55,7 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
   return (
     <section
       data-group-id={groupId}
+      data-input-target={isActive && !isLastGroup || undefined}
       data-testid={`terminal-group-view-${groupId}`}
       className={containerClass}
       onMouseDownCapture={handleMouseDown}
@@ -63,6 +68,9 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
         groupId={groupId}
         tabs={group.tabs}
         activeTabId={group.activeTabId}
+        actions={selected?.tabType === 'file-browser' && selected.connectionStatus !== 'pending'
+          ? <TerminalTabPortalHost tabId={selected.id} slot="file-actions" isActive />
+          : undefined}
         onReconnect={handleReconnect}
         onDuplicateTab={onDuplicateTab}
         onNewTab={onNewTab}
@@ -73,6 +81,17 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
         closeTabShortcut={closeTabShortcut}
         onDetachTab={onDetachTab}
       />
+      {selected && (ssh || (!isLastGroup && (!selected.tabType || selected.tabType === 'terminal' || selected.tabType === 'local-terminal'))) && (
+        <div className="pane-identity" data-focused={isActive} data-connected={selected.connectionStatus === 'connected'}>
+          <strong className="truncate" title={selected.name}>{selected.name}</strong>
+          <bdi className="truncate" dir="ltr" title={currentDirectory}>
+            {selected.username ? selected.username + '@' : ''}{selected.host}
+            {currentDirectory && `:${currentDirectory}`}
+          </bdi>
+          {isActive && <span className="pane-input">{t('workbench.input')}</span>}
+          {ssh && <span className="pane-status">{t(`statusBar.${selected.connectionStatus}`)}</span>}
+        </div>
+      )}
       <div className="flex-1 relative overflow-hidden">
         {showWelcome ? (
           <WelcomeScreen
@@ -80,6 +99,20 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
             onNewLocalTerminal={() => onNewLocalTerminal?.(groupId)}
             onOpenSettings={openAppSettings}
           />
+        ) : group.tabs.length === 0 ? (
+          <div className="empty-split">
+            <div>
+              {onNewTab && <button type="button" onClick={() => onNewTab()}>
+                <Plus aria-hidden />{t('welcome.newConnection')}
+              </button>}
+              {onNewLocalTerminal && <button type="button" onClick={() => onNewLocalTerminal(groupId)}>
+                <Terminal aria-hidden />{t('localShell.open')}
+              </button>}
+              <button type="button" onClick={() => dispatch({ type: 'REMOVE_GROUP', groupId })}>
+                <X aria-hidden />{t('nightShift.closePane')}
+              </button>
+            </div>
+          </div>
         ) : (
           group.tabs.map((tab) => (
             <TerminalTabPortalHost

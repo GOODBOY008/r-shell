@@ -1,4 +1,40 @@
 {
+  "nightShift": {
+    "folder": "المجموعة",
+    "authDetails": "تفاصيل المصادقة",
+    "authPassword": "أدخل يدويًا أو استخدم بيانات محفوظة",
+    "authKey": "ملف مفتاح أو مفتاح مُدار",
+    "authAgent": "إعدادات ووكيل OpenSSH",
+    "authPrompt": "مطالبات الخادم والرموز المؤقتة",
+    "authGuest": "لا يتطلب حسابًا",
+    "defaultBinding": "افتراضي",
+    "moreFiles": "إظهار المزيد من الملفات",
+    "allHosts": "الكل",
+    "current": "الحالي",
+    "openAction": "الإجراء",
+    "recentFirst": "الأحدث استخدامًا أولًا",
+    "workspaceOpenHint": "اختر مساحة عمل واضغط Enter لفتحها.",
+    "nextSample": "القياس التالي خلال {{seconds}} ث",
+    "tasks": "اكتملت {{done}} من {{total}}",
+    "jsonPath": "مسار JSON",
+    "mappingHelp": "مساعدة تعيين الحقول",
+    "retainedRemote": "على الخادم فقط · محفوظة ({{total}})",
+    "retainedLocal": "على هذا الجهاز فقط · محفوظة ({{total}})",
+    "noSyncActions": "لا توجد تغييرات للمزامنة في هذا الاتجاه",
+    "closePane": "إغلاق اللوحة الفارغة"
+  },
+  "workbench": {
+    "filesOnly": "اتصال الملفات فقط",
+    "allColumns": "عرض كل الأعمدة",
+    "pasteSkipped": "تم تخطي {{failed}} من {{total}}. {{name}} — {{reason}}",
+    "unfavorite": "إزالة من المفضلة",
+    "nameTaken": "هذا الاسم مستخدم بالفعل.",
+    "quick": "ابحث عن مضيف محفوظ أو اكتب ssh user@host[:port]",
+    "favorites": "المفضلة",
+    "tags": "كل الوسوم",
+    "input": "هدف الإدخال",
+    "saveOnly": "حفظ فقط"
+  },
   "sshLoginPolicy": {
     "label": "تسجيل الدخول التلقائي",
     "default": "الافتراضي ({{policy}})",
@@ -846,6 +882,11 @@
         "reserved": "{{chord}} محجوزة للنظام أو لتحرير النص.",
         "invalid": "استخدم مفاتيح التعديل مع مفتاح، أو مفتاح وظيفة (F1–F24)."
       }
+    },
+    "appearance": {
+      "mapping": "يستخدم الوضع الفاتح النسختين الفاتحتين من VS Code Dark وSolarized Dark.",
+      "independent": "يمكنك اختيار ألوان الطرفية بشكل مستقل عن سمة المحرر.",
+      "preview": "معاينة مباشرة"
     }
   },
   "welcome": {
@@ -1153,7 +1194,15 @@
       "uploadFolder": "رفع مجلد",
       "download": "تنزيل",
       "delete": "حذف",
-      "syncDirectories": "مزامنة المجلدات"
+      "syncDirectories": "مزامنة المجلدات",
+      "tree": "شجرة المجلدات",
+      "ancestors": "المجلدات الأصلية",
+      "follow": "تتبّع",
+      "pathFailed": "تعذر فتح {{path}} · {{error}}",
+      "resetHeight": "انقر مرتين لاستعادة ارتفاع اللوحة الافتراضي",
+      "raise": "تكبير اللوحة",
+      "restoreHeight": "استعادة الارتفاع",
+      "hide": "إخفاء متصفح الملفات"
     },
     "selected": "المحدد: {{count}}",
     "loading": "جارٍ التحميل…",
@@ -1215,6 +1264,7 @@
     "downloadDestination": "تنزيل إلى {{path}}",
     "workspace": {
       "connected": "متصل",
+      "fullWidth": "متصفح الملفات بالعرض الكامل",
       "compareSync": "مقارنة / مزامنة",
       "switchPane": "اختيار جزء الملفات"
     }
@@ -1580,6 +1630,10 @@
     "navigation": "التنقل في {{name}}",
     "viewOptions": "خيارات العرض",
     "compactRows": "صفوف مدمجة",
+    "transferCount": "{{count}}",
+    "filterLocal": "تصفية الملفات المحلية بالاسم",
+    "filterRemote": "تصفية الملفات البعيدة بالاسم",
+    "switchFocus": "تبديل اللوحة",
     "filterCurrentDirectory": "تصفية هذا المجلد",
     "destination": "الوجهة",
     "selectAll": "تحديد جميع الملفات",
@@ -1696,6 +1750,11 @@
     "openFile": "فتح الملف",
     "showInFolder": "إظهار في المجلد",
     "show": "إظهار",
+    "all": "الكل",
+    "onlyCurrent": "الاتصال الحالي فقط",
+    "removeFile": "إزالة {{name}} من قائمة الانتظار",
+    "uploading": "جارٍ الرفع",
+    "downloading": "جارٍ التنزيل",
     "allConnections": "جميع الاتصالات",
     "currentConnection": "الاتصال الحالي",
     "fileProgress": "تقدم نقل {{name}}",

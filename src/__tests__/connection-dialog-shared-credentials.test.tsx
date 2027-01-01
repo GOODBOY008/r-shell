@@ -35,14 +35,16 @@ function tab(name: string) {
 }
 
 function source(role: string) {
-  return screen.getByRole('combobox', { name: `Credential source · ${role}` });
+  return screen.getByLabelText(`Credential source · ${role}`, { selector: 'button[role="combobox"]' });
 }
 
 function openSource(role: string) {
   const trigger = source(role);
   expect(trigger.dataset.slot).toBe('select-trigger');
   fireEvent.keyDown(trigger, { key: 'ArrowDown' });
-  return within(screen.getByRole('listbox'));
+  const list = screen.getByRole('listbox');
+  expect(trigger.getAttribute('aria-controls')).toBe(list.id);
+  return within(list);
 }
 
 function choose(role: string, name: string | RegExp) {
@@ -126,41 +128,61 @@ describe('connection dialog shared credentials', () => {
     expect(store.getTmuxSession(saved.id)).toBeUndefined();
   });
 
-  it('hands login, sudo, proxy and jump references to the tab without opening them', async () => {
-    const onConnect = create();
-    tab('Auth');
-    choose('Password', /Production/);
-    choose('sudo password (optional)', 'Secret only');
-    expect(screen.queryByLabelText('Password')).toBeNull();
-    tab('Proxy');
-    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Proxy Type' }), { key: 'ArrowDown' });
-    fireEvent.click(await screen.findByRole('option', { name: 'HTTP Proxy' }));
-    type('Proxy Host', 'proxy.test');
-    choose('Proxy Password', /Network/);
-    expect((screen.getByLabelText('Proxy Username') as HTMLInputElement).readOnly).toBe(true);
-    tab('Tunnel');
-    fireEvent.click(screen.getByRole('switch', { name: 'Enable SSH Tunnel' }));
-    type('Tunnel Host', 'jump.test');
-    choose('Tunnel Password', /Network/);
-    click('Edit as a jump host chain');
-    expect(source('Jump host 1').textContent).toContain('Network');
-    choose('Jump host 1', /Production/);
-    click('Connect');
-    await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
-    expect(onConnect.mock.calls[0][0]).toMatchObject({
-      username: 'ops', credentialId: 'account', proxyUsername: 'gateway', proxyCredentialId: 'network',
-      jumpHosts: [expect.objectContaining({ username: 'ops', credentialId: 'account' })],
+  describe('shared target and proxy accounts', () => {
+    let onConnect: ReturnType<typeof create>;
+
+    beforeEach(async () => {
+      onConnect = create();
+      tab('Auth');
+      choose('Password', /Production/);
+      choose('sudo password (optional)', 'Secret only');
+      expect(screen.queryByLabelText('Password')).toBeNull();
+      tab('Proxy');
+      fireEvent.keyDown(screen.getByRole('combobox', { name: 'Proxy Type' }), { key: 'ArrowDown' });
+      fireEvent.click(await screen.findByRole('option', { name: 'HTTP Proxy' }));
+      type('Proxy Host', 'proxy.test');
+      choose('Proxy Password', /Network/);
+      expect((screen.getByLabelText('Proxy Username') as HTMLInputElement).readOnly).toBe(true);
     });
-    expect(invoke).not.toHaveBeenCalledWith('credential_open', expect.anything());
-    expect(invoke).not.toHaveBeenCalledWith('ssh_connect', expect.anything());
-    const [saved] = store.getConnections();
-    expect(saved).toMatchObject({
-      credentialId: 'account', sudoCredentialId: 'secret', proxyCredentialId: 'network',
-      jumpHosts: [{ credentialId: 'account' }],
+
+    it('keeps the linked accounts when connecting without a jump host', async () => {
+      click('Connect');
+      await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
+      expect(onConnect.mock.calls[0][0]).toMatchObject({
+        username: 'ops', credentialId: 'account', proxyUsername: 'gateway', proxyCredentialId: 'network',
+      });
+      expect(store.getConnections()[0]).toMatchObject({
+        credentialId: 'account', sudoCredentialId: 'secret', proxyCredentialId: 'network',
+      });
+      expect(invoke).not.toHaveBeenCalledWith('credential_open', expect.anything());
+      expect(invoke).not.toHaveBeenCalledWith('ssh_connect', expect.anything());
     });
-    for (const k of ['password', 'proxyPassword', 'sudoPassword', 'tunnelCredentialId']) expect(saved).not.toHaveProperty(k);
-    expect(saved.jumpHosts![0]).not.toHaveProperty('password');
-    expect(localStorage.getItem('r-shell-connections')).not.toContain('opened-');
+
+    it('hands login, sudo, proxy and jump references to the tab without opening them', async () => {
+      tab('Tunnel');
+      fireEvent.click(screen.getByRole('switch', { name: 'Enable SSH Tunnel' }));
+      type('Tunnel Host', 'jump.test');
+      choose('Tunnel Password', /Network/);
+      click('Edit as a jump host chain');
+      expect(source('Jump host 1').textContent).toContain('Network');
+      choose('Jump host 1', /Production/);
+      click('Connect');
+      await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
+      expect(onConnect.mock.calls[0][0]).toMatchObject({
+        username: 'ops', credentialId: 'account', proxyUsername: 'gateway', proxyCredentialId: 'network',
+        jumpHosts: [expect.objectContaining({ username: 'ops', credentialId: 'account' })],
+      });
+      expect(invoke).not.toHaveBeenCalledWith('credential_open', expect.anything());
+      expect(invoke).not.toHaveBeenCalledWith('ssh_connect', expect.anything());
+      const [saved] = store.getConnections();
+      expect(saved).toMatchObject({
+        credentialId: 'account', sudoCredentialId: 'secret', proxyCredentialId: 'network',
+        jumpHosts: [{ credentialId: 'account' }],
+      });
+      for (const k of ['password', 'proxyPassword', 'sudoPassword', 'tunnelCredentialId']) expect(saved).not.toHaveProperty(k);
+      expect(saved.jumpHosts![0]).not.toHaveProperty('password');
+      expect(localStorage.getItem('r-shell-connections')).not.toContain('opened-');
+    });
   });
 
   it.each(['typed', 'shared'])('discards the %s password when switching to keyboard-interactive', async source => {

@@ -69,6 +69,21 @@ describe('SyncDialog', () => {
 
   afterEach(cleanup);
 
+  it('does not call directories identical when keeping remote-only files', async () => {
+    mocks.invoke.mockImplementation(async (command: string) =>
+      command === 'list_local_files_recursive' ? [file('shared')] : [file('shared'), file('only-remote.txt')]);
+    render(<SyncDialog {...props} />);
+    click('Compare');
+    expect(await screen.findByText('Only on remote · kept (1)')).toBeTruthy();
+    expect(screen.getByText('only-remote.txt')).toBeTruthy();
+    expect(screen.getByText('No changes needed in this direction')).toBeTruthy();
+    expect(screen.getByText('0 B total')).toBeTruthy();
+    expect(screen.queryByText(/All files are identical/)).toBeNull();
+    click('Select all');
+    expect(screen.getByRole('button', { name: 'Sync (0 items)' })).toHaveProperty('disabled', true);
+    expect(props.onDeleteRemoteItem).not.toHaveBeenCalled();
+  });
+
   it('keeps the remote relative path separate from the local root', async () => {
     render(<SyncDialog {...props} />);
     click('Set remote to local');

@@ -212,6 +212,28 @@ describe('dashboard creation and shared editing', () => {
 });
 
 describe('multi-connection display', () => {
+  it('displays the latest chart readings and keeps real zero distinct from missing data', async () => {
+    vi.useFakeTimers();
+    const board = fixture();
+    const source = board.sources[0];
+    const widget = {
+      ...board.widgets[0], display: 'chart' as const, unit: '%', decimals: 1,
+      fields: [{ path: 'cpu', label: 'CPU' }, { path: 'io', label: 'IO' }],
+    };
+    const next = { ...board, widgets: [widget] };
+    const { runtime } = context;
+    execute.mockResolvedValue(response('{"cpu":0,"io":12.34}'));
+    const card = <DashboardValue board={next} widget={widget} source={source} runtime={runtime} connections={profiles} />;
+    const view = render(card);
+    expect(screen.getAllByText('—')).toHaveLength(2);
+    runtime.start();
+    runtime.configure([next], profiles, [next.id], [next.id]);
+    await vi.advanceTimersByTimeAsync(250);
+    view.rerender(<DashboardValue board={next} widget={widget} source={source} runtime={runtime} connections={profiles} />);
+    expect(screen.getByText('0%')).toBeTruthy();
+    expect(screen.getByText('12.3%')).toBeTruthy();
+  });
+
   it('keeps later hosts available when the first host exceeds two hundred rows', async () => {
     vi.useFakeTimers();
     const board = fixture(); const source = { ...board.sources[0], connectionIds: ['one', 'two'] };

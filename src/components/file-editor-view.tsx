@@ -19,6 +19,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { notify } from "@/lib/notifications";
 import {
   Save,
+  FolderOpen,
   RefreshCw,
   FileWarning,
   ExternalLink,
@@ -85,6 +86,7 @@ interface FileEditorViewProps {
   isActive?: boolean;
   onClose?: () => void | Promise<void>;
   onBackToTerminal?: () => void;
+  onBackToFiles?: () => void;
   backTarget?: 'terminal' | 'files';
 }
 
@@ -99,9 +101,10 @@ export function FileEditorView({
   isActive = true,
   onClose,
   onBackToTerminal,
+  onBackToFiles,
   backTarget = 'terminal',
 }: FileEditorViewProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const shortcutBindings = useShortcutBindings();
   const [content, setContent] = useState("");
   const [savedContent, setSavedContent] = useState("");
@@ -513,6 +516,10 @@ export function FileEditorView({
     }
   }, [emitWindowEvent]);
 
+  const backLabel = !onBackToTerminal
+    ? t("fileEditorView.backToMain")
+    : t(backTarget === "files" ? "fileEditorView.backToFiles" : "fileEditorView.backToTerminal");
+
   // ---------- Shared header toolbar ----------
   const renderToolbar = (showSaveButton: boolean) => (
     <header className="file-editor-header">
@@ -520,11 +527,19 @@ export function FileEditorView({
         <button
           type="button"
           className="file-editor-back"
-          title={t(onBackToTerminal ? (backTarget === 'files' ? "fileEditorView.backToFiles" : "fileEditorView.backToTerminal") : "fileEditorView.backToMain")}
-          aria-label={t(onBackToTerminal ? (backTarget === 'files' ? "fileEditorView.backToFiles" : "fileEditorView.backToTerminal") : "fileEditorView.backToMain")}
+          title={backLabel}
+          aria-label={backLabel}
           onClick={() => onBackToTerminal ? onBackToTerminal() : void returnToMain()}
         >
           <ArrowLeft />
+          <span>{backLabel}</span>
+        </button>
+      )}
+      {onBackToFiles && (
+        <button type="button" className="file-editor-back" onClick={onBackToFiles}
+          title={t("fileEditorView.backToFiles")} aria-label={t("fileEditorView.backToFiles")}>
+          <FolderOpen />
+          <span>{t("fileEditorView.backToFiles")}</span>
         </button>
       )}
       <div className="file-editor-icon">
@@ -564,6 +579,7 @@ export function FileEditorView({
             }}
           >
             <Copy />
+            <span className="editor-action-label">{t("fileEditorView.copyPath")}</span>
           </button>
         </div>
       </div>
@@ -588,7 +604,7 @@ export function FileEditorView({
                 ? t("fileEditorView.unsaved")
                 : lastSavedAt
                   ? t("fileEditorView.savedAt", {
-                      time: lastSavedAt.toLocaleTimeString(),
+                      time: lastSavedAt.toLocaleTimeString(i18n.resolvedLanguage),
                     })
                   : t("fileEditorView.saved")}
           </span>
@@ -597,7 +613,7 @@ export function FileEditorView({
           <Button
             variant="ghost"
             size="sm"
-            className="h-7 w-7 p-0"
+            className="file-editor-reload h-7 w-7 p-0"
             onClick={requestReload}
             disabled={!isConnected || loading || saving}
             title={t("fileEditorView.reload")}
@@ -606,6 +622,7 @@ export function FileEditorView({
             <RefreshCw
               className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
             />
+            <span className="editor-action-label">{t("fileEditorView.reload")}</span>
           </Button>
         )}
         {showSaveButton && (
@@ -621,6 +638,7 @@ export function FileEditorView({
               <Save className="h-3.5 w-3.5" />
             )}
             {t("fileEditorView.save")}
+            {shortcutBindings.saveFile && <kbd aria-hidden="true">{formatKeyboardShortcut(shortcutBindings.saveFile)}</kbd>}
           </Button>
         )}
         {showSaveButton && (guardWindowClose || onClose) && (

@@ -604,6 +604,7 @@ export function terminalGroupReducer(
       newTabs[tabIndex] = {
         ...newTabs[tabIndex],
         connectionStatus: status,
+        ...(action.fileEndpoint && { fileEndpoint: action.fileEndpoint }),
         ...(status === 'connected' && newTabs[tabIndex].workspacePending ? { workspacePending: undefined } : {}),
         ...(action.terminalOnly !== undefined ? { terminalOnly: action.terminalOnly } : {}),
         ...(action.rdpResolution !== undefined ? { rdpResolution: action.rdpResolution } : {}),

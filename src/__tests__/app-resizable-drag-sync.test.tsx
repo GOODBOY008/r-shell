@@ -15,7 +15,7 @@
  */
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { TerminalGroupState } from '../lib/terminal-group-types';
 import App from '../App';
 
@@ -149,7 +149,10 @@ vi.mock('@/components/connection-dialog', async () => {
 });
 vi.mock('@/components/menu-bar', async () => {
   const ReactModule = await import('react');
-  return { MenuBar: () => ReactModule.createElement('div') };
+  return {
+    MenuBar: ({ onToggleZenMode }: { onToggleZenMode: () => void }) =>
+      ReactModule.createElement('button', { onClick: onToggleZenMode }, 'Toggle Zen'),
+  };
 });
 vi.mock('@/components/status-bar', async () => {
   const ReactModule = await import('react');
@@ -233,6 +236,11 @@ describe('main layout reports panel sizes through onLayout, not onResize', () =>
       expect(panels.has(id), `expected panel ${id} to render`).toBe(true);
     }
 
+    expect(latestGroup('workspace-layout')?.userResizeOnly).toBe(true);
+    expect(latestGroup('terminal-layout')?.userResizeOnly).toBe(true);
+    expect(panels.get('left-sidebar')?.groupResizeBehavior).toBe('preserve-pixel-size');
+    expect(panels.get('right-sidebar')?.groupResizeBehavior).toBe('preserve-pixel-size');
+
     // A per-move write back into `defaultSize` is exactly what froze the drag.
     for (const [id, props] of panels) {
       expect(props.onResize, `panel ${id} must not wire onResize`).toBeUndefined();
@@ -285,6 +293,30 @@ describe('main layout reports panel sizes through onLayout, not onResize', () =>
     });
     expect(latestPanels().get('right-sidebar')?.defaultSize).toBe(40);
     expect(JSON.parse(localStorage.getItem('r-shell-layout-config')!).rightSidebarSize).toBe(30);
+  });
+
+  it('restores the monitor against the inner width on the first exit from Zen', async () => {
+    localStorage.setItem('r-shell-layout-config', JSON.stringify({ leftSidebarSize: 25, rightSidebarSize: 30 }));
+    render(<App />);
+    fireEvent.click(screen.getByText('Toggle Zen'));
+    expect(screen.queryByTestId('panel-right-sidebar')).toBeNull();
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(fn => frames.push(fn));
+    fireEvent.click(screen.getByText('Toggle Zen'));
+    const resize = vi.fn();
+    const panels = latestPanels();
+    const left = panels.get('left-sidebar')!.panelRef as { current: unknown };
+    const right = panels.get('right-sidebar')!.panelRef as { current: unknown };
+    left.current = { getSize: () => ({ asPercentage: 25 }) };
+    right.current = { resize };
+    // A transitional report during the initial mount must not supersede the saved 30%.
+    await act(async () => {
+      (latestGroup('terminal-layout')!.onLayout as (layout: Record<string, number>) => void)({
+        'main-content': 50, 'right-sidebar': 50,
+      });
+    });
+    await act(async () => { for (const frame of frames.slice()) frame(0); });
+    expect(resize).toHaveBeenCalledWith('40%');
   });
 
   it('keeps the same navigation divider and width when switching between SSH and local tabs', async () => {

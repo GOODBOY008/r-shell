@@ -93,6 +93,17 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe('workspace editor tabs', () => {
+  it('can dismiss a new empty split without closing or remounting the source buffer', async () => {
+    await mount();
+    const first = screen.getByRole('textbox', { name: '/etc/a.conf' });
+    edit('/etc/a.conf', 'unsaved A');
+    fireEvent.click(screen.getByText('Split'));
+    fireEvent.click(screen.getByRole('button', { name: 'Close empty pane' }));
+    expect(screen.queryByRole('button', { name: 'Close empty pane' })).toBeNull();
+    expect(screen.getByRole('textbox', { name: '/etc/a.conf' })).toBe(first);
+    expect(first).toHaveValue('unsaved A');
+  });
+
   it('reuses files across groups and retains the mounted buffer when switching', async () => {
     await mount();
     const first = screen.getByRole('textbox', { name: '/etc/a.conf' });

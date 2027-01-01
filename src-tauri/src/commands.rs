@@ -1417,7 +1417,7 @@ pub async fn create_directory(
         .ok_or("Connection not found")?;
 
     let client = connection.read().await;
-    let command = exact_remote_path_command("mkdir -p", &path);
+    let command = exact_remote_path_command("mkdir", &path);
 
     match client.execute_command(&command).await {
         Ok(_) => Ok(true),
@@ -1473,8 +1473,25 @@ pub async fn create_file(
     connection_id: String,
     path: String,
     content: String,
+    create_only: Option<bool>,
     state: State<'_, Arc<ConnectionManager>>,
 ) -> Result<bool, String> {
+    if create_only.unwrap_or(false) {
+        if !content.is_empty() {
+            return Err("New files must be empty".into());
+        }
+        let connection = state
+            .get_connection(&connection_id)
+            .await
+            .ok_or("Connection not found")?;
+        connection
+            .read()
+            .await
+            .create_empty_file(&path)
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(true);
+    }
     if crate::remote_editor::write_file(&state, &connection_id, &path, content.as_bytes())
         .await
         .map_err(|error| error.to_string())?
@@ -1639,9 +1656,11 @@ async fn copy_remote_path(
 }
 
 fn exact_remote_file_command(operation: &str, source_path: &str, dest_path: &str) -> String {
+    // Keep paths out of the script. Reject existing targets (including a
+    // dangling link) and use no-clobber if another writer races the check.
     crate::ssh::remote_shell::sh_with_args(
         &format!(
-            r#"if [ -d "$2" ]; then printf "Destination is an existing directory: %s\n" "$2" >&2; exit 1; fi; exec {operation} -- "$1" "$2""#
+            r#"if [ -d "$2" ]; then printf "Destination is an existing directory: %s\n" "$2" >&2; exit 1; fi; if [ -e "$2" ] || [ -L "$2" ]; then printf "Destination already exists: %s\n" "$2" >&2; exit 1; fi; exec {operation} -n -- "$1" "$2""#
         ),
         &[source_path, dest_path],
     )
@@ -6938,6 +6957,25 @@ mod shell_escape_tests {
                 .map_err(anyhow::Error::msg)?;
             client
                 .execute_command(&sh_with_args(r#"cmp "$1" "$2""#, &[&source, &dest]))
+                .await?;
+
+            // A stale listing must not let New File, Duplicate or Cut
+            // overwrite an independently created destination.
+            let empty = format!("{directory}/empty.txt");
+            client.create_empty_file(&empty).await?;
+            assert!(client.create_empty_file(&dest).await.is_err());
+            for operation in ["cp -R", "mv"] {
+                let error = client
+                    .execute_command(&exact_remote_file_command(operation, &empty, &dest))
+                    .await
+                    .expect_err("an occupied file name must be rejected");
+                assert!(error.to_string().contains("Destination already exists"));
+            }
+            client
+                .execute_command(&sh_with_args(
+                    r#"test -f "$1" && cmp "$2" "$3""#,
+                    &[&empty, &source, &dest],
+                ))
                 .await?;
 
             let error = copy_remote_path(&client, &source, &format!("{directory}/missing/{name}"))

@@ -19,6 +19,62 @@ describe("DirectoryTree", () => {
     "/tmp": [],
   });
 
+  it("preserves a deep folder's name, full path and hierarchy in a narrow tree", async () => {
+    const parts = ["data", "jobs", "worker", "archive", "2026", "12", "31", "logs", "active"];
+    const directories: Record<string, string[]> = {};
+    let path = "/";
+    for (const part of parts) {
+      directories[path] = [part];
+      path = path === "/" ? path + part : path + "/" + part;
+    }
+    render(<DirectoryTree loadDirectory={makeLoader(directories)} currentPath={path} onNavigate={vi.fn()} />);
+    const button = await screen.findByLabelText("Navigate to " + path);
+    expect(button.title).toBe(path);
+    const row = button.closest('[role="treeitem"]');
+    expect(row?.getAttribute("aria-level")).toBe(String(parts.length + 1));
+    expect(row?.getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByTestId("tree-row-" + path).style.paddingInlineStart).toContain("%");
+  });
+
+  it("bounds cold ancestor reads and drops queued work after a host switch", async () => {
+    const names = Array.from({ length: 14 }, (_, index) => 'dir-' + index);
+    const path = '/' + names.join('/');
+    const release: Array<() => void> = [];
+    const suspended = vi.fn(() => new Promise<string[]>(resolve => release.push(() => resolve([]))));
+    const props = { currentPath: path, onNavigate: vi.fn() };
+    const view = render(<DirectoryTree {...props} loadDirectory={suspended} />);
+    const started = suspended.mock.calls.length;
+    expect(started).toBeGreaterThan(0);
+    expect(started).toBeLessThanOrEqual(2);
+
+    let active = 0;
+    let peak = 0;
+    const loader = vi.fn(async (parent: string) => {
+      const level = parent.split('/').filter(Boolean).length;
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active--;
+      return [names[level]];
+    });
+    view.rerender(<DirectoryTree {...props} loadDirectory={loader} />);
+    await act(async () => { release.forEach(finish => finish()); });
+    const leaf = await screen.findByLabelText('Navigate to ' + path);
+    expect(leaf.closest('[role=treeitem]')?.getAttribute('aria-selected')).toBe('true');
+    expect(loader).toHaveBeenCalledTimes(names.length);
+    expect(peak).toBeLessThanOrEqual(2);
+    expect(suspended).toHaveBeenCalledTimes(started);
+  });
+
+  it("can retry opening a branch after the listing failed", async () => {
+    const loader = vi.fn().mockResolvedValueOnce(['home']).mockRejectedValueOnce(new Error('busy')).mockResolvedValueOnce(['logs']);
+    render(<DirectoryTree currentPath="/" loadDirectory={loader} onNavigate={vi.fn()} />);
+    fireEvent.click(await screen.findByLabelText('Expand home'));
+    await waitFor(() => expect(loader).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByLabelText('Collapse home'));
+    fireEvent.click(screen.getByLabelText('Expand home'));
+    expect(await screen.findByLabelText('Navigate to /home/logs')).toBeTruthy();
+  });
+
   it("does not re-center the tree when a directory is expanded", async () => {
     const scrollSpy = vi.fn();
     const original = HTMLElement.prototype.scrollIntoView;
@@ -140,6 +196,26 @@ describe("DirectoryTree", () => {
 
     const homeCalls = loader.mock.calls.filter((c) => c[0] === "/home");
     expect(homeCalls).toHaveLength(1);
+  });
+
+  it("keeps the pane listing when an older request finishes and saves the latest scroll immediately", async () => {
+    let finish!: (names: string[]) => void;
+    const loader = vi.fn(() => new Promise<string[]>(resolve => { finish = resolve; }));
+    const onSaveScroll = vi.fn();
+    const props = { currentPath: "/", loadDirectory: loader, onNavigate: vi.fn(), onSaveScroll };
+    const view = render(<DirectoryTree {...props} />);
+    view.rerender(<DirectoryTree {...props} currentDirectories={["created"]} />);
+    await screen.findByLabelText("Navigate to /created");
+    await act(async () => finish(["stale"]));
+    expect(screen.queryByLabelText("Navigate to /stale")).toBeNull();
+    const tree = screen.getByRole("tree");
+    tree.scrollTop = 41;
+    fireEvent.scroll(tree);
+    expect(onSaveScroll).toHaveBeenCalledWith(41);
+    view.rerender(<DirectoryTree {...props} currentDirectories={["renamed"]} />);
+    await screen.findByLabelText("Navigate to /renamed");
+    expect(screen.queryByLabelText("Navigate to /created")).toBeNull();
+    expect(loader).toHaveBeenCalledOnce();
   });
 
   it("clicking a row triggers navigation", async () => {

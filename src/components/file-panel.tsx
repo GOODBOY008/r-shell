@@ -5,7 +5,6 @@ import React, {
   useCallback,
   useRef,
   useMemo,
-  useId,
   useImperativeHandle,
   forwardRef,
 } from "react";
@@ -32,16 +31,15 @@ import {
   ArrowUp,
   ArrowLeft,
   ArrowRight,
-  Laptop,
-  Server,
   SlidersHorizontal,
-  Search,
+  ListFilter,
+  Braces,
+  Code,
   Trash2,
   Pencil,
   FolderPlus,
   Copy,
   Loader2,
-  ChevronRight,
   Home,
   ExternalLink,
   ArrowUpDown,
@@ -89,13 +87,16 @@ export interface FilePanelProps {
 
   // Transfer callbacks
   onTransferToOther?: (entries: FileEntry[], sourcePath: string) => void;
-  transferTarget?: { label: string; path?: string };
+  switchShortcut?: string;
+  onSwitchPane?: () => void;
+  transferTarget?: { label: string; path?: string; pendingPath?: string };
   drag?: React.RefObject<FilePanelDrag | null>;
   onReceiveFiles?: (entries: FileEntry[], sourcePath: string) => void;
 
   // Focus tracking
   onFocus: () => void;
   onPathChange?: (path: string) => void;
+  onNavigationPending?: (path: string | undefined) => void;
 
   // Columns config
   showPermissions?: boolean;
@@ -121,6 +122,18 @@ export interface FilePanelRef {
 // ---------- MIME type for cross-panel drag ----------
 const DRAG_MIME = "application/x-rshell-files";
 
+function transferIcon(entry: FileEntry) {
+  if (entry.file_type === 'File') {
+    const extension = entry.name.split('.').pop()?.toLowerCase();
+    if (extension === 'json') return <Braces className="size-4 text-muted-foreground" />;
+    if (extension === 'xml') return <Code className="size-4 text-muted-foreground" />;
+    if (extension && ['js', 'ts', 'html', 'css'].includes(extension)) {
+      return <span aria-hidden="true" className="file-type-mark">{extension.toUpperCase()}</span>;
+    }
+  }
+  return getFileIcon(entry);
+}
+
 // ---------- Component ----------
 
 export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
@@ -140,10 +153,13 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
       editorStates = {},
       onTransferToOther,
       transferTarget,
+      switchShortcut,
+      onSwitchPane,
       drag,
       onReceiveFiles,
       onFocus,
       onPathChange,
+      onNavigationPending,
       showPermissions = false,
       disabled: offline = false,
       onOsFilesDropped,
@@ -151,7 +167,6 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
     ref,
   ) {
     const { t } = useTranslation();
-    const panelId = useId();
     const disabled = offline || initialPath === undefined;
     const [currentPath, setCurrentPath] = useState(initialPath ?? "/");
     const [entries, setEntries] = useState<FileEntry[]>([]);
@@ -170,7 +185,6 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
     const [operationError, setOperationError] = useState<string | null>(null);
     const [operationBusy, setOperationBusy] = useState(false);
     const [filter, setFilter] = useState("");
-    const [filterOpen, setFilterOpen] = useState(false);
     const filterRef = useRef<HTMLInputElement>(null);
     const [history, setHistory] = useState<{ paths: string[]; index: number }>({ paths: [], index: -1 });
     const [compact, setCompact] = useState(false);
@@ -185,8 +199,8 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
     >("name");
     const [sortDirection, setSortDirection] = useState<"asc" | "desc">("asc");
     const [colWidths, setColWidths] = useState({
-      size: 70,
-      modified: 152,
+      size: 96,
+      modified: 176,
       permissions: 85,
     });
     const containerRef = useRef<HTMLDivElement>(null);
@@ -194,8 +208,6 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
     const rowsRef = useRef<HTMLTableSectionElement>(null);
     const selectAllRef = useRef<HTMLInputElement>(null);
     const collator = useMemo(() => new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }), []);
-
-    useEffect(() => { if (filterOpen) filterRef.current?.focus(); }, [filterOpen]);
 
     // OS-native file drop — enabled only on the remote panel when the parent
     // supplied a handler and the panel isn't disabled. Hit-test uses the
@@ -222,6 +234,7 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
       const request = ++requestId.current;
       const sameDirectory = path === currentPathRef.current;
       pendingPath.current = path;
+      onNavigationPending?.(sameDirectory ? undefined : path);
       setLoading(true);
       setLoadError(null);
       try {
@@ -242,6 +255,7 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
           ? new Set(result.filter(entry => previous.has(entry.name)).map(entry => entry.name))
           : new Set());
         if (!sameDirectory) {
+          setFilter("");
           setSelectionAnchor(null);
           setFocusedName(null);
           if (listRef.current) listRef.current.scrollTop = 0;
@@ -251,10 +265,11 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
       } finally {
         if (request === requestId.current) {
           pendingPath.current = null;
+          onNavigationPending?.(undefined);
           setLoading(false);
         }
       }
-    }, [onLoadDirectory, disabled, onPathChange]);
+    }, [onLoadDirectory, disabled, onPathChange, onNavigationPending]);
 
     useEffect(() => {
       const changed = initialPath !== initialPathRef.current;
@@ -266,10 +281,9 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
 
     // ------ Filtering & Sorting ------
     const filteredEntries = useMemo(() => {
-      const result = filter
-        ? entries.filter((e) =>
-            e.name.toLowerCase().includes(filter.toLowerCase()),
-          )
+      const query = filter.toLowerCase();
+      const result = query
+        ? entries.filter(entry => entry.name.toLowerCase().includes(query))
         : [...entries];
 
       // Sort: directories first, then apply column sort
@@ -431,6 +445,8 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
         .catch(error => notify.error(t('fileEditorView.copyPathFailed'), { description: String(error) }));
     };
 
+    // Preserve the listing order for transfers even if the user re-sorts.
+    // The selection is reset whenever the filter changes.
     const selectedEntries = useMemo(() => entries.filter(entry => selectedNames.has(entry.name)), [entries, selectedNames]);
     const handleTransfer = useCallback(() => {
       if (!disabled && !loading && selectedEntries.length) onTransferToOther?.(selectedEntries, currentPath);
@@ -499,7 +515,7 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
 
     useCommandShortcuts({
       refreshFiles: () => { void loadDirectory(currentPath); },
-      filterFiles: () => { setFilterOpen(true); filterRef.current?.focus(); },
+      filterFiles: () => { filterRef.current?.focus(); filterRef.current?.select(); },
     }, { enabled: isActive && !disabled, element: () => containerRef.current });
 
     // ------ Keyboard ------
@@ -540,7 +556,19 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
     const selectionUnsupported = selectedEntries.some(entry => entry.file_type === 'Symlink');
     const showDropOverlay = !disabled && !loading && (dragCount !== null || isOsDragOver);
     const dropCount = isOsDragOver ? osPathCount : dragCount;
-    const closeFilter = () => { setFilter(''); setFilterOpen(false); containerRef.current?.focus(); };
+    const filterLabel = t(mode === 'local' ? 'filePanel.filterLocal' : 'filePanel.filterRemote');
+    const updateFilter = (value: string) => {
+      if (value === filter) return;
+      setFilter(value);
+      setSelectedNames(new Set());
+      setSelectionAnchor(null);
+      setFocusedName(null);
+      if (listRef.current) listRef.current.scrollTop = 0;
+    };
+    const transferLabel = t(mode === 'local' ? 'fileBrowser.transfer.upload' : 'fileBrowser.transfer.download');
+    const targetPath = transferTarget?.pendingPath ?? transferTarget?.path;
+    const destination = transferTarget && `${transferTarget.label}${mode === 'local' ? ':' : ' '}${targetPath ?? '—'}`;
+    const separator = mode === 'local' && segments[0]?.label.endsWith('\\') ? '\\' : '/';
 
     return (
       <div
@@ -564,83 +592,112 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
         data-panel-mode={mode}
         role="region"
       >
-        <div className="file-pane-heading flex items-center gap-2 px-3 border-b border-border bg-muted/30 shrink-0">
-          {mode === 'local' ? <Laptop className="size-3.5 shrink-0 text-muted-foreground" /> : <Server className="size-3.5 shrink-0 text-muted-foreground" />}
-          <h3 className="text-xs font-medium shrink-0">{t(`filePanel.panel.${mode}`)}</h3>
-          <span className="text-xs text-muted-foreground truncate flex-1">{offline && hasListing
-            ? t('filePanel.offlineListing')
-            : label !== t(`filePanel.panel.${mode}`) ? label : ''}</span>
-          <Button variant="ghost" size="icon" className="size-7 shrink-0" title={t('filePanel.toolbar.newFolder')}
-            aria-label={t('filePanel.toolbar.newFolder')} disabled={disabled || loading || !onCreateDirectory} onClick={handleCreateDir}>
-            <FolderPlus className="size-3.5" />
-          </Button>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="size-7 shrink-0"
-              aria-label={t('filePanel.viewOptions')} title={t('filePanel.viewOptions')}><SlidersHorizontal className="size-3.5" /></Button></DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuLabel>{t('filePanel.viewOptions')}</DropdownMenuLabel>
-              <DropdownMenuCheckboxItem checked={compact} onCheckedChange={setCompact}>{t('filePanel.compactRows')}</DropdownMenuCheckboxItem>
-              <DropdownMenuCheckboxItem checked={modifiedVisible} onCheckedChange={setModifiedVisible}>{t('filePanel.column.modified')}</DropdownMenuCheckboxItem>
-              {showPermissions && <DropdownMenuCheckboxItem checked={permissionsVisible} onCheckedChange={setPermissionsVisible}>{t('fileBrowser.column.permissions')}</DropdownMenuCheckboxItem>}
-              <DropdownMenuSeparator />
-              <DropdownMenuItem disabled={disabled} onSelect={() => { void loadDirectory(homePath ?? '/'); }}><Home className="size-3.5 mr-2" />{t('filePanel.toolbar.home')}</DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => copyPath(currentPath)}>
-                <Copy className="size-3.5 mr-2" />{t('filePanel.contextMenu.copyPath')}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+        <div className="file-pane-heading">
+          <nav className="file-pane-navigation" aria-label={t('filePanel.navigation', { name: label })}>
+            <h3 className="file-pane-label">{t(`filePanel.panel.${mode}`)}</h3>
+            <div className="file-pane-tools">
+              <Button variant="ghost" size="icon" className="size-7 shrink-0" title={t('fileBrowser.toolbar.back')} aria-label={t('fileBrowser.toolbar.back')}
+                disabled={disabled || loading || history.index <= 0} onClick={() => void loadDirectory(history.paths[history.index - 1], history.index - 1)}><ArrowLeft className="size-3.5" /></Button>
+              <Button variant="ghost" size="icon" className="size-7 shrink-0" title={t('fileBrowser.toolbar.forward')} aria-label={t('fileBrowser.toolbar.forward')}
+                disabled={disabled || loading || history.index >= history.paths.length - 1} onClick={() => void loadDirectory(history.paths[history.index + 1], history.index + 1)}><ArrowRight className="size-3.5" /></Button>
+              <Button variant="ghost" size="icon" className="size-7 shrink-0" title={t('filePanel.toolbar.goUp')} aria-label={t('filePanel.toolbar.goUp')}
+                disabled={disabled || loading || getParentPath(currentPath) === currentPath} onClick={() => void loadDirectory(getParentPath(currentPath))}><ArrowUp className="size-3.5" /></Button>
+              <Button variant="ghost" size="icon" className="size-7 shrink-0" title={t('filePanel.toolbar.refresh')} aria-label={t('filePanel.toolbar.refresh')}
+                disabled={disabled || loading} onClick={() => void loadDirectory(currentPath)}><RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} /></Button>
+              <Button variant="ghost" size="icon" className="size-7 shrink-0" title={t('filePanel.toolbar.newFolder')}
+                aria-label={t('filePanel.toolbar.newFolder')} disabled={disabled || loading || !onCreateDirectory} onClick={handleCreateDir}>
+                <FolderPlus className="size-3.5" />
+              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="size-7 shrink-0"
+                  aria-label={t('filePanel.viewOptions')} title={t('filePanel.viewOptions')}><SlidersHorizontal className="size-3.5" /></Button></DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuLabel>{t('filePanel.viewOptions')}</DropdownMenuLabel>
+                  <DropdownMenuCheckboxItem checked={compact} onCheckedChange={setCompact}>{t('filePanel.compactRows')}</DropdownMenuCheckboxItem>
+                  <DropdownMenuCheckboxItem checked={modifiedVisible} onCheckedChange={setModifiedVisible}>{t('filePanel.column.modified')}</DropdownMenuCheckboxItem>
+                  {showPermissions && <DropdownMenuCheckboxItem checked={permissionsVisible} onCheckedChange={setPermissionsVisible}>{t('fileBrowser.column.permissions')}</DropdownMenuCheckboxItem>}
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem disabled={disabled} onSelect={() => { void loadDirectory(homePath ?? '/'); }}><Home className="size-3.5 mr-2" />{t('filePanel.toolbar.home')}</DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => copyPath(currentPath)}>
+                    <Copy className="size-3.5 mr-2" />{t('filePanel.contextMenu.copyPath')}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+            {pathEditing ? <form className="file-pane-path-form" onSubmit={event => {
+              event.preventDefault();
+              if (pathDraft.trim()) {
+                void loadDirectory(pathDraft.trim());
+                setPathEditing(false);
+                containerRef.current?.focus();
+              }
+            }}><Input autoFocus dir="ltr" onFocus={event => event.target.select()} disabled={disabled} aria-label={t('filePanel.toolbar.path')} className="h-7 text-xs font-mono" value={pathDraft}
+              onChange={event => setPathDraft(event.target.value)} onKeyDown={event => {
+                if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) { if (event.key === 'Enter') event.preventDefault(); return; }
+                if (event.key === 'Escape') { event.stopPropagation(); setPathEditing(false); containerRef.current?.focus(); }
+              }} onBlur={() => setPathEditing(false)} /></form> : <div className="file-pane-path" title={currentPath}>
+              <div className="file-pane-breadcrumbs">
+                <div dir="ltr" className="inline-flex items-center">
+                  {segments.map((seg, i) => <React.Fragment key={seg.path}>
+                    {i > 1 && <span aria-hidden="true">{separator}</span>}
+                    <button type="button" className="shrink-0 hover:text-primary"
+                      disabled={disabled} onClick={() => void loadDirectory(seg.path)} title={seg.path}>{seg.label}</button>
+                  </React.Fragment>)}
+                </div>
+              </div>
+              <Button variant="ghost" size="icon" className="file-pane-edit-path size-7 shrink-0" disabled={disabled} title={t('filePanel.toolbar.path')} aria-label={t('filePanel.toolbar.path')}
+                onClick={() => { setPathDraft(currentPath); setPathEditing(true); }}><Pencil className="size-3" /></Button>
+            </div>}
+            {transferTarget && <Button size="sm" className="file-pane-transfer" onClick={handleTransfer}
+              disabled={disabled || loading || !onTransferToOther || !selectedEntries.length || selectionUnsupported}
+              title={targetPath ? t(mode === 'local' ? 'fileBrowser.uploadDestination' : 'fileBrowser.downloadDestination', { path: targetPath }) : transferLabel}>
+              {mode === 'local' ? <Upload /> : <><Download /><ArrowLeft /></>}
+              <span className="file-pane-transfer-label">{transferLabel}</span>
+              {selectedEntries.length > 0 && <span className="tabular-nums">{t('filePanel.transferCount', { count: selectedEntries.length })}</span>}
+              {mode === 'local' && <ArrowRight />}
+            </Button>}
+          </nav>
+          <div className="file-pane-filter-row">
+            <div className="file-pane-filter">
+              <ListFilter aria-hidden="true" />
+              <input ref={filterRef} data-file-filter aria-label={filterLabel} placeholder={`${filterLabel}…`}
+                disabled={disabled} autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
+                value={filter} onChange={event => updateFilter(event.target.value)}
+                onKeyDown={event => {
+                  if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+                  if (event.key === 'Escape') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    updateFilter('');
+                    containerRef.current?.focus();
+                  } else if (event.key === 'ArrowDown' && filteredEntries.length && !loading) {
+                    event.preventDefault();
+                    selectRow(0, false);
+                    rowsRef.current?.rows[0]?.focus();
+                  }
+                }} />
+              {filter && <button type="button" className="file-pane-clear" aria-label={t('filePanel.toolbar.clearFilter')}
+                title={t('filePanel.toolbar.clearFilter')} onClick={() => { updateFilter(''); filterRef.current?.focus(); }}><X /></button>}
+              {onSwitchPane && !filter && <button type="button" className="file-switch-action" title={t('fileBrowser.workspace.switchPane')}
+                onClick={event => { event.stopPropagation(); onSwitchPane(); }}>
+                {switchShortcut && <kbd>{switchShortcut}</kbd>}<span>{t('filePanel.switchFocus')}</span>
+              </button>}
+            </div>
+            {transferTarget && <p className="file-pane-destination" title={destination}>
+              {transferTarget.pendingPath && <Loader2 role="img" aria-label={t('filePanel.loading')} className="animate-spin" />}
+              <span>{t('filePanel.destination')}</span>
+              <bdi dir="ltr" className="file-pane-target">
+                <span className="truncate">{transferTarget.label}</span>{mode === 'local' ? ':' : ' '}
+                <span className="file-path-tail"><bdi dir="ltr">{targetPath ?? '—'}</bdi></span>
+              </bdi>
+            </p>}
+          </div>
         </div>
-
+        {offline && hasListing && <p className="px-3 py-1 text-xs text-muted-foreground">{t('filePanel.offlineListing')}</p>}
         {loadError && <div className="flex items-start gap-2 px-3 py-2 text-xs text-destructive border-b border-border" role="alert">
           <AlertCircle className="size-3.5 shrink-0 mt-1" /><div className="flex-1 min-w-0"><p>{t('filePanel.toast.loadFailed')}</p><p className="break-all">{loadError.path}: {loadError.message}</p></div>
           <Button variant="ghost" size="sm" disabled={disabled || loading} onClick={() => void loadDirectory(loadError.path, loadError.historyIndex)}>{t('fileEditorView.retry')}</Button>
         </div>}
-        <nav className="file-pane-navigation flex items-center gap-0.5 px-2 py-1.5 border-b border-border shrink-0" aria-label={t('filePanel.navigation', { name: label })}>
-          <Button variant="ghost" size="icon" className="size-7 shrink-0" title={t('fileBrowser.toolbar.back')} aria-label={t('fileBrowser.toolbar.back')}
-            disabled={disabled || loading || history.index <= 0} onClick={() => void loadDirectory(history.paths[history.index - 1], history.index - 1)}><ArrowLeft className="size-3.5" /></Button>
-          <Button variant="ghost" size="icon" className="size-7 shrink-0" title={t('fileBrowser.toolbar.forward')} aria-label={t('fileBrowser.toolbar.forward')}
-            disabled={disabled || loading || history.index >= history.paths.length - 1} onClick={() => void loadDirectory(history.paths[history.index + 1], history.index + 1)}><ArrowRight className="size-3.5" /></Button>
-          <Button variant="ghost" size="icon" className="size-7 shrink-0" title={t('filePanel.toolbar.goUp')} aria-label={t('filePanel.toolbar.goUp')}
-            disabled={disabled || loading || getParentPath(currentPath) === currentPath} onClick={() => void loadDirectory(getParentPath(currentPath))}><ArrowUp className="size-3.5" /></Button>
-          {pathEditing ? <form className="file-pane-path-form flex-1 min-w-0" onSubmit={event => {
-            event.preventDefault();
-            if (pathDraft.trim()) {
-              void loadDirectory(pathDraft.trim());
-              setPathEditing(false);
-              containerRef.current?.focus();
-            }
-          }}><Input autoFocus disabled={disabled} aria-label={t('filePanel.toolbar.path')} className="h-7 text-xs font-mono" value={pathDraft}
-            onChange={event => setPathDraft(event.target.value)} onKeyDown={event => {
-              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) { if (event.key === 'Enter') event.preventDefault(); return; }
-              if (event.key === 'Escape') { event.stopPropagation(); setPathEditing(false); containerRef.current?.focus(); }
-            }} onBlur={() => setPathEditing(false)} /></form> : <>
-            <div className="file-pane-breadcrumbs flex-1 min-w-0">
-              <div dir="ltr" className="inline-flex items-center gap-0.5 text-xs whitespace-nowrap">
-              {segments.map((seg, i) => <React.Fragment key={seg.path}>
-                {i > 0 && <ChevronRight className="size-3 text-muted-foreground shrink-0" />}
-                <button type="button" className="min-h-7 px-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground truncate max-w-28 shrink-0"
-                  disabled={disabled} onClick={() => void loadDirectory(seg.path)} title={seg.path}>{seg.label}</button>
-              </React.Fragment>)}
-              </div>
-            </div>
-            <Button variant="ghost" size="icon" className="file-pane-edit-path size-7 shrink-0" disabled={disabled} title={t('filePanel.toolbar.path')} aria-label={t('filePanel.toolbar.path')}
-              onClick={() => { setPathDraft(currentPath); setPathEditing(true); }}><Pencil className="size-3" /></Button>
-          </>}
-          <Button variant="ghost" size="icon" className="size-7 shrink-0" title={t('filePanel.toolbar.refresh')} aria-label={t('filePanel.toolbar.refresh')}
-            disabled={disabled || loading} onClick={() => void loadDirectory(currentPath)}><RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} /></Button>
-          <Button variant="ghost" size="icon" className="size-7 shrink-0" title={t('filePanel.toolbar.filter')} aria-label={t('filePanel.toolbar.filter')}
-            aria-expanded={filterOpen} aria-controls={`${panelId}-filter`} disabled={disabled}
-            onClick={() => { if (filterOpen) closeFilter(); else setFilterOpen(true); }}><Search className="size-3.5" /></Button>
-        </nav>
-        {filterOpen && <div id={`${panelId}-filter`} className="flex items-center gap-2 px-3 py-1.5 border-b border-border bg-muted/20 shrink-0">
-          <Search className="size-3.5 text-muted-foreground shrink-0" aria-hidden="true" />
-          <input ref={filterRef} data-file-filter aria-label={t('filePanel.toolbar.filter')} placeholder={t('filePanel.filterCurrentDirectory')}
-            className="min-h-7 min-w-0 flex-1 rounded border border-input px-2 text-xs bg-background" autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
-            value={filter} onChange={event => { setFilter(event.target.value); setSelectedNames(new Set()); setSelectionAnchor(null); setFocusedName(null); }}
-            onKeyDown={event => { if (event.key === 'Escape' && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) { event.stopPropagation(); closeFilter(); } }} />
-          <Button variant="ghost" size="icon" className="size-7 shrink-0" aria-label={t('filePanel.toolbar.clearFilter')} onClick={closeFilter}><X className="size-3.5" /></Button>
-        </div>}
-
         {/* File list */}
         <ContextMenu>
           <ContextMenuTrigger asChild>
@@ -677,7 +734,7 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
                           aria-sort={sorted ? (sortDirection === 'asc' ? 'ascending' : 'descending') : undefined}
                           className={`font-medium select-none relative ${column === 'modified' ? 'file-pane-modified' : ''}`}>
                           {column !== 'name' && resizeHandle(column)}
-                          <button type="button" className={`file-pane-sort ${column === 'size' ? 'justify-end' : ''}`}
+                          <button type="button" className={`file-pane-sort ${column !== 'name' ? 'justify-end' : ''}`}
                             onClick={() => handleSortClick(column)}>
                             {t(`filePanel.column.${column}`)}<Icon aria-hidden="true" className={`size-3 ${sorted ? '' : 'opacity-30'}`} />
                           </button>
@@ -714,8 +771,8 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
                               </td>
                               <td className="px-2 py-0.5 overflow-hidden">
                                 <div className="flex items-center gap-1.5 min-w-0">
-                                  {getFileIcon(entry)}
-                                  <span className="truncate flex-1" title={entry.name}>{entry.name}</span>
+                                  {transferIcon(entry)}
+                                  <span className="truncate flex-1" title={entry.name} data-directory={entry.file_type === 'Directory' || undefined}>{entry.name}</span>
                                   {editorStates[pathJoin(currentPath, entry.name)] && editorStates[pathJoin(currentPath, entry.name)] !== 'closed' && (
                                     <span className="shrink-0 text-[10px] text-amber-600 dark:text-amber-400"
                                       aria-label={t(`fileBrowser.editor.state.${editorStates[pathJoin(currentPath, entry.name)]}`)}
@@ -735,7 +792,7 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
                                   ? formatSize(entry.size)
                                   : "—"}
                               </td>
-                              <td className="file-pane-modified px-2 py-0.5 text-xs tabular-nums text-muted-foreground overflow-hidden whitespace-nowrap text-ellipsis" title={entry.modified ?? undefined}>
+                              <td className="file-pane-modified text-right px-2 py-0.5 text-xs tabular-nums text-muted-foreground overflow-hidden whitespace-nowrap text-ellipsis" title={entry.modified ?? undefined}>
                                 {entry.modified ?? "—"}
                               </td>
                               {permissionsShown && (
@@ -826,23 +883,10 @@ export const FilePanel = forwardRef<FilePanelRef, FilePanelProps>(
           <div className="font-mono text-xs break-all">{currentPath}</div>
         </div>}
 
-        <div className="file-pane-footer border-t border-border shrink-0 px-3 py-2 space-y-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs text-muted-foreground min-w-0" role="status">
-              {t('filePanel.statusBar.items', { count: filteredEntries.length })}
-              {selectedNames.size > 0 && <> · {t('filePanel.statusBar.selected', { count: selectedNames.size })}{selectedSize > 0 && <> · {formatSize(selectedSize)}</>}</>}
-            </span>
-            {transferTarget && <Button size="sm" className="h-7 shrink-0 text-xs" onClick={handleTransfer}
-              disabled={disabled || loading || !onTransferToOther || !selectedNames.size || selectionUnsupported}
-              title={transferTarget.path ? t(mode === 'local' ? 'fileBrowser.uploadDestination' : 'fileBrowser.downloadDestination', { path: transferTarget.path }) : undefined}>
-              {mode === 'remote' && <ArrowLeft className="size-3.5" />}{t(mode === 'local' ? 'fileBrowser.transfer.upload' : 'fileBrowser.transfer.download')}
-              {selectedNames.size > 0 && <span className="tabular-nums">{selectedNames.size}</span>}{mode === 'local' && <ArrowRight className="size-3.5" />}
-            </Button>}
-          </div>
-          {transferTarget && <p className="file-pane-destination flex items-baseline gap-2 text-xs text-muted-foreground">
-            <span className="shrink-0">{t('filePanel.destination')}</span><span className="min-w-0 break-all"><span>{transferTarget.label}</span> · <span className="font-mono text-foreground">{transferTarget.path ?? '—'}</span></span>
-          </p>}
-          {transferTarget && selectionUnsupported && <p className="text-xs text-muted-foreground">{t('fileBrowser.directorySelectionHint')}</p>}
+        <div className="file-pane-footer" role="status">
+          {t('filePanel.statusBar.items', { count: filteredEntries.length })}
+          {selectedEntries.length > 0 && <> · {t('filePanel.statusBar.selected', { count: selectedEntries.length })}{selectedSize > 0 && <> · {formatSize(selectedSize)}</>}</>}
+          {transferTarget && selectionUnsupported && <p>{t('fileBrowser.directorySelectionHint')}</p>}
         </div>
         <Dialog open={!!operation} onOpenChange={open => { if (!open && !operationBusy) setOperation(null); }}>
           <DialogContent className="!inset-0 !m-auto !translate-x-0 !translate-y-0 h-fit">

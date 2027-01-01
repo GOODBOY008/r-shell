@@ -1,6 +1,6 @@
 // Terminal configuration and utilities
 import { ITerminalOptions, ITheme } from '@xterm/xterm';
-import { normalizeFontFamily, TERMINAL_FONT_FAMILIES } from './font-families';
+import { normalizeFontFamily, terminalDisplayFont, TERMINAL_FONT_FAMILIES } from './font-families';
 import { enumSetting, numberSetting, withSettingDefaults } from './settings-validation';
 
 export interface TerminalConfig {
@@ -114,6 +114,21 @@ export const defaultLightTerminalTheme: ITheme = {
   brightCyan: '#0598bc',
   brightWhite: '#a5a5a5',
 };
+
+// The light VS Code variant is resolved from the app appearance. Keep the
+// keyboard selector and visual palette picker on the same set of user choices.
+export const TERMINAL_PALETTES = [
+  ['vs-code-dark', 'VS Code Dark'],
+  ['monokai', 'Monokai'],
+  ['solarized-dark', 'Solarized Dark'],
+  ['solarized-light', 'Solarized Light'],
+  ['dracula', 'Dracula'],
+  ['one-dark', 'One Dark'],
+  ['nord', 'Nord'],
+  ['gruvbox-dark', 'Gruvbox Dark'],
+  ['tokyo-night', 'Tokyo Night'],
+  ['matrix', 'Matrix'],
+] as const;
 
 // Popular terminal theme presets
 export const terminalThemes: Record<string, ITheme> = {
@@ -368,7 +383,7 @@ export function getTerminalOptions(appearance: TerminalAppearanceSettings): ITer
     // The command-output view receives plain LF-delimited text.
     convertEol: true,
     fontSize: appearance.fontSize,
-    fontFamily: appearance.fontFamily,
+    fontFamily: terminalDisplayFont(appearance.fontFamily),
     lineHeight: appearance.lineHeight,
     letterSpacing: appearance.letterSpacing,
     cursorStyle: appearance.cursorStyle,
@@ -436,23 +451,14 @@ export function getOptimalFontSize(containerWidth: number, cols: number): number
   return Math.floor(charWidth / 0.6);
 }
 
+export function resolvedTerminalPalette(id: string, isDark = document.documentElement.classList.contains('dark')): string {
+  const light = id.replace(/-dark$/, '-light');
+  return !isDark && terminalThemes[light] ? light : id;
+}
+
 export function getThemeAwareTerminalTheme(settings: TerminalAppearanceSettings): ITheme {
-  const isDark = document.documentElement.classList.contains('dark');
-  let theme = terminalThemes[settings.theme] || defaultTerminalTheme;
-  
-  // Only auto-switch the default vs-code-dark theme in light mode.
-  // If the user explicitly chose a specific theme (dracula, tokyo-night, etc.),
-  // respect their choice regardless of app theme.
-  if (!isDark && settings.theme === 'vs-code-dark') {
-    theme = defaultLightTerminalTheme;
-  } else if (!isDark) {
-    // Check if there's a matching light variant (e.g. solarized-dark → solarized-light)
-    const lightThemeName = settings.theme.replace('-dark', '-light');
-    if (lightThemeName !== settings.theme && terminalThemes[lightThemeName]) {
-      theme = terminalThemes[lightThemeName];
-    }
-  }
-  
+  let theme = terminalThemes[resolvedTerminalPalette(settings.theme)] || defaultTerminalTheme;
+
   // Ensure selectionBackground is always set so selection is visible.
   // Detect whether the resolved theme has a light background and pick
   // an appropriate selection colour when the theme doesn't define one.
@@ -489,7 +495,7 @@ export function getThemeAwareTerminalOptions(appearance: TerminalAppearanceSetti
   return {
     ...defaultTerminalOptions,
     fontSize: appearance.fontSize,
-    fontFamily: appearance.fontFamily,
+    fontFamily: terminalDisplayFont(appearance.fontFamily),
     lineHeight: appearance.lineHeight,
     letterSpacing: appearance.letterSpacing,
     cursorStyle: appearance.cursorStyle,

@@ -19,6 +19,7 @@ import {
   Cloud,
 } from 'lucide-react';
 import {
+  TERMINAL_PALETTES,
   TerminalAppearanceSettings,
   defaultAppearanceSettings,
   loadAppearanceSettings,
@@ -36,8 +37,9 @@ import {
   type ShortcutCommandId,
   type ShortcutOverrides,
 } from '../lib/shortcut-registry';
-import { applyTheme, type ThemeMode } from '../lib/utils';
+import { applyTheme, getSavedTheme, type ThemeMode } from '../lib/utils';
 import {
+  EDITOR_THEMES,
   loadEditorConfig,
   saveEditorConfig,
   dispatchEditorConfigChanged,
@@ -66,6 +68,8 @@ import { SessionLogSection } from './settings/session-log-section';
 import { EditorSection } from './settings/editor-section';
 import { ConnectionSection } from './settings/connection-section';
 import { SecuritySection } from './settings/security-section';
+import { AppearanceGallery, AppearancePreview } from './settings/appearance-preview';
+import '@/styles/settings.css';
 import { InterfaceSection } from './settings/interface-section';
 import { KeyboardSection } from './settings/keyboard-section';
 import { AdvancedSection } from './settings/advanced-section';
@@ -401,6 +405,25 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
     }
   };
 
+  const previewTheme = (value: ThemeMode) => {
+    updateSetting('theme', value);
+    applyTheme(value);
+  };
+
+  const closeWithoutSaving = () => {
+    if (saving.current) return;
+    applyTheme(getSavedTheme());
+    onOpenChange(false);
+  };
+
+  const preview = !searching && (activeSection === 'interface' || activeSection === 'terminal' || activeSection === 'editor')
+    ? <AppearancePreview
+        section={activeSection}
+        appearance={terminalAppearance}
+        config={editorConfig}
+        onEditorTheme={theme => setEditorConfig(previous => ({ ...previous, theme }))}
+      /> : null;
+
   const renderSection = (section: SettingsSectionId) => {
     switch (section) {
       case 'cloudSync':
@@ -460,7 +483,14 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
         );
       case 'interface':
         return (
-          <InterfaceSection
+          <>
+            {!searching && <AppearanceGallery
+              theme={settings.theme}
+              onThemeChange={previewTheme}
+              palette={terminalAppearance.theme}
+              onPaletteChange={id => updateTerminalAppearance('theme', id)}
+            />}
+            <InterfaceSection
             theme={settings.theme}
             languagePref={languagePref}
             autostart={settings.autostart}
@@ -468,18 +498,15 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
             showConnectionHost={settings.showConnectionHost}
             onConnectionListFontSizeChange={(value) => updateSetting('connectionListFontSize', value)}
             onShowConnectionHostChange={(checked) => updateSetting('showConnectionHost', checked)}
-            onThemeChange={(value) => {
-              updateSetting('theme', value as ThemeMode);
-              // Apply theme immediately for instant preview
-              applyTheme(value as ThemeMode);
-            }}
+            onThemeChange={value => previewTheme(value as ThemeMode)}
             onLanguageChange={(value) => { void handleLanguageChange(value); }}
             onAutostartChange={(checked) => {
               autostartTouchedRef.current = true;
               updateSetting('autostart', checked);
             }}
             query={searchQuery}
-          />
+            />
+          </>
         );
       case 'keyboard':
         return (
@@ -508,24 +535,24 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
   };
 
   return (
-    <Dialog open={open} onOpenChange={next => { if (!saving.current) onOpenChange(next); }}>
-      <DialogContent inert={isSaving} aria-busy={isSaving} className="inset-0! m-auto! translate-x-0! translate-y-0! w-[min(960px,calc(100vw-2rem))] max-w-none h-[min(760px,calc(100dvh-2rem))] flex flex-col overflow-hidden p-0 gap-0">
-        <DialogHeader className="px-5 py-5 pr-14 border-b border-border bg-sidebar/50">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <div className="p-2 bg-primary/10 rounded-lg">
-                <Settings className="h-5 w-5 text-primary" />
-              </div>
-              <div>
-                <DialogTitle>{t('settings.title')}</DialogTitle>
-                <DialogDescription className="mt-1">
-                  {t('settings.description')}
-                </DialogDescription>
-              </div>
-            </div>
-            {/* Global search: filters rows across every section; a non-empty
-                query stacks all sections and hides the navigation rail. */}
-            <div className="relative w-full sm:w-60 shrink-0 self-center">
+    <Dialog open={open} onOpenChange={next => { if (!next) closeWithoutSaving(); }}>
+      <DialogContent inert={isSaving} aria-busy={isSaving} className="settings-window inset-0! m-auto! translate-x-0! translate-y-0! w-[min(1140px,calc(100vw-2rem))] max-w-none h-[min(740px,calc(100dvh-2rem))] flex flex-col overflow-hidden rounded-lg p-0 gap-0">
+        <DialogHeader className="min-h-12 flex-row items-center gap-3 border-b bg-sidebar px-4 py-2 pr-14">
+          <Settings className="size-4 shrink-0 text-primary" />
+          <DialogTitle className="min-w-0 flex-1 truncate text-sm" aria-label={t('settings.title')}>
+            {t('settings.title')}{!searching && <span> · {t(`settings.tab.${activeSection}`)}</span>}
+          </DialogTitle>
+          <DialogDescription className="sr-only">{t('settings.description')}</DialogDescription>
+          {!searching && preview && <span className="settings-current" dir="ltr">
+            {activeSection === 'editor'
+              ? <>{EDITOR_THEMES.find(theme => theme.id === editorConfig.theme)?.label} · {editorConfig.fontSize}px · {t('settings.editor.tabSize', { size: editorConfig.tabSize })}</>
+              : t('settings.terminal.colorTheme') + ' · ' + TERMINAL_PALETTES.find(([value]) => value === terminalAppearance.theme)?.[1]}
+          </span>}
+        </DialogHeader>
+
+        <div className="min-h-0 flex-1 flex flex-col sm:flex-row overflow-hidden">
+          <div className="settings-navigation">
+            <div className="settings-search relative shrink-0">
               <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground pointer-events-none" />
               <Input
                 type="search"
@@ -533,7 +560,7 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
                 onChange={(event) => setSearchQuery(event.target.value)}
                 placeholder={t('settings.search.placeholder')}
                 aria-label={t('settings.search.placeholder')}
-                className="pl-8 pr-8"
+                className="h-7 rounded-md bg-canvas pl-8 pr-8 text-xs"
               />
               {searching && (
                 <button
@@ -546,40 +573,38 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
                 </button>
               )}
             </div>
-          </div>
-        </DialogHeader>
-
-        <div className="min-h-0 flex-1 flex flex-col sm:flex-row overflow-hidden">
-          {!searching && (
             <nav
               aria-label={t('settings.title')}
-              className="flex sm:block sm:w-44 shrink-0 border-b sm:border-b-0 sm:border-r border-border overflow-auto p-2 gap-1 sm:space-y-1 bg-sidebar/30"
+              className="flex sm:block sm:w-44 shrink-0 border-b sm:border-b-0 sm:border-r border-border overflow-auto p-2 gap-1 sm:space-y-1 bg-sidebar"
             >
               {SETTINGS_SECTION_IDS.map(section => {
                 const Icon = SECTION_ICONS[section];
-                const isActive = section === activeSection;
+                const isActive = !searching && section === activeSection;
                 return (
                   <button
                     key={section}
                     type="button"
-                    onClick={() => setActiveSection(section)}
+                    onClick={() => { setSearchQuery(''); setActiveSection(section); }}
                     aria-current={isActive ? 'true' : undefined}
                     className={
-                      'sm:w-full shrink-0 flex items-center gap-2 rounded-md px-3 py-2.5 text-sm text-left transition-colors ' +
+                      'sm:w-full shrink-0 flex items-center gap-2 rounded-md border-s-2 px-2.5 py-2 text-sm text-left transition-colors ' +
                       (isActive
-                        ? 'bg-primary/15 text-primary font-medium'
-                        : 'text-muted-foreground hover:text-foreground hover:bg-muted/60')
+                        ? 'border-primary bg-muted text-foreground font-medium'
+                        : 'border-transparent text-muted-foreground hover:text-foreground hover:bg-muted/60')
                     }
                   >
                     <Icon className="h-4 w-4 shrink-0" />
-                    <span className="truncate">{t(`settings.tab.${section}`)}</span>
+                    <span className="text-start break-words">{t(`settings.tab.${section}`)}</span>
+                    {section === 'keyboard' && hasShortcutConflicts && <span aria-hidden className="size-2 rounded-full bg-destructive" />}
                   </button>
                 );
               })}
             </nav>
-          )}
+          </div>
 
-          <div className="settings-content min-w-0 min-h-0 flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-5 bg-background/50">
+          <div className="settings-body min-w-0 min-h-0 flex-1" data-section={searching ? undefined : activeSection}>
+            <div className={`settings-layout ${preview ? 'with-preview' : ''}`} key={searching ? 'results' : activeSection}>
+              <div className="settings-content min-w-0 min-h-0 space-y-4 px-4 py-4">
             {searching
               ? SETTINGS_SECTION_IDS.map(section => (
                   <div key={section}>{renderSection(section)}</div>
@@ -590,22 +615,29 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
                 {t('settings.search.showingResults', { query: searchQuery.trim() })}
               </p>
             )}
+              </div>
+              {preview}
+            </div>
           </div>
         </div>
 
-        <div className="flex shrink-0 flex-wrap justify-between gap-2 px-5 py-4 border-t border-border bg-sidebar/50">
+        <div className="flex shrink-0 flex-wrap justify-between gap-2 px-4 py-2.5 border-t border-border bg-sidebar">
           <Button variant="ghost" onClick={handleReset}>
             {t('settings.button.resetToDefaults')}
           </Button>
+          {hasShortcutConflicts && <button type="button" className="text-xs text-destructive underline"
+            onClick={() => { setSearchQuery(''); setActiveSection('keyboard'); }}>
+            {t('settings.shortcuts.conflictSaveBlocked')}
+          </button>}
           <div className="flex gap-2">
-            <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            <Button variant="ghost" onClick={closeWithoutSaving}>
               {t('common.cancel')}
             </Button>
             <Button
               onClick={() => { void handleSave(); }}
               disabled={hasShortcutConflicts || isSaving}
               title={hasShortcutConflicts ? t('settings.shortcuts.conflictSaveBlocked') : undefined}
-              className="min-w-[120px]"
+              className="min-w-24"
             >
               {t('settings.button.save')}
             </Button>

@@ -155,6 +155,8 @@ function claimSshDeadEscalation(connectionId: string): boolean {
  * switching free while long-hidden panes still let go of the GPU.
  */
 const HIDDEN_WEBGL_RELEASE_MS = 60_000;
+// Allow the 200 ms dialog animations and any in-flight layout to finish.
+const RENDER_SETTLE_MS = 300;
 // The backend parks a local PTY for five minutes after a bridge disconnect.
 const LOCAL_ATTACH_GRACE_MS = 5 * 60_000;
 const LOCAL_INITIAL_RETRY_MS = 250;
@@ -398,9 +400,9 @@ export function PtyTerminal({
 
   // The portal shares a snapshot across tabs. Standalone terminals load once.
   const appearance = React.useMemo(() => suppliedAppearance ?? loadAppearanceSettings(), [suppliedAppearance]);
-  // Switching transparency modes requires recreating xterm. Other appearance
-  // changes update the existing terminal without interrupting the PTY.
-  const hasBackgroundImage = !!appearance.backgroundImage;
+  // xterm only accepts allowTransparency before open(). Keep that capability
+  // available, then switch renderers without replacing the terminal or PTY.
+  const wallpaperRef = React.useRef(!!appearance.backgroundImage);
 
   React.useEffect(() => {
     if (!terminalRef.current) return;
@@ -408,7 +410,7 @@ export function PtyTerminal({
     const termOptions = getThemeAwareTerminalOptions(appearance);
 
     // Create terminal with user's appearance settings
-    const term = new XTerm(termOptions);
+    const term = new XTerm({ ...termOptions, allowTransparency: true });
     const workingDirectoryDisposable = usesNativeRun ? undefined : registerTerminalWorkingDirectoryHandler(
       term.parser,
       (path) => onWorkingDirectoryChange?.(connectionId, path),
@@ -440,7 +442,7 @@ export function PtyTerminal({
     const ensureWebglRenderer = () => {
       if (webglAddonRef.current) return;
       // WebGL can't render transparency, so background images stay on canvas.
-      if (hasBackgroundImage) return;
+      if (wallpaperRef.current) return;
       try {
         const webglAddon = new WebglAddon();
         webglAddon.onContextLoss(() => {
@@ -1503,10 +1505,13 @@ export function PtyTerminal({
           // Schedule a follow-up fit after layout fully settles (CSS transitions)
           fitTimer = setTimeout(() => {
             fitTimer = null;
-            if (containerRef.current && containerRef.current.offsetWidth > 0) {
+            if (containerRef.current && containerRef.current.offsetWidth > 0 && containerRef.current.offsetHeight > 0) {
               fitAddon.fit();
+              // A compositor can clear the resized WebGL canvas even if the
+              // second fit reports identical rows and columns.
+              if (term.rows > 0) term.refresh(0, term.rows - 1);
             }
-          }, 300);
+          }, RENDER_SETTLE_MS);
         }
       }, 150);
     };
@@ -1644,7 +1649,7 @@ export function PtyTerminal({
       term.dispose();
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connectionId, localShell, isStream, usesNativeRun, host, username, hasBackgroundImage, reconnectKey, sendInputToPty, handleSendText, onWorkingDirectoryChange]);
+  }, [connectionId, localShell, isStream, usesNativeRun, host, username, reconnectKey, sendInputToPty, handleSendText, onWorkingDirectoryChange]);
   // NOTE: themeKey, appearance, and connectionName are intentionally NOT
   // in the deps above. Including them would tear down the WebSocket + PTY
   // session on every theme change (e.g. macOS auto Dark/Light switch), killing
@@ -1657,6 +1662,10 @@ export function PtyTerminal({
     const term = xtermRef.current;
     if (!term) return;
     const opts = getThemeAwareTerminalOptions(appearance);
+    const wallpaper = !!appearance.backgroundImage;
+    const changed = wallpaper !== wallpaperRef.current;
+    wallpaperRef.current = wallpaper;
+    if (changed && wallpaper) webglControlsRef.current?.release();
     term.options.theme = opts.theme;
     term.options.fontSize = opts.fontSize;
     term.options.fontFamily = opts.fontFamily;
@@ -1665,8 +1674,21 @@ export function PtyTerminal({
     term.options.cursorStyle = opts.cursorStyle;
     term.options.cursorBlink = opts.cursorBlink;
     term.options.scrollback = opts.scrollback;
+    if (changed && !wallpaper && isActiveStateRef.current) webglControlsRef.current?.ensure();
     // Refit so any font-size change propagates as a PTY resize.
     fitRef.current?.fit();
+    const repaint = () => {
+      const pane = containerRef.current;
+      if (xtermRef.current !== term || !pane?.offsetWidth || !pane.offsetHeight || term.rows <= 0) return;
+      term.refresh(0, term.rows - 1);
+    };
+    repaint();
+    // WebKit can retain the old WebGL frame underneath the settings dialog.
+    // An idle split may never receive another focus or output event. Repaint
+    // the existing renderer once visible without focusing or resizing the PTY.
+    if (!webglAddonRef.current) return;
+    const timer = window.setTimeout(repaint, RENDER_SETTLE_MS);
+    return () => window.clearTimeout(timer);
   }, [themeKey, appearance]);
 
   // X11 failure UX (spec §4.5): when the Rust dispatcher cannot reach the local

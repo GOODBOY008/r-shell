@@ -1,3 +1,4 @@
+import { publishSessionLatency } from '@/lib/session-latency';
 import React, { Activity, useState, useEffect, useRef, useReducer } from 'react';
 import { useTranslation, Trans } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
@@ -118,31 +119,31 @@ function pollHistory(intervalMs: number, name: string, fetch: (cancelled: () => 
 
 // GPU color thresholds
 const getGpuTempColor = (temp: number): string => {
-  if (temp >= 85) return 'text-red-500';
-  if (temp >= 75) return 'text-orange-500';
-  if (temp >= 60) return 'text-yellow-500';
-  return 'text-[var(--success)]';
+  if (temp >= 85) return 'text-destructive';
+  if (temp >= 75) return 'text-warning';
+  if (temp >= 60) return 'text-warning';
+  return 'text-success';
 };
 
 const _getGpuTempProgressColor = (temp: number): string => {
-  if (temp >= 85) return '[&>div]:bg-red-500';
-  if (temp >= 75) return '[&>div]:bg-orange-500';
-  if (temp >= 60) return '[&>div]:bg-yellow-500';
+  if (temp >= 85) return '[&>div]:bg-destructive';
+  if (temp >= 75) return '[&>div]:bg-warning';
+  if (temp >= 60) return '[&>div]:bg-warning';
   return '[&>div]:bg-primary';
 };
 
 // Global utility functions for percentage color coding
 const getUsageColor = (usage: number): string => {
-  if (usage >= 90) return 'text-red-500';
-  if (usage >= 75) return 'text-orange-500';
-  if (usage >= 50) return 'text-yellow-500';
-  return 'text-[var(--success)]';
+  if (usage >= 90) return 'text-destructive';
+  if (usage >= 75) return 'text-warning';
+  if (usage >= 50) return 'text-warning';
+  return 'text-success';
 };
 
 const getProgressColor = (usage: number): string => {
-  if (usage >= 90) return '[&>div]:bg-red-500';
-  if (usage >= 75) return '[&>div]:bg-orange-500';
-  if (usage >= 50) return '[&>div]:bg-yellow-500';
+  if (usage >= 90) return '[&>div]:bg-destructive';
+  if (usage >= 75) return '[&>div]:bg-warning';
+  if (usage >= 50) return '[&>div]:bg-warning';
   return '[&>div]:bg-primary';
 };
 
@@ -158,7 +159,8 @@ export function BuiltinMonitorModules({ connectionId, active, visible, enabled, 
   // Do not paint the previous host's reading while the new effect is starting.
   const visibleOverview = overview.connectionId === connectionId ? overview : createOverviewState(connectionId);
   const [processes, setProcesses] = useState<Process[]>([]);
-  const [processToKill, setProcessToKill] = useState<Process | null>(null);
+  const [processToKill, setProcessToKill] = useState<(Process & { connectionId: string }) | null>(null);
+  if (processToKill && (!processesActive || processToKill.connectionId !== connectionId)) setProcessToKill(null);
   const [processSortBy, setProcessSortBy] = useState<'cpu' | 'mem'>('cpu');
   const [disks, setDisks] = useState<DiskUsage[]>([]);
 
@@ -239,7 +241,7 @@ export function BuiltinMonitorModules({ connectionId, active, visible, enabled, 
 
   // Kill a process
   const handleKillProcess = async (process: Process) => {
-    if (!connectionId) return;
+    if (!connectionId || !processesActive) return;
 
     try {
       const result = await invoke<{
@@ -430,16 +432,17 @@ export function BuiltinMonitorModules({ connectionId, active, visible, enabled, 
 
   useEffect(() => {
     if (!connectionId || !latencyActive) return;
-    const record = (point: MonitorHistoryPoint) => setLatencyHistory(previous => appendHistoryPoint(previous, point, LATENCY_POLL_MS));
-    return pollHistory(LATENCY_POLL_MS, 'Latency', async cancelled => {
-      const result = await invoke<{ success: boolean; latency_ms?: number }>('get_network_latency', {
-        connectionId,
-        target: '8.8.8.8',
-      });
+    const record = (point: MonitorHistoryPoint) => {
+      setLatencyHistory(previous => appendHistoryPoint(previous, point, LATENCY_POLL_MS));
+      publishSessionLatency(connectionId, point.latency);
+    };
+    const stop = pollHistory(LATENCY_POLL_MS, 'Latency', async cancelled => {
+      const result = await invoke<{ success: boolean; latency_ms?: number }>('get_network_latency', { connectionId });
       if (cancelled()) return;
       const latency = result.latency_ms;
       record({ timestamp: Date.now(), latency: result.success && latency !== undefined && Number.isFinite(latency) && latency >= 0 ? latency : null });
     }, () => record({ timestamp: Date.now() }));
+    return () => { stop(); publishSessionLatency(connectionId); };
   }, [connectionId, latencyActive]);
 
   const numberFormat = new Intl.NumberFormat(i18n.resolvedLanguage || i18n.language, { maximumFractionDigits: 1 });
@@ -506,15 +509,18 @@ export function BuiltinMonitorModules({ connectionId, active, visible, enabled, 
               )}
             </div>
             <Card className="rounded-lg shadow-none">
-              <CardContent className="space-y-3 p-3 last:pb-3">
-                <MonitorHistoryChart data={gpuDetection?.available ? gpuHistory : []} series={gpuSeries}
-                  heading={t(selectedGpuIndex === 'all' && detectedGpus.length > 1 ? 'systemMonitor.combinedUsageHistory' : 'systemMonitor.usageHistory')}
-                  label={t('monitor.chartLabel', { name: t('systemMonitor.gpuMonitor') })}
-                  emptyMessage={emptyMessage ?? (gpuDetection !== undefined && !gpuDetection?.available
-                    ? t(gpuDetection ? 'systemMonitor.noGpuDetected' : 'systemMonitor.overview.unavailable')
-                    : chartEmpty(gpuHistory))}
-                  yDomain={PERCENT_DOMAIN} yTicks={PERCENT_TICKS} formatValue={formatPercent} formatTick={formatPercent} />
-                {gpuDetection && !gpuDetection.available && <p className="text-[11px] text-muted-foreground">{t('systemMonitor.supportedGpus')}</p>}
+              <CardContent className={gpuDetection && !gpuDetection.available ? 'px-2 py-1.5 last:pb-1.5' : 'space-y-3 p-3 last:pb-3'}>
+                {gpuDetection && !gpuDetection.available ? (
+                  <p className="text-[11px] leading-4 text-muted-foreground" title={t('systemMonitor.supportedGpus')}>
+                    {emptyMessage ?? t('systemMonitor.noGpuDetected')}
+                  </p>
+                ) : (
+                  <MonitorHistoryChart data={gpuDetection?.available ? gpuHistory : []} series={gpuSeries}
+                    heading={t(selectedGpuIndex === 'all' && detectedGpus.length > 1 ? 'systemMonitor.combinedUsageHistory' : 'systemMonitor.usageHistory')}
+                    label={t('monitor.chartLabel', { name: t('systemMonitor.gpuMonitor') })}
+                    emptyMessage={emptyMessage ?? (gpuDetection === null ? t('systemMonitor.overview.unavailable') : chartEmpty(gpuHistory))}
+                    yDomain={PERCENT_DOMAIN} yTicks={PERCENT_TICKS} formatValue={formatPercent} formatTick={formatPercent} />
+                )}
                 {gpuDetection?.available && (selectedGpuIndex === 'all' ? (
                   <div className="space-y-2">
                     {gpuStats.map(gpu => {
@@ -737,7 +743,8 @@ export function BuiltinMonitorModules({ connectionId, active, visible, enabled, 
                             variant="ghost"
                             size="icon"
                             className="h-6 w-6"
-                            onClick={() => setProcessToKill(process)}
+                            disabled={!connectionId || !processesActive}
+                            onClick={() => { if (connectionId) setProcessToKill({ ...process, connectionId }); }}
                             title={t('systemMonitor.killProcess')}
                           >
                             <X className="h-3 w-3" />

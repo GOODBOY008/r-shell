@@ -110,6 +110,21 @@ describe('ConnectionManager folder expansion persistence', () => {
     expect(screen.getByText('Prod box')).toBeTruthy();
   });
 
+  it('combines favorite, tag and search filters without changing saved folder state', () => {
+    ConnectionStorageManager.updateConnection(prodBoxId, { favorite: true, tags: ['operations'] });
+    ConnectionStorageManager.updateConnection(homeBoxId, { tags: ['operations'] });
+    localStorage.setItem(COLLAPSED_FOLDERS_STORAGE_KEY, JSON.stringify([workId]));
+    mount();
+    fireEvent.change(screen.getByLabelText('All tags'), { target: { value: 'operations' } });
+    expect(screen.getByText('Home box')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Favorites' }));
+    expect(screen.queryByText('Home box')).toBeNull();
+    expect(screen.getByText('Prod box')).toBeTruthy();
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'other' } });
+    expect(screen.queryByText('Prod box')).toBeNull();
+    expect(JSON.parse(localStorage.getItem(COLLAPSED_FOLDERS_STORAGE_KEY)!)).toEqual([workId]);
+  });
+
   it('finds a connection inside collapsed folders without changing their saved state', () => {
     localStorage.setItem(COLLAPSED_FOLDERS_STORAGE_KEY, JSON.stringify([workId, prodId]));
     mount();

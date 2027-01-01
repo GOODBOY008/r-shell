@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
+import type { DashboardRuntime } from '@/lib/dashboard-runtime';
 import { useTranslation } from 'react-i18next';
 import { Activity, AlertTriangle, Check, ChevronDown, Copy, Eye, EyeOff, FileText, GripVertical, Hash, LayoutTemplate, MoreHorizontal, Pause, Pencil, Play, Plus, RotateCcw, Settings2, Table2, TerminalSquare, Trash2, Undo2 } from 'lucide-react';
 import { useDashboards, useDashboardRuntime } from '@/lib/use-dashboards';
@@ -19,8 +20,20 @@ import { DashboardNoteEditor } from './dashboard-note-editor';
 
 const displayIcons = { text: TerminalSquare, number: Hash, chart: Activity, table: Table2 };
 
-export function DashboardView({ dashboardId, visible = true }: { dashboardId: string; visible?: boolean }) {
+function SampleCountdown({ runtime, id }: { runtime: DashboardRuntime; id: string }) {
   const { t } = useTranslation();
+  const [, tick] = useReducer(value => value + 1, 0);
+  useEffect(() => {
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const seconds = runtime.nextSampleSeconds(id);
+  return <span className="dashboard-clock">{seconds === undefined || seconds === 0
+    ? t('monitor.refreshing') : t('nightShift.nextSample', { seconds })}</span>;
+}
+
+export function DashboardView({ dashboardId, visible = true }: { dashboardId: string; visible?: boolean }) {
+  const { t, i18n } = useTranslation();
   const { boards, connections, storageError, saveBoard, foreground = true } = useDashboards();
   const shown = visible && foreground;
   const runtime = useDashboardRuntime({ boardId: dashboardId, enabled: shown });
@@ -42,8 +55,16 @@ export function DashboardView({ dashboardId, visible = true }: { dashboardId: st
       return first.y - second.y || first.x - second.x;
     });
   }, [board, breakpoint]);
-  const save = (next: Dashboard) => { saveBoard(next); setSaveError(false); };
-  const persist = (next: Dashboard) => { try { save(next); } catch { setSaveError(true); } };
+  const save = useCallback((next: Dashboard) => {
+    saveBoard(next);
+    setSaveError(false);
+  }, [saveBoard]);
+  const persist = useCallback((next: Dashboard) => {
+    try { save(next); } catch { setSaveError(true); }
+  }, [save]);
+  const updateNote = useCallback((updated: DashboardNoteWidget) => {
+    if (board) persist({ ...board, widgets: board.widgets.map(item => item.id === updated.id ? updated : item) });
+  }, [board, persist]);
   if (!board) return <div className="p-6 text-sm text-muted-foreground" role="status">{t(storageError ? 'dashboard.storageError' : 'dashboard.notFound')}</div>;
   const commitLayout = (next: Dashboard) => {
     try { save(next); setLayoutUndo(dashboardLayoutSnapshot(board)); return true; }
@@ -62,19 +83,21 @@ export function DashboardView({ dashboardId, visible = true }: { dashboardId: st
     <DropdownMenuItem onSelect={() => setNoteEditor({})}><FileText className="size-4" />{t('dashboard.notes.add')}</DropdownMenuItem>
     <DropdownMenuItem onSelect={() => setTemplates(true)}><LayoutTemplate className="size-4" />{t('dashboard.templates.addTitle')}</DropdownMenuItem>
   </DropdownMenuContent></DropdownMenu>;
-  return <div className="h-full min-h-0 min-w-0 flex flex-col bg-muted/20 @container" data-testid="dashboard-view">
-    <header className="p-4 space-y-3 border-b shrink-0 bg-background/60">
-      <div className="flex items-center justify-between gap-3 flex-wrap"><div className="min-w-0"><h1 className="text-lg font-semibold break-words">{board.name}</h1><p className="text-xs text-muted-foreground mt-1 flex items-center gap-1.5"><span className={`size-1.5 rounded-full ${runtime.isRunning(board.id) ? 'bg-emerald-500' : 'bg-muted-foreground/40'}`} />{t(`dashboard.states.${runtime.collectionState(board.id)}`)}{ids.length > 0 && <><span aria-hidden>·</span>{t('dashboard.hostCount', { count: ids.length })}</>}</p></div>
-        <div className="flex items-center gap-1 flex-wrap">
+  return <div className="dashboard-view h-full min-h-0 min-w-0 flex flex-col bg-background @container" data-testid="dashboard-view">
+    <header className="max-h-[45%] overflow-auto px-3 py-2 space-y-2 border-b shrink-0 bg-sidebar">
+      <div className="dashboard-heading">
+        <div className="dashboard-identity"><h1 className="text-sm font-semibold break-words">{board.name}</h1><p className="text-xs text-muted-foreground flex items-center gap-1.5"><span className={`size-1.5 rounded-full ${runtime.isRunning(board.id) ? 'bg-emerald-500' : 'bg-muted-foreground/40'}`} />{t(`dashboard.states.${runtime.collectionState(board.id)}`)}{ids.length > 0 && <><span aria-hidden>·</span>{t('dashboard.hostCount', { count: ids.length })}</>}</p></div>
+        {!!ids.length && <div className="dashboard-connections flex gap-2 items-center flex-wrap text-xs"><span className="rounded border bg-background px-2 py-1">{t('dashboard.connectedCount', { connected, total: ids.length })}</span>{errors > 0 && <span className="flex items-center gap-1 rounded border border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400 px-2 py-1"><AlertTriangle className="size-3.5" />{t('dashboard.sourceErrors', { count: errors })}</span>}
+          <details className="group"><summary className="cursor-pointer rounded border bg-background px-2 py-1">{t('dashboard.connectionDetails')}</summary><div className="mt-2 space-y-3 rounded-md border bg-card p-3 max-h-48 overflow-auto">{ids.map(id => <div key={id}><p className="font-medium">{label(id)}</p><DashboardConnectionStatus id={id} runtime={runtime} paused={board.paused} /></div>)}</div></details>
+        </div>}
+        {shown && runtime.isRunning(board.id) && connected > 0 && <SampleCountdown id={board.id} runtime={runtime} />}
+        <div className="ms-auto flex items-center gap-1 flex-wrap">
           <Button variant="ghost" size="sm" disabled={!activeSources.length} onClick={() => persist({ ...board, paused: !board.paused })}>{board.paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}{t(board.paused ? 'dashboard.resume' : 'dashboard.pause')}</Button>
           <Button variant="ghost" size="sm" onClick={() => setManager(true)}><Settings2 className="size-3.5" />{t('dashboard.sourceCount', { count: board.sources.length })}</Button>
           <Button variant={editing ? 'secondary' : 'ghost'} size="sm" onClick={() => setEditing(!editing)}>{editing ? <Check className="size-3.5" /> : <Pencil className="size-3.5" />}{t(editing ? 'dashboard.done' : 'monitor.editLayout')}</Button>
           {addCard()}
         </div>
       </div>
-      {!!ids.length && <div className="flex gap-2 items-center flex-wrap text-xs"><span className="rounded border bg-background px-2 py-1">{t('dashboard.connectedCount', { connected, total: ids.length })}</span>{errors > 0 && <span className="flex items-center gap-1 rounded border border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400 px-2 py-1"><AlertTriangle className="size-3.5" />{t('dashboard.sourceErrors', { count: errors })}</span>}
-        <details className="group"><summary className="cursor-pointer rounded border bg-background px-2 py-1">{t('dashboard.connectionDetails')}</summary><div className="mt-2 space-y-3 rounded-md border bg-card p-3 max-h-48 overflow-auto">{ids.map(id => <div key={id}><p className="font-medium">{label(id)}</p><DashboardConnectionStatus id={id} runtime={runtime} paused={board.paused} /></div>)}</div></details>
-      </div>}
       {saveError && <p role="alert" className="text-xs text-destructive">{t('dashboard.saveError')}</p>}
       {editing && <div className="space-y-2 rounded-lg bg-primary/5 px-3 py-2 text-xs"><p className="text-muted-foreground">{t('dashboard.layoutHelp')}</p><div className="flex items-center gap-2 flex-wrap">
         <label className="flex items-center gap-2">{t('dashboard.layoutPreset')}<select aria-label={t('dashboard.layoutColumns')} className="h-8 rounded-md border bg-background text-xs px-2" value={board.columns} onChange={event => commitLayout(resetDashboardLayout(board, Number(event.target.value) as MonitorColumns))}>{[1, 2, 3].map(count => <option key={count} value={count}>{t('dashboard.columns', { count })}</option>)}</select></label>
@@ -90,10 +113,16 @@ export function DashboardView({ dashboardId, visible = true }: { dashboardId: st
           const source = command ? board.sources.find(item => item.id === widget.sourceId) : undefined;
           const refs = board.widgets.filter(item => item.sourceId === widget.sourceId).length;
           const Icon = command ? displayIcons[widget.display] : FileText;
-          return <section key={widget.id} data-dashboard-widget={widget.id} aria-label={widget.name} className="min-w-0 min-h-0 rounded-xl border bg-card p-4 flex flex-col gap-3 overflow-hidden shadow-xs">
+          const updatedAt = source?.connectionIds.reduce((last, id) =>
+            Math.max(last, runtime.widgetReading(board.id, widget.id, id)?.updatedAt ?? 0), 0);
+          const sampleDate = updatedAt ? new Date(updatedAt) : undefined;
+          const sampleTime = sampleDate?.toLocaleTimeString(i18n.resolvedLanguage);
+          return <section key={widget.id} data-dashboard-widget={widget.id} aria-label={widget.name} className="min-w-0 min-h-0 rounded-sm border bg-sidebar p-2.5 flex flex-col gap-2 overflow-hidden">
             <div className="flex items-start justify-between gap-2 shrink-0"><div className="flex gap-2.5 min-w-0">
               {editing && <Button type="button" variant="ghost" size="icon" className="dashboard-drag-handle size-7 shrink-0 cursor-grab active:cursor-grabbing touch-none" aria-label={t('dashboard.dragCard', { name: widget.name })} title={t('dashboard.moveHelp')} onKeyDown={event => dashboardGridKey(event, (dx, dy) => commitLayout(adjustDashboardCard(board, breakpoint, widget.id, 'move', dx, dy)))}><GripVertical className="size-4" /></Button>}
-              <div className="size-8 rounded-lg bg-primary/7 text-primary grid place-items-center shrink-0"><Icon className="size-4" /></div><div className="min-w-0"><h2 className="font-semibold text-sm break-words line-clamp-2">{widget.name}</h2><p className="text-[11px] text-muted-foreground mt-1 truncate" title={source?.name}>{command ? refs > 1 ? `${source?.name} · ${t('dashboard.sharedBy', { count: refs })}` : t('dashboard.refreshEvery', { seconds: source?.intervalSeconds ?? 10 }) : t(`dashboard.notes.${widget.format}`)}</p></div></div>
+              <div className="size-5 text-info grid place-items-center shrink-0"><Icon className="size-4" /></div><div className="min-w-0"><div className="widget-title"><h2 className="font-semibold text-sm break-words line-clamp-2">{widget.name}</h2>
+                {sampleDate && <time dateTime={sampleDate.toISOString()} title={t('dashboard.lastSuccess', { time: sampleTime })}>{sampleTime}</time>}
+              </div><p className="text-[11px] text-muted-foreground mt-1 truncate" title={source?.name}>{command ? refs > 1 ? `${source?.name} · ${t('dashboard.sharedBy', { count: refs })}` : t('dashboard.refreshEvery', { seconds: source?.intervalSeconds ?? 10 }) : t(`dashboard.notes.${widget.format}`)}</p></div></div>
               <DropdownMenu><DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="size-7 shrink-0 text-muted-foreground" aria-label={t('dashboard.actions', { name: widget.name })}><MoreHorizontal className="size-4" /></Button></DropdownMenuTrigger><DropdownMenuContent align="end">
                 <DropdownMenuItem onSelect={() => command ? setEditor({ widget }) : setNoteEditor({ widget })}><Pencil className="size-4" />{t('dashboard.editCard')}</DropdownMenuItem>
                 <DropdownMenuItem onSelect={() => persist({ ...board, widgets: [...board.widgets, { ...structuredClone(widget), id: crypto.randomUUID(), layouts: undefined, name: t('dashboard.copyName', { name: widget.name }) }] })}><Copy className="size-4" />{t('dashboard.copyCard')}</DropdownMenuItem>
@@ -101,7 +130,7 @@ export function DashboardView({ dashboardId, visible = true }: { dashboardId: st
                 <DropdownMenuItem className="text-destructive" onSelect={() => setRemove({ kind: 'widget', id: widget.id, name: widget.name })}><Trash2 className="size-4" />{t('common.delete')}</DropdownMenuItem>
               </DropdownMenuContent></DropdownMenu>
             </div>
-            <div className="flex-1 min-h-0 overflow-auto">{!command ? <DashboardNote widget={widget} /> : source ? <DashboardValue board={board} widget={widget} source={source} runtime={runtime} connections={connections} visible={shown} fill /> : <p className="text-sm text-destructive">{t('dashboard.missingSource')}</p>}</div>
+            <div className="flex-1 min-h-0 overflow-auto">{!command ? <DashboardNote widget={widget} onChange={updateNote} /> : source ? <DashboardValue board={board} widget={widget} source={source} runtime={runtime} connections={connections} visible={shown} fill /> : <p className="text-sm text-destructive">{t('dashboard.missingSource')}</p>}</div>
           </section>;
         })}
       </DashboardGrid>}

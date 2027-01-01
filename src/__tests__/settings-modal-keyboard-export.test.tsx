@@ -133,7 +133,8 @@ describe('SettingsModal keyboard section (keybinding editor)', () => {
 
     expect(screen.getByText(/Resolve 1 shortcut conflict before saving/)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Save Settings' })).toHaveProperty('disabled', true);
-    // The shadowed row carries the inline conflict message.
+    // Both bindings show the same collision, including the edited row.
+    expect(document.querySelector('[data-command="closeSession"] [data-conflict]')?.textContent).toContain('Ctrl+B');
     expect(document.querySelector('[data-command="toggleLeftSidebar"] [data-conflict]')).toBeTruthy();
 
     // Re-recording the conflicting chord to a free one unblocks saving.
@@ -141,6 +142,7 @@ describe('SettingsModal keyboard section (keybinding editor)', () => {
     fireEvent.focus(recorder);
     fireEvent.keyDown(recorder, { key: 'k', ctrlKey: true });
     expect(screen.queryByText(/shortcut conflict/)).toBeNull();
+    expect(document.querySelector('[data-conflict]')).toBeNull();
     expect(screen.getByRole('button', { name: 'Save Settings' })).toHaveProperty('disabled', false);
   });
 

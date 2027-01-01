@@ -60,7 +60,10 @@ import {
   Info
 } from 'lucide-react';
 
+import { QuickConnect, type QuickConnectProps } from './quick-connect';
+
 interface MenuBarProps {
+  quickConnect?: QuickConnectProps;
   onBroadcast?: () => void;
   onNewConnection?: () => void;
   onOpenConnection?: () => void;
@@ -107,6 +110,7 @@ interface MenuBarProps {
 }
 
 export function MenuBar({
+  quickConnect,
   onBroadcast,
   onNewConnection,
   onOpenConnection,
@@ -181,7 +185,7 @@ export function MenuBar({
 
   return (
     <div
-      className="relative z-10 border-b border-border bg-sidebar min-h-11 py-1.5 flex items-center gap-1"
+      className="workbench-titlebar relative z-30 shrink-0 border-b border-border bg-sidebar h-10 py-1 flex items-center gap-1"
       data-shortcut-menu
       style={{ paddingLeft: isMac ? '80px' : '8px' }}
     >
@@ -450,6 +454,7 @@ export function MenuBar({
         </> /* end !isMac menu dropdowns */
       )}
 
+      {quickConnect && <QuickConnect {...quickConnect} />}
       {/* Drag region spacer — fills all empty horizontal space so the user can drag the window */}
       <div
         className="flex-1 h-full min-h-[28px] min-w-0 cursor-default"
@@ -457,7 +462,7 @@ export function MenuBar({
         onDoubleClick={handleDragRegionDoubleClick}
       />
 
-      <Button variant="ghost" size="sm" onClick={onNewConnection} className="mr-2 h-7 gap-1.5 text-xs text-primary">
+      <Button variant="ghost" size="sm" onClick={onNewConnection} aria-label={t('menuBar.newConnection')} title={t('menuBar.newConnection')} className="mr-2 h-7 gap-1.5 text-xs text-primary">
         <Plus className="size-3.5" aria-hidden="true" />
         <span className="hidden sm:inline">{t('menuBar.newConnection')}</span>
         <span className="sr-only sm:hidden">{t('menuBar.newConnection')}</span>

@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
-import { ConfigSyncRuntime } from '../config-sync-review';
+import { ConfigSyncRuntime, SyncChangeList } from '../config-sync-review';
 
 vi.mock('@/lib/config-sync/controller', () => {
   const connection = (url: string) => ({ protocol: 'WEB', web: { url, route: { kind: 'direct' } } });
@@ -25,6 +25,23 @@ vi.mock('@/lib/config-sync/controller', () => {
 });
 
 afterEach(cleanup);
+
+it('groups pending changes by type and shows their target without exposing the payload', () => {
+  render(<SyncChangeList preview={{
+    planId: 'plan', firstSync: false, upgradeRequired: false, conflicts: [],
+    changes: [
+      { key: 'connections/a', action: 'add', target: 'remote' },
+      { key: 'connections/b', name: 'Old server', action: 'delete', target: 'local' },
+    ],
+    snapshot: { version: 8, vaultId: 'example', revision: 1, tombstones: [], records: {
+      'connections/a': { name: 'Loopback', notes: 'private notes' },
+    } },
+  }} />);
+  expect(screen.getByText('Connections (2)')).toBeTruthy();
+  expect(screen.getByText('Loopback').closest('li')?.textContent).toContain('Add · Cloud');
+  expect(screen.getByText('Old server').closest('li')?.textContent).toContain('Delete · This device');
+  expect(screen.queryByText(/private notes/)).toBeNull();
+});
 
 it('warns that format upgrades affect SSH even when no changes are listed', () => {
   render(<ConfigSyncRuntime />);

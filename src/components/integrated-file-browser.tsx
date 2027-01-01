@@ -9,14 +9,16 @@ import { save, open as tauriOpen } from '@tauri-apps/plugin-dialog';
 import { withRetry, CancelledError } from '@/lib/async-retry';
 import { FALLBACK_REMOTE_HOME, resolveRemoteHome } from '@/lib/remote-home';
 import { Button } from './ui/button';
-import { Toggle } from './ui/toggle';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { useTransferQueue, onItemSettled } from '@/lib/transfer-queue-service';
 import { confinedFileDownload } from '@/lib/confined-download';
-import { localParentPath, parentPath, pathJoin } from '@/lib/file-entry-types';
+import { breadcrumbSegments, localParentPath, parentPath, pathJoin } from '@/lib/file-entry-types';
 import { buildFileUploadItems, directoryUploadItem, planDroppedUploads } from '@/lib/upload-paths';
 import { useWebviewFileDrop } from '@/lib/use-webview-file-drop';
+import { FileBreadcrumbs } from './file-breadcrumbs';
+import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from './ui/dropdown-menu';
+import '@/styles/ssh-files.css';
 import { TransferQueue } from './transfer-queue';
 import { DirectoryTransferDialog } from './directory-transfer-dialog';
 import { DirectoryTree } from './directory-tree';
@@ -36,7 +38,6 @@ import {
   Home, 
   ArrowUp,
   ArrowDown,
-  ArrowUpDown,
   ArrowLeft,
   ArrowRight,
   Trash2,
@@ -49,7 +50,12 @@ import {
   Copy,
   Scissors,
   FolderPlus,
-  ChevronRight,
+  FolderTree,
+  Search,
+  Ellipsis,
+  PanelBottomOpen,
+  PanelBottomClose,
+  FilePlus2,
   X,
   FileEdit,
   ClipboardPaste,
@@ -58,28 +64,21 @@ import {
   Layers,
   GripVertical,
   ScrollText,
-  Pencil,
   Loader2,
   CornerLeftUp,
   SearchX,
   LocateFixed,
 } from 'lucide-react';
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger, ContextMenuSeparator } from './ui/context-menu';
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger, ContextMenuSeparator, ContextMenuShortcut } from './ui/context-menu';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "./ui/alert-dialog";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
 import { notify } from '@/lib/notifications';
-import { isEditableTarget, getShortcutContext, useCommandShortcuts } from '@/lib/keyboard-shortcuts';
+import { formatKeyboardShortcut, isEditableTarget, getShortcutContext, useCommandShortcuts } from '@/lib/keyboard-shortcuts';
 
-interface FileItem {
-  name: string;
-  type: 'file' | 'directory';
-  size: number;
-  modified: Date;
-  permissions: string;
-  owner: string;
-  group: string;
-  path: string;
-}
+import {
+  type FileItem, type DirectoryView, newFileHistory, visitDirectory,
+  sessionStateCache, treeStateCache, treeScrollCache,
+} from '@/lib/file-browser-session';
 
 interface FileClipboard {
   connectionId: string;
@@ -90,6 +89,14 @@ interface FileClipboard {
 interface FileListChange {
   connectionId: string;
   directories: string[];
+}
+
+function FileMenuShortcut({ keys }: { keys: string }) {
+  return (
+    <ContextMenuShortcut aria-hidden="true" dir="ltr" className="shrink-0 font-mono text-[11px] tracking-normal">
+      {formatKeyboardShortcut(keys)}
+    </ContextMenuShortcut>
+  );
 }
 
 function normalizePathSeparators(path: string) {
@@ -128,6 +135,10 @@ function RemoteCreateDialog({ target, onCreate, onClose }: {
     event.preventDefault();
     const name = inputRef.current?.value;
     if (!name || submittingRef.current) return;
+    if (invalidEntryName(name)) {
+      setError(t('filePanel.dialog.invalidName'));
+      return;
+    }
 
     submittingRef.current = true;
     setSubmitting(true);
@@ -190,8 +201,11 @@ function RemoteCreateDialog({ target, onCreate, onClose }: {
 }
 
 interface IntegratedFileBrowserProps {
+  revealFileRef?: React.RefObject<((path: string) => void) | null>;
   connectionId: string;
   host?: string;
+  raised?: boolean;
+  onToggleHeight?: () => void;
   isConnected: boolean;
   terminalWorkingDirectory?: { path: string; sequence: number };
   onClose: () => void;
@@ -201,28 +215,18 @@ interface IntegratedFileBrowserProps {
   onOpenInEditor?: (filePath: string, fileName: string) => void | Promise<void>;
 }
 
-// Cache to store state per session
-const sessionStateCache = new Map<string, {
-  homePath: string;
-  currentPath: string;
-  files: FileItem[];
-  selectedFiles: Set<string>;
-  searchTerm: string;
-}>();
+// Render a bounded number of Radix menus, even on hosts with very large directories.
+const UNLOADED_LISTING: FileItem[] = [];
+const ROW_HEIGHT = 28;
+const OVERSCAN = 12;
 
-// Cache to store directory tree state (expanded dirs, loaded nodes) per connection.
-// Restored when the user switches back to a connection so the tree is in the
-// same expanded state they left it in.
-const treeStateCache = new Map<string, {
-  expanded: Set<string>;
-  nodes: Map<string, Array<{ path: string; name: string }>>;
-}>();
+function invalidEntryName(name: string) {
+  return !name.trim() || name === '.' || name === '..' || /[/\\\0]/.test(name);
+}
 
-// Cache to store the directory tree scroll position per connection.
-const treeScrollCache = new Map<string, number>();
 const FOLLOW_TERMINAL_DIRECTORY_KEY = 'rshell-follow-terminal-directory';
 
-export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, terminalWorkingDirectory, onClose: _onClose, onOpenInLogMonitor, onOpenInEditor }: IntegratedFileBrowserProps) {
+export function IntegratedFileBrowser({ revealFileRef, connectionId, host, isConnected, terminalWorkingDirectory, raised, onToggleHeight, onClose, onOpenInLogMonitor, onOpenInEditor }: IntegratedFileBrowserProps) {
   const { t } = useTranslation();
   const [restoredFor, setRestoredFor] = useState<string | null>(null);
   const [currentPath, setCurrentPath] = useState('/home');
@@ -230,12 +234,15 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   // until `get_remote_home_dir` answers for the current connection.
   const [homePath, setHomePath] = useState('/home');
   const [homeResolvedFor, setHomeResolvedFor] = useState<string | null>(null);
-  const [files, setFiles] = useState<FileItem[]>([]);
+  const [files, setFiles] = useState<FileItem[]>(UNLOADED_LISTING);
   const [selectedFiles, setSelectedFiles] = useState<Set<string>>(new Set());
   const [openingFiles, setOpeningFiles] = useState<Set<string>>(new Set());
   const openingRef = useRef(new Set<string>());
   const browserRef = useRef<HTMLDivElement>(null);
-  const fileListRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const pendingScroll = useRef<{ top: number; left: number; focus: boolean } | null>(null);
+  const fileListRef = useRef<HTMLDivElement | null>(null);
+  const revealAfterRender = useRef<string | null>(null);
   const [editorStates, setEditorStates] = useState<Record<string, EditorFileStateEvent['state']>>({});
   const [lastSavedFile, setLastSavedFile] = useState<{ connectionId: string; name: string } | null>(null);
 
@@ -253,15 +260,61 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   const lastFailedFollowPathRef = useRef<string | null>(null);
   // Monotonic counter: each loadFiles call stamps its own gen; stale responses are discarded.
   const loadGenRef = useRef(0);
-  // A successful follow load already fetched its target before committing the
-  // breadcrumb path. Skip the normal path-change load once to avoid a duplicate request.
-  const followedPathLoadRef = useRef<string | null>(null);
+  // A completion from a previous view must not refresh or clear a new one,
+  // including a round trip through another session with the same path.
+  const viewEpoch = useRef(0);
+  useLayoutEffect(() => () => { viewEpoch.current++; }, [connectionId, currentPath, isConnected]);
+  const renamePending = useRef(new Set<FileItem>());
+  const [firstRow, setFirstRow] = useState(0);
+  const [rowCount, setRowCount] = useState(32);
+  const [listWidth, setListWidth] = useState(0);
+  const [compactPane, setCompactPane] = useState(false);
+  const [treeOverlay, setTreeOverlay] = useState(false);
+  const treeToggleRef = useRef<HTMLButtonElement>(null);
+  const [showAllColumns, setShowAllColumns] = useState(false);
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (!element || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      setRowCount(Math.max(12, Math.ceil(element.clientHeight / ROW_HEIGHT)));
+      setListWidth(element.clientWidth);
+      const width = browserRef.current?.clientWidth;
+      if (width) {
+        setCompactPane(width < 460);
+        if (width >= 460) setTreeOverlay(false);
+      }
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    if (browserRef.current) observer.observe(browserRef.current);
+    measure();
+    return () => observer.disconnect();
+  }, [isConnected]);
+  const [pathError, setPathError] = useState('');
+  const [treePreference, setTreePreference] = useState(() => localStorage.getItem('rshell-file-tree') !== 'false');
+  // In a narrow pane the same tree temporarily covers the list. Keep both
+  // the saved split and the wide-window visibility preference untouched.
+  const showTree = compactPane ? treeOverlay : treePreference;
+  const inlineTree = showTree && !compactPane;
+  useLayoutEffect(() => {
+    if (treeOverlay) browserRef.current?.querySelector<HTMLElement>('[role=tree]')?.focus({ preventScroll: true });
+  }, [treeOverlay]);
+  const [showFilter, setShowFilter] = useState(false);
+  const filterRef = useRef<HTMLInputElement>(null);
+  const manualLoad = useRef(false);
+  const followLoad = useRef(false);
+  const cancelListing = () => {
+    loadGenRef.current++;
+    if (loadingTimerRef.current) clearTimeout(loadingTimerRef.current);
+    setShowLoadingOverlay(false);
+    setIsLoading(false);
+    manualLoad.current = false;
+    followLoad.current = false;
+  };
   const committedPathRef = useRef(currentPath);
-  const homePathRef = useRef(homePath);
   useLayoutEffect(() => {
     committedPathRef.current = currentPath;
-    homePathRef.current = homePath;
-  }, [currentPath, homePath, connectionId]);
+  }, [currentPath, connectionId]);
   const freshConnectionRef = useRef<string | null>(null);
   const [fileClipboard, setFileClipboard] = useState<FileClipboard | null>(null);
   const clipboard = fileClipboard?.connectionId === connectionId ? fileClipboard : null;
@@ -281,44 +334,44 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   
   // Column widths state
   const [columnWidths, setColumnWidths] = useState({
-    name: 300,
-    size: 80,
-    modified: 140,
-    permissions: 100,
-    owner: 110
+    name: 128,
+    size: 64,
+    permissions: 94,
+    owner: 142,
+    modified: 164
   });
-  const [resizingColumn, setResizingColumn] = useState<string | null>(null);
+  const [resizingColumn, setResizingColumn] = useState<{
+    field: keyof typeof columnWidths; left: number; width: number;
+  } | null>(null);
   
   // Sort state
   type SortField = 'name' | 'size' | 'modified' | 'permissions' | 'owner';
   type SortDirection = 'asc' | 'desc';
+  // The table shares its scrollbar with the header. Drop whole optional
+  // columns at narrow widths instead of exposing part of a metadata value.
+  // Manual sizing still uses the actual user widths and can scroll horizontally.
+  const compact = listWidth > 0 && listWidth < 616 && !showAllColumns;
+  const showModified = !compact || listWidth >= 380;
+  const showPermissions = !compact || listWidth >= 474;
+  const columns = (Object.keys(columnWidths) as SortField[]).filter(field => {
+    if (field === 'size') return !compact || listWidth >= 216;
+    if (field === 'modified') return showModified;
+    if (field === 'permissions') return showPermissions;
+    if (field === 'owner') return !compact;
+    return true;
+  });
   const [sortField, setSortField] = useState<SortField>('name');
   const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
   
   // Drag and drop state — driven by the `useWebviewFileDrop` hook below,
   // which owns the global Tauri `onDragDropEvent` subscription.
 
-  // Navigation history state (back/forward)
-  const [navHistory, setNavHistory] = useState<string[]>(['/home']);
-  const [navIndex, setNavIndex] = useState(0);
-  const navInProgress = React.useRef(false);
+  const [history, setHistory] = useState(() => newFileHistory('/home'));
 
   // Editable address bar state
   const [isEditingPath, setIsEditingPath] = useState(false);
   const [editPathValue, setEditPathValue] = useState('');
   const pathInputRef = React.useRef<HTMLInputElement>(null);
-
-  // Mock file data - in real implementation, this would fetch from SSH connection
-  const _mockFiles: FileItem[] = [
-    { name: '..', type: 'directory', size: 0, modified: new Date(), permissions: 'drwxr-xr-x', owner: 'root', group: 'root', path: '..' },
-    { name: 'documents', type: 'directory', size: 4096, modified: new Date('2024-01-15'), permissions: 'drwxr-xr-x', owner: 'user01', group: 'users', path: 'documents' },
-    { name: 'scripts', type: 'directory', size: 4096, modified: new Date('2024-01-10'), permissions: 'drwxr-xr-x', owner: 'user01', group: 'admin', path: 'scripts' },
-    { name: 'config.txt', type: 'file', size: 1024, modified: new Date('2024-01-20'), permissions: '-rw-r--r--', owner: 'user01', group: 'users', path: 'config.txt' },
-    { name: 'setup.sh', type: 'file', size: 2048, modified: new Date('2024-01-18'), permissions: '-rwxr-xr-x', owner: 'root', group: 'admin', path: 'setup.sh' },
-    { name: 'README.md', type: 'file', size: 3072, modified: new Date('2024-01-16'), permissions: '-rw-r--r--', owner: 'user01', group: 'users', path: 'README.md' },
-    { name: 'image.jpg', type: 'file', size: 1048576, modified: new Date('2024-01-14'), permissions: '-rw-r--r--', owner: 'user01', group: 'users', path: 'image.jpg' },
-    { name: 'data.json', type: 'file', size: 5120, modified: new Date('2024-01-12'), permissions: '-rw-r--r--', owner: 'www-data', group: 'www-data', path: 'data.json' }
-  ];
 
   // Restore the whole listing before rendering the next session. The clipboard
   // and ongoing paste belong to the browser and must survive a tab switch.
@@ -329,11 +382,14 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     setHomeResolvedFor(cached ? connectionId : null);
     setHomePath(cached?.homePath ?? '/home');
     setCurrentPath(path);
-    setFiles(cached?.files ?? []);
+    setFiles(cached?.files ?? UNLOADED_LISTING);
     setSelectedFiles(cached?.selectedFiles ?? new Set());
     setSearchTerm(cached?.searchTerm ?? '');
-    setNavHistory([path]);
-    setNavIndex(0);
+    setHistory(cached?.history ?? newFileHistory(path));
+    setFollowTerminalDirectory(cached?.follow ?? (localStorage.getItem(FOLLOW_TERMINAL_DIRECTORY_KEY) !== 'false'));
+    setPathError('');
+    setShowFilter(!!cached?.searchTerm);
+    setTreeOverlay(false);
     setIsLoading(false);
     setShowLoadingOverlay(false);
     setIsEditingPath(false);
@@ -346,7 +402,11 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   }
 
   useLayoutEffect(() => {
-    followedPathLoadRef.current = null;
+    const cached = sessionStateCache.get(connectionId);
+    pendingScroll.current = cached ? { top: cached.scrollTop, left: cached.scrollLeft, focus: false } : null;
+    manualLoad.current = false;
+    followLoad.current = false;
+    lastFailedFollowPathRef.current = null;
     freshConnectionRef.current = sessionStateCache.has(connectionId) ? null : connectionId;
     return () => {
       // Invalidate outstanding listings and timers on switch or unmount.
@@ -355,6 +415,18 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       loadingTimerRef.current = null;
     };
   }, [connectionId]);
+
+  if (!isConnected && (isLoading || showLoadingOverlay)) {
+    setIsLoading(false);
+    setShowLoadingOverlay(false);
+  }
+  useLayoutEffect(() => {
+    if (isConnected) return;
+    loadGenRef.current++;
+    if (loadingTimerRef.current) clearTimeout(loadingTimerRef.current);
+    manualLoad.current = false;
+    followLoad.current = false;
+  }, [isConnected]);
 
   // Resolve the real home directory before the first listing of a fresh
   // connection. Without this the browser asked for `/home` unconditionally,
@@ -365,7 +437,6 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     void resolveRemoteHome(connectionId).then((resolved) => {
       if (cancelled) return;
       const home = resolved ?? FALLBACK_REMOTE_HOME;
-      homePathRef.current = home;
       setHomePath(home);
       setHomeResolvedFor(connectionId);
       // Move a fresh connection off the provisional /home once. Cached
@@ -377,8 +448,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       ) {
         committedPathRef.current = home;
         setCurrentPath(home);
-        setNavHistory([home]);
-        setNavIndex(0);
+        setHistory(newFileHistory(home));
       }
       freshConnectionRef.current = null;
     });
@@ -390,40 +460,69 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   // A provisional /home is not a visited directory. If the panel is closed
   // while lookup is in flight, the next mount must still resolve the home.
   const homeReady = homeResolvedFor === connectionId;
-  useEffect(() => {
-    if (homeReady) {
-      sessionStateCache.set(connectionId, { currentPath, homePath, files, selectedFiles, searchTerm });
-    }
-  }, [connectionId, currentPath, homePath, homeReady, files, selectedFiles, searchTerm]);
+  useLayoutEffect(() => {
+    if (!homeReady) return;
+    const cached = sessionStateCache.get(connectionId);
+    sessionStateCache.set(connectionId, {
+      currentPath, homePath, files, selectedFiles, searchTerm, history, follow: followTerminalDirectory,
+      scrollTop: cached?.scrollTop ?? 0, scrollLeft: cached?.scrollLeft ?? 0,
+    });
+  }, [connectionId, currentPath, homePath, homeReady, files, selectedFiles, searchTerm, history, followTerminalDirectory]);
 
-  useEffect(() => {
-    if (!isConnected || !connectionId || !homeReady) return;
-    if (followedPathLoadRef.current === currentPath) {
-      followedPathLoadRef.current = null;
-      return;
+  useLayoutEffect(() => {
+    const pending = pendingScroll.current;
+    const container = scrollRef.current;
+    if (!pending || !container) return;
+    pendingScroll.current = null;
+    container.scrollTop = pending.top;
+    setFirstRow(Math.floor(container.scrollTop / ROW_HEIGHT));
+    container.scrollLeft = pending.left;
+    const row = container.querySelector<HTMLElement>('[data-selected="true"]');
+    if (pending.focus) (row ?? fileListRef.current)?.focus({ preventScroll: true });
+    if (row && container.clientHeight) {
+      const bounds = container.getBoundingClientRect();
+      const rect = row.getBoundingClientRect();
+      const top = bounds.top + (container.querySelector<HTMLElement>('[data-file-list-header]')?.offsetHeight ?? 0);
+      if (rect.top < top) container.scrollTop += rect.top - top;
+      else if (rect.bottom > bounds.bottom) container.scrollTop += rect.bottom - bounds.bottom;
     }
-    void loadFiles(currentPath);
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- loadFiles changes on render
-  }, [connectionId, isConnected, homeReady, currentPath]);
+  }, [connectionId, currentPath, files, isConnected, fileListRef]);
+
+  // Path changes are committed together with their listing by loadFiles.
+  // Only the first mount, tab switches and reconnects need a separate refresh.
+  useEffect(() => {
+    if (isConnected && connectionId && homeReady) void loadFiles();
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- a navigation already fetched the listing
+  }, [connectionId, isConnected, homeReady]);
 
   useEffect(() => {
     if (
       !followTerminalDirectory
+      || manualLoad.current
       || !isConnected
       || !homeReady
       || !terminalWorkingDirectory
-      || terminalWorkingDirectory.path === committedPathRef.current
     ) {
       return;
     }
 
-    void loadFiles(terminalWorkingDirectory.path, true);
+    if (terminalWorkingDirectory.path === committedPathRef.current) {
+      if (followLoad.current) cancelListing();
+      return;
+    }
+    void loadFiles(terminalWorkingDirectory.path, { kind: 'follow' });
   // eslint-disable-next-line react-hooks/exhaustive-deps -- sequence intentionally re-runs follow after every completed prompt
   }, [connectionId, isConnected, homeReady, followTerminalDirectory, terminalWorkingDirectory?.path, terminalWorkingDirectory?.sequence]);
 
+  const focusFilter = () => {
+    setTreeOverlay(false);
+    setShowFilter(true);
+    requestAnimationFrame(() => filterRef.current?.focus());
+  };
+
   useCommandShortcuts({
     refreshFiles: () => { void loadFiles(); },
-    filterFiles: () => browserRef.current?.querySelector<HTMLInputElement>('[data-file-filter]')?.focus(),
+    filterFiles: focusFilter,
   }, { enabled: isConnected, element: () => browserRef.current });
 
   // Keyboard shortcuts
@@ -433,8 +532,20 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
         return;
       }
 
+      if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+        ['ArrowLeft', 'ArrowRight', 'ArrowUp'].includes(event.key)) {
+        event.preventDefault();
+        if (event.key === 'ArrowLeft') goBack();
+        else if (event.key === 'ArrowRight') goForward();
+        else goUp();
+        return;
+      }
       if (event.ctrlKey || event.metaKey) {
         switch (event.key) {
+          case 'l':
+            event.preventDefault();
+            editPath();
+            break;
           case 'c':
             if (!isLoading && selectedFiles.size > 0) {
               event.preventDefault();
@@ -458,7 +569,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
           case 'a':
             event.preventDefault();
             // Select all real entries, never the ".." parent row.
-            setSelectedFiles(new Set(files.filter(f => f.name !== '..').map(f => f.name)));
+            setSelectedFiles(new Set(filteredFiles.filter(f => f.name !== '..').map(f => f.name)));
             break;
         }
       } else if (event.key === 'Enter' && selectedFiles.size === 1 && !(event.target instanceof Element && event.target.closest('button, [role=menuitem]'))) {
@@ -485,39 +596,16 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
   // eslint-disable-next-line react-hooks/exhaustive-deps -- inline handlers close over the view state listed below
-  }, [selectedFiles, files, clipboard, renamingFile, isConnected, onOpenInEditor, connectionId, currentPath, isLoading, isPasting, editorStates]);
+  }, [selectedFiles, files, clipboard, renamingFile, isConnected, onOpenInEditor, connectionId, currentPath, isLoading, isPasting, editorStates, history, searchTerm]);
 
   // Column resize effect
   useEffect(() => {
     if (!resizingColumn) return;
 
     const handleMouseMove = (e: MouseEvent) => {
-      const columnsContainer = dropZoneRef.current?.querySelector('[data-columns-container]');
-      if (!columnsContainer) return;
-
-      const containerRect = columnsContainer.getBoundingClientRect();
-      const relativeX = e.clientX - containerRect.left - 12; // Match the row and header padding
-
-      // Calculate new width based on mouse position
-      setColumnWidths(prev => {
-        const columns = Object.keys(prev);
-        const columnIndex = columns.indexOf(resizingColumn);
-        
-        if (columnIndex === -1) return prev;
-
-        // Calculate the start position of the column being resized
-        let columnStart = 0;
-        for (let i = 0; i < columnIndex; i++) {
-          columnStart += prev[columns[i] as keyof typeof prev];
-        }
-
-        const newWidth = Math.max(50, relativeX - columnStart); // Minimum width of 50px
-
-        return {
-          ...prev,
-          [resizingColumn]: newWidth
-        };
-      });
+      const { field, left, width } = resizingColumn;
+      const newWidth = Math.max(field === 'name' ? 110 : 54, width + e.clientX - left);
+      setColumnWidths(previous => ({ ...previous, [field]: newWidth }));
     };
 
     const handleMouseUp = () => {
@@ -572,27 +660,22 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   // eslint-disable-next-line react-hooks/exhaustive-deps -- refresh with the current directory's loader
   }, [connectionId, currentPath, isConnected, t]);
 
-  const handleResizeStart = (columnName: string, e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setResizingColumn(columnName);
+  const handleResizeStart = (field: SortField, event: React.MouseEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setResizingColumn({ field, left: event.clientX, width: event.currentTarget.parentElement?.clientWidth ?? columnWidths[field] });
   };
 
   /** SSH-specific directory loader for the DirectoryTree component. */
   const loadSSHDirectories = useCallback(async (path: string): Promise<string[]> => {
     if (!connectionId || !isConnected) return [];
-    try {
-      const entries = await invoke<Array<{ name: string; file_type: 'File' | 'Directory' | 'Symlink' }>>(
-        'list_files',
-        { connectionId, path },
-      );
-      // Backend already filters `.`/`..` and returns structured types.
-      return entries
-        .filter((e) => e.file_type === 'Directory')
-        .map((e) => e.name);
-    } catch {
-      return [];
-    }
+    // Let the tree report failures and keep the branch retryable. Only a
+    // successful listing can establish that a directory has no children.
+    const entries = await invoke<Array<{ name: string; file_type: 'File' | 'Directory' | 'Symlink' }>>(
+      'list_files',
+      { connectionId, path },
+    );
+    return entries.filter(entry => entry.file_type === 'Directory').map(entry => entry.name);
   }, [connectionId, isConnected]);
 
   // Stable callbacks for DirectoryTree to persist its state per connection.
@@ -617,21 +700,24 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   // Memoized so DirectoryTree's reset effect sees stable deps between
   // connection switches.
   const treeInitialExpanded = useMemo(() => {
-    const cached = connectionId ? treeStateCache.get(connectionId) : undefined;
+    const cached = showTree && connectionId ? treeStateCache.get(connectionId) : undefined;
     return cached ? new Set(cached.expanded) : undefined;
-  }, [connectionId]);
+  }, [connectionId, showTree]);
 
   const treeInitialNodes = useMemo(() => {
-    const cached = connectionId ? treeStateCache.get(connectionId) : undefined;
+    const cached = showTree && connectionId ? treeStateCache.get(connectionId) : undefined;
     return cached ? new Map(cached.nodes) : undefined;
-  }, [connectionId]);
+  }, [connectionId, showTree]);
 
   const treeInitialScrollTop = useMemo(
-    () => (connectionId ? treeScrollCache.get(connectionId) : undefined),
-    [connectionId],
+    () => (showTree && connectionId ? treeScrollCache.get(connectionId) : undefined),
+    [connectionId, showTree],
   );
 
-  async function loadFiles(pathOverride?: string, preservePathOnError = false, afterSave = false) {
+  async function loadFiles(
+    pathOverride?: string,
+    request: { kind: 'navigate' | 'follow' | 'refresh' | 'save'; at?: number; reveal?: string } = { kind: 'refresh' },
+  ) {
     if (!connectionId || !isConnected) {
       // Don't clear files on disconnect — preserve the cached file list so
       // the user still sees their directory contents when reconnecting or
@@ -640,12 +726,18 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     }
     
     const targetPath = pathOverride ?? currentPath;
+    const navigating = request.kind === 'navigate';
+    const following = request.kind === 'follow';
+    if ((manualLoad.current && !navigating) || (followLoad.current && !navigating && !following)) return;
+    manualLoad.current = navigating;
+    followLoad.current = following;
+    if (navigating) setPathError('');
     const gen = ++loadGenRef.current;
     const isCancelled = () => gen !== loadGenRef.current;
     setIsLoading(true);
-    // Minimum 300ms overlay visibility so the user sees loading feedback
+    // Fast listings should not flash an overlay over the terminal workspace.
     if (loadingTimerRef.current) clearTimeout(loadingTimerRef.current);
-    setShowLoadingOverlay(true);
+    loadingTimerRef.current = setTimeout(() => setShowLoadingOverlay(true), 200);
     try {
       // withRetry checks isCancelled() before each attempt and after the
       // successful await, so stale calls from a previous connection are
@@ -660,94 +752,62 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
         { maxRetries: 2, baseDelayMs: 1000 },
       );
 
-      if (entries && entries.length > 0) {
-        // The backend now returns structured FileEntry values (parsed in Rust),
-        // so we no longer need to interpret the `ls -l` column layout here.
-        // The Rust `ls_parser` handles GNU long-iso, BusyBox/BSD default,
-        // ACL/SELinux/no-group variants — see src-tauri/src/ls_parser.rs.
-        const parsedFiles: FileItem[] = entries.map((entry) => {
-          const type: 'directory' | 'file' =
-            entry.file_type === 'Directory' ? 'directory' : 'file';
-          // `modified` is either null or an ISO-style string from the backend
-          // ("YYYY-MM-DD HH:MM" or "YYYY-MM-DD HH:MM:SS"). Replace the space
-          // with "T" so Date parses it as local time, not UTC.
-          let modifiedDate = new Date();
-          if (entry.modified) {
-            const parsed = new Date(entry.modified.replace(' ', 'T'));
-            if (!isNaN(parsed.getTime())) modifiedDate = parsed;
-          }
-          return {
-            name: entry.name,
-            type,
-            size: entry.size,
-            modified: modifiedDate,
-            permissions: entry.permissions ?? '',
-            // owner/group come from the backend's `ls -l` parse; fall back to
-            // '-' for listings that omit the columns (e.g. no-group BusyBox).
-            owner: entry.owner ?? '-',
-            group: entry.group ?? '-',
-            path: targetPath === '/' ? `/${entry.name}` : `${targetPath}/${entry.name}`,
-          };
-        });
+      if (isCancelled()) return;
+      const parsedFiles: FileItem[] = (entries ?? []).map(entry => {
+        const modified = entry.modified ? new Date(entry.modified.replace(' ', 'T')) : null;
+        return {
+          name: entry.name,
+          type: entry.file_type === 'Directory' ? 'directory' : 'file',
+          size: entry.size,
+          modified: modified && !isNaN(modified.getTime()) ? modified : null,
+          permissions: entry.permissions ?? '',
+          owner: entry.owner ?? '-',
+          group: entry.group ?? '-',
+          path: pathJoin(targetPath, entry.name),
+        };
+      });
+      if (targetPath !== '/') parsedFiles.unshift({
+        name: '..', type: 'directory', size: 0, modified: null,
+        permissions: '', owner: '-', group: '-', path: parentPath(targetPath),
+      });
 
-        // Add parent directory navigation
-        if (targetPath !== '/') {
-          parsedFiles.unshift({
-            name: '..',
-            type: 'directory',
-            size: 0,
-            modified: new Date(),
-            permissions: 'drwxr-xr-x',
-            owner: '-',
-            group: '-',
-            path: targetPath.split('/').slice(0, -1).join('/') || '/'
-          });
+      if (targetPath !== currentPath) {
+        const previous: DirectoryView = {
+          path: currentPath, selectedFiles, searchTerm,
+          scrollTop: scrollRef.current?.scrollTop ?? 0, scrollLeft: scrollRef.current?.scrollLeft ?? 0,
+        };
+        const { view, history: next } = visitDirectory(history, previous, targetPath, parsedFiles, request.at);
+        pendingScroll.current = {
+          top: view.scrollTop, left: view.scrollLeft,
+          focus: navigating && !request.reveal && !!browserRef.current?.contains(document.activeElement),
+        };
+        setHistory(next);
+        setCurrentPath(targetPath);
+        setSearchTerm(view.searchTerm);
+        setSelectedFiles(view.selectedFiles);
+        setShowFilter(!!view.searchTerm);
+        if (request.reveal) revealEntry(request.reveal, parsedFiles, view.selectedFiles, view.searchTerm);
+        if (navigating) {
+          setIsEditingPath(false);
+          // Only explicit toggles change the default for new connections.
+          setFollowTerminalDirectory(false);
         }
-        
-        if (gen !== loadGenRef.current) return; // stale — a newer load superseded us
-        setFiles(parsedFiles);
-        // A follow or fallback listing may load a path other than the current breadcrumb.
-        if (currentPath !== targetPath) {
-          if (preservePathOnError) followedPathLoadRef.current = targetPath;
-          setCurrentPath(targetPath);
-          setNavHistory([targetPath]);
-          setNavIndex(0);
-          setSelectedFiles(new Set());
-        }
-        lastFailedFollowPathRef.current = null;
       } else {
-        // Empty or whitespace-only output — directory is genuinely empty
-        // or the SSH command returned nothing.
-        if (gen !== loadGenRef.current) return;
-        const emptyFiles: FileItem[] = targetPath !== '/' ? [{
-          name: '..',
-          type: 'directory',
-          size: 0,
-          modified: new Date(),
-          permissions: 'drwxr-xr-x',
-          owner: '-',
-          group: '-',
-          path: targetPath.split('/').slice(0, -1).join('/') || '/'
-        }] : [];
-        setFiles(emptyFiles);
-        if (currentPath !== targetPath) {
-          if (preservePathOnError) followedPathLoadRef.current = targetPath;
-          setCurrentPath(targetPath);
-          setNavHistory([targetPath]);
-          setNavIndex(0);
-          setSelectedFiles(new Set());
-        }
-        lastFailedFollowPathRef.current = null;
+        const names = new Set(parsedFiles.map(file => file.name));
+        setSelectedFiles(selected => new Set([...selected].filter(name => names.has(name))));
       }
+      setFiles(parsedFiles);
+      setPathError('');
+      lastFailedFollowPathRef.current = null;
     } catch (error) {
       // CancelledError means a newer load superseded this one — discard silently.
       if (error instanceof CancelledError || gen !== loadGenRef.current) return;
 
-      if (afterSave) {
+      if (request.kind === 'save') {
         notify.warning(t('fileBrowser.editor.refreshFailed'));
         return;
       }
-      if (preservePathOnError) {
+      if (following) {
         const failedPath = `${connectionId}:${targetPath}`;
         if (lastFailedFollowPathRef.current !== failedPath) {
           lastFailedFollowPathRef.current = failedPath;
@@ -758,89 +818,85 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
         return;
       }
 
-      // If the target path doesn't exist on this server (ls exit code 2),
-      // fall back to the resolved home.  This commonly happens when switching
-      // to a connection whose cached path from a previous session doesn't
-      // exist on the new server (e.g. /etc/nginx on server A, but not on B).
-      if (targetPath !== homePathRef.current) {
-        committedPathRef.current = homePathRef.current;
-        void loadFiles(homePathRef.current);
-        return;
-      }
-
-      console.error('Failed to load files:', error);
-      notify.error(t('fileBrowser.toast.loadFailed'), {
-        description: error instanceof Error ? error.message : t('fileBrowser.toast.loadFailedDesc'),
-      });
-      setFiles([]);
+      // Failed navigation must not replace the list or mutate history.
+      setPathError(t('fileBrowser.toolbar.pathFailed', {
+        path: targetPath, error: fileOperationError(error, t('fileBrowser.toast.loadFailedDesc')),
+      }));
     } finally {
       if (gen === loadGenRef.current) {
+        manualLoad.current = false;
+        followLoad.current = false;
         setIsLoading(false);
-        loadingTimerRef.current = setTimeout(() => setShowLoadingOverlay(false), 300);
+        if (loadingTimerRef.current) clearTimeout(loadingTimerRef.current);
+        setShowLoadingOverlay(false);
       }
     }
-  };
+  }
 
-  // ── Navigation helpers ──
-
-  /** Navigate to a path and record in history (unless triggered by back/forward) */
-  const navigateTo = (path: string) => {
-    if (path === currentPath) return;
-    if (!navInProgress.current) {
-      // Trim any forward history past the current index, then push new entry
-      setNavHistory((prev) => [...prev.slice(0, navIndex + 1), path]);
-      setNavIndex((prev) => prev + 1);
+  const navigateTo = (path: string, at?: number) => {
+    if (treeOverlay) {
+      setTreeOverlay(false);
+      requestAnimationFrame(() => fileListRef.current?.focus({ preventScroll: true }));
     }
-    setCurrentPath(path);
+    // Retain the path typed by the user. Normalization is only for comparisons.
+    const target = path;
+    if (target === currentPath) {
+      if (manualLoad.current || followLoad.current) cancelListing();
+      setIsEditingPath(false);
+      setPathError('');
+      return;
+    }
+    void loadFiles(target, { kind: 'navigate', at });
   };
 
-  const canGoBack = navIndex > 0;
-  const canGoForward = navIndex < navHistory.length - 1;
+  function revealEntry(path: string, listing: FileItem[], selected: Set<string>, filter: string) {
+    const file = listing.find(entry => entry.path === path);
+    if (!file) return;
+    if (!file.name.toLowerCase().includes(filter.toLowerCase())) {
+      setSearchTerm('');
+      setShowFilter(false);
+    }
+    revealAfterRender.current = path;
+    setSelectedFiles(selected.has(file.name) ? new Set(selected) : new Set([file.name]));
+  }
 
+  // A second editor or manual browsing can move the shared pane away from
+  // the source directory. Back to terminal intentionally skips this step.
+  React.useImperativeHandle(revealFileRef, () => (path: string) => {
+    if (!isConnected) return;
+    fileListRef.current?.focus({ preventScroll: true });
+    const directory = parentPath(path);
+    if (directory === currentPath) {
+      navigateTo(directory);
+      revealEntry(path, files, selectedFiles, searchTerm);
+      return;
+    }
+    const at = history.entries.map(view => view.path).lastIndexOf(directory);
+    void loadFiles(directory, { kind: 'navigate', reveal: path, at: at < 0 ? undefined : at });
+  });
+
+  const canGoBack = history.index > 0;
+  const canGoForward = history.index < history.entries.length - 1;
   const goBack = () => {
-    if (!canGoBack) return;
-    navInProgress.current = true;
-    const newIndex = navIndex - 1;
-    setNavIndex(newIndex);
-    setCurrentPath(navHistory[newIndex]);
-    // Reset flag after state flush
-    setTimeout(() => { navInProgress.current = false; }, 0);
+    if (canGoBack) navigateTo(history.entries[history.index - 1].path, history.index - 1);
   };
-
   const goForward = () => {
-    if (!canGoForward) return;
-    navInProgress.current = true;
-    const newIndex = navIndex + 1;
-    setNavIndex(newIndex);
-    setCurrentPath(navHistory[newIndex]);
-    setTimeout(() => { navInProgress.current = false; }, 0);
+    if (canGoForward) navigateTo(history.entries[history.index + 1].path, history.index + 1);
   };
+  const goUp = () => navigateTo(parentPath(currentPath));
 
-  const goUp = () => {
-    if (currentPath === '/') return;
-    const parent = currentPath.split('/').slice(0, -1).join('/') || '/';
-    navigateTo(parent);
-  };
-
-  /** Build breadcrumb segments from a path string */
-  const getBreadcrumbs = (p: string): { label: string; path: string }[] => {
-    const segments: { label: string; path: string }[] = [{ label: '/', path: '/' }];
-    if (p === '/') return segments;
-    const parts = p.split('/').filter(Boolean);
-    let accumulated = '';
-    for (const part of parts) {
-      accumulated += '/' + part;
-      segments.push({ label: part, path: accumulated });
-    }
-    return segments;
+  const editPath = () => {
+    setEditPathValue(currentPath);
+    setIsEditingPath(true);
+    setPathError('');
+    requestAnimationFrame(() => pathInputRef.current?.select());
   };
 
   const handlePathSubmit = () => {
     const trimmed = editPathValue.trim();
     if (trimmed && trimmed !== currentPath) {
       navigateTo(trimmed.startsWith('/') ? trimmed : '/' + trimmed);
-    }
-    setIsEditingPath(false);
+    } else setIsEditingPath(false);
   };
 
   const formatFileSize = (bytes: number) => {
@@ -853,7 +909,8 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
 
   const pad = (n: number) => String(n).padStart(2, '0');
 
-  const formatRelativeDate = (date: Date) => {
+  const formatModified = (date: Date | null) => {
+    if (!date) return '—';
     const y = date.getFullYear();
     const m = pad(date.getMonth() + 1);
     const d = pad(date.getDate());
@@ -863,16 +920,12 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     return `${y}-${m}-${d} ${hh}:${mm}:${ss}`;
   };
 
-  const formatDate = (date: Date) => {
-    return formatRelativeDate(date);
-  };
-
   const getFileIcon = (file: FileItem) => {
     if (file.name === '..') {
       return <CornerLeftUp className="h-4 w-4 text-muted-foreground/60" />;
     }
     if (file.type === 'directory') {
-      return <Folder className="h-4 w-4 text-blue-500" />;
+      return <Folder className="h-4 w-4 text-info" />;
     }
     
     const ext = file.name.split('.').pop()?.toLowerCase();
@@ -880,23 +933,23 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       case 'txt':
       case 'md':
       case 'log':
-        return <FileText className="h-4 w-4 text-gray-500" />;
+        return <FileText className="h-4 w-4 text-muted-foreground" />;
       case 'jpg':
       case 'png':
       case 'gif':
       case 'jpeg':
-        return <Image className="h-4 w-4 text-green-500" />;
+        return <Image className="h-4 w-4 text-success" />;
       case 'zip':
       case 'tar':
       case 'gz':
-        return <Archive className="h-4 w-4 text-orange-500" />;
+        return <Archive className="h-4 w-4 text-warning" />;
       case 'js':
       case 'py':
       case 'sh':
       case 'json':
-        return <Code className="h-4 w-4 text-purple-500" />;
+        return <Code className="h-4 w-4 text-info" />;
       default:
-        return <File className="h-4 w-4 text-gray-400" />;
+        return <File className="h-4 w-4 text-muted-foreground" />;
     }
   };
 
@@ -928,7 +981,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       if (disposed || payload.connectionId !== connectionId) return;
       setLastSavedFile({ connectionId, name: payload.fileName });
       // Re-read server metadata while keeping the current selection and scroll.
-      if (parentPath(payload.filePath) === committedPathRef.current) void loadFiles(committedPathRef.current, false, true);
+      if (parentPath(payload.filePath) === committedPathRef.current) void loadFiles(committedPathRef.current, { kind: 'save' });
     }));
     return () => { disposed = true; off.forEach(fn => fn()); };
   // loadFiles is an inline handler; subscribe again when its connection/path changes.
@@ -988,18 +1041,9 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     // (plain or modifier) navigates back to the parent directory.
     if (file.name === '..') {
       navigateTo(file.path);
-      setSelectedFiles(new Set());
-      lastSelectedIndexRef.current = null;
       return;
     }
-    if (event.ctrlKey || event.metaKey || event.shiftKey) {
-      // Ctrl/Cmd/Shift + Click: toggle / range selection.
-      handleFileSelect(file.name, event);
-    } else {
-      // Plain click on a folder or file: single-select it. Opening a folder
-      // (drilling in) happens on double-click via handleFileDoubleClick.
-      handleFileSelect(file.name, event);
-    }
+    handleFileSelect(file.name, event);
   };
 
   const handleUpload = async () => {
@@ -1110,11 +1154,14 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   };
 
   const createRemoteItem = async (target: RemoteCreateTarget, name: string) => {
+    if (target.directory === currentPath && files.some(file => file.name === name)) {
+      throw new Error(t('workbench.nameTaken'));
+    }
     const path = pathJoin(target.directory, name);
     const isFolder = target.kind === 'folder';
     const created = isFolder
       ? await invoke<boolean>('create_directory', { connectionId: target.connectionId, path })
-      : await invoke<boolean>('create_file', { connectionId: target.connectionId, path, content: '' });
+      : await invoke<boolean>('create_file', { connectionId: target.connectionId, path, content: '', createOnly: true });
     if (!created) {
       throw new Error(t(isFolder ? 'fileBrowser.toast.folderCreateFailedDesc' : 'fileBrowser.toast.fileCreateFailedDesc'));
     }
@@ -1126,14 +1173,12 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   };
 
   function handleDeleteFile(file: FileItem) {
-    console.log('[FileBrowser] Opening delete confirmation for:', file.name);
     setDeletingFiles([file]);
   };
 
   function handleDeleteSelected() {
     const selectedItems = files.filter(f => selectedFiles.has(f.name) && f.name !== '..');
     if (selectedItems.length === 0) return;
-    console.log('[FileBrowser] Opening delete confirmation for', selectedItems.length, 'items');
     setDeletingFiles(selectedItems);
   }
 
@@ -1150,16 +1195,11 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       return;
     }
 
-    console.log('[FileBrowser] Confirming delete for', deletingFiles.length, 'items:', deletingFiles.map(f => f.name));
+    const epoch = viewEpoch.current;
     const failed: string[] = [];
 
     for (const file of deletingFiles) {
       try {
-        console.log('[FileBrowser] Deleting file', {
-          filePath: file.path,
-          isDirectory: file.type === 'directory',
-          connectionId,
-        });
         await invoke<boolean>('delete_file', {
           connectionId,
           path: file.path,
@@ -1183,13 +1223,13 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       notify.error(t('fileBrowser.toast.deleteSomeFailed', { failed: failed.length, total: deletingFiles.length }));
     }
 
+    if (epoch !== viewEpoch.current) return;
     setDeletingFiles(null);
     setSelectedFiles(new Set());
     void loadFiles();
   };
 
   const cancelDeleteFile = () => {
-    console.log('[FileBrowser] User cancelled deletion');
     setDeletingFiles(null);
   };
 
@@ -1239,33 +1279,41 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
 
     pasteInProgressRef.current = true;
     setIsPasting(true);
-    let pastedCount = 0;
+    const pastedEntries: FileItem[] = [];
+    const remaining: FileItem[] = [];
+    let firstFailure = '';
     try {
       for (const file of entries) {
         const destPath = pasteDestination(directory, file.name);
-        if (operation === 'copy') {
-          await invoke<boolean>('copy_file', { connectionId, sourcePath: file.path, destPath });
-        } else {
-          await invoke<boolean>('rename_file', { connectionId, oldPath: file.path, newPath: destPath });
+        try {
+          if (operation === 'copy') {
+            await invoke<boolean>('copy_file', { connectionId, sourcePath: file.path, destPath });
+          } else {
+            await invoke<boolean>('rename_file', { connectionId, oldPath: file.path, newPath: destPath });
+          }
+          pastedEntries.push(file);
+        } catch (error) {
+          remaining.push(file);
+          firstFailure ||= fileOperationError(error, t('fileBrowser.toast.pasteFailedDesc'));
         }
-        pastedCount += 1;
       }
-      notify.success(t('fileBrowser.toast.pasted', { count: pastedCount, path: directory }));
-    } catch (error) {
-      notify.error(t('fileBrowser.toast.pasteFailed'), {
-        description: fileOperationError(error, t('fileBrowser.toast.pasteFailedDesc')),
-      });
+      if (remaining.length) {
+        notify.error(t('fileBrowser.toast.pasteFailed'), {
+          description: t('workbench.pasteSkipped', {
+            failed: remaining.length, total: entries.length, name: remaining[0].name, reason: firstFailure,
+          }),
+        });
+      } else {
+        notify.success(t('fileBrowser.toast.pasted', { count: pastedEntries.length, path: directory }));
+      }
     } finally {
-      if (operation === 'cut' && pastedCount > 0) {
-        // Keep only the remaining items if a move stopped partway through.
-        const remaining = entries.slice(pastedCount);
+      if (operation === 'cut' && pastedEntries.length) {
         setFileClipboard(previous => {
           if (previous !== clipboard) return previous;
           return remaining.length ? { ...clipboard, files: remaining } : null;
         });
       }
-      if (pastedCount > 0) {
-        const pastedEntries = entries.slice(0, pastedCount);
+      if (pastedEntries.length) {
         pendingFileListChangesRef.current.push({
           connectionId,
           directories: operation === 'cut'
@@ -1316,6 +1364,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       <ContextMenuItem disabled={!enabled} onSelect={() => { void handlePasteFiles(path); }}>
         <ClipboardPaste className="h-4 w-4" />
         {label}
+        {path === currentPath && <FileMenuShortcut keys="Mod+V" />}
       </ContextMenuItem>
     );
   }
@@ -1326,21 +1375,30 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   };
 
   const handleRenameConfirm = async () => {
-    if (renamingFile && newFileName.trim()) {
+    if (renamingFile && !renamePending.current.has(renamingFile)) {
+      if (newFileName === renamingFile.name) { handleRenameCancel(); return; }
+      if (invalidEntryName(newFileName)) {
+        notify.error(t('filePanel.dialog.invalidName'));
+        return;
+      }
+      if (files.some(file => file.name === newFileName)) {
+        notify.error(t('workbench.nameTaken'));
+        return;
+      }
+      const epoch = viewEpoch.current;
       if (hasOpenEditor(renamingFile)) {
         notify.warning(t('filePanel.dialog.closeEditorFirst'));
         return;
       }
+      renamePending.current.add(renamingFile);
       try {
-        const oldPath = currentPath === '/' ? `/${renamingFile.name}` : `${currentPath}/${renamingFile.name}`;
-        const newPath = currentPath === '/' ? `/${newFileName}` : `${currentPath}/${newFileName}`;
-        
         await invoke<boolean>('rename_file', {
           connectionId,
-          oldPath: oldPath,
-          newPath: newPath
+          oldPath: renamingFile.path,
+          newPath: pathJoin(currentPath, newFileName),
         });
-        
+        if (epoch !== viewEpoch.current) return;
+        setSelectedFiles(new Set([newFileName]));
         notify.success(t('fileBrowser.toast.renamed', { oldName: renamingFile.name, newName: newFileName }));
         setRenamingFile(null);
         setNewFileName('');
@@ -1350,6 +1408,8 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
         notify.error(t('fileBrowser.toast.renameFailed'), {
           description: error instanceof Error ? error.message : t('fileBrowser.toast.renameFailedDesc'),
         });
+      } finally {
+        renamePending.current.delete(renamingFile);
       }
     }
   };
@@ -1360,8 +1420,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   };
 
   const handleCopyPath = (file: FileItem) => {
-    const fullPath = `${currentPath}/${file.name}`;
-    void writeClipboardText(fullPath);
+    void writeClipboardText(file.path);
     notify.success(t('fileBrowser.toast.pathCopied'));
   };
 
@@ -1369,12 +1428,13 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     notify.info(t('fileBrowser.toast.fileInfo', {
       name: file.name,
       size: formatFileSize(file.size),
-      modified: formatDate(file.modified),
+      modified: formatModified(file.modified),
       permissions: file.permissions,
-    }));
+    }), { description: t('fileBrowser.column.owner') + ' · ' + file.owner + ':' + file.group });
   };
 
   const handleDuplicateFile = async (file: FileItem) => {
+    const epoch = viewEpoch.current;
     const dot = file.type === 'file' ? file.name.lastIndexOf('.') : -1;
     const hasExtension = dot > 0 && dot < file.name.length - 1;
     const stem = hasExtension ? file.name.slice(0, dot) : file.name;
@@ -1392,7 +1452,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       });
       
       notify.success(t('fileBrowser.toast.duplicated', { name: file.name, newName }));
-      void loadFiles();
+      if (epoch === viewEpoch.current) void loadFiles();
     } catch (error) {
       console.error('Failed to duplicate file:', error);
       notify.error(t('fileBrowser.toast.duplicateFailed'), {
@@ -1447,9 +1507,16 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
   // Keep the ref in sync with the latest clearDragOver identity.
   clearDragOverRef.current = clearDragOver;
 
-  const filteredFiles = files.filter(file => 
-    file.name.toLowerCase().includes(searchTerm.toLowerCase())
-  );
+  // Share the unfiltered result with the tree. A refresh, upload, rename or
+  // deletion should update both panes without another remote directory read.
+  const currentDirectories = useMemo(() => files
+    .filter(file => file.type === 'directory' && file.name !== '..')
+    .map(file => file.name), [files]);
+  const filteredFiles = useMemo(() => {
+    const query = searchTerm.toLowerCase();
+    return query ? files.filter(file => file.name.toLowerCase().includes(query)) : files;
+  }, [files, searchTerm]);
+  const collator = useMemo(() => new Intl.Collator(undefined, { sensitivity: 'base' }), []);
 
   // Sort files (directories first, then by selected field)
   const handleSort = (field: SortField) => {
@@ -1461,7 +1528,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     }
   };
 
-  const sortedFiles = [...filteredFiles].sort((a, b) => {
+  const sortedFiles = useMemo(() => [...filteredFiles].sort((a, b) => {
     // Always keep ".." at the top
     if (a.name === '..') return -1;
     if (b.name === '..') return 1;
@@ -1475,13 +1542,13 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     
     switch (sortField) {
       case 'name':
-        comparison = a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+        comparison = collator.compare(a.name, b.name);
         break;
       case 'size':
         comparison = a.size - b.size;
         break;
       case 'modified':
-        comparison = new Date(a.modified).getTime() - new Date(b.modified).getTime();
+        comparison = (a.modified?.getTime() ?? -Infinity) - (b.modified?.getTime() ?? -Infinity);
         break;
       case 'permissions':
         comparison = a.permissions.localeCompare(b.permissions);
@@ -1492,7 +1559,28 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     }
     
     return sortDirection === 'asc' ? comparison : -comparison;
-  });
+  }), [filteredFiles, sortField, sortDirection, collator]);
+  const windowed = sortedFiles.length > 160;
+  const start = windowed ? Math.max(0, Math.min(firstRow, sortedFiles.length - rowCount) - OVERSCAN) : 0;
+  const end = windowed ? Math.min(sortedFiles.length, start + rowCount + 2 * OVERSCAN) : sortedFiles.length;
+
+  useLayoutEffect(() => {
+    const path = revealAfterRender.current;
+    const container = scrollRef.current;
+    if (!path || !container) return;
+    revealAfterRender.current = null;
+    const index = sortedFiles.findIndex(file => file.path === path);
+    if (index < 0) return;
+    if (windowed) {
+      const available = container.clientHeight - (container.querySelector<HTMLElement>('[data-file-list-header]')?.offsetHeight ?? 0);
+      if (index * ROW_HEIGHT < container.scrollTop || (index + 1) * ROW_HEIGHT > container.scrollTop + available) {
+        container.scrollTop = Math.max(0, index * ROW_HEIGHT - Math.max(0, available - ROW_HEIGHT) / 2);
+        setFirstRow(Math.floor(container.scrollTop / ROW_HEIGHT));
+      }
+    } else {
+      fileListRef.current?.querySelectorAll<HTMLElement>('[data-file-path]')[index]?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [selectedFiles, sortedFiles, windowed]);
 
   const clearFileSelection = () => {
     setSelectedFiles(new Set());
@@ -1520,6 +1608,20 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
       return { dirs, fileCount, selectedSize };
     }, [files, selectedFiles]);
 
+  const heightLabel = t(raised ? 'fileBrowser.toolbar.restoreHeight' : 'fileBrowser.toolbar.raise');
+  const goHome = () => navigateTo(homeResolvedFor === connectionId ? homePath : '/home');
+  const setFilter = (value: string) => {
+    setSearchTerm(value);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    setFirstRow(0);
+    setSelectedFiles(selected => new Set([...selected].filter(name => name.toLowerCase().includes(value.toLowerCase()))));
+  };
+  const clearFilter = () => {
+    setFilter('');
+    setShowFilter(false);
+    fileListRef.current?.focus({ preventScroll: true });
+  };
+
   if (!isConnected) {
     return (
       <div className="h-full flex items-center justify-center text-muted-foreground">
@@ -1531,193 +1633,163 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
     );
   }
 
+  const directoryTree = showTree && (
+    <DirectoryTree
+      key={connectionId}
+      loadDirectory={loadSSHDirectories}
+      currentPath={currentPath}
+      currentDirectories={files === UNLOADED_LISTING ? undefined : currentDirectories}
+      onNavigate={navigateTo}
+      disabled={!isConnected}
+      initialExpanded={treeInitialExpanded}
+      initialNodes={treeInitialNodes}
+      initialScrollTop={treeInitialScrollTop}
+      onSaveState={handleSaveTreeState}
+      onSaveScroll={handleSaveTreeScroll}
+      refreshPaths={treeRefresh?.connectionId === connectionId ? treeRefresh.paths : undefined}
+      renderContextMenu={path => (
+        <ContextMenuContent>
+          <ContextMenuItem onSelect={() => navigateTo(path)}>
+            <Folder className="h-4 w-4" />
+            {t('fileBrowser.contextMenu.openFolder')}
+          </ContextMenuItem>
+          {pasteMenuItem(path, t('fileBrowser.contextMenu.pasteIntoFolder'))}
+        </ContextMenuContent>
+      )}
+    />
+  );
+
   return (
-    <div ref={browserRef} data-shortcut-scope="files" className={`h-full flex flex-col bg-background ${resizingColumn ? 'cursor-col-resize select-none' : ''}`}>
-      {/* File Browser Toolbar */}
-      <div className="relative z-10">
-        <div className="flex flex-wrap items-center gap-1 border-b border-border bg-sidebar px-2 py-1.5 text-xs">
-          {/* Back */}
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 shrink-0 rounded-md"
-            title={t('fileBrowser.toolbar.back')}
-            disabled={!canGoBack}
-            onClick={goBack}
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-          </Button>
-          {/* Forward */}
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 shrink-0 rounded-md"
-            title={t('fileBrowser.toolbar.forward')}
-            disabled={!canGoForward}
-            onClick={goForward}
-          >
-            <ArrowRight className="h-3.5 w-3.5" />
-          </Button>
-          {/* Go Up */}
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 shrink-0 rounded-md"
-            title={t('fileBrowser.toolbar.parentDir')}
-            disabled={currentPath === '/'}
-            onClick={goUp}
-          >
-            <ArrowUp className="h-3.5 w-3.5" />
-          </Button>
-          {/* Home */}
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 shrink-0 rounded-md"
-            title={t('fileBrowser.toolbar.home')}
-            onClick={() => navigateTo(homeResolvedFor === connectionId ? homePath : '/home')}
-          >
-            <Home className="h-3.5 w-3.5" />
-          </Button>
-
-          {/* Breadcrumb / Editable address bar */}
-          <div
-            className="mx-1 flex h-7 min-w-32 flex-1 cursor-text items-center rounded-md border border-input bg-background px-2 group focus-within:ring-2 focus-within:ring-ring/40"
-            onClick={() => {
-              if (!isEditingPath) {
-                setEditPathValue(currentPath);
-                setIsEditingPath(true);
-                setTimeout(() => pathInputRef.current?.select(), 0);
-              }
-            }}
-          >
-            {isEditingPath ? (
-              <input
-                ref={pathInputRef}
-                aria-label={t('fileBrowser.toolbar.editPath')}
-                autoFocus
-                className="h-full w-full bg-transparent font-mono text-xs outline-hidden"
-                autoComplete="off"
-                autoCorrect="off"
-                autoCapitalize="off"
-                spellCheck={false}
-                value={editPathValue}
-                onChange={(e) => setEditPathValue(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                  if (e.key === 'Enter') handlePathSubmit();
-                  if (e.key === 'Escape') setIsEditingPath(false);
-                }}
-                onBlur={handlePathSubmit}
-              />
-            ) : (
-              <div className="flex items-center gap-0 overflow-x-auto whitespace-nowrap scrollbar-none">
-                {getBreadcrumbs(currentPath).map((seg, i) => (
-                  <React.Fragment key={seg.path}>
-                    {i > 0 && (
-                      <ChevronRight className="mx-0.5 h-2.5 w-2.5 shrink-0 text-muted-foreground" />
-                    )}
-                    <button
-                      className="max-w-[120px] truncate rounded px-0.5 text-[11px] text-muted-foreground transition hover:bg-muted hover:text-foreground"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        navigateTo(seg.path);
-                      }}
-                      title={seg.path}
-                    >
-                      {seg.label}
-                    </button>
-                  </React.Fragment>
-                ))}
-                <button
-                  type="button"
-                  className="ml-auto flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
-                  aria-label={t('fileBrowser.toolbar.editPath')}
-                  title={t('fileBrowser.toolbar.editPath')}
-                >
-                  <Pencil className="h-3 w-3" />
-                </button>
-              </div>
-            )}
-          </div>
-
-          <Toggle
-            pressed={followTerminalDirectory}
-            onPressedChange={(pressed) => {
-              setFollowTerminalDirectory(pressed);
-              localStorage.setItem(FOLLOW_TERMINAL_DIRECTORY_KEY, String(pressed));
-            }}
-            className="h-7 w-7 shrink-0 rounded-md"
-            title={t('fileBrowser.toolbar.followTerminalDirectory')}
-          >
-            <LocateFixed className="h-3.5 w-3.5" />
-          </Toggle>
-
-          {/* Refresh */}
-          <Button variant="ghost" size="icon" className="h-7 w-7 shrink-0 rounded-md" title={t('fileBrowser.toolbar.refresh')} onClick={() => loadFiles()} disabled={isLoading}>
-            <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-          </Button>
-
-          <div className="mx-1 h-4 w-px shrink-0 bg-border/60" />
-
-          <Button variant="ghost" size="sm" className="h-7 shrink-0 rounded-md px-2" title={t('fileBrowser.toolbar.newFolder')} onClick={(event) => openCreateDialog('folder', event.currentTarget)}>
-            <FolderPlus className="h-3.5 w-3.5" />
-          </Button>
-          <Button variant="ghost" size="sm" className="h-7 shrink-0 rounded-md px-2" title={t('fileBrowser.toolbar.uploadFiles')} onClick={handleUpload}>
-            <Upload className="h-3.5 w-3.5" />
-          </Button>
-          <Button variant="ghost" size="sm" className="h-7 shrink-0 rounded-md px-2" title={t('fileBrowser.toolbar.uploadFolder')} onClick={handleUploadFolder}>
-            <FolderUp className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            variant="ghost" size="sm" className="h-7 shrink-0 rounded-md px-2"
-            title={pasteLabel} aria-label={pasteLabel}
-            disabled={!canPasteHere}
-            onClick={() => { void handlePasteFiles(currentPath); }}
-          >
-            <ClipboardPaste className="h-3.5 w-3.5" />
-            {t('fileBrowser.contextMenu.paste')}
-          </Button>
-
-          <div className="mx-1 h-4 w-px shrink-0 bg-border/60" />
-
-          <div className="min-w-32 flex-1 sm:max-w-40">
-            <Input
-              placeholder={t('fileBrowser.searchFiles')}
-              aria-label={t('fileBrowser.searchFiles')}
-              data-file-filter
-                  value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              className="h-7 border-input bg-background text-xs shadow-none placeholder:text-muted-foreground/70 focus-visible:bg-background"
+    <div ref={browserRef} data-shortcut-scope="files" className={`ssh-files h-full min-h-0 flex flex-col bg-canvas ${resizingColumn ? 'cursor-col-resize select-none' : ''}`}>
+      <div className="ssh-file-tools" role="toolbar" aria-label={t('app.fileBrowser')}>
+        <button ref={treeToggleRef} type="button" title={t('fileBrowser.toolbar.tree')} aria-pressed={showTree} onClick={() => {
+          if (compactPane) { setTreeOverlay(!treeOverlay); return; }
+          localStorage.setItem('rshell-file-tree', String(!showTree));
+          setTreePreference(!showTree);
+        }}><FolderTree /></button>
+        <button type="button" title={t('fileBrowser.toolbar.back')} disabled={!canGoBack} onClick={goBack}><ArrowLeft /></button>
+        <button type="button" title={t('fileBrowser.toolbar.forward')} disabled={!canGoForward} onClick={goForward}><ArrowRight /></button>
+        <button type="button" title={t('fileBrowser.toolbar.parentDir')} disabled={currentPath === '/'} onClick={goUp}><ArrowUp /></button>
+        <button type="button" className="ssh-secondary-tool" title={t('fileBrowser.toolbar.home')} onClick={goHome}><Home /></button>
+        {host && <bdi className="ssh-host-chip" title={host}>{host}</bdi>}
+        <div className="ssh-path" onClick={isEditingPath ? undefined : editPath}>
+          {isEditingPath ? (
+            <input
+              ref={pathInputRef}
+              dir="ltr"
+              aria-label={t('fileBrowser.toolbar.editPath')}
+              aria-invalid={!!pathError}
+              autoFocus
+              className="h-full w-full bg-transparent px-1 text-xs outline-hidden"
+              autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
+              value={editPathValue}
+              onChange={event => { setEditPathValue(event.target.value); setPathError(''); }}
+              onKeyDown={event => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                if (event.key === 'Enter') { event.preventDefault(); handlePathSubmit(); }
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  if (manualLoad.current) cancelListing();
+                  setPathError('');
+                  setIsEditingPath(false);
+                  fileListRef.current?.focus({ preventScroll: true });
+                }
+              }}
+              onBlur={() => setIsEditingPath(false)}
             />
-          </div>
-
-          <span className="shrink-0 whitespace-nowrap text-[11px] text-muted-foreground">{t('fileBrowser.items', { count: actualItemCount })}</span>
-
-          {selectedFiles.size > 0 && (
-            <span
-              className="shrink-0 whitespace-nowrap rounded-full bg-primary/10 px-2 py-0.5 text-[11px] text-primary"
-              title={t('fileBrowser.multiSelectHint')}
-            >
-              {t('fileBrowser.selected', { count: selectedFiles.size })}
-            </span>
-          )}
-          {selectedFiles.size === 1 && (
-            <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground/70">
-              {t('fileBrowser.multiSelectHint')}
-            </span>
+          ) : (
+            <FileBreadcrumbs segments={breadcrumbSegments(currentPath)} onNavigate={navigateTo} onEdit={editPath} />
           )}
         </div>
+        <button type="button" className="ssh-secondary-tool" title={t('fileBrowser.toolbar.refresh')} onClick={() => void loadFiles()} disabled={isLoading}>
+          <RefreshCw className={isLoading ? 'animate-spin' : ''} />
+        </button>
+        <button type="button" aria-pressed={followTerminalDirectory} data-state={followTerminalDirectory ? 'on' : 'off'}
+          title={t('fileBrowser.toolbar.followTerminalDirectory')} aria-label={t('fileBrowser.toolbar.followTerminalDirectory')}
+          onClick={() => {
+            if (followLoad.current) cancelListing();
+            setFollowTerminalDirectory(!followTerminalDirectory);
+            localStorage.setItem(FOLLOW_TERMINAL_DIRECTORY_KEY, String(!followTerminalDirectory));
+          }}
+        >
+          <LocateFixed /><span className="ssh-tool-label">{t('fileBrowser.toolbar.follow')}</span>
+        </button>
+        <button type="button" className="ssh-secondary-tool" title={t('fileBrowser.toolbar.newFolder')} aria-label={t('fileBrowser.toolbar.newFolder')} onClick={event => openCreateDialog('folder', event.currentTarget)}>
+          <FolderPlus /><span className="ssh-tool-label">{t('fileBrowser.toolbar.newFolder')}</span>
+        </button>
+        <button type="button" className="ssh-secondary-tool" title={t('fileBrowser.toolbar.uploadFiles')} aria-label={t('fileBrowser.toolbar.uploadFiles')} onClick={handleUpload}>
+          <Upload /><span className="ssh-tool-label">{t('fileBrowser.toolbar.upload')}</span>
+        </button>
+        <button type="button" className="ssh-secondary-tool" title={t('fileBrowser.toolbar.uploadFolder')} onClick={handleUploadFolder}><FolderUp /></button>
+        <button type="button" className="ssh-secondary-tool" title={pasteLabel} aria-label={pasteLabel} disabled={!canPasteHere} onClick={() => void handlePasteFiles(currentPath)}>
+          <ClipboardPaste />
+        </button>
+        <div className="ssh-filter">
+          <Search className="size-3.5 shrink-0 text-muted-foreground" />
+          <input
+            ref={filterRef}
+            placeholder={t('common.filter')}
+            aria-label={t('fileBrowser.searchFiles')}
+            data-file-filter
+            value={searchTerm}
+            onChange={event => setFilter(event.target.value)}
+            onBlur={event => { if (!event.currentTarget.parentElement?.contains(event.relatedTarget)) setShowFilter(false); }}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (event.key === 'Escape') clearFilter();
+              if (event.key === 'Enter') fileListRef.current?.querySelector<HTMLElement>('[data-file-path]:not([data-parent])')?.focus();
+            }}
+            className="min-w-0 flex-1 bg-transparent outline-hidden"
+          />
+          {(searchTerm || showFilter) && <button type="button" title={t('common.close')} onClick={clearFilter}><X className="size-3.5" /></button>}
+        </div>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button type="button" title={t('common.options')}><Ellipsis /></button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onSelect={() => openCreateDialog('file', fileListRef.current)}><FilePlus2 />{t('fileBrowser.toolbar.newFile')}</DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => openCreateDialog('folder', fileListRef.current)}><FolderPlus />{t('fileBrowser.toolbar.newFolder')}</DropdownMenuItem>
+            <DropdownMenuItem onSelect={handleUpload}><Upload />{t('fileBrowser.toolbar.uploadFiles')}</DropdownMenuItem>
+            <DropdownMenuItem onSelect={handleUploadFolder}><FolderUp />{t('fileBrowser.toolbar.uploadFolder')}</DropdownMenuItem>
+            <DropdownMenuItem disabled={!canPasteHere} onSelect={() => void handlePasteFiles(currentPath)}><ClipboardPaste />{pasteLabel}</DropdownMenuItem>
+            {(showAllColumns || compact) && (
+              <DropdownMenuCheckboxItem checked={showAllColumns} onCheckedChange={setShowAllColumns}>
+                {t('workbench.allColumns')}
+              </DropdownMenuCheckboxItem>
+            )}
+            <DropdownMenuItem onSelect={goHome}><Home />{t('fileBrowser.toolbar.home')}</DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => void loadFiles()}><RefreshCw />{t('fileBrowser.toolbar.refresh')}</DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+        {onToggleHeight && <button type="button" className="ssh-raise" title={heightLabel} aria-label={heightLabel} aria-pressed={raised} onClick={onToggleHeight}>
+          {raised ? <PanelBottomClose /> : <PanelBottomOpen />}<span className="ssh-tool-label">{heightLabel}</span>
+        </button>}
+        <button type="button" title={t('fileBrowser.toolbar.hide')} onClick={onClose}><X /></button>
       </div>
+      {pathError && (
+        <div role="alert" className="flex min-h-6 shrink-0 items-center gap-2 border-b bg-destructive/10 px-2 text-xs text-destructive">
+          <span className="min-w-0 flex-1 truncate" title={pathError}>{pathError}</span>
+          <button type="button" title={t('common.close')} onClick={() => setPathError('')}><X className="size-3.5" /></button>
+        </div>
+      )}
 
       {/* File List + Directory Tree */}
-      <div className="min-h-0 flex-1">
+      <div className="relative min-h-0 flex-1">
+        {treeOverlay && <div className="absolute inset-0 z-30 bg-canvas" onKeyDown={event => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            setTreeOverlay(false);
+            treeToggleRef.current?.focus();
+          }
+        }}>{directoryTree}</div>}
         <ResizablePanelGroup
           direction="horizontal"
-          autoSaveId="integrated-file-browser-split"
+          autoSaveId={inlineTree ? 'integrated-file-browser-split' : undefined}
           className="h-full"
         >
-          {/* Directory tree sidebar */}
+          {inlineTree && <>
           <ResizablePanel
             id="ssh-dir-tree"
             order={1}
@@ -1725,36 +1797,18 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
             minSize={14}
             maxSize={40}
           >
-            <DirectoryTree
-              loadDirectory={loadSSHDirectories}
-              currentPath={currentPath}
-              onNavigate={navigateTo}
-              disabled={!isConnected}
-              initialExpanded={treeInitialExpanded}
-              initialNodes={treeInitialNodes}
-              initialScrollTop={treeInitialScrollTop}
-              onSaveState={handleSaveTreeState}
-              onSaveScroll={handleSaveTreeScroll}
-              refreshPaths={treeRefresh?.connectionId === connectionId ? treeRefresh.paths : undefined}
-              renderContextMenu={path => (
-                <ContextMenuContent>
-                  <ContextMenuItem onSelect={() => navigateTo(path)}>
-                    <Folder className="h-4 w-4" />
-                    {t('fileBrowser.contextMenu.openFolder')}
-                  </ContextMenuItem>
-                  {pasteMenuItem(path, t('fileBrowser.contextMenu.pasteIntoFolder'))}
-                </ContextMenuContent>
-              )}
-            />
+            {directoryTree}
           </ResizablePanel>
 
           <ResizableHandle />
+          </>}
 
           {/* File list panel */}
-          <ResizablePanel id="ssh-file-list" order={2} defaultSize={78} minSize={40}>
+          <ResizablePanel id="ssh-file-list" order={2} defaultSize={inlineTree ? 78 : 100} minSize={40}>
             <div
+              inert={treeOverlay}
               ref={dropZoneRef}
-              className="relative flex flex-col h-full overflow-hidden rounded-md ring-1 ring-inset ring-border bg-card"
+              className="relative flex flex-col h-full min-h-0 overflow-hidden bg-canvas"
               // Required on Linux/WebKit2GTK: without preventDefault the browser
               // never signals "drop accepted", so Tauri's native drop signal
               // never fires. Also suppresses the browser's default file-open
@@ -1783,100 +1837,56 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
               )}
 
               {/* Share horizontal scrolling so resized headers always align with their cells. */}
-              <div className="flex-1 min-h-0 overflow-auto" data-file-list-scroll>
-                <div className="min-h-full flex flex-col" style={{ minWidth: Object.values(columnWidths).reduce((total, width) => total + width, 24) }}>
-              <div className="sticky top-0 z-20 flex shrink-0 border-b border-border bg-card px-3 py-1" data-file-list-header>
-                {/* Name header */}
-                <div
-                  className={`flex items-center relative cursor-pointer select-none border-r border-border pr-2 ${sortField === 'name' ? 'bg-accent/20 text-foreground' : 'text-muted-foreground hover:text-foreground'}`}
-                  style={{ width: `${columnWidths.name}px` }}
-                  onClick={() => handleSort('name')}
-                >
-                  <span className="text-[11px] uppercase tracking-wider font-semibold">{t('fileBrowser.column.name')}</span>
-                  {sortField === 'name' ? (
-                    sortDirection === 'asc' ? <ArrowUp className="h-3 w-3 ml-1 text-primary" /> : <ArrowDown className="h-3 w-3 ml-1 text-primary" />
-                  ) : <ArrowUpDown className="h-3 w-3 ml-1 opacity-30" />}
-                  <div
-                    className="absolute right-[-4px] top-0 bottom-0 w-2 cursor-col-resize hover:bg-accent/50 group flex items-center justify-center"
-                    onMouseDown={(e) => handleResizeStart('name', e)}
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <GripVertical className="h-3 w-3 opacity-0 group-hover:opacity-70" />
+              <div
+                className="flex-1 min-h-0 overflow-auto overscroll-contain"
+                data-file-list-scroll
+                ref={scrollRef}
+                onScroll={event => {
+                  if (windowed) setFirstRow(Math.floor(event.currentTarget.scrollTop / ROW_HEIGHT));
+                  const cached = sessionStateCache.get(connectionId);
+                  if (!cached || cached.currentPath !== currentPath) return;
+                  cached.scrollTop = event.currentTarget.scrollTop;
+                  cached.scrollLeft = event.currentTarget.scrollLeft;
+                }}
+              >
+                <div className="min-h-full flex flex-col" style={{ minWidth: columns.reduce((total, field) => total + columnWidths[field], 24) }}>
+                  <div className="sticky top-0 z-20 flex h-6 shrink-0 border-b border-border px-3" data-file-list-header>
+                    {columns.map(field => (
+                      <div
+                        key={field}
+                        className={`relative flex min-w-0 shrink-0 items-center ${field === 'name' ? 'grow' : ''}`}
+                        style={{ width: columnWidths[field] }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleSort(field)}
+                          title={t(`fileBrowser.column.${field}`)}
+                          className={`flex h-full min-w-0 w-full items-center gap-1 text-xs hover:text-foreground ${field === 'name' ? '' : field === 'size' ? 'justify-end pe-1' : 'px-2'} ${sortField === field ? 'text-foreground' : 'text-muted-foreground'}`}
+                        >
+                          <span className="truncate">{t(`fileBrowser.column.${field}`)}</span>
+                          {sortField === field && (sortDirection === 'asc'
+                            ? <ArrowUp className="size-3 shrink-0 text-primary" />
+                            : <ArrowDown className="size-3 shrink-0 text-primary" />)}
+                        </button>
+                        <div
+                          className="group absolute -right-1 inset-y-0 z-10 flex w-2 cursor-col-resize items-center justify-center hover:bg-muted"
+                          onMouseDown={event => handleResizeStart(field, event)}
+                        >
+                          <GripVertical className="size-3 opacity-0 group-hover:opacity-70" />
+                        </div>
+                      </div>
+                    ))}
                   </div>
-                </div>
-                {/* Size header */}
-                <div
-                  className={`flex items-center justify-end relative cursor-pointer select-none border-r border-border px-2 ${sortField === 'size' ? 'bg-accent/20 text-foreground' : 'text-muted-foreground hover:text-foreground'}`}
-                  style={{ width: `${columnWidths.size}px` }}
-                  onClick={() => handleSort('size')}
-                >
-                  <span className="text-[11px] uppercase tracking-wider font-semibold">{t('fileBrowser.column.size')}</span>
-                  {sortField === 'size' ? (
-                    sortDirection === 'asc' ? <ArrowUp className="h-3 w-3 ml-1 text-primary" /> : <ArrowDown className="h-3 w-3 ml-1 text-primary" />
-                  ) : <ArrowUpDown className="h-3 w-3 ml-1 opacity-30" />}
-                  <div
-                    className="absolute right-[-4px] top-0 bottom-0 w-2 cursor-col-resize hover:bg-accent/50 group flex items-center justify-center"
-                    onMouseDown={(e) => handleResizeStart('size', e)}
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <GripVertical className="h-3 w-3 opacity-0 group-hover:opacity-70" />
-                  </div>
-                </div>
-                {/* Modified header */}
-                <div
-                  className={`flex items-center relative cursor-pointer select-none border-r border-border px-2 ${sortField === 'modified' ? 'bg-accent/20 text-foreground' : 'text-muted-foreground hover:text-foreground'}`}
-                  style={{ width: `${columnWidths.modified}px` }}
-                  onClick={() => handleSort('modified')}
-                >
-                  <span className="text-[11px] uppercase tracking-wider font-semibold">{t('fileBrowser.column.modified')}</span>
-                  {sortField === 'modified' ? (
-                    sortDirection === 'asc' ? <ArrowUp className="h-3 w-3 ml-1 text-primary" /> : <ArrowDown className="h-3 w-3 ml-1 text-primary" />
-                  ) : <ArrowUpDown className="h-3 w-3 ml-1 opacity-30" />}
-                  <div
-                    className="absolute right-[-4px] top-0 bottom-0 w-2 cursor-col-resize hover:bg-accent/50 group flex items-center justify-center"
-                    onMouseDown={(e) => handleResizeStart('modified', e)}
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <GripVertical className="h-3 w-3 opacity-0 group-hover:opacity-70" />
-                  </div>
-                </div>
-                {/* Permissions header */}
-                <div
-                  className={`flex items-center relative cursor-pointer select-none border-r border-border px-2 ${sortField === 'permissions' ? 'bg-accent/20 text-foreground' : 'text-muted-foreground hover:text-foreground'}`}
-                  style={{ width: `${columnWidths.permissions}px` }}
-                  onClick={() => handleSort('permissions')}
-                >
-                  <span className="text-[11px] uppercase tracking-wider font-semibold">{t('fileBrowser.column.permissions')}</span>
-                  {sortField === 'permissions' ? (
-                    sortDirection === 'asc' ? <ArrowUp className="h-3 w-3 ml-1 text-primary" /> : <ArrowDown className="h-3 w-3 ml-1 text-primary" />
-                  ) : <ArrowUpDown className="h-3 w-3 ml-1 opacity-30" />}
-                  <div
-                    className="absolute right-[-4px] top-0 bottom-0 w-2 cursor-col-resize hover:bg-accent/50 group flex items-center justify-center"
-                    onMouseDown={(e) => handleResizeStart('permissions', e)}
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <GripVertical className="h-3 w-3 opacity-0 group-hover:opacity-70" />
-                  </div>
-                </div>
-                {/* Owner header */}
-                <div
-                  className={`flex items-center cursor-pointer select-none px-2 ${sortField === 'owner' ? 'bg-accent/20 text-foreground' : 'text-muted-foreground hover:text-foreground'}`}
-                  style={{ width: `${columnWidths.owner}px` }}
-                  onClick={() => handleSort('owner')}
-                >
-                  <span className="text-[11px] uppercase tracking-wider font-semibold">{t('fileBrowser.column.owner')}</span>
-                  {sortField === 'owner' ? (
-                    sortDirection === 'asc' ? <ArrowUp className="h-3 w-3 ml-1 text-primary" /> : <ArrowDown className="h-3 w-3 ml-1 text-primary" />
-                  ) : <ArrowUpDown className="h-3 w-3 ml-1 opacity-30" />}
-                </div>
-              </div>
 
                 <ContextMenu>
                   <ContextMenuTrigger asChild>
                     <div
                       ref={fileListRef}
-                      className={`flex-1 py-1 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring transition-opacity duration-150 ${showLoadingOverlay && files.length > 0 ? 'opacity-40' : ''}`}
+                      className={`flex-1 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring transition-opacity duration-150 ${showLoadingOverlay && files.length > 0 ? 'opacity-40' : ''}`}
                       data-columns-container
+                      // Keep the full extent during a window swap. WebKit clamps
+                      // scrollTop when the previous spacer unmounts before the new rows.
+                      style={windowed ? { minHeight: sortedFiles.length * ROW_HEIGHT, paddingBlockStart: start * ROW_HEIGHT } : undefined}
                       role="region"
                       aria-label={t('fileBrowser.fileList')}
                       tabIndex={0}
@@ -1900,7 +1910,8 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                           <span className="text-xs">{t(searchTerm ? 'fileBrowser.empty.noResults' : 'fileBrowser.empty.folder')}</span>
                         </div>
                       )}
-                      {sortedFiles.map((file, index) => {
+                      {sortedFiles.slice(start, end).map((file, offset) => {
+                        const index = start + offset;
                         const isParent = file.name === '..';
                         const isDir = file.type === 'directory' && !isParent;
                         const isSel = selectedFiles.has(file.name);
@@ -1911,26 +1922,30 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                           <ContextMenuTrigger asChild>
                             <div
                               data-file-path={file.path}
+                              style={windowed ? { height: ROW_HEIGHT } : undefined}
+                              data-selected={isSel}
+                              data-parent={isParent || undefined}
                               tabIndex={0}
                               aria-label={file.name}
                               aria-busy={opening}
-                              className={`group/file select-none flex items-center px-2 py-1 cursor-pointer focus-visible:outline-2 focus-visible:outline-ring transition-colors duration-100 rounded-md mx-1 my-px ${
-                                isSel
-                                  ? 'bg-accent/80 ring-1 ring-inset ring-accent-foreground/10'
-                                  : isParent
-                                    ? 'opacity-60 hover:bg-muted/60'
-                                    : index % 2 === 0
-                                      ? 'hover:bg-muted/60'
-                                      : 'bg-muted/15 hover:bg-muted/60'
+                              className={`group/file select-none flex items-center px-3 py-0.5 cursor-pointer focus-visible:outline-2 focus-visible:outline-ring ${
+                                isSel ? 'bg-accent/80' : isParent ? 'text-muted-foreground hover:bg-muted' : 'hover:bg-muted'
                               }`}
                               onClick={(e) => { e.currentTarget.focus(); handleFileClick(file, e); }}
                               onKeyDown={event => {
-                                if (event.target !== event.currentTarget || event.nativeEvent.isComposing || event.keyCode === 229 || event.key !== 'Enter') return;
+                                if (event.target !== event.currentTarget || event.nativeEvent.isComposing || event.keyCode === 229) return;
+                                if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                                  event.preventDefault();
+                                  const next = event.key === 'ArrowDown' ? event.currentTarget.nextElementSibling : event.currentTarget.previousElementSibling;
+                                  if (next instanceof HTMLElement && next.hasAttribute('data-file-path')) next.focus();
+                                  return;
+                                }
+                                if (event.key !== 'Enter') return;
                                 event.preventDefault(); event.stopPropagation();
                                 if (file.name !== '..') setSelectedFiles(new Set([file.name]));
                                 void handleFileDoubleClick(file);
                               }}
-                              onDoubleClick={() => handleFileDoubleClick(file)}
+                              onDoubleClick={() => { if (!isParent) void handleFileDoubleClick(file); }}
                               onContextMenu={() => {
                                 // Right-clicking a non-selected row singles it out,
                                 // except the ".." parent row, which is never selectable.
@@ -1940,7 +1955,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                                 }
                               }}
                             >
-                    <div className="flex items-center gap-2 min-w-0 pl-1" style={{ width: `${columnWidths.name}px` }}>
+                    <div className="flex grow shrink-0 items-center gap-2 min-w-0" style={{ width: columnWidths.name }}>
                       {getFileIcon(file)}
                       {renamingFile?.name === file.name ? (
                         <Input
@@ -1958,38 +1973,39 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                           autoFocus
                         />
                       ) : (
-                        <span className={`overflow-hidden text-ellipsis whitespace-pre text-[13px] ${isDir ? 'font-medium' : ''}`} title={file.name}>{file.name}</span>
+                        <span className={`overflow-hidden text-ellipsis whitespace-pre text-xs ${isDir ? 'font-medium' : ''}`} title={file.name}>{file.name}</span>
                       )}
                       {file.type === 'file' && !renamingFile && (<>
                         {editorState && editorState !== 'closed' && <span className={`shrink-0 text-[10px] ${editorState === 'modified' || editorState === 'error' ? 'text-warning' : 'text-muted-foreground'}`} title={t(`fileBrowser.editor.state.${editorState}`)} aria-label={t(`fileBrowser.editor.state.${editorState}`)}>{editorState === 'modified' ? '●' : editorState === 'saving' ? <Loader2 className="h-3 w-3 animate-spin" /> : editorState === 'error' ? '!' : '↗'}</span>}
-                        <button type="button" className="ml-auto mr-1 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring" aria-label={`${openActionLabel(file)}: ${file.name}`} disabled={opening} onClick={event => { event.stopPropagation(); setSelectedFiles(new Set([file.name])); void handleFileDoubleClick(file); }} onDoubleClick={event => event.stopPropagation()}>
+                        <button type="button" className="ssh-open-action ml-auto mr-1 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring" aria-label={`${openActionLabel(file)}: ${file.name}`} disabled={opening} onClick={event => { event.stopPropagation(); setSelectedFiles(new Set([file.name])); void handleFileDoubleClick(file); }} onDoubleClick={event => event.stopPropagation()}>
                           {opening ? <Loader2 className="h-3 w-3 animate-spin" /> : openActionLabel(file)}
                         </button>
                       </>
                       )}
                     </div>
-                    <div className="text-[11px] font-mono text-muted-foreground truncate text-right pr-2" style={{ width: `${columnWidths.size}px` }}>
+                    <div className="shrink-0 truncate text-right pr-2 text-muted-foreground" style={{ width: columnWidths.size }}>
                       {file.type === 'file' ? formatFileSize(file.size) : ''}
                     </div>
-                    <div className="text-[11px] text-muted-foreground truncate px-2" style={{ width: `${columnWidths.modified}px` }}>
-                      {!isParent ? formatRelativeDate(file.modified) : ''}
-                    </div>
-                    <div className="text-[11px] font-mono text-muted-foreground/70 truncate px-2" style={{ width: `${columnWidths.permissions}px` }}>
+                    {showPermissions && <div className="shrink-0 truncate px-2 text-muted-foreground" title={file.permissions} style={{ width: columnWidths.permissions }}>
                       {isParent ? '' : file.permissions}
-                    </div>
-                    <div className="text-[11px] text-muted-foreground truncate px-2" style={{ width: `${columnWidths.owner}px` }}>
+                    </div>}
+                    {!compact && <div className="shrink-0 truncate px-2 text-muted-foreground" title={isParent ? undefined : file.owner + ':' + file.group} style={{ width: columnWidths.owner }}>
                       {isParent ? '' : `${file.owner}:${file.group}`}
-                    </div>
+                    </div>}
+                    {showModified && <div className="shrink-0 truncate px-2 text-muted-foreground" title={isParent ? undefined : formatModified(file.modified)} style={{ width: columnWidths.modified }}>
+                      {!isParent ? formatModified(file.modified) : ''}
+                    </div>}
                             </div>
                           </ContextMenuTrigger>
 
-                          <ContextMenuContent className="w-64">
+                          <ContextMenuContent className="ssh-file-menu" collisionPadding={8}>
                   {/* File-specific actions */}
                   {file.type === 'file' && (
                     <>
                       <ContextMenuItem onClick={() => handleFileDoubleClick(file)}>
                         {classifyFileByExtension(file.name) === 'text' ? <Edit className="mr-2 h-4 w-4" /> : <Eye className="mr-2 h-4 w-4" />}
                         {openActionLabel(file)}
+                        <FileMenuShortcut keys="Enter" />
                       </ContextMenuItem>
                       {onOpenInLogMonitor && (
                         <ContextMenuItem onClick={() => {
@@ -2012,6 +2028,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                       <ContextMenuItem onClick={() => handleFileDoubleClick(file)}>
                         <Folder className="mr-2 h-4 w-4" />
                         {t('fileBrowser.contextMenu.openFolder')}
+                        <FileMenuShortcut keys="Enter" />
                       </ContextMenuItem>
                       {pasteMenuItem(file.path, t('fileBrowser.contextMenu.pasteIntoFolder'))}
                       {!isParent && (
@@ -2032,10 +2049,12 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                       <ContextMenuItem disabled={isLoading} onSelect={() => handleCopyFiles(selectedFiles.has(file.name) && selectedFiles.size > 1 ? files.filter(f => selectedFiles.has(f.name) && f.name !== '..') : [file])}>
                         <Copy className="mr-2 h-4 w-4" />
                         {t('fileBrowser.contextMenu.copy')}
+                        <FileMenuShortcut keys="Mod+C" />
                       </ContextMenuItem>
                       <ContextMenuItem disabled={isLoading} onSelect={() => handleCutFiles(selectedFiles.has(file.name) && selectedFiles.size > 1 ? files.filter(f => selectedFiles.has(f.name) && f.name !== '..') : [file])}>
                         <Scissors className="mr-2 h-4 w-4" />
                         {t('fileBrowser.contextMenu.cut')}
+                        <FileMenuShortcut keys="Mod+X" />
                       </ContextMenuItem>
                       {file.type === 'file' && clipboard && pasteMenuItem(currentPath, pasteLabel, canPasteHere)}
                       <ContextMenuSeparator />
@@ -2043,6 +2062,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                       <ContextMenuItem onClick={() => handleRenameFile(file)}>
                         <FileEdit className="mr-2 h-4 w-4" />
                         {t('fileBrowser.contextMenu.rename')}
+                        {selectedFiles.size === 1 && <FileMenuShortcut keys="F2" />}
                       </ContextMenuItem>
                       <ContextMenuItem disabled={isLoading} onSelect={() => { void handleDuplicateFile(file); }}>
                         <Layers className="mr-2 h-4 w-4" />
@@ -2082,13 +2102,14 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                     <>
                       <ContextMenuSeparator />
                       <ContextMenuItem
-                        className="text-destructive focus:text-destructive"
+                        variant="destructive"
                         onClick={() => selectedFiles.size > 1 && selectedFiles.has(file.name)
                           ? handleDeleteSelected()
                           : handleDeleteFile(file)}
                       >
                         <Trash2 className="mr-2 h-4 w-4" />
                         {t('fileBrowser.contextMenu.delete')}
+                        <FileMenuShortcut keys="Delete" />
                       </ContextMenuItem>
                     </>
                   )}
@@ -2100,7 +2121,7 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
                   </ContextMenuTrigger>
 
                   {/* Empty space context menu */}
-                  <ContextMenuContent className="w-48">
+                  <ContextMenuContent className="ssh-file-menu" collisionPadding={8}>
               {pasteMenuItem(currentPath, pasteLabel, canPasteHere)}
               <ContextMenuSeparator />
               <ContextMenuItem onSelect={() => openCreateDialog('file', fileListRef.current)}>
@@ -2130,23 +2151,28 @@ export function IntegratedFileBrowser({ connectionId, host: _host, isConnected, 
               <ContextMenuItem disabled={selectedFiles.size === 0} onSelect={clearFileSelection}>
                 <X className="mr-2 h-4 w-4" />
                 {t('fileBrowser.clearSelection')}
+                <FileMenuShortcut keys="Escape" />
               </ContextMenuItem>
                   </ContextMenuContent>
                 </ContextMenu>
                 </div>
               </div>
 
-              {/* Status footer */}
-              <div className="flex items-center justify-between px-3 py-1 text-[11px] text-muted-foreground border-t border-border bg-muted/20 shrink-0">
-                <span>
-                  {t('fileBrowser.status.items', { dirs: statusStats.dirs, files: statusStats.fileCount })}
-                  <span className="ml-3" role="status">{lastSavedFile?.connectionId === connectionId ? t('fileBrowser.editor.saved', { name: lastSavedFile.name }) : t('fileBrowser.editor.openHint')}</span>
+              <div className="ssh-file-status" title={t('fileBrowser.multiSelectHint')}>
+                <span title={t('fileBrowser.status.items', { dirs: statusStats.dirs, files: statusStats.fileCount })}>
+                  {t('fileBrowser.items', { count: actualItemCount })}
                 </span>
-                {selectedFiles.size > 0 && statusStats.selectedSize > 0 && (
-                  <span className="text-primary/80">
-                    {t('fileBrowser.status.selectedSize', { size: formatFileSize(statusStats.selectedSize) })}
+                <bdi className="min-w-0 flex-1 truncate font-mono">{currentPath}</bdi>
+                {lastSavedFile?.connectionId === connectionId && <span role="status" className="truncate text-success">{t('fileBrowser.editor.saved', { name: lastSavedFile.name })}</span>}
+                {selectedFiles.size > 0 && <>
+                  <span className="shrink-0 text-primary" title={t('fileBrowser.status.selectedSize', { size: formatFileSize(statusStats.selectedSize) })}>
+                    {t('fileBrowser.selected', { count: selectedFiles.size })}
                   </span>
-                )}
+                  <button type="button" title={t('fileBrowser.contextMenu.copy')} onClick={() => handleCopyFiles(files.filter(file => selectedFiles.has(file.name)))}><Copy /></button>
+                  <button type="button" title={t('fileBrowser.contextMenu.cut')} onClick={() => handleCutFiles(files.filter(file => selectedFiles.has(file.name)))}><Scissors /></button>
+                  <button type="button" title={t('fileBrowser.toolbar.delete')} onClick={handleDeleteSelected}><Trash2 /></button>
+                  <button type="button" title={t('common.close')} onClick={clearFileSelection}><X /></button>
+                </>}
               </div>
             </div>
           </ResizablePanel>

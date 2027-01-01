@@ -8,6 +8,7 @@ export interface TerminalCallbacks {
   sshLogin?: import('./ssh-login').LoginActions;
   onDuplicateTab?: (tabId: string) => void | Promise<void>;
   onNewTab?: () => void;
+  onShowFiles?: (ownerId: string, filePath: string) => void;
   onNewLocalTerminal?: (groupId: string) => void;
   closeTabShortcut?: string;
   /** Full reconnect: re-establishes the backend connection then remounts the terminal. */
@@ -15,6 +16,7 @@ export interface TerminalCallbacks {
   /** Removes the owning tab after a clean top-level shell exit. */
   onShellExit?: (tabId: string) => void;
   /** Reports a terminal's remote working directory without coupling it to the file browser. */
+  workingDirectories?: Readonly<Record<string, { path: string }>>;
   onWorkingDirectoryChange?: (connectionId: string, path: string) => void;
   /**
    * Closes a single tab and tears down its SSH/SFTP/FTP/desktop session in

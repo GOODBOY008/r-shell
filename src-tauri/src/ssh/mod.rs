@@ -2619,6 +2619,21 @@ impl SshClient {
         self.session.clone()
     }
 
+    /// The SSH panel's New File action must never truncate an existing file,
+    /// even if the directory changed since the user opened the dialog.
+    pub async fn create_empty_file(&self, remote_path: &str) -> Result<()> {
+        use russh_sftp::protocol::OpenFlags;
+        let sftp = self.open_sftp_session_with_transfer_timeout().await?;
+        let mut file = sftp
+            .open_with_flags(
+                remote_path,
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+            )
+            .await?;
+        file.shutdown().await?;
+        Ok(())
+    }
+
     pub async fn upload_file_from_bytes(&self, data: &[u8], remote_path: &str) -> Result<u64> {
         if !self.is_connected() {
             return Err(anyhow::anyhow!("Not connected"));

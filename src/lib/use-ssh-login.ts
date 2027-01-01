@@ -102,8 +102,8 @@ export function useSshLogin() {
     const automatic = options.origin !== 'user';
     const savedId = source.id ?? id;
     const resumeId = resume.current.get(id);
-    const metadata = ({ host, username, name, terminalOnly }: Source) => ({
-      name, host, username, terminalOnly: !!terminalOnly, protocol: 'SSH', tabType: 'terminal' as const,
+    const metadata = ({ host, port, username, name, terminalOnly }: Source) => ({
+      name, host, sshPort: port || 22, username, terminalOnly: !!terminalOnly, protocol: 'SSH', tabType: 'terminal' as const,
     });
     if (options.groupId) {
       dispatch({ type: 'ADD_TAB', groupId: options.groupId, tab: {

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { ConnectionStorageManager } from '@/lib/connection-storage';
 import type { MonitorColumns } from '@/lib/monitor-config';
+import { getTabDisplayName } from '@/lib/terminal-group-utils';
 import type { TerminalTab } from '@/lib/terminal-group-types';
 import { ErrorBoundary } from './error-boundary';
 import { SystemMonitor } from './system-monitor';
@@ -55,6 +56,7 @@ export function SessionMonitors({
         <ErrorBoundary label={t('app.systemMonitor')}>
           <SystemMonitor
             connectionId={connectionId}
+            connectionName={tab.editorConnectionName ?? getTabDisplayName(tab, tabs)}
             savedConnectionId={savedIds.has(savedId) ? savedId : undefined}
             protocol={tab.protocol ?? ''}
             connectionStatus={tab.tabType === 'editor' ? 'disconnected' : tab.connectionStatus}

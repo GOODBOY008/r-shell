@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import App from "./App.tsx";
 import "./index.css";
 import "./styles/globals.css";
+import "./styles/workbench.css";
 import { initializeTheme } from "./lib/utils";
 import { ConfigSyncRuntime } from './components/config-sync-review';
 import { isTauri } from '@tauri-apps/api/core';

@@ -43,6 +43,9 @@ describe("transfer-queue-reducer", () => {
     const failed = makeItem({ id: 'failed', status: 'failed' });
     const queued = makeItem({ id: 'queued' });
     const state = [first, other, failed, queued];
+    expect(transferQueueReducer(state, { type: 'CLEAR_SUCCEEDED', id: first.id })).toEqual([other, failed, queued]);
+    expect(transferQueueReducer(state, { type: 'CLEAR_SUCCEEDED', id: failed.id })).toEqual(state);
+    expect(transferQueueReducer(state, { type: 'CLEAR_SUCCEEDED', id: queued.id })).toEqual(state);
     expect(transferQueueReducer(state, { type: 'CLEAR_SUCCEEDED', connectionId: 'conn-1' })).toEqual([other, failed, queued]);
     expect(transferQueueReducer(state, { type: 'CLEAR_SUCCEEDED' })).toEqual([failed, queued]);
   });

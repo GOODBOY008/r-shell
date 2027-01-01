@@ -1,12 +1,12 @@
 :root {
   color-scheme: light;
   --font-size: 16px;
-  --font-sans: ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
-  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
 
   /* Typography scale (previously supplied by the removed Tailwind v4 layer) */
   --text-xs: 0.75rem;
-  --text-sm: 0.875rem;
+  --text-sm: 0.8125rem;
   --text-base: 1rem;
   --text-lg: 1.125rem;
   --text-xl: 1.25rem;
@@ -14,75 +14,80 @@
   --text-3xl: 1.875rem;
   --font-weight-semibold: 600;
 
+  --canvas: #ffffff;
+  --info: #456388;
+  --line: #e6e9ee;
+
   /* Base colors */
-  --background: #f5f7f8;
-  --foreground: #202c35;
+  --background: #f6f7f9;
+  --foreground: #1c232d;
   
   /* Card & Surface */
   --card: #ffffff;
-  --card-foreground: #202c35;
+  --card-foreground: #1c232d;
   
   /* Popover */
   --popover: #ffffff;
-  --popover-foreground: #202c35;
+  --popover-foreground: #1c232d;
   
   /* Primary - Brand color */
-  --primary: #10756c;
+  --primary: #954a08;
   --primary-foreground: #ffffff;
-  --primary-hover: #0b625b;
+  --primary-hover: #743604;
   
   /* Secondary */
-  --secondary: #e9eef0;
-  --secondary-foreground: #334650;
+  --secondary: #e9edf2;
+  --secondary-foreground: #354151;
   
   /* Muted */
-  --muted: #e9eef0;
-  --muted-foreground: #5d6e79;
+  --muted: #e9edf2;
+  --muted-foreground: #566274;
   
   /* Accent */
-  --accent: #e5efed;
-  --accent-foreground: #185a54;
+  --accent: #ffedd6;
+  --accent-foreground: #7a3c08;
   
   /* Destructive */
-  --destructive: #c43e4e;
+  --destructive: #b4233b;
   --destructive-foreground: #ffffff;
   
   /* Success */
-  --success: #16805e;
+  --success: #077349;
   --success-foreground: #ffffff;
   
   /* Warning */
-  --warning: #a96b10;
+  --warning: #905c05;
   --warning-foreground: #ffffff;
   
   /* Border & Input */
-  --border: #dce3e7;
-  --input: #cbd5db;
+  --border: #d5dae2;
+  --input: #c8d0db;
   --input-background: #ffffff;
-  --ring: #10756c;
+  --ring: #954a08;
   
   /* Switch */
   --switch-background: #bcc9d0;
   
   /* Radius */
-  --radius: 0.625rem;
+  --radius: 0.375rem;
 
   /* Chart colors */
-  --chart-1: #10756c;
-  --chart-2: #4c85cf;
+  --chart-1: var(--success);
+  --chart-2: var(--info);
   --chart-3: #c99036;
   --chart-4: #c46379;
   --chart-5: #8373be;
+  --chart-6: #097989;
 
   /* Sidebar */
-  --sidebar: #eef2f4;
-  --sidebar-foreground: #334650;
-  --sidebar-primary: #10756c;
+  --sidebar: #f0f2f5;
+  --sidebar-foreground: #354151;
+  --sidebar-primary: #954a08;
   --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: #e0eae8;
-  --sidebar-accent-foreground: #185a54;
-  --sidebar-border: #dce3e7;
-  --sidebar-ring: #10756c;
+  --sidebar-accent: #ffebd1;
+  --sidebar-accent-foreground: #7a3c08;
+  --sidebar-border: #d5dae2;
+  --sidebar-ring: #954a08;
 
   /* Terminal */
   --terminal-bg: #1e1e1e;
@@ -91,9 +96,9 @@
   --terminal-selection: rgba(0, 90, 200, 0.3);
 
   /* Status colors */
-  --status-connected: #16805e;
-  --status-connecting: #a96b10;
-  --status-disconnected: #c43e4e;
+  --status-connected: #077349;
+  --status-connecting: #905c05;
+  --status-disconnected: #b4233b;
   
   /* Font weights */
   --font-weight-medium: 500;
@@ -102,91 +107,98 @@
 
 .dark {
   color-scheme: dark;
+  --canvas: #0d0f12;
+  --info: #88a4c4;
+  --line: #25282e;
 
   /* Base colors */
-  --background: #14181d;
-  --foreground: #e4ebef;
+  --background: #131518;
+  --foreground: #eaeef4;
   
   /* Card & Surface */
-  --card: #1b2128;
-  --card-foreground: #e4ebef;
+  --card: #1a1d21;
+  --card-foreground: #eaeef4;
   
   /* Popover */
-  --popover: #20272f;
-  --popover-foreground: #e4ebef;
+  --popover: #22262c;
+  --popover-foreground: #eaeef4;
   
   /* Primary */
-  --primary: #68d8c5;
-  --primary-foreground: #102b28;
-  --primary-hover: #8ce4d5;
+  --primary: #ffc47a;
+  --primary-foreground: #1a1104;
+  --primary-hover: #ffd39b;
   
   /* Secondary */
-  --secondary: #252e37;
-  --secondary-foreground: #d2dce3;
+  --secondary: #22262c;
+  --secondary-foreground: #d5dce5;
   
   /* Muted */
-  --muted: #252e37;
-  --muted-foreground: #94a4b1;
+  --muted: #22262c;
+  --muted-foreground: #a4acb8;
   
   /* Accent */
-  --accent: #263a3b;
-  --accent-foreground: #a0e9dd;
+  --accent: #332615;
+  --accent-foreground: #ffc47a;
   
   /* Destructive */
-  --destructive: #f0808c;
-  --destructive-foreground: #251216;
+  --destructive: #ff6b6b;
+  --destructive-foreground: #290909;
   
   /* Success */
-  --success: #66d4a4;
-  --success-foreground: #102b21;
+  --success: #4ade80;
+  --success-foreground: #091e12;
   
   /* Warning */
-  --warning: #e3b66e;
-  --warning-foreground: #30240f;
+  --warning: #fbbf24;
+  --warning-foreground: #241802;
   
   /* Border & Input */
-  --border: #2c353f;
-  --input: #394650;
-  --input-background: #171d23;
-  --ring: #68d8c5;
+  --border: #30343b;
+  --input: #383e47;
+  --input-background: #101216;
+  --ring: #ffc47a;
   
   /* Switch */
-  --switch-background: #43515e;
+  --switch-background: #484f59;
 
   /* Chart colors */
-  --chart-1: #68d8c5;
-  --chart-2: #81a9e5;
-  --chart-3: #e3b66e;
+  --chart-1: var(--success);
+  --chart-2: #88a4c4;
+  --chart-3: #fbbf24;
   --chart-4: #df91a5;
   --chart-5: #b4a2de;
+  --chart-6: #60d6e4;
 
   /* Sidebar */
-  --sidebar: #181e24;
-  --sidebar-foreground: #c0ccd5;
-  --sidebar-primary: #68d8c5;
-  --sidebar-primary-foreground: #102b28;
-  --sidebar-accent: #263a3b;
-  --sidebar-accent-foreground: #a0e9dd;
-  --sidebar-border: #2c353f;
-  --sidebar-ring: #68d8c5;
+  --sidebar: #1a1d21;
+  --sidebar-foreground: #d8dee7;
+  --sidebar-primary: #ffc47a;
+  --sidebar-primary-foreground: #1a1104;
+  --sidebar-accent: #332615;
+  --sidebar-accent-foreground: #ffc47a;
+  --sidebar-border: #30343b;
+  --sidebar-ring: #ffc47a;
 
   /* Terminal */
-  --terminal-bg: #0d1117;
-  --terminal-fg: #c9d1d9;
-  --terminal-cursor: #58a6ff;
-  --terminal-selection: rgba(88, 166, 255, 0.3);
+  --terminal-bg: #0d0f12;
+  --terminal-fg: #eaeef4;
+  --terminal-cursor: #ffc47a;
+  --terminal-selection: rgba(136, 164, 196, 0.35);
 
   /* Status colors */
-  --status-connected: #66d4a4;
-  --status-connecting: #e3b66e;
-  --status-disconnected: #f0808c;
+  --status-connected: #4ade80;
+  --status-connecting: #fbbf24;
+  --status-disconnected: #ff6b6b;
 }
 
 /* Base typography stays in a layer so component utilities retain control. */
 @layer base {
-  body { font-size: 0.875rem; }
+  body { font-size: var(--text-sm); }
   h1, h2, h3, h4 { font-weight: 600; }
   button, input, select, textarea { font: inherit; }
+  button:enabled, [role="button"]:not([aria-disabled="true"]) { cursor: pointer; }
+  button:disabled { cursor: default; }
+  .font-mono { font-variant-numeric: tabular-nums; }
 }
 
 html {
@@ -298,7 +310,7 @@ body {
   cursor: col-resize !important;
 }
 
-[data-slot="resizable-handle"][data-panel-group-direction="vertical"] {
+[data-slot="resizable-handle"][aria-orientation="horizontal"] {
   cursor: row-resize !important;
 }
 
@@ -369,17 +381,6 @@ html {
 
 /* Workspace surfaces use container queries because panels can be resized. */
 .workspace-home { container-type: inline-size; }
-.workspace-home-inner { max-width: 1120px; margin-inline: auto; padding: 36px 32px 24px; }
-.workspace-home-columns { display: grid; grid-template-columns: minmax(0, 1fr); gap: 28px; }
-.workspace-home-heading { font-size: clamp(28px, 4.5cqi, 44px); line-height: 1.15; letter-spacing: -0.045em; }
-@container (min-width: 760px) {
-  .workspace-home-inner { padding: 48px 48px 28px; }
-  .workspace-home-columns { grid-template-columns: minmax(0, 1fr) 250px; gap: 36px; }
-}
-@container (max-width: 480px) {
-  .workspace-home-inner { padding: 24px 20px; }
-  .workspace-recent-time { display: none; }
-}
 
 /*
   App-wide wallpaper: the shell sets data-wallpaper when a background image is

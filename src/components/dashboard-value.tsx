@@ -91,25 +91,39 @@ export function DashboardValue({ board, widget, source, runtime, connections, vi
       {selected.filter(id => reading(id)?.error || runtime.connectionState(id).status !== 'connected').map(id => <div key={id}><p className="text-xs font-medium">{label(id)}</p>{status(id)}</div>)}
     </div>;
   }
-  const colors = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)', 'var(--chart-5)'];
+  const colors = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)', 'var(--chart-5)', 'var(--chart-6)'];
   const fields = widget.fields.map((field, index) => ({ ...field, index })).filter(field => !hiddenFields.has(field.path));
   const now = runtime.getTime();
   const points = new Map(selected.map(id => [id, monitorChartData((reading(id)?.samples ?? []).filter(sample => now - sample.timestamp <= 300_000))]));
-  const series = selected.flatMap(id => fields.map(field => ({
-    id: `${id}:${field.index}`, label: `${label(id)} · ${field.label || field.path || t('monitor.value')}`,
-    field, color: colors[(source.connectionIds.indexOf(id) * widget.fields.length + field.index) % colors.length],
-    data: points.get(id)!,
-  })));
+  const series = selected.flatMap(id => {
+    const data = points.get(id)!;
+    const latest = reading(id)?.error ? undefined : data[data.length - 1];
+    return fields.map(field => ({
+      id: `${id}:${field.index}`, label: `${label(id)} · ${field.label || field.path || t('monitor.value')}`,
+      field, color: colors[(source.connectionIds.indexOf(id) * widget.fields.length + field.index) % colors.length],
+      data, latest: latest?.[`v${field.index}`],
+    }));
+  });
   const precision = Number.isFinite(widget.decimals) ? Math.max(0, Math.min(10, Math.trunc(widget.decimals))) : 0;
   return <div className={containerClass}><div className="flex justify-between gap-2 flex-wrap shrink-0">{selector}<details className="text-xs"><summary className="cursor-pointer text-muted-foreground py-2">{t('dashboard.metrics')}</summary><div className="flex gap-3 flex-wrap py-2">{widget.fields.map((field, index) => <label key={index} className="flex items-center gap-1"><input type="checkbox" checked={!hiddenFields.has(field.path)} onChange={() => setHiddenFields(previous => { const next = new Set(previous); if (next.has(field.path)) next.delete(field.path); else next.add(field.path); return next; })} />{field.label || field.path || t('monitor.value')}</label>)}</div></details></div>
     <div className={`${fill ? 'flex-1 min-h-32' : 'h-48'} min-w-0`} role="img" aria-label={t('monitor.chartLabel', { name: widget.name })}>{visible && <ResponsiveContainer width="100%" height="100%"><LineChart margin={{ top: 4, right: 12, bottom: 4, left: 0 }}>
       <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" />
-      <XAxis dataKey="timestamp" type="number" domain={[now - 300_000, now]} allowDataOverflow tickFormatter={value => new Date(Number(value)).toLocaleTimeString(i18n.resolvedLanguage)} tick={{ fontSize: 10 }} minTickGap={35} />
-      <YAxis width={44} tick={{ fontSize: 10 }} />
+      <XAxis dataKey="timestamp" type="number" domain={[now - 300_000, now]} allowDataOverflow tickFormatter={value => new Date(Number(value)).toLocaleTimeString(i18n.resolvedLanguage)} tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }} minTickGap={35} />
+      <YAxis width={44} tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }} />
       <Tooltip labelFormatter={value => new Date(Number(value)).toLocaleTimeString(i18n.resolvedLanguage)} formatter={value => value == null ? '—' : `${Number(value).toLocaleString(i18n.resolvedLanguage, { maximumFractionDigits: precision })} ${widget.unit}`} contentStyle={{ background: 'var(--popover)', borderColor: 'var(--border)', fontSize: 12 }} />
       {series.map(line => <Line key={line.id} data={line.data} dataKey={`v${line.field.index}`} name={line.label} stroke={line.color} strokeWidth={1.75} connectNulls={false} dot={line.data.length === 1 ? { r: 2.5 } : false} isAnimationActive={false} />)}
     </LineChart></ResponsiveContainer>}</div>
-    <div className="flex gap-x-4 gap-y-1 flex-wrap text-xs shrink-0">{series.map(line => <span key={line.id} className="flex gap-1 items-center"><span className="inline-block w-3 h-0.5" style={{ background: line.color }} />{line.label}</span>)}</div>
+    <div className="flex gap-x-4 gap-y-1 flex-wrap text-xs shrink-0">
+      {series.map(line => (
+        <span key={line.id} className="flex min-w-0 items-center gap-1">
+          <span className="inline-block h-0.5 w-3 shrink-0" style={{ background: line.color }} />
+          <span className="truncate" title={line.label}>{line.label}</span>
+          <span className="font-mono tabular-nums">
+            {line.latest == null ? '—' : line.latest.toLocaleString(i18n.resolvedLanguage, { maximumFractionDigits: precision }) + widget.unit}
+          </span>
+        </span>
+      ))}
+    </div>
     {!fields.length && <p className="text-xs text-muted-foreground">{t('dashboard.noMetrics')}</p>}
     <div className="flex flex-wrap gap-x-4 gap-y-2 pt-2 border-t shrink-0">{selected.map(id => <div key={id} className="min-w-0 flex flex-wrap items-center gap-x-2"><span className="text-[11px] text-muted-foreground max-w-48 truncate" title={label(id)}>{label(id)}</span>{status(id, true)}</div>)}</div>
   </div>;

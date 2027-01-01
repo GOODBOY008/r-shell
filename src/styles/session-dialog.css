@@ -1,0 +1,85 @@
+/* Connection overview and secondary sections share a fixed action row. */
+[data-slot=dialog-content].session-dialog {
+  width: min(800px, calc(100vw - 32px));
+  height: min(684px, calc(100dvh - 32px));
+  border-radius: 6px;
+  background: var(--sidebar);
+  box-shadow: none;
+}
+.session-dialog > [data-slot=dialog-header] { padding: 11px 44px 11px 18px; }
+.session-dialog [data-slot=dialog-header] > div { align-items: center; gap: 9px; }
+.session-dialog [data-slot=dialog-header] > div > div:first-child { background: transparent; padding: 2px; }
+.session-dialog > button.absolute { top: 6px; right: 8px; }
+.session-sections > [data-slot=tabs-content] {
+  background: var(--sidebar);
+  padding: 16px;
+  font-size: 12px;
+  scroll-padding-block: 12px;
+}
+.session-sections > [role=tablist] { background: var(--background); }
+.session-dialog [data-slot=card] { padding-block: 0; }
+.session-dialog [data-slot=card-description], .session-dialog [data-slot=label] { font-size: 12px; }
+.session-dialog .session-overview {
+  padding: 0;
+  margin: 0;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+}
+.session-dialog .session-overview [data-slot=card-content] {
+  padding: 0;
+  display: grid;
+  gap: 12px;
+  container: session-overview / inline-size;
+}
+.session-overview [data-slot=card-content] > div { min-width: 0; }
+.session-dialog :is([data-slot=input],[data-slot=select-trigger],[data-slot=textarea]) {
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  height: 32px;
+  padding-inline: 9px;
+  font-size: 12px;
+  box-shadow: none;
+  min-width: 0;
+}
+.session-dialog [data-slot=textarea] { height: auto; min-height: 46px; }
+.session-dialog :is(input,textarea,[data-slot=select-trigger]):focus-visible {
+  border-color: var(--primary);
+  outline: 1px solid var(--primary);
+  outline-offset: 1px;
+}
+.session-dialog input:is(#host,#port,#username,#private-key,#serial-device) { font-family: var(--font-mono); }
+.session-identity { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+.session-identity > div { min-width: 0; }
+.session-identity > :first-child:only-of-type, .session-identity:not(:has(.session-folder)) > :first-child,
+.session-protocol { grid-column: 1 / -1; }
+.session-folder { grid-column: 2; grid-row: 1; }
+.session-folder [data-slot=select-trigger] { width: 100%; }
+.session-identity .choice-options label { padding: 4px 7px; }
+.session-endpoint { display: grid; grid-template-columns: minmax(0,1fr) minmax(86px,17%); gap: 10px; }
+.session-overview .space-y-2 > :not(:last-child) { margin-bottom: 4px; }
+.session-auth { display: grid; gap: 6px; padding-top: 10px; border-top: 1px solid var(--border); }
+.session-auth > div:first-child { font-weight: 500; }
+.session-auth button { border-radius: 3px; }
+.session-terminal-only {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+.session-terminal-only p { font-size: 11px; color: var(--muted-foreground); line-height: 16px; }
+.session-footer { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; }
+.session-footer > p { order: -1; width: 100%; }
+.session-footer .session-buttons { margin-inline-start: auto; }
+.session-dialog > [data-slot=dialog-footer] { background: var(--background); padding-inline: 16px; }
+.session-dialog [data-slot=dialog-footer] [data-slot=button] { min-height: 30px; font-size: 12px; padding: 5px 13px; }
+.session-dialog [data-slot=dialog-footer] [data-slot=switch] { height: 1.15rem; }
+@container session-overview (max-width: 420px) {
+  .session-identity { grid-template-columns: minmax(0,1fr); }
+  .session-folder { grid-column: auto; grid-row: auto; }
+}

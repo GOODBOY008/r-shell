@@ -1,4 +1,40 @@
 {
+  "nightShift": {
+    "folder": "Grupo",
+    "authDetails": "Configurar autenticação",
+    "authPassword": "Digite ou use uma credencial salva",
+    "authKey": "Arquivo de chave ou chave gerenciada",
+    "authAgent": "Configuração e agente do OpenSSH",
+    "authPrompt": "Solicitações do servidor e códigos de uso único",
+    "authGuest": "Sem necessidade de conta",
+    "defaultBinding": "Padrão",
+    "moreFiles": "Mostrar mais arquivos",
+    "allHosts": "Todas",
+    "current": "Atual",
+    "openAction": "Ação",
+    "recentFirst": "Mais recentes primeiro",
+    "workspaceOpenHint": "Selecione um espaço e pressione Enter para abri-lo.",
+    "nextSample": "Próxima coleta em {{seconds}} s",
+    "tasks": "{{done}} / {{total}} concluídas",
+    "jsonPath": "Caminho JSON",
+    "mappingHelp": "Ajuda sobre mapeamento de campos",
+    "retainedRemote": "Somente no remoto · mantidos ({{total}})",
+    "retainedLocal": "Somente no dispositivo · mantidos ({{total}})",
+    "noSyncActions": "Nenhuma alteração necessária nesta direção",
+    "closePane": "Fechar painel vazio"
+  },
+  "workbench": {
+    "filesOnly": "Só arquivos conectados",
+    "allColumns": "Mostrar todas as colunas",
+    "pasteSkipped": "Ignorados {{failed}} de {{total}}. {{name}} — {{reason}}",
+    "unfavorite": "Remover dos favoritos",
+    "nameTaken": "Este nome já está em uso.",
+    "quick": "Busque um host salvo ou digite ssh user@host[:port]",
+    "favorites": "Favoritos",
+    "tags": "Todas as tags",
+    "input": "Entrada ativa",
+    "saveOnly": "Apenas salvar"
+  },
   "sshLoginPolicy": {
     "label": "Login automático",
     "default": "Padrão ({{policy}})",
@@ -837,6 +873,11 @@
         "reserved": "{{chord}} está reservado para o sistema ou para edição de texto.",
         "invalid": "Use uma tecla com modificadores ou uma tecla de função (F1–F24)."
       }
+    },
+    "appearance": {
+      "mapping": "O modo claro usa as versões claras de VS Code Dark e Solarized Dark.",
+      "independent": "A paleta do terminal é independente do tema do editor.",
+      "preview": "Prévia em tempo real"
     }
   },
   "welcome": {
@@ -1117,7 +1158,15 @@
       "uploadFolder": "Enviar pasta",
       "download": "Baixar",
       "delete": "Excluir",
-      "syncDirectories": "Sincronizar diretórios"
+      "syncDirectories": "Sincronizar diretórios",
+      "tree": "Árvore de diretórios",
+      "ancestors": "Pastas superiores",
+      "follow": "Seguir",
+      "pathFailed": "Falha ao abrir {{path}} · {{error}}",
+      "resetHeight": "Clique duas vezes para restaurar a altura padrão",
+      "raise": "Ampliar painel",
+      "restoreHeight": "Restaurar altura",
+      "hide": "Ocultar navegador de arquivos"
     },
     "selected": "Seleção: {{count}}",
     "loading": "Carregando…",
@@ -1179,6 +1228,7 @@
     "downloadDestination": "Baixar em {{path}}",
     "workspace": {
       "connected": "Conectado",
+      "fullWidth": "Arquivos em largura total",
       "compareSync": "Comparar / sincronizar",
       "switchPane": "Selecionar painel de arquivos"
     }
@@ -1509,6 +1559,10 @@
     "navigation": "Navegação de {{name}}",
     "viewOptions": "Opções de visualização",
     "compactRows": "Linhas compactas",
+    "transferCount": "{{count}}",
+    "filterLocal": "Filtrar arquivos locais por nome",
+    "filterRemote": "Filtrar arquivos remotos por nome",
+    "switchFocus": "Trocar painel",
     "filterCurrentDirectory": "Filtrar este diretório",
     "destination": "Destino",
     "selectAll": "Selecionar todos os arquivos",
@@ -1614,6 +1668,11 @@
     "openFile": "Abrir arquivo",
     "showInFolder": "Mostrar na pasta",
     "show": "Mostrar",
+    "all": "Todas",
+    "onlyCurrent": "Só a conexão atual",
+    "removeFile": "Remover {{name}} da fila",
+    "uploading": "Enviando",
+    "downloading": "Baixando",
     "allConnections": "Todas as conexões",
     "currentConnection": "Conexão atual",
     "fileProgress": "Progresso da transferência de {{name}}",

@@ -27,6 +27,24 @@ describe('static dashboard content', () => {
     fireEvent.click(screen.getByRole('link', { name: 'Docs' }));
     expect(openUrl).toHaveBeenCalledWith('https://docs.docker.com/');
   });
+  it('updates only the selected Markdown task and keeps keyboard focus across a save', () => {
+    const content = '```sh\n- [ ] Run\n```\n\n- [ ] Run\n  - [ ] Run\n- [X] Done\n\n1. [ ] Ordered';
+    const widget = note(content);
+    const save = vi.fn();
+    const view = render(<DashboardNote widget={widget} onChange={save} />);
+    expect(screen.getAllByRole('checkbox')).toHaveLength(4);
+    const nested = screen.getAllByRole('checkbox', { name: 'Run' })[1];
+    nested.focus();
+    fireEvent.click(nested);
+    expect(save).toHaveBeenCalledWith({ ...widget, content: content.replace('  - [ ]', '  - [x]') });
+    view.rerender(<DashboardNote widget={save.mock.calls[0][0]} onChange={save} />);
+    expect(document.activeElement).toBe(nested);
+    expect((nested as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Done' }));
+    expect(save.mock.lastCall?.[0].content).toContain('- [ ] Done');
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Ordered' }));
+    expect(save.mock.lastCall?.[0].content).toContain('1. [x] Ordered');
+  });
   it('does not render raw HTML, executable URLs or local files', () => {
     const { container } = render(<DashboardNote widget={note('<script>alert(1)</script>\n\n<img src=x onerror=alert(1)>\n\n[JS](javascript:alert%281%29) [file](file:///etc/passwd) [data](data:text/html,test) [relative](/inside-app)\n\n![local](file:///etc/passwd)')} />);
     expect(container.querySelector('script,img,iframe')).toBeNull();

@@ -10,7 +10,7 @@ interface LayoutContextType {
   setLeftSidebarSize: (size: number) => void;
   setRightSidebarSize: (size: number) => void;
   setBottomPanelSize: (size: number) => void;
-  applyPreset: (presetName: string) => void;
+  applyPreset: (presetName: string) => LayoutConfig;
   resetLayout: () => void;
 }
 

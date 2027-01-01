@@ -1,4 +1,40 @@
 {
+  "nightShift": {
+    "folder": "Grupa",
+    "authDetails": "Szczegóły uwierzytelniania",
+    "authPassword": "Wpisz ręcznie lub użyj zapisanych danych",
+    "authKey": "Plik klucza lub klucz zarządzany",
+    "authAgent": "Konfiguracja i agent OpenSSH",
+    "authPrompt": "Monity serwera i kody jednorazowe",
+    "authGuest": "Bez konta",
+    "defaultBinding": "Domyślny",
+    "moreFiles": "Pokaż więcej plików",
+    "allHosts": "Wszystkie",
+    "current": "Bieżące",
+    "openAction": "Akcja",
+    "recentFirst": "Ostatnio używane najpierw",
+    "workspaceOpenHint": "Wybierz obszar i naciśnij Enter, aby go otworzyć.",
+    "nextSample": "Następny pomiar za {{seconds}} s",
+    "tasks": "Ukończono {{done}} / {{total}}",
+    "jsonPath": "Ścieżka JSON",
+    "mappingHelp": "Pomoc w mapowaniu pól",
+    "retainedRemote": "Tylko zdalnie · zachowane ({{total}})",
+    "retainedLocal": "Tylko lokalnie · zachowane ({{total}})",
+    "noSyncActions": "Brak zmian do synchronizacji w tym kierunku",
+    "closePane": "Zamknij pusty panel"
+  },
+  "workbench": {
+    "filesOnly": "Tylko połączenie plików",
+    "allColumns": "Pokaż wszystkie kolumny",
+    "pasteSkipped": "Pominięto {{failed}} z {{total}}. {{name}} — {{reason}}",
+    "unfavorite": "Usuń z ulubionych",
+    "nameTaken": "Ta nazwa jest już używana.",
+    "quick": "Znajdź zapisany host lub wpisz ssh user@host[:port]",
+    "favorites": "Ulubione",
+    "tags": "Wszystkie tagi",
+    "input": "Cel wpisywania",
+    "saveOnly": "Tylko zapisz"
+  },
   "sshLoginPolicy": {
     "label": "Automatyczne logowanie",
     "default": "Domyślnie ({{policy}})",
@@ -840,6 +876,11 @@
         "reserved": "{{chord}} jest zarezerwowany dla systemu lub edycji tekstu.",
         "invalid": "Użyj klawisza z modyfikatorem lub klawisza funkcyjnego (F1–F24)."
       }
+    },
+    "appearance": {
+      "mapping": "Jasny interfejs używa jasnych odmian VS Code Dark i Solarized Dark.",
+      "independent": "Paleta terminala jest niezależna od motywu edytora.",
+      "preview": "Podgląd na żywo"
     }
   },
   "welcome": {
@@ -1129,7 +1170,15 @@
       "uploadFolder": "Wyślij folder",
       "download": "Pobierz",
       "delete": "Usuń",
-      "syncDirectories": "Synchronizuj katalogi"
+      "syncDirectories": "Synchronizuj katalogi",
+      "tree": "Drzewo katalogów",
+      "ancestors": "Foldery nadrzędne",
+      "follow": "Śledź",
+      "pathFailed": "Nie można otworzyć {{path}} · {{error}}",
+      "resetHeight": "Kliknij dwukrotnie, aby przywrócić wysokość panelu",
+      "raise": "Powiększ panel",
+      "restoreHeight": "Przywróć wysokość",
+      "hide": "Ukryj przeglądarkę plików"
     },
     "selected": "Zaznaczono: {{count}}",
     "loading": "Ładowanie…",
@@ -1191,6 +1240,7 @@
     "downloadDestination": "Pobierz do {{path}}",
     "workspace": {
       "connected": "Połączono",
+      "fullWidth": "Przeglądarka plików na pełną szerokość",
       "compareSync": "Porównaj / synchronizuj",
       "switchPane": "Wybierz panel plików"
     }
@@ -1532,6 +1582,10 @@
     "navigation": "Nawigacja: {{name}}",
     "viewOptions": "Opcje widoku",
     "compactRows": "Zwarte wiersze",
+    "transferCount": "{{count}}",
+    "filterLocal": "Filtruj lokalne pliki według nazwy",
+    "filterRemote": "Filtruj zdalne pliki według nazwy",
+    "switchFocus": "Zmień panel",
     "filterCurrentDirectory": "Filtruj bieżący katalog",
     "destination": "Cel",
     "selectAll": "Zaznacz wszystkie pliki",
@@ -1637,6 +1691,11 @@
     "openFile": "Otwórz plik",
     "showInFolder": "Pokaż w folderze",
     "show": "Pokaż",
+    "all": "Wszystkie",
+    "onlyCurrent": "Tylko bieżące połączenie",
+    "removeFile": "Usuń {{name}} z kolejki",
+    "uploading": "Wysyłanie",
+    "downloading": "Pobieranie",
     "allConnections": "Wszystkie połączenia",
     "currentConnection": "Bieżące połączenie",
     "fileProgress": "Postęp przesyłania: {{name}}",

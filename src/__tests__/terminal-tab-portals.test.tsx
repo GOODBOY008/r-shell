@@ -148,6 +148,28 @@ describe('TerminalTabPortalProvider', () => {
 
   afterEach(() => { cleanup(); localStorage.clear(); });
 
+  it('attaches only the selected file session’s controls when switching between two transfers', () => {
+    mockState.groups['1'].tabs = [tabA, tabB].map((tab, index) => ({
+      ...tab, tabType: 'file-browser', protocol: 'FTP', fileEndpoint: { port: 2100 + index, ftps: !!index },
+    }));
+    const hosts = (tabId: string) => <TerminalTabPortalProvider>
+      <header data-testid="actions"><TerminalTabPortalHost tabId={tabId} isActive slot="file-actions" /></header>
+      <TerminalTabPortalHost tabId={tabA.id} isActive={tabId === tabA.id} />
+      <TerminalTabPortalHost tabId={tabB.id} isActive={tabId === tabB.id} />
+    </TerminalTabPortalProvider>;
+    const view = render(hosts(tabA.id));
+    const [first, second] = lifecycle.fileBrowserProps.mock.calls.map(args => args[0]);
+    const bar = screen.getByTestId('actions');
+    expect(bar.contains(first.actionsHost)).toBe(true);
+    expect(second.actionsHost.isConnected).toBe(false);
+    expect(second).toMatchObject({ protocol: 'FTPS', port: 2101 });
+    mockState.groups['1'].activeTabId = tabB.id;
+    view.rerender(hosts(tabB.id));
+    expect(first.actionsHost.isConnected).toBe(false);
+    expect(bar.contains(second.actionsHost)).toBe(true);
+    expect(bar.querySelectorAll('[data-file-actions]')).toHaveLength(1);
+  });
+
   it('activates file commands only in the focused split group', () => {
     mockState = splitGroupState();
     mockState.groups['1'].tabs = [{ ...tabB, tabType: 'file-browser' }];

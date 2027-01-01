@@ -86,6 +86,41 @@ describe('SettingsModal default values', () => {
     expect(readLocalShellPath()).toBeUndefined();
   });
 
+  it('previews the app, terminal and editor independently and cancels appearance drafts', async () => {
+    document.documentElement.classList.remove('dark');
+    render(<SettingsModal open onOpenChange={vi.fn()} />);
+    section('Interface');
+    expect(screen.getAllByRole('radio')).toHaveLength(13);
+    expect(screen.getByText('VS Code Light')).toBeTruthy();
+    fireEvent.click(screen.getByRole('radio', { name: 'Dark' }));
+    expect(document.documentElement.classList.contains('dark')).toBe(true);
+    fireEvent.click(screen.getByRole('radio', { name: 'Tokyo Night' }));
+    expect(screen.getAllByText('Tokyo Night')).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Light' }));
+    expect(screen.getByRole('button', { name: 'Light' }).getAttribute('aria-pressed')).toBe('true');
+    section('Editor');
+    selectValue('Theme', 'Light');
+    section('Terminal');
+    selectValue('Color Theme', 'Tokyo Night');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(document.documentElement.classList.contains('dark')).toBe(false);
+    expect(localStorage.getItem('terminalAppearance')).toBeNull();
+    expect(localStorage.getItem('rshell-editor-config')).toBeNull();
+  });
+
+  it('saves the chosen terminal palette separately from the effective light variant', () => {
+    render(<SettingsModal open onOpenChange={vi.fn()} />);
+    section('Interface');
+    fireEvent.click(screen.getByRole('radio', { name: 'Light' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Solarized Dark' }));
+    expect(screen.getAllByText('Solarized Light')).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Light' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
+    expect(JSON.parse(localStorage.getItem('terminalAppearance')!).theme).toBe('solarized-dark');
+    expect(JSON.parse(localStorage.getItem('rshell-editor-config')!).theme).toBe('light');
+    expect(JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY)!).theme).toBe('light');
+  });
+
   it('shows defaults in every settings section with real Select components', () => {
     render(<SettingsModal open onOpenChange={vi.fn()} />);
     selectValue('Font Family', 'Menlo');
@@ -102,7 +137,7 @@ describe('SettingsModal default values', () => {
     section('Security');
     expect(screen.getByRole('switch', { name: 'Host Key Verification' }).getAttribute('aria-checked')).toBe('true');
     section('Interface');
-    selectValue('Application Theme', 'Auto (System)');
+    expect(screen.getByRole('radio', { name: 'Auto (System)' })).toHaveProperty('checked', true);
     selectValue('Connection list font size', '14 px');
     selectValue('Language', 'Auto (System)');
     section('Keyboard');
@@ -178,7 +213,7 @@ describe('SettingsModal default values', () => {
       section('Connection');
       selectValue('Default Protocol', 'SSH');
       section('Interface');
-      selectValue('Application Theme', 'Auto (System)');
+      expect(screen.getByRole('radio', { name: 'Auto (System)' })).toHaveProperty('checked', true);
       fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
       expect(JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY)!)).toMatchObject(DEFAULT_SETTINGS);
     },
@@ -229,7 +264,7 @@ describe('SettingsModal default values', () => {
     selectValue('Default Protocol', 'Telnet');
     expect(screen.getByRole('switch', { name: 'Auto Reconnect' }).getAttribute('aria-checked')).toBe('false');
     section('Interface');
-    selectValue('Application Theme', 'Dark');
+    expect(screen.getByRole('radio', { name: 'Dark' })).toHaveProperty('checked', true);
     selectValue('Language', 'English');
     fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
     expect(JSON.parse(localStorage.getItem(APP_SETTINGS_STORAGE_KEY)!)).toMatchObject({ defaultProtocol: 'Telnet', theme: 'dark', autoReconnect: false });

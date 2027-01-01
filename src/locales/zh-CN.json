@@ -1,4 +1,40 @@
 {
+  "nightShift": {
+    "folder": "所属分组",
+    "authDetails": "配置认证",
+    "authPassword": "手动输入或使用共享凭据",
+    "authKey": "私钥文件或托管密钥",
+    "authAgent": "OpenSSH 配置与代理",
+    "authPrompt": "按服务器提示输入动态口令",
+    "authGuest": "无需账号",
+    "defaultBinding": "默认",
+    "moreFiles": "显示更多文件",
+    "allHosts": "全部",
+    "current": "当前",
+    "openAction": "操作",
+    "recentFirst": "按最近使用时间排序",
+    "workspaceOpenHint": "选中工作区后按 Enter 打开",
+    "nextSample": "下次采集 {{seconds}} 秒",
+    "tasks": "{{done}} / {{total}} 已完成",
+    "jsonPath": "JSON 字段路径",
+    "mappingHelp": "字段映射说明",
+    "retainedRemote": "仅远端存在 · 保留 ({{total}})",
+    "retainedLocal": "仅本地存在 · 保留 ({{total}})",
+    "noSyncActions": "当前方向无需同步",
+    "closePane": "关闭空分屏"
+  },
+  "workbench": {
+    "filesOnly": "仅文件已连接",
+    "allColumns": "显示所有列",
+    "pasteSkipped": "共 {{total}} 项，跳过 {{failed}} 项。{{name}} — {{reason}}",
+    "unfavorite": "取消收藏",
+    "nameTaken": "当前目录中已有同名项目。",
+    "quick": "查找已保存的主机或输入 ssh user@host[:port]",
+    "favorites": "收藏",
+    "tags": "全部标签",
+    "input": "当前输入",
+    "saveOnly": "仅保存"
+  },
   "sshLoginPolicy": {
     "label": "自动登录",
     "default": "跟随默认（{{policy}}）",
@@ -833,6 +869,11 @@
         "reserved": "{{chord}} 保留给系统或文本编辑。",
         "invalid": "请使用修饰键加按键，或功能键（F1–F24）。"
       }
+    },
+    "appearance": {
+      "mapping": "浅色界面会将 VS Code Dark 和 Solarized Dark 自动切换为对应的浅色版。",
+      "independent": "终端配色和编辑器主题可以分别设置。",
+      "preview": "实时预览"
     }
   },
   "welcome": {
@@ -1103,7 +1144,15 @@
       "uploadFolder": "上传文件夹",
       "download": "下载",
       "delete": "删除",
-      "syncDirectories": "同步目录"
+      "syncDirectories": "同步目录",
+      "tree": "目录树",
+      "ancestors": "上级目录列表",
+      "follow": "跟随终端",
+      "pathFailed": "无法打开 {{path}} · {{error}}",
+      "resetHeight": "双击恢复文件区默认高度",
+      "raise": "加高文件区",
+      "restoreHeight": "还原高度",
+      "hide": "隐藏文件浏览器"
     },
     "selected": "已选择 {{count}} 项",
     "loading": "加载中…",
@@ -1165,6 +1214,7 @@
     "downloadDestination": "下载到 {{path}}",
     "workspace": {
       "connected": "已连接",
+      "fullWidth": "双栏文件全宽显示",
       "compareSync": "比较 / 同步",
       "switchPane": "选择文件面板"
     }
@@ -1413,7 +1463,7 @@
     "itemsSelected_other": "已选择 {{count}} 项",
     "panel": {
       "local": "本地",
-      "remote": "远程"
+      "remote": "远端"
     },
     "toolbar": {
       "goUp": "上一级",
@@ -1429,9 +1479,9 @@
       "emptyDirectory": "空目录"
     },
     "column": {
-      "name": "名称",
+      "name": "文件名",
       "size": "大小",
-      "modified": "修改时间",
+      "modified": "修改日期",
       "permissions": "权限"
     },
     "contextMenu": {
@@ -1482,6 +1532,10 @@
     "navigation": "{{name}}导航",
     "viewOptions": "显示选项",
     "compactRows": "紧凑行高",
+    "transferCount": "{{count}} 项",
+    "filterLocal": "筛选本地文件名",
+    "filterRemote": "筛选远端文件名",
+    "switchFocus": "切换焦点",
     "filterCurrentDirectory": "筛选当前目录",
     "destination": "目标",
     "selectAll": "选择所有文件",
@@ -1558,7 +1612,7 @@
     "title": "传输队列",
     "empty": "暂无活动传输",
     "clearAll": "清除全部",
-    "clearCompleted": "清除已完成",
+    "clearCompleted": "清空已完成",
     "retry": "重试",
     "cancel": "取消",
     "retryAll": "全部重试",
@@ -1574,13 +1628,18 @@
     "queued": "已排队",
     "paused": "已暂停",
     "transfers": "传输",
-    "active": "{{count}} 个活跃",
+    "active": "{{count}} 进行中",
     "done": "{{count}} 个完成",
     "noTransfers": "暂无传输",
     "clear": "清除",
     "openFile": "打开文件",
     "showInFolder": "在文件夹中显示",
     "show": "显示",
+    "all": "全部",
+    "onlyCurrent": "仅当前连接",
+    "removeFile": "从队列移除 {{name}}",
+    "uploading": "上传中",
+    "downloading": "下载中",
     "allConnections": "所有连接",
     "currentConnection": "当前连接",
     "fileProgress": "{{name}} 的传输进度",

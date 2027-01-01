@@ -32,16 +32,7 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const toggleZenMode = useCallback(() => {
-    setLayout(prev => {
-      const newZenMode = !prev.zenMode;
-      return {
-        ...prev,
-        zenMode: newZenMode,
-        leftSidebarVisible: !newZenMode && prev.leftSidebarSize > 0,
-        rightSidebarVisible: !newZenMode && prev.rightSidebarSize > 0,
-        bottomPanelVisible: !newZenMode && prev.bottomPanelSize > 0,
-      };
-    });
+    setLayout(prev => LayoutManager.toggleZen(prev));
   }, []);
 
   const setLeftSidebarSize = useCallback((size: number) => {
@@ -57,9 +48,10 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const applyPreset = useCallback((presetName: string) => {
-    const newLayout = LayoutManager.applyPreset(presetName);
+    const newLayout = LayoutManager.applyPreset(presetName, layout);
     setLayout(newLayout);
-  }, []);
+    return newLayout;
+  }, [layout]);
 
   const resetLayout = useCallback(() => {
     const newLayout = LayoutManager.resetLayout();

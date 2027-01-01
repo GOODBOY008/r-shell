@@ -1,0 +1,39 @@
+.editor-directory {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  font: 12px/18px var(--font-mono);
+  color: var(--muted-foreground);
+}
+.editor-directory-heading, .editor-directory button, .editor-directory footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 9px;
+  min-width: 0;
+}
+.editor-directory-heading { height: 36px; color: var(--foreground); border-bottom: 1px solid var(--border); }
+.editor-directory-heading bdi, .editor-directory-files button > span { flex: 1; }
+.editor-directory-heading > span, .editor-directory-files i { flex: none; width: 6px; height: 6px; border-radius: 50%; }
+.editor-directory button { border-radius: 3px; cursor: pointer; text-align: start; }
+.editor-directory-heading button { padding: 4px; }
+.editor-directory button:hover:enabled { background: var(--muted); color: var(--foreground); }
+.editor-directory button:focus-visible { outline: 1px solid var(--primary); outline-offset: -1px; }
+.editor-directory button:disabled { opacity: .6; }
+.editor-directory svg { flex: none; width: 14px; height: 14px; }
+.editor-directory .lucide-folder, .editor-directory .lucide-folder-open { color: var(--chart-2); }
+.editor-directory-files { min-height: 0; flex: 1; padding: 0 6px 8px; overflow: auto; }
+.editor-directory-files > button { width: 100%; padding-inline-start: 18px; border-inline-start: 2px solid transparent; }
+.editor-directory-files > button[aria-current] {
+  color: var(--primary);
+  border-color: currentColor;
+  background: color-mix(in srgb, var(--primary) 10%, transparent);
+}
+.editor-directory-files i { background: var(--primary); }
+.editor-directory .editor-directory-path { color: var(--foreground); min-height: 34px; }
+.editor-directory-path span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+.editor-directory p { padding: 8px; font-family: var(--font-sans); overflow-wrap: anywhere; }
+.editor-directory [role=alert] { color: var(--destructive); max-height: 40%; overflow: auto; }
+.editor-directory footer { border-top: 1px solid var(--border); font-size: 11px; }

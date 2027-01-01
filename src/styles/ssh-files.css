@@ -1,0 +1,190 @@
+.file-panel-resizer::after {
+  content: "";
+  width: 32px;
+  height: 2px;
+  background: var(--input);
+  border-radius: 2px;
+  pointer-events: none;
+}
+.ssh-files {
+  container: ssh-files / inline-size;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.ssh-file-tools,
+.ssh-file-status {
+  display: flex;
+  flex: none;
+  align-items: center;
+  position: relative;
+  color: var(--muted-foreground);
+  background: var(--sidebar);
+  white-space: nowrap;
+}
+.ssh-file-tools {
+  gap: 2px;
+  height: 36px;
+  padding: 0 6px;
+  border-block: 1px solid var(--border);
+}
+.ssh-file-status {
+  height: 24px;
+  padding: 0 8px;
+  gap: 6px;
+  font-size: 11px;
+  border-top: 1px solid var(--border);
+}
+.ssh-file-tools > button,
+.ssh-file-status > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 4px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  height: 26px;
+  min-width: 24px;
+  padding: 0 4px;
+}
+.ssh-file-status > button { height: 20px; min-width: 20px; padding: 0 2px; }
+.ssh-file-tools > button > svg,
+.ssh-file-status > button > svg { width: 14px; height: 14px; }
+.ssh-file-tools > button:disabled { opacity: .42; }
+.ssh-file-tools > button:enabled:hover,
+.ssh-file-status > button:hover { color: var(--foreground); background: var(--muted); border-color: var(--border); }
+.ssh-file-tools > button[aria-pressed="true"],
+.ssh-file-tools .ssh-raise:hover,
+.ssh-host-chip {
+  color: var(--primary);
+  background: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--primary) 24%, transparent);
+}
+.ssh-host-chip {
+  max-width: 136px;
+  min-width: 36px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 2px 5px;
+  font: 11px/16px var(--font-mono);
+  border-radius: 3px;
+}
+.ssh-path,
+.ssh-filter {
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--input);
+  background: var(--canvas);
+  color: var(--foreground);
+  height: 26px;
+  min-width: 0;
+  border-radius: 4px;
+}
+.ssh-path { flex: 1 1 150px; font: 12px/18px var(--font-mono); margin-inline: 2px; cursor: text; }
+.ssh-path:focus-within, .ssh-filter:focus-within { border-color: var(--primary); }
+.ssh-filter { gap: 5px; padding: 0 6px; width: clamp(88px, 13cqw, 156px); }
+.ssh-tool-label { display: none; }
+.ssh-files [data-file-list-scroll] { scroll-padding-top: 26px; }
+.ssh-files [data-file-list-header] { background: var(--sidebar); }
+.ssh-files [data-file-list-header] button { font-size: 11px; }
+.ssh-files [data-file-path] {
+  font: 12px/18px var(--font-mono);
+  min-height: 27px;
+  border-bottom: 1px solid var(--line);
+  outline-offset: -2px;
+}
+.ssh-files [data-file-path][data-selected="true"] {
+  color: var(--foreground);
+  background: var(--accent);
+  box-shadow: inset 2px 0 var(--primary);
+}
+.ssh-files [data-file-path] svg { width: 14px; height: 14px; flex: none; }
+/* A zero-width, hidden CJK action otherwise wraps and doubles the row height. */
+.ssh-files .ssh-open-action {
+  max-width: 48%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ssh-files [data-file-path]:not(:hover, :focus-within, [data-selected="true"]) .ssh-open-action {
+  opacity: 0;
+  /* A hidden shortcut must not steal width or clicks from the name. */
+  width: 0;
+  margin-inline: 0;
+  padding-inline: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+/* Base tree density on the resizable pane, independently of the terminal width. */
+.ssh-files #ssh-dir-tree { container: ssh-tree / inline-size; }
+@container ssh-tree (max-width: 160px) {
+  .ssh-files [role="tree"] { padding-inline: 2px; }
+  .ssh-files [role="tree"] > [role="none"] { min-width: 96px; }
+  .ssh-files [role="treeitem"] button:has(.lucide-folder) { padding-inline-end: 2px; }
+  .ssh-files [role="treeitem"] .lucide-folder { display: none; }
+}
+@container ssh-files (min-width: 960px) {
+  .ssh-tool-label { display: inline-block; max-width: 86px; overflow: hidden; text-overflow: ellipsis; }
+  .ssh-file-tools > button:has(.ssh-tool-label) { background: var(--muted); border-color: var(--border); padding-inline: 6px; }
+}
+@container ssh-files (max-width: 590px) {
+  .ssh-host-chip { display: none; }
+  .ssh-file-tools .ssh-secondary-tool { display: none; }
+}
+@container ssh-files (max-width: 400px) {
+  .ssh-file-tools { gap: 0; padding: 0 2px; }
+  .ssh-file-tools > button { min-width: 22px; padding-inline: 2px; }
+  .ssh-file-tools .ssh-path { min-width: 80px; }
+  .ssh-file-status { gap: 2px; padding: 0 4px; }
+}
+@container ssh-files (max-width: 379px) {
+  .ssh-file-tools {
+    display: grid;
+    height: 60px;
+    grid-template-columns: repeat(4, 22px) minmax(0, 1fr) repeat(3, 22px);
+    grid-template-rows: 1fr 1fr;
+  }
+  .ssh-file-tools .ssh-path { grid-column: 5 / -1; min-width: 0; }
+  .ssh-file-tools .ssh-filter { grid-column: 2 / 6; width: auto; margin-inline: 2px; gap: 3px; padding: 0 4px; }
+}
+@container ssh-files (max-width: 201px) {
+  .ssh-file-tools { grid-template-columns: repeat(4, 19px) minmax(0, 1fr) repeat(3, 19px); }
+  .ssh-file-tools > button { min-width: 19px; padding-inline: 1px; }
+  .ssh-file-tools .ssh-filter > svg { display: none; }
+}
+
+/* Keep day-to-day controls labelled at the default desktop split. */
+@container ssh-files (min-width: 790px) and (max-width: 959px) {
+  .ssh-tool-label { display: inline-block; max-width: 78px; overflow: hidden; text-overflow: ellipsis; font-size: 11px; }
+  .ssh-file-tools > button:has(.ssh-tool-label) { background: var(--muted); border-color: var(--border); }
+  .ssh-host-chip { max-width: 92px; }
+  .ssh-file-tools .ssh-secondary-tool:has(.lucide-folder-up) { display: none; }
+}
+@container ssh-files (min-width: 380px) and (max-width: 715px) {
+  .ssh-filter { width: clamp(78px, 16cqw, 122px); }
+  .ssh-host-chip { max-width: 76px; }
+}
+.ssh-file-tools .ssh-raise { border-color: color-mix(in srgb, var(--primary) 55%, transparent); color: var(--primary); }
+.ssh-file-tools > button[data-state=on] { color: var(--primary); border-color: var(--primary); background: var(--accent); }
+
+/* Radix mounts the file menu outside the SSH pane. Keep room for key hints
+   without forcing long translations past the available window edge. */
+.ssh-file-menu {
+  width: max-content;
+  min-width: min(224px, 100vw - 16px);
+  max-width: min(360px, 100vw - 16px);
+  padding: 4px;
+  border-radius: 5px;
+}
+.ssh-file-menu [role=menuitem] {
+  min-height: 28px;
+  padding: 5px 8px;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.ssh-file-menu [role=menuitem] > svg { width: 14px; height: 14px; margin: 0; }
+.ssh-file-menu [data-slot=context-menu-shortcut] { padding-inline-start: 12px; }

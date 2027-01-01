@@ -13,11 +13,13 @@ import { MonitorEditDialog } from './monitor-edit-dialog';
 import { MonitorDockerDialog } from './monitor-docker-dialog';
 import { addDockerMonitorModules } from '@/lib/monitor-docker';
 import { Button } from './ui/button';
+import '@/styles/monitor-layout.css';
 import { ScrollArea } from './ui/scroll-area';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from './ui/dropdown-menu';
 
 interface SystemMonitorProps {
   connectionId?: string;
+  connectionName?: string;
   savedConnectionId?: string;
   protocol?: string;
   connectionStatus?: 'connected' | 'connecting' | 'disconnected' | 'pending';
@@ -26,7 +28,7 @@ interface SystemMonitorProps {
   visible?: boolean;
   onColumnsChange?: (columns: MonitorColumns) => void;
 }
-const TOOLBAR_BUTTON_CLASS = 'h-auto min-h-7 max-w-full whitespace-normal px-2 py-1 text-xs';
+const TOOLBAR_BUTTON_CLASS = 'h-auto min-h-6 max-w-full whitespace-normal border-border bg-muted px-1.5 py-1 text-[11px] leading-3.5';
 
 const TITLES = {
   overview: 'systemMonitor.systemOverview', gpu: 'systemMonitor.gpuMonitor', processes: 'systemMonitor.runningProcesses',
@@ -38,13 +40,6 @@ const COLUMN_OPTIONS = [
   { value: 2, label: 'monitor.twoColumns', icon: Columns2 },
   { value: 3, label: 'monitor.threeColumns', icon: Columns3 },
 ] as const;
-// Each column keeps at least 260px, with a 16px gap; respond to the panel, not the window.
-const GRID_COLUMNS = {
-  1: '',
-  2: '@min-[536px]/monitor:grid-cols-2',
-  3: '@min-[536px]/monitor:grid-cols-2 @min-[812px]/monitor:grid-cols-3',
-};
-
 function subscribeToMonitorConfig(changed: () => void) {
   const storage = (event: StorageEvent) => {
     if (!event.key || event.key === MONITOR_STORAGE_KEY) changed();
@@ -62,7 +57,7 @@ export const SystemMonitor = memo(function SystemMonitor(props: SystemMonitorPro
   return <MonitorDashboard key={props.connectionId ?? 'none'} {...props} />;
 });
 function MonitorDashboard({
-  connectionId, savedConnectionId, protocol = 'SSH', connectionStatus = 'connected',
+  connectionId, connectionName, savedConnectionId, protocol = 'SSH', connectionStatus = 'connected',
   active = true, visible = true, onColumnsChange,
 }: SystemMonitorProps) {
   const { t } = useTranslation();
@@ -132,15 +127,15 @@ function MonitorDashboard({
       {action === 'add' && <DropdownMenuItem onSelect={() => setDockerDialog(true)}>{t('monitor.docker.title')}</DropdownMenuItem>}
     </DropdownMenuContent>
   </DropdownMenu>;
-  return <div className="@container/monitor h-full min-h-0 min-w-0 flex flex-col">
+  return <div className="monitor-panel @container/monitor h-full min-h-0 min-w-0 flex flex-col">
     <Activity mode={viewMode}>
-      <div className="shrink-0 mb-2 space-y-1">
+      <div className="monitor-tools shrink-0 mb-1.5 border-b pb-1.5 space-y-1">
         <div className="flex flex-wrap items-center justify-between gap-1">
-          <span className="text-[11px] text-muted-foreground" role="status">{scopeLabel}</span>
+          <span className="monitor-scope truncate text-[11px]" title={scopeLabel} role="status">{scopeLabel}</span>
           <div className="flex min-w-0 flex-wrap gap-1">
             {scopeMenu('add')}
             {!editing && scopeMenu('layout')}
-            {editing && <Button variant="outline" size="sm" className={TOOLBAR_BUTTON_CLASS} onClick={() => { clearDrag(); setEditing(false); setEditScope(null); }}>{t('monitor.done')}</Button>}
+            {editing && <Button size="sm" className={TOOLBAR_BUTTON_CLASS} onClick={() => { clearDrag(); setEditing(false); setEditScope(null); }}>{t('monitor.done')}</Button>}
           </div>
         </div>
         {editing && <div role="group" aria-label={t('monitor.layoutColumns')} className="flex items-center gap-1 flex-wrap">
@@ -156,11 +151,11 @@ function MonitorDashboard({
     </Activity>
     <ScrollArea className="flex-1 min-h-0 min-w-0 [&_[data-radix-scroll-area-viewport]>div]:!block">
       <BuiltinMonitorModules connectionId={connectionId} active={canCollect} visible={visible} enabled={enabled} emptyMessage={emptyMessage}>
-        {builtins => <div data-monitor-columns={config.columns} className={`grid grid-cols-1 items-start gap-4 tabular-nums ${GRID_COLUMNS[config.columns]}`}>
+        {builtins => <div data-monitor-columns={config.columns} className="monitor-columns tabular-nums">
           {/* A layer per card prevents stale text in WKWebView after moving grid items. */}
           {config.modules.map((module, index) => <div key={module.id} data-monitor-id={module.id} hidden={!module.enabled && !editing}
             className={`min-w-0 transform-gpu ${dropTarget === module.id ? 'rounded-md outline-2 outline-primary -outline-offset-2' : ''}`}>
-            {editing && <div className="flex items-center gap-0.5 rounded-md border bg-muted/40 mb-1 px-1 py-0.5">
+            {editing && <div className="monitor-module-tools flex items-center gap-0.5 border mb-1 px-1 py-0.5">
               <button type="button" aria-label={t('monitor.dragModule', { name: title(module) })} className="cursor-grab touch-none select-none p-1 rounded focus-visible:ring-2 focus-visible:ring-ring"
                 onPointerDown={event => {
                   if (event.button !== 0) return;
@@ -215,7 +210,8 @@ function MonitorDashboard({
             setEditing(false);
           }
         }} />}
-      {editor && <MonitorEditDialog key={editor.id} initial={editor} connectionId={connectionId} active={canCollect && visible} scopeLabel={scopeLabel}
+      {editor && <MonitorEditDialog key={editor.id} initial={editor} creating={!config.modules.some(item => item.id === editor.id)}
+        connectionId={connectionId} active={canCollect && visible} scopeLabel={scopeLabel} connectionName={connectionName}
         onClose={() => { setEditor(undefined); if (!editing) setEditScope(null); }}
         onSave={module => { const exists = config.modules.some(item => item.id === module.id); if (persist({ ...config, modules: exists ? config.modules.map(item => item.id === module.id ? module : item) : [...config.modules, module] })) { setEditor(undefined); if (!editing) setEditScope(null); } }} />}
     </Activity>

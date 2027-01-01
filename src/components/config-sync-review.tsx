@@ -7,7 +7,7 @@ import { Button } from './ui/button';
 import { closeSyncReview, commitSync, discardSyncPreview, getSyncView, openSyncReview, prepareSync, startConfigSync, subscribeSync } from '@/lib/config-sync/controller';
 import { notify } from '@/lib/notifications';
 import { parseWebUrl } from '@/lib/web-connection';
-import type { SyncChoices, SyncConflict } from '@/lib/config-sync/types';
+import type { SyncChoices, SyncConflict, SyncPreview } from '@/lib/config-sync/types';
 
 // A relationship conflict can contain several nested connections. Keep paths
 // distinguishable without rendering potentially private queries or fragments.
@@ -50,6 +50,49 @@ function ConflictRow({ conflict, choice, onChange, disabled }: { conflict: SyncC
   </fieldset>;
 }
 
+// Both the settings sidebar and the confirmation dialog use the same public
+// labels. Keep record payloads, URLs and authentication values out of the list.
+export function SyncChangeList({ preview }: { preview: SyncPreview }) {
+  const { t, i18n } = useTranslation();
+  const translate = t as unknown as (key: string) => string;
+  const groups = new Map<string, SyncPreview['changes']>();
+  for (const change of preview.changes) {
+    const prefix = change.key.split('/')[0];
+    const entries = groups.get(prefix) ?? [];
+    entries.push(change);
+    groups.set(prefix, entries);
+  }
+  return (
+    <div className="sync-changes">
+      <p>{t('cloudSync.changes', { count: preview.changes.length })}</p>
+      {Array.from(groups, ([prefix, changes]) => {
+        const group = translate(`cloudSync.groups.${prefix}`);
+        return (
+          <section key={prefix}>
+            <h3>{group} ({changes.length})</h3>
+            <ul>
+              {changes.map(({ key, name, action, target }) => {
+                const data = preview.snapshot.records[key];
+                const displayName = data && typeof data === 'object' && 'name' in data && typeof data.name === 'string' ? data.name : '';
+                const fieldKey = `cloudSync.fields.${key.split('/')[1]}`;
+                const fingerprint = ['managedKeys', 'keyPassphrases'].includes(prefix) ? key.slice(prefix.length + 1) : '';
+                const label = fingerprint ? [name, fingerprint].filter(Boolean).join(' · ')
+                  : displayName || name || (i18n.exists(fieldKey) ? translate(fieldKey) : group);
+                return (
+                  <li key={target + ':' + key}>
+                    <span>{label}</span>
+                    <span data-action={action}>{translate(`cloudSync.actions.${action}`)} · {translate(`cloudSync.${target}`)}</span>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
 export function ConfigSyncRuntime() {
   const { t, i18n } = useTranslation();
   const state = useSyncExternalStore(subscribeSync, getSyncView, getSyncView);
@@ -82,19 +125,7 @@ export function ConfigSyncRuntime() {
       <div className="min-h-0 flex-1 overflow-y-auto space-y-4">
         {preview && <>
           {preview.upgradeRequired && <p className="text-sm font-medium">{t('cloudSync.formatUpgrade')}</p>}
-          <p className="text-sm">{t('cloudSync.changes', { count: preview.changes.length })}</p>
-          {!!preview.changes.length && <ul className="text-sm space-y-1">
-            {preview.changes.map(change => {
-              const data = preview.snapshot.records[change.key];
-              const name = data && typeof data === 'object' && 'name' in data && typeof data.name === 'string' ? data.name : '';
-              const prefix = change.key.split('/')[0];
-              const fieldKey = `cloudSync.fields.${change.key.split('/')[1]}`;
-              const fingerprint = ['managedKeys', 'keyPassphrases'].includes(prefix) ? change.key.slice(prefix.length + 1) : '';
-              const keyLabel = fingerprint && [change.name, fingerprint].filter(Boolean).join(' · ');
-              const label = keyLabel || name || (i18n.exists(fieldKey) ? translate(fieldKey) : translate(`cloudSync.groups.${prefix}`));
-              return <li className="break-words" key={`${change.target}:${change.key}`}>{translate(`cloudSync.actions.${change.action}`)} · {label} · {translate(`cloudSync.${change.target}`)}</li>;
-            })}
-          </ul>}
+          <SyncChangeList preview={preview} />
           {preview.conflicts.map(conflict => <ConflictRow key={`${preview.planId}:${conflict.key}`} conflict={conflict} choice={choices[conflict.key]} disabled={state.busy}
             onChange={choice => {
               setConsent(undefined);

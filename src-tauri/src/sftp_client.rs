@@ -336,7 +336,10 @@ impl StandaloneSftpClient {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.session.is_some() && self.sftp.is_some()
+        self.session
+            .as_ref()
+            .is_some_and(|session| !session.is_closed())
+            && self.sftp.is_some()
     }
 
     pub async fn disconnect(&mut self) -> Result<()> {

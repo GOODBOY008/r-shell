@@ -99,6 +99,7 @@ export function readWorkspaces(): NamedWorkspace[] {
 export function saveWorkspaces(workspaces: NamedWorkspace[]) {
   if (!validWorkspaces(workspaces)) throw new Error('Invalid workspace');
   localStorage.setItem(WORKSPACES_KEY, JSON.stringify({ version: 1, workspaces }));
+  window.dispatchEvent(new Event(WORKSPACES_KEY));
 }
 
 export function workspaceTabs<T>(layout: WorkspaceLayout<T>): T[] {

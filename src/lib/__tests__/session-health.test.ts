@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   isSshTerminalTab,
   reconcileSessionHealth,
+  sessionStatusForDisplay,
   type HealthCheckedTab,
   type SessionHealth,
 } from '../session-health';
@@ -23,6 +24,18 @@ function health(overrides: Partial<SessionHealth> = {}): SessionHealth {
     ...overrides,
   };
 }
+
+describe('sessionStatusForDisplay', () => {
+  it('distinguishes a retained editor transport from its dropped terminal and other runtime IDs', () => {
+    const editor = { ...tab({ tabType: 'editor' }), editorConnectionId: 'prod-dup-1' };
+    const owner = { connectionId: 'prod-dup-1', status: 'disconnected' as const };
+    expect(sessionStatusForDisplay(editor, owner)).toBe('files-only');
+    expect(sessionStatusForDisplay(editor, { ...owner, connectionId: 'prod' })).toBe('disconnected');
+    expect(sessionStatusForDisplay({ ...editor, connectionStatus: 'disconnected' }, owner)).toBe('disconnected');
+    expect(sessionStatusForDisplay(editor, { ...owner, status: 'connecting' })).toBe('connecting');
+    expect(sessionStatusForDisplay(editor, { ...owner, status: 'connected' })).toBe('connected');
+  });
+});
 
 describe('isSshTerminalTab', () => {
   it('accepts terminal tabs including legacy ones without a tabType', () => {

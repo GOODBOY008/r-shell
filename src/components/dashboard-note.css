@@ -6,12 +6,12 @@
 .dashboard-note h2 { font-size: 1.25em; }
 .dashboard-note h3 { font-size: 1.1em; }
 .dashboard-note :is(p, ul, ol, blockquote, pre, table) { margin: 0.75em 0; }
-.dashboard-note :is(ul, ol) { padding-left: 1.5em; }
+.dashboard-note :is(ul, ol) { padding-inline-start: 1.5em; }
 .dashboard-note ul { list-style: disc; }
 .dashboard-note ol { list-style: decimal; }
 .dashboard-note li + li { margin-top: 0.25em; }
-.dashboard-note .contains-task-list { list-style: none; padding-left: 0.25em; }
-.dashboard-note input[type=checkbox] { margin-right: 0.5em; accent-color: var(--primary); }
+.dashboard-note .contains-task-list { list-style: none; padding-inline-start: 0.25em; }
+.dashboard-note input[type=checkbox] { margin-inline-end: 0.5em; accent-color: var(--primary); }
 .dashboard-note a { color: var(--primary); text-decoration: underline; text-underline-offset: 3px; }
 .dashboard-note a:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; border-radius: 2px; }
 .dashboard-note blockquote { border-left: 3px solid var(--border); padding-left: 1em; color: var(--muted-foreground); }
@@ -23,3 +23,7 @@
 .dashboard-note th { background: var(--muted); font-weight: 600; }
 .dashboard-note hr { border-color: var(--border); margin: 1em 0; }
 .dashboard-note img { max-width: 100%; height: auto; border-radius: 6px; }
+.dashboard-note .dashboard-tasks { color: var(--primary); font-size: 11px; font-weight: 600; }
+.dashboard-note li[data-complete=true]:not(:has(ul,ol)) { color: var(--muted-foreground); text-decoration: line-through; }
+.dashboard-note li[data-complete] input { cursor: pointer; width: 15px; height: 15px; vertical-align: middle; }
+.dashboard-note input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
