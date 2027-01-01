@@ -5,6 +5,7 @@ import { describe, it, expect } from "vitest";
 import {
   matchesExcludePattern,
   compareDirectories,
+  compareDirectoryPreview,
   toggleSyncEntry,
   computeSyncSummary,
   DEFAULT_SYNC_CONFIG,
@@ -66,6 +67,21 @@ describe("compareDirectories", () => {
     size: 0,
     modified: null,
     file_type: "Directory" as const,
+  });
+
+  it("keeps destination-only paths out of the executable plan and applies exclusions on both sides", () => {
+    const local = [mkFile("local.txt", 1), mkFile("shared.txt", 2)];
+    const remote = [mkFile("remote.txt", 3), mkFile("shared.txt", 2), mkFile("extra.log", 4)];
+    const config = { ...baseConfig, excludePatterns: ["*.log"] };
+    const upload = compareDirectoryPreview(local, remote, "site", config);
+    expect(upload.retained).toEqual(["site/remote.txt"]);
+    expect(upload.entries.map(entry => entry.action)).toEqual(["upload", "skip"]);
+    const download = compareDirectoryPreview(local, remote, "site", { ...config, direction: "remote-to-local" });
+    expect(download.retained).toEqual(["site/local.txt"]);
+    expect(download.entries.map(entry => entry.action)).toEqual(["download", "skip"]);
+    const deletion = compareDirectoryPreview(local, remote, "", { ...config, deleteOrphaned: true });
+    expect(deletion.retained).toEqual([]);
+    expect(deletion.entries.at(-1)).toMatchObject({ action: "delete-remote", checked: false });
   });
 
   it("detects files only in local → upload", () => {

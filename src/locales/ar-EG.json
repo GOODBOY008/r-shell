@@ -17,7 +17,11 @@
     "nextSample": "القياس التالي خلال {{seconds}} ث",
     "tasks": "اكتملت {{done}} من {{total}}",
     "jsonPath": "مسار JSON",
-    "mappingHelp": "مساعدة تعيين الحقول"
+    "mappingHelp": "مساعدة تعيين الحقول",
+    "retainedRemote": "على الخادم فقط · محفوظة ({{total}})",
+    "retainedLocal": "على هذا الجهاز فقط · محفوظة ({{total}})",
+    "noSyncActions": "لا توجد تغييرات للمزامنة في هذا الاتجاه",
+    "closePane": "إغلاق اللوحة الفارغة"
   },
   "workbench": {
     "filesOnly": "اتصال الملفات فقط",

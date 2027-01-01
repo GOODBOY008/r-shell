@@ -17,7 +17,11 @@
     "nextSample": "Próxima coleta em {{seconds}} s",
     "tasks": "{{done}} / {{total}} concluídas",
     "jsonPath": "Caminho JSON",
-    "mappingHelp": "Ajuda sobre mapeamento de campos"
+    "mappingHelp": "Ajuda sobre mapeamento de campos",
+    "retainedRemote": "Somente no remoto · mantidos ({{total}})",
+    "retainedLocal": "Somente no dispositivo · mantidos ({{total}})",
+    "noSyncActions": "Nenhuma alteração necessária nesta direção",
+    "closePane": "Fechar painel vazio"
   },
   "workbench": {
     "filesOnly": "Só arquivos conectados",

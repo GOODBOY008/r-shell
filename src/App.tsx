@@ -2398,7 +2398,7 @@ function AppContent() {
   const hideExtraPanels = editorMode || activeSshTab?.connectionStatus === 'pending' || activeSshTab?.terminalOnly || activeTab?.tabType === 'local-terminal' || isFileBrowserTab || isDesktopTab || activeTab?.tabType === 'dashboard'
     || isStreamProtocol(activeConnection?.protocol) || activeConnection?.protocol === 'SFTP' || activeConnection?.protocol === 'FTP';
   const showFilePanel = layout.bottomPanelVisible && !hideExtraPanels && !!activeConnection;
-  const showRightSidebar = layout.rightSidebarVisible && hasAnyTabs && !hideExtraPanels;
+  const showRightSidebar = layout.rightSidebarVisible && hasAnyTabs && !!activeConnection && !hideExtraPanels;
 
   return (
     <div

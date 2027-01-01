@@ -17,7 +17,11 @@
     "nextSample": "下次采集 {{seconds}} 秒",
     "tasks": "{{done}} / {{total}} 已完成",
     "jsonPath": "JSON 字段路径",
-    "mappingHelp": "字段映射说明"
+    "mappingHelp": "字段映射说明",
+    "retainedRemote": "仅远端存在 · 保留 ({{total}})",
+    "retainedLocal": "仅本地存在 · 保留 ({{total}})",
+    "noSyncActions": "当前方向无需同步",
+    "closePane": "关闭空分屏"
   },
   "workbench": {
     "filesOnly": "仅文件已连接",

@@ -163,6 +163,17 @@ export function compareDirectories(
   relativePrefixPath: string,
   config: SyncConfig,
 ): SyncEntry[] {
+  return compareDirectoryPreview(localEntries, remoteEntries, relativePrefixPath, config).entries;
+}
+
+/** Destination-only paths are informational. They must never enter the
+ * executable plan or become actionable through Select all. */
+export function compareDirectoryPreview(
+  localEntries: SyncListingEntry[],
+  remoteEntries: SyncListingEntry[],
+  relativePrefixPath: string,
+  config: SyncConfig,
+): { entries: SyncEntry[]; retained: string[] } {
   function index(entries: SyncListingEntry[]) {
     const map = new Map<string, SyncListingEntry>();
     for (const entry of entries) {
@@ -177,8 +188,11 @@ export function compareDirectories(
   const remotes = index(remoteEntries);
   const upload = config.direction === "local-to-remote";
   const paths = new Set((upload ? locals : remotes).keys());
-  if (upload && config.deleteOrphaned) {
-    for (const path of remotes.keys()) paths.add(path);
+  const retained: string[] = [];
+  for (const path of (upload ? remotes : locals).keys()) {
+    if (paths.has(path)) continue;
+    if (upload && config.deleteOrphaned) paths.add(path);
+    else retained.push(path);
   }
 
   const results: SyncEntry[] = [];
@@ -222,8 +236,9 @@ export function compareDirectories(
   }
 
   // Keep the path order within each action, except when removing a subtree.
-  return results.sort((a, b) => actionOrder[a.action] - actionOrder[b.action] ||
+  results.sort((a, b) => actionOrder[a.action] - actionOrder[b.action] ||
     (a.action === "delete-remote" ? b.relativePath.length - a.relativePath.length : 0));
+  return { entries: results, retained: retained.sort() };
 }
 
 /** Selecting a child also requires its missing parents. */

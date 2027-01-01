@@ -1,4 +1,5 @@
 import { useCallback } from 'react';
+import { Plus, Terminal, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useTerminalGroups } from '../../lib/terminal-group-context';
 import { useTerminalCallbacks } from '../../lib/terminal-callbacks-context';
@@ -98,6 +99,20 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
             onNewLocalTerminal={() => onNewLocalTerminal?.(groupId)}
             onOpenSettings={openAppSettings}
           />
+        ) : group.tabs.length === 0 ? (
+          <div className="empty-split">
+            <div>
+              {onNewTab && <button type="button" onClick={() => onNewTab()}>
+                <Plus aria-hidden />{t('welcome.newConnection')}
+              </button>}
+              {onNewLocalTerminal && <button type="button" onClick={() => onNewLocalTerminal(groupId)}>
+                <Terminal aria-hidden />{t('localShell.open')}
+              </button>}
+              <button type="button" onClick={() => dispatch({ type: 'REMOVE_GROUP', groupId })}>
+                <X aria-hidden />{t('nightShift.closePane')}
+              </button>
+            </div>
+          </div>
         ) : (
           group.tabs.map((tab) => (
             <TerminalTabPortalHost

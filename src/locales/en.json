@@ -17,7 +17,11 @@
     "nextSample": "Next sample in {{seconds}}s",
     "tasks": "{{done}} / {{total}} complete",
     "jsonPath": "JSON path",
-    "mappingHelp": "Field mapping help"
+    "mappingHelp": "Field mapping help",
+    "retainedRemote": "Only on remote · kept ({{total}})",
+    "retainedLocal": "Only on this device · kept ({{total}})",
+    "noSyncActions": "No changes needed in this direction",
+    "closePane": "Close empty pane"
   },
   "workbench": {
     "filesOnly": "File connection only",

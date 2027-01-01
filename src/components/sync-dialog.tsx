@@ -63,7 +63,7 @@ import {
   DEFAULT_SYNC_CONFIG,
   INITIAL_SYNC_PROGRESS,
   computeSyncSummary,
-  compareDirectories,
+  compareDirectoryPreview,
 } from "@/lib/sync-types";
 
 // ── Props ──
@@ -149,6 +149,7 @@ function SyncDialogContent({
 
   // Comparison results
   const [entries, setEntries] = useState<SyncEntry[]>([]);
+  const [retained, setRetained] = useState<string[]>([]);
   const [compared, setCompared] = useState(false);
 
   // Progress
@@ -187,6 +188,7 @@ function SyncDialogContent({
     operation.current = controller;
     setCompared(false);
     setEntries([]);
+    setRetained([]);
     setProgress({ ...INITIAL_SYNC_PROGRESS, phase: "comparing" });
 
     const excludePatterns = parseExcludes();
@@ -201,7 +203,9 @@ function SyncDialogContent({
         ],
       );
       if (controller.signal.aborted) return;
-      setEntries(compareDirectories(localEntries, remoteEntries, "", { ...config, excludePatterns }));
+      const preview = compareDirectoryPreview(localEntries, remoteEntries, "", { ...config, excludePatterns });
+      setEntries(preview.entries);
+      setRetained(preview.retained);
       setCompared(true);
       setProgress((p) => ({ ...p, phase: "completed" }));
     } catch (err) {
@@ -403,7 +407,7 @@ function SyncDialogContent({
             <Label className="text-muted-foreground text-[11px]">
               {t('syncDialog.localDirectory')}
             </Label>
-            <div className="mt-0.5 px-2 py-1 bg-muted/50 rounded text-xs font-mono truncate">
+            <div className="mt-0.5 px-2 py-1 bg-muted/50 rounded text-xs font-mono truncate" dir="ltr" title={localPath}>
               {localPath}
             </div>
           </div>
@@ -411,7 +415,7 @@ function SyncDialogContent({
             <Label className="text-muted-foreground text-[11px]">
               {t('syncDialog.remoteDirectory')}
             </Label>
-            <div className="mt-0.5 px-2 py-1 bg-muted/50 rounded text-xs font-mono truncate">
+            <div className="mt-0.5 px-2 py-1 bg-muted/50 rounded text-xs font-mono truncate" dir="ltr" title={remotePath}>
               {remotePath}
             </div>
           </div>
@@ -524,7 +528,7 @@ function SyncDialogContent({
 
         {/* ── Comparison Results ── */}
         {compared && (
-          <div className="flex-1 min-h-56 shrink-0 flex flex-col overflow-hidden">
+          <div className="flex-1 min-h-56 shrink-0 flex flex-col overflow-auto">
             {/* Summary bar */}
             <div className="flex items-center gap-2 text-xs py-1 flex-wrap shrink-0">
               {summary.toUpload > 0 && (
@@ -585,6 +589,14 @@ function SyncDialogContent({
                 {t('syncDialog.badgeTotal', { size: formatSize(summary.totalBytes) })}
               </span>
             </div>
+
+            {retained.length > 0 && (
+              <details className="sync-retained">
+                <summary>{t(config.direction === 'local-to-remote' ? 'nightShift.retainedRemote' : 'nightShift.retainedLocal',
+                  { total: retained.length })}</summary>
+                <pre dir="ltr" tabIndex={0}>{retained.join('\n')}</pre>
+              </details>
+            )}
 
             {/* Bulk actions */}
             <div className="flex flex-wrap items-center gap-2 mb-1 shrink-0">
@@ -714,9 +726,11 @@ function SyncDialogContent({
                         colSpan={5}
                         className="text-center py-6 text-muted-foreground"
                       >
-                        {entries.length === 0
-                          ? t('syncDialog.noDifferences')
-                          : `${t('syncDialog.allIdentical')} ✓`}
+                        {retained.length > 0
+                          ? t('nightShift.noSyncActions')
+                          : entries.length === 0
+                            ? t('syncDialog.noDifferences')
+                            : `${t('syncDialog.allIdentical')} ✓`}
                       </td>
                     </tr>
                   )}

@@ -17,7 +17,11 @@
     "nextSample": "Następny pomiar za {{seconds}} s",
     "tasks": "Ukończono {{done}} / {{total}}",
     "jsonPath": "Ścieżka JSON",
-    "mappingHelp": "Pomoc w mapowaniu pól"
+    "mappingHelp": "Pomoc w mapowaniu pól",
+    "retainedRemote": "Tylko zdalnie · zachowane ({{total}})",
+    "retainedLocal": "Tylko lokalnie · zachowane ({{total}})",
+    "noSyncActions": "Brak zmian do synchronizacji w tym kierunku",
+    "closePane": "Zamknij pusty panel"
   },
   "workbench": {
     "filesOnly": "Tylko połączenie plików",
