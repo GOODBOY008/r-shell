@@ -1,4 +1,24 @@
 {
+  "nightShift": {
+    "folder": "المجموعة",
+    "authDetails": "تفاصيل المصادقة",
+    "authPassword": "أدخل يدويًا أو استخدم بيانات محفوظة",
+    "authKey": "ملف مفتاح أو مفتاح مُدار",
+    "authAgent": "إعدادات ووكيل OpenSSH",
+    "authPrompt": "مطالبات الخادم والرموز المؤقتة",
+    "authGuest": "لا يتطلب حسابًا",
+    "defaultBinding": "افتراضي",
+    "moreFiles": "إظهار المزيد من الملفات",
+    "allHosts": "الكل",
+    "current": "الحالي",
+    "openAction": "الإجراء",
+    "recentFirst": "الأحدث استخدامًا أولًا",
+    "workspaceOpenHint": "اختر مساحة عمل واضغط Enter لفتحها.",
+    "nextSample": "القياس التالي خلال {{seconds}} ث",
+    "tasks": "اكتملت {{done}} من {{total}}",
+    "jsonPath": "مسار JSON",
+    "mappingHelp": "مساعدة تعيين الحقول"
+  },
   "workbench": {
     "filesOnly": "اتصال الملفات فقط",
     "allColumns": "عرض كل الأعمدة",

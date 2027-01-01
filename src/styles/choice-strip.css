@@ -1,0 +1,37 @@
+.choice-strip { min-width: 0; container: choice-strip / inline-size; }
+.choice-options { display: flex; flex-wrap: wrap; gap: 5px; }
+.choice-options label {
+  display: grid;
+  align-content: center;
+  min-width: 0;
+  flex: auto;
+  text-align: center;
+  cursor: pointer;
+  color: var(--foreground);
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 5px 9px;
+  font-size: 12px;
+  line-height: 17px;
+  overflow-wrap: anywhere;
+}
+.choice-options small { color: var(--muted-foreground); font-size: 11px; line-height: 16px; }
+.choice-options label:hover { background: var(--muted); }
+.choice-options label:has(:checked) {
+  background: color-mix(in srgb, var(--primary) 11%, var(--background));
+  border-color: var(--primary);
+  color: var(--primary);
+}
+.choice-options label:has(:focus-visible) { outline: 2px solid var(--ring); outline-offset: 1px; }
+.choice-options label:has(:disabled) { opacity: .55; cursor: default; }
+.choice-options[data-cards] { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.choice-options[data-cards] label { text-align: start; padding: 7px 10px; }
+.choice-compact { display: none; }
+@container choice-strip (max-width: 315px) {
+  .choice-options[data-cards] { grid-template-columns: minmax(0, 1fr); }
+}
+@container choice-strip (max-width: 380px) {
+  .choice-compact { display: block; }
+  .choice-strip[data-compact-control] > .choice-options { display: none; }
+}

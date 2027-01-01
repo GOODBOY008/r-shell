@@ -24,6 +24,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
 
 import { Switch } from './ui/switch';
+import { ChoiceStrip } from './ui/choice-strip';
+import '@/styles/session-dialog.css';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
 
 import { Separator } from './ui/separator';
@@ -1299,58 +1301,93 @@ function SessionConnectionDialog({
     </div>
   );
 
+  const chooseProtocol = (value: ConnectionConfig['protocol'] | 'WEB') => {
+    if (value === 'WEB') {
+      setWebMode(true);
+      return;
+    }
+    setWebMode(false);
+    if (value === config.protocol) return;
+    const validAuthMethods = getAuthMethods(value);
+    const currentAuthValid = validAuthMethods.includes(config.authMethod);
+    const defaultPort = getDefaultPort(value);
+    updateConfig({
+      protocol: value,
+      vncAuth: undefined,
+      rdpAudio: undefined,
+      rdpClipboard: undefined,
+      credentialId: undefined,
+      vncCredentialId: undefined,
+      askForPassword: undefined,
+      ...(config.askForPassword && { password: '' }),
+      ...(value !== 'SSH' && { sudoCredentialId: undefined }),
+      ...(value !== 'SSH' && value !== 'VNC' && { proxyCredentialId: undefined }),
+      ...(value !== 'SSH' && value !== 'SFTP' && {
+        tunnelCredentialId: undefined,
+        jumpHosts: config.jumpHosts?.map(h => ({ ...h, credentialId: undefined })),
+      }),
+      ...(!currentAuthValid && { managedKeyId: undefined }),
+      port: defaultPort,
+      ...(!currentAuthValid && { authMethod: validAuthMethods[0] ?? 'password' }),
+      ...(value !== 'FTP' && {
+        ftpsEnabled: undefined,
+        ftpsVerifyCert: undefined,
+      }),
+    });
+    setDisplayValues(prev => ({ ...prev, port: defaultPortInput(value) }));
+  };
+  const chooseAuthentication = (value: ConnectionConfig['authMethod']) => {
+    if (value === config.authMethod) return;
+    updateConfig({
+      authMethod: value, managedKeyId: undefined, credentialId: undefined,
+      vncCredentialId: undefined, askForPassword: undefined,
+      ...(config.askForPassword && { password: '' }),
+    });
+  };
+  const authOptions = {
+    password: { label: t('connectionDialog.authMethod.password'), description: t('nightShift.authPassword') },
+    publickey: { label: t('connectionDialog.authMethod.publicKey'), description: t('nightShift.authKey') },
+    auto: { label: t('openSsh.editor.auto'), description: t('nightShift.authAgent') },
+    'keyboard-interactive': { label: t('connectionDialog.authMethod.keyboardInteractive'), description: t('nightShift.authPrompt') },
+    anonymous: { label: t('connectionDialog.authMethod.anonymous'), description: t('nightShift.authGuest') },
+  };
+  const terminalOnlyControl = config.protocol === 'SSH' && (
+    <div className="session-terminal-only">
+      <div>
+        <Label htmlFor="terminal-only">{t('connectionDialog.advanced.terminalOnly')}</Label>
+        <p id="terminal-only-desc">{t('connectionDialog.advanced.terminalOnlyDesc')}</p>
+      </div>
+      <Switch id="terminal-only" aria-describedby="terminal-only-desc" checked={config.terminalOnly ?? false}
+        onCheckedChange={enabled => updateConfig({ terminalOnly: enabled || undefined })} />
+    </div>
+  );
   const protocolPicker = (
-    <div className="space-y-2">
+    <div className="session-protocol space-y-1">
       <Label htmlFor="protocol">{t('connectionDialog.label.protocol')}</Label>
-      <Select
-        value={webMode ? 'WEB' : config.protocol}
-        disabled={isConnecting}
-        onValueChange={(value: ConnectionConfig['protocol'] | 'WEB') => {
-          if (value === 'WEB') {
-            setWebMode(true);
-            return;
-          }
-          setWebMode(false);
-          if (value === config.protocol) return;
-          const validAuthMethods = getAuthMethods(value);
-          const currentAuthValid = validAuthMethods.includes(config.authMethod);
-          const defaultPort = getDefaultPort(value);
-          updateConfig({
-            protocol: value,
-            vncAuth: undefined,
-            rdpAudio: undefined,
-            rdpClipboard: undefined,
-            credentialId: undefined,
-            vncCredentialId: undefined,
-            askForPassword: undefined,
-            ...(config.askForPassword && { password: '' }),
-            ...(value !== 'SSH' && { sudoCredentialId: undefined }),
-            ...(value !== 'SSH' && value !== 'VNC' && { proxyCredentialId: undefined }),
-            ...(value !== 'SSH' && value !== 'SFTP' && {
-              tunnelCredentialId: undefined,
-              jumpHosts: config.jumpHosts?.map(h => ({ ...h, credentialId: undefined })),
-            }),
-            ...(!currentAuthValid && { managedKeyId: undefined }),
-            port: defaultPort,
-            ...(!currentAuthValid && { authMethod: validAuthMethods[0] ?? 'password' }),
-            ...(value !== 'FTP' && {
-              ftpsEnabled: undefined,
-              ftpsVerifyCert: undefined,
-            }),
-          });
-          setDisplayValues(prev => ({ ...prev, port: defaultPortInput(value) }));
-        }}
-      >
-        <SelectTrigger id="protocol">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          {SUPPORTED_PROTOCOLS.map(protocol => (
-            <SelectItem key={protocol} value={protocol}>{protocol}</SelectItem>
-          ))}
-          {!editingConnection && <SelectItem value="WEB">Web</SelectItem>}
-        </SelectContent>
-      </Select>
+      <ChoiceStrip<ConnectionConfig['protocol'] | 'WEB'>
+        label={t('connectionDialog.label.protocol')} value={webMode ? 'WEB' : config.protocol}
+        onChange={chooseProtocol} disabled={isConnecting}
+        options={[
+          ...SUPPORTED_PROTOCOLS.map(value => ({ value, label: value })),
+          ...(!editingConnection ? [{ value: 'WEB' as const, label: 'Web' }] : []),
+        ]}
+        compact={
+          <Select
+            value={webMode ? 'WEB' : config.protocol}
+            disabled={isConnecting}
+            onValueChange={chooseProtocol}
+          >
+            <SelectTrigger id="protocol">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {SUPPORTED_PROTOCOLS.map(protocol => (
+                <SelectItem key={protocol} value={protocol}>{protocol}</SelectItem>
+              ))}
+              {!editingConnection && <SelectItem value="WEB">Web</SelectItem>}
+            </SelectContent>
+          </Select>
+        } />
     </div>
   );
 
@@ -1378,7 +1415,7 @@ function SessionConnectionDialog({
             </div>
             <div>
               <DialogTitle>{editingConnection ? t('connectionDialog.title.edit') : t('connectionDialog.title.new')}</DialogTitle>
-              <DialogDescription className="mt-1">
+              <DialogDescription className="sr-only">
                 {t(stream ? 'terminalStream.description' : 'connectionDialog.description')}
               </DialogDescription>
             </div>
@@ -1405,18 +1442,9 @@ function SessionConnectionDialog({
           </TabsList>
 
           <TabsContent value="connection" className="configuration-content min-h-0 flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-4 mt-0 bg-background/50">
-            <Card className="gap-4 rounded-lg shadow-none">
-              <CardHeader className="px-5 pt-5">
-                <CardTitle className="flex items-center gap-2">
-                  <Server className="h-4 w-4" />
-                  {t('connectionDialog.section.basicSettings')}
-                </CardTitle>
-                <CardDescription>
-                  {t('connectionDialog.section.basicSettingsDesc')}
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-4 px-5 last:pb-5">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <Card className="session-overview">
+              <CardContent>
+                <div className="session-identity">
                   <div className="space-y-2">
                     <Label htmlFor="connection-name">{t('connectionDialog.label.connectionName')}</Label>
                     <Input
@@ -1427,6 +1455,28 @@ function SessionConnectionDialog({
                     />
                   </div>
                   {protocolPicker}
+                  {!editingConnection && saveAsConnection && <div className="session-folder space-y-2">
+                    <Label htmlFor="connection-folder">{t('nightShift.folder')}</Label>
+                    <Select value={connectionFolder} onValueChange={path => {
+                      setSuggestion(undefined);
+                      setConnectionFolder(path);
+                    }}>
+                      <SelectTrigger id="connection-folder" aria-label={t('connectionDialog.selectFolder')} className="w-full">
+                        <SelectValue placeholder={t('connectionDialog.selectFolder')} />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {availableFolders.length > 0 ? (
+                          availableFolders.map((folder) => (
+                            <SelectItem key={folder} value={folder}>
+                              {folder === 'All Connections' ? t('connectionDialog.allConnections') : folder}
+                            </SelectItem>
+                          ))
+                        ) : (
+                          <SelectItem value="All Connections">{t('connectionDialog.allConnections')}</SelectItem>
+                        )}
+                      </SelectContent>
+                    </Select>
+                  </div>}
                 </div>
 
                 {serial ? (
@@ -1453,8 +1503,8 @@ function SessionConnectionDialog({
                     </div>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-3 gap-4">
-                    <div className="col-span-2 space-y-2">
+                  <div className="session-endpoint">
+                    <div className="space-y-2">
                       <Label htmlFor="host">{t('connectionDialog.label.host')}</Label>
                       <Input
                         id="host"
@@ -1633,6 +1683,21 @@ function SessionConnectionDialog({
                   </div>
                 )}
 
+                {protocolSupported && !stream && !isDesktopProtocol(config.protocol) && (
+                  <div className="session-auth">
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <span>{t('connectionDialog.section.authentication')}</span>
+                      <button type="button" className="inline-flex items-center gap-1 text-primary hover:underline"
+                        onClick={() => authTab.current?.focus()}>
+                        <Key className="size-3" />{t('nightShift.authDetails')}
+                      </button>
+                    </div>
+                    <ChoiceStrip cards label={t('connectionDialog.section.authentication')} value={config.authMethod}
+                      disabled={isConnecting} options={getAuthMethods(config.protocol).map(value => ({ value, ...authOptions[value] }))}
+                      onChange={chooseAuthentication} />
+                  </div>
+                )}
+                {terminalOnlyControl}
                 <div className="space-y-2">
                   <Label htmlFor="notes">{t('connectionDialog.label.notes')}</Label>
                   <Textarea
@@ -1664,11 +1729,7 @@ function SessionConnectionDialog({
                     <Label>{t('connectionDialog.section.authentication')}</Label>
                     <Select
                       value={config.authMethod}
-                      onValueChange={(value: ConnectionConfig['authMethod']) => updateConfig({
-                        authMethod: value, managedKeyId: undefined,
-                        credentialId: undefined, vncCredentialId: undefined, askForPassword: undefined,
-                        ...(config.askForPassword && { password: '' }),
-                      })}
+                      onValueChange={chooseAuthentication}
                     >
                       <SelectTrigger aria-label={t('connectionDialog.section.authentication')}>
                         <SelectValue />
@@ -1676,11 +1737,7 @@ function SessionConnectionDialog({
                       <SelectContent>
                         {protocolSupported && getAuthMethods(config.protocol).map((method) => (
                           <SelectItem key={method} value={method}>
-                            {method === 'auto' ? t('openSsh.editor.auto') :
-                             method === 'password' ? t('connectionDialog.authMethod.password') :
-                             method === 'publickey' ? t('connectionDialog.authMethod.publicKey') :
-                             method === 'keyboard-interactive' ? t('connectionDialog.authMethod.keyboardInteractive') :
-                             method === 'anonymous' ? t('connectionDialog.authMethod.anonymous') : method}
+                            {authOptions[method].label}
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -2206,22 +2263,7 @@ function SessionConnectionDialog({
                   </CardHeader>
                   <CardContent className="space-y-4 px-5 last:pb-5">
                     <div className="space-y-4">
-                      {config.protocol === 'SSH' && (
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                          <div className="space-y-0.5">
-                            <Label htmlFor="terminal-only">{t('connectionDialog.advanced.terminalOnly')}</Label>
-                            <p id="terminal-only-desc" className="text-sm text-muted-foreground">
-                              {t('connectionDialog.advanced.terminalOnlyDesc')}
-                            </p>
-                          </div>
-                          <Switch
-                            id="terminal-only"
-                            aria-describedby="terminal-only-desc"
-                            checked={config.terminalOnly ?? false}
-                            onCheckedChange={(enabled) => updateConfig({ terminalOnly: enabled || undefined })}
-                          />
-                        </div>
-                      )}
+                      {terminalOnlyControl}
                       {config.protocol === 'SSH' && (
                         <div className="flex items-center justify-between gap-3">
                           <div className="min-w-0 space-y-0.5">
@@ -2365,7 +2407,7 @@ function SessionConnectionDialog({
         </Tabs>
 
         <DialogFooter className="px-4 sm:px-6 py-4 border-t border-border bg-sidebar/50 flex-col sm:flex-col">
-          <div className="flex flex-col gap-3 w-full">
+          <div className="session-footer w-full">
             {/* Save as Connection Option - Only show for new connections */}
             {!editingConnection && (
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2379,27 +2421,6 @@ function SessionConnectionDialog({
                     {t('connectionDialog.saveAsConnection')}
                   </Label>
                 </div>
-                {saveAsConnection && (
-                  <Select value={connectionFolder} onValueChange={path => {
-                    setSuggestion(undefined);
-                    setConnectionFolder(path);
-                  }}>
-                      <SelectTrigger aria-label={t('connectionDialog.selectFolder')} className="w-[200px] h-8">
-                        <SelectValue placeholder={t('connectionDialog.selectFolder')} />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {availableFolders.length > 0 ? (
-                        availableFolders.map((folder) => (
-                          <SelectItem key={folder} value={folder}>
-                            {folder === 'All Connections' ? t('connectionDialog.allConnections') : folder}
-                          </SelectItem>
-                        ))
-                      ) : (
-                        <SelectItem value="All Connections">{t('connectionDialog.allConnections')}</SelectItem>
-                      )}
-                    </SelectContent>
-                  </Select>
-                )}
               </div>
             )}
             {!stream && !isPasswordSavingAllowed() && (
@@ -2420,7 +2441,7 @@ function SessionConnectionDialog({
             )}
 
             {/* Action Buttons */}
-            <div className="flex justify-end gap-2">
+            <div className="session-buttons flex justify-end gap-2">
               <Button
                 variant={isConnecting ? "destructive" : "outline"}
                 onClick={() => handleOpenChange(false)}

@@ -21,6 +21,15 @@ const EDITOR_SAMPLE = [
   '\thost: api.internal',
   '\tport: 8080',
   '\ttls_verify: true',
+  'routes:',
+  '\t- path: /status',
+  '\t  methods: [GET, HEAD]',
+  '\t  timeout: 2s',
+  '\t- path: /api',
+  '\t  retries: 3',
+  'logging:',
+  '\tlevel: info',
+  '\tformat: json',
 ].join('\n');
 
 function subscribeTheme(onChange: () => void) {
@@ -155,18 +164,23 @@ export function AppearancePreview({ section, appearance, config, onEditorTheme }
   onEditorTheme: (theme: string) => void;
 }) {
   const { t } = useTranslation();
+  const dark = useSyncExternalStore(subscribeTheme, () => document.documentElement.classList.contains('dark'));
+  const editorTheme = EDITOR_THEMES.find(theme => theme.id === config.theme)?.label;
   return (
     <aside aria-label={t('settings.appearance.preview')} className="settings-preview space-y-3">
-      <h3 className="text-xs font-medium">{t('settings.appearance.preview')}</h3>
+      <h3 className="flex flex-wrap justify-between gap-1 text-xs font-medium">
+        {t('settings.appearance.preview')}
+        <span className="font-mono text-muted-foreground">{section === 'editor' ? editorTheme : t(dark ? 'settings.theme.dark' : 'settings.theme.light')}</span>
+      </h3>
       {section !== 'editor' && <TerminalPreview appearance={appearance} />}
       {section !== 'terminal' && (
         <div className="appearance-sample">
           <div className="sample-heading">
             <FileCode2 className="size-3.5" /><span className="min-w-0 flex-1 truncate">gateway.yaml</span>
-            {EDITOR_THEMES.map(({ id, label }) => <button type="button" key={id} onClick={() => onEditorTheme(id)}
+            {section !== 'editor' && EDITOR_THEMES.map(({ id, label }) => <button type="button" key={id} onClick={() => onEditorTheme(id)}
               aria-pressed={config.theme === id} className="shrink-0 rounded-sm px-1.5 py-0.5 text-muted-foreground hover:bg-muted aria-pressed:bg-accent aria-pressed:text-primary">{label}</button>)}
           </div>
-          <div dir="ltr" className={section === 'editor' ? 'h-60' : 'h-44'}>
+          <div dir="ltr" className={section === 'editor' ? 'editor-preview-content' : 'h-48'}>
             <Suspense fallback={<p className="p-3 text-muted-foreground">{t('common.loading')}</p>}>
               <SampleEditor value={EDITOR_SAMPLE.replace(/\t/g, ' '.repeat(config.tabSize))} filename="gateway.yaml"
                 readOnly isActive={false} previewConfig={config} />
@@ -174,10 +188,11 @@ export function AppearancePreview({ section, appearance, config, onEditorTheme }
           </div>
         </div>
       )}
-      <div className="text-xs text-muted-foreground" dir="ltr">
+      <div className="settings-spec text-xs text-muted-foreground" dir="ltr">
         <bdi>{(section === 'editor' ? config.fontFamily : terminalDisplayFont(appearance.fontFamily)).split(',')[0].replace(/["']/g, '')}</bdi>
         {' · '}{section === 'editor' ? config.fontSize : appearance.fontSize} px
-        {section !== 'editor' && ` · ${appearance.lineHeight}×`}
+        {section === 'editor' ? <> · {t('settings.editor.tabSize', { size: config.tabSize })}</> : ` · ${appearance.lineHeight}×`}
+        {section === 'interface' && <p>{t('settings.editor.title')} · {editorTheme}</p>}
       </div>
     </aside>
   );

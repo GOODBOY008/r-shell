@@ -19,6 +19,7 @@ import {
   Cloud,
 } from 'lucide-react';
 import {
+  TERMINAL_PALETTES,
   TerminalAppearanceSettings,
   defaultAppearanceSettings,
   loadAppearanceSettings,
@@ -38,6 +39,7 @@ import {
 } from '../lib/shortcut-registry';
 import { applyTheme, getSavedTheme, type ThemeMode } from '../lib/utils';
 import {
+  EDITOR_THEMES,
   loadEditorConfig,
   saveEditorConfig,
   dispatchEditorConfigChanged,
@@ -537,9 +539,20 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
       <DialogContent inert={isSaving} aria-busy={isSaving} className="settings-window inset-0! m-auto! translate-x-0! translate-y-0! w-[min(1140px,calc(100vw-2rem))] max-w-none h-[min(740px,calc(100dvh-2rem))] flex flex-col overflow-hidden rounded-lg p-0 gap-0">
         <DialogHeader className="min-h-12 flex-row items-center gap-3 border-b bg-sidebar px-4 py-2 pr-14">
           <Settings className="size-4 shrink-0 text-primary" />
-          <DialogTitle className="min-w-0 flex-1 truncate text-sm">{t('settings.title')}</DialogTitle>
+          <DialogTitle className="min-w-0 flex-1 truncate text-sm" aria-label={t('settings.title')}>
+            {t('settings.title')}{!searching && <span> · {t(`settings.tab.${activeSection}`)}</span>}
+          </DialogTitle>
           <DialogDescription className="sr-only">{t('settings.description')}</DialogDescription>
-            <div className="relative w-[min(50%,15rem)] shrink-0 self-center">
+          {!searching && preview && <span className="settings-current" dir="ltr">
+            {activeSection === 'editor'
+              ? <>{EDITOR_THEMES.find(theme => theme.id === editorConfig.theme)?.label} · {editorConfig.fontSize}px · {t('settings.editor.tabSize', { size: editorConfig.tabSize })}</>
+              : t('settings.terminal.colorTheme') + ' · ' + TERMINAL_PALETTES.find(([value]) => value === terminalAppearance.theme)?.[1]}
+          </span>}
+        </DialogHeader>
+
+        <div className="min-h-0 flex-1 flex flex-col sm:flex-row overflow-hidden">
+          <div className="settings-navigation">
+            <div className="settings-search relative shrink-0">
               <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground pointer-events-none" />
               <Input
                 type="search"
@@ -560,22 +573,18 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
                 </button>
               )}
             </div>
-        </DialogHeader>
-
-        <div className="min-h-0 flex-1 flex flex-col sm:flex-row overflow-hidden">
-          {!searching && (
             <nav
               aria-label={t('settings.title')}
               className="flex sm:block sm:w-44 shrink-0 border-b sm:border-b-0 sm:border-r border-border overflow-auto p-2 gap-1 sm:space-y-1 bg-sidebar"
             >
               {SETTINGS_SECTION_IDS.map(section => {
                 const Icon = SECTION_ICONS[section];
-                const isActive = section === activeSection;
+                const isActive = !searching && section === activeSection;
                 return (
                   <button
                     key={section}
                     type="button"
-                    onClick={() => setActiveSection(section)}
+                    onClick={() => { setSearchQuery(''); setActiveSection(section); }}
                     aria-current={isActive ? 'true' : undefined}
                     className={
                       'sm:w-full shrink-0 flex items-center gap-2 rounded-md border-s-2 px-2.5 py-2 text-sm text-left transition-colors ' +
@@ -591,9 +600,9 @@ export function SettingsModal({ open, onOpenChange, onCheckForUpdates, showLocal
                 );
               })}
             </nav>
-          )}
+          </div>
 
-          <div className="settings-body min-w-0 min-h-0 flex-1">
+          <div className="settings-body min-w-0 min-h-0 flex-1" data-section={searching ? undefined : activeSection}>
             <div className={`settings-layout ${preview ? 'with-preview' : ''}`} key={searching ? 'results' : activeSection}>
               <div className="settings-content min-w-0 min-h-0 space-y-4 px-4 py-4">
             {searching

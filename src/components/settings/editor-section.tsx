@@ -5,7 +5,8 @@ import { Switch } from '../ui/switch';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../ui/card';
 import { Separator } from '../ui/separator';
 import { Slider } from '../ui/slider';
-import { Code2 } from 'lucide-react';
+import { ChoiceStrip } from '../ui/choice-strip';
+import { Code2, Minus, Plus } from 'lucide-react';
 import {
   EDITOR_THEMES,
   MAX_EDITOR_FONT_SIZE,
@@ -48,7 +49,7 @@ export function EditorSection({ config, onChange, query, customFonts, onRemoveFo
   }
 
   return (
-    <Card className="gap-4 rounded-lg shadow-none">
+    <Card className="editor-preferences gap-4 rounded-lg shadow-none">
       <CardHeader className="px-4 pt-4">
         <CardTitle className="flex items-center gap-2">
           <Code2 className="h-4 w-4" />
@@ -64,19 +65,24 @@ export function EditorSection({ config, onChange, query, customFonts, onRemoveFo
             {show('settings.editor.theme', 'theme') && (
               <div className="space-y-2">
                 <Label>{t('settings.editor.theme')}</Label>
-                <Select
-                  value={config.theme}
-                  onValueChange={(value) => onChange(prev => ({ ...prev, theme: value }))}
-                >
-                  <SelectTrigger aria-label={t('settings.editor.theme')}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {EDITOR_THEMES.map(theme => (
-                      <SelectItem key={theme.id} value={theme.id}>{theme.label}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <ChoiceStrip label={t('settings.editor.theme')} value={String(config.theme)}
+                  options={EDITOR_THEMES.map(theme => ({ value: theme.id, label: theme.label }))}
+                  onChange={theme => onChange(prev => ({ ...prev, theme }))}
+                  compact={
+                    <Select
+                      value={config.theme}
+                      onValueChange={(value) => onChange(prev => ({ ...prev, theme: value }))}
+                    >
+                      <SelectTrigger aria-label={t('settings.editor.theme')}>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {EDITOR_THEMES.map(theme => (
+                          <SelectItem key={theme.id} value={theme.id}>{theme.label}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  } />
               </div>
             )}
             {show('settings.editor.fontFamily', 'font') && (
@@ -101,31 +107,43 @@ export function EditorSection({ config, onChange, query, customFonts, onRemoveFo
             {show('settings.editor.fontSize', 'size') && (
               <div className="space-y-2">
                 <Label>{t('settings.editor.fontSize', { size: config.fontSize })}</Label>
-                <Slider aria-label={t('settings.editor.fontSize', { size: config.fontSize })}
-                  value={[config.fontSize]}
-                  onValueChange={([value]) => onChange(prev => ({ ...prev, fontSize: value }))}
-                  min={MIN_EDITOR_FONT_SIZE}
-                  max={MAX_EDITOR_FONT_SIZE}
-                  step={1}
-                />
+                <div className="editor-size">
+                  <Slider aria-label={t('settings.editor.fontSize', { size: config.fontSize })}
+                    value={[config.fontSize]}
+                    onValueChange={([value]) => onChange(prev => ({ ...prev, fontSize: value }))}
+                    min={MIN_EDITOR_FONT_SIZE}
+                    max={MAX_EDITOR_FONT_SIZE}
+                    step={1}
+                  />
+                  <button type="button" aria-label={t('codeEditor.decreaseFontSize')} disabled={config.fontSize <= MIN_EDITOR_FONT_SIZE}
+                    onClick={() => onChange(prev => ({ ...prev, fontSize: Math.max(MIN_EDITOR_FONT_SIZE, prev.fontSize - 1) }))}><Minus /></button>
+                  <output>{config.fontSize}px</output>
+                  <button type="button" aria-label={t('codeEditor.increaseFontSize')} disabled={config.fontSize >= MAX_EDITOR_FONT_SIZE}
+                    onClick={() => onChange(prev => ({ ...prev, fontSize: Math.min(MAX_EDITOR_FONT_SIZE, prev.fontSize + 1) }))}><Plus /></button>
+                </div>
               </div>
             )}
             {show('settings.editor.tabSize', 'tab') && (
               <div className="space-y-2">
                 <Label>{t('settings.editor.tabSize', { size: config.tabSize })}</Label>
-                <Select
-                  value={String(config.tabSize)}
-                  onValueChange={(value) => onChange(prev => ({ ...prev, tabSize: Number(value) }))}
-                >
-                  <SelectTrigger aria-label={t('settings.editor.tabSize', { size: config.tabSize })}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="2">{t('settings.editor.tabSize2')}</SelectItem>
-                    <SelectItem value="4">{t('settings.editor.tabSize4')}</SelectItem>
-                    <SelectItem value="8">{t('settings.editor.tabSize8')}</SelectItem>
-                  </SelectContent>
-                </Select>
+                <ChoiceStrip label={t('settings.editor.tabSize', { size: config.tabSize })} value={String(config.tabSize)}
+                  options={([2, 4, 8] as const).map(size => ({ value: String(size), label: t(`settings.editor.tabSize${size}`) }))}
+                  onChange={size => onChange(prev => ({ ...prev, tabSize: Number(size) }))}
+                  compact={
+                    <Select
+                      value={String(config.tabSize)}
+                      onValueChange={(value) => onChange(prev => ({ ...prev, tabSize: Number(value) }))}
+                    >
+                      <SelectTrigger aria-label={t('settings.editor.tabSize', { size: config.tabSize })}>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="2">{t('settings.editor.tabSize2')}</SelectItem>
+                        <SelectItem value="4">{t('settings.editor.tabSize4')}</SelectItem>
+                        <SelectItem value="8">{t('settings.editor.tabSize8')}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  } />
               </div>
             )}
           </div>

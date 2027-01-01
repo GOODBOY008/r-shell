@@ -1,4 +1,24 @@
 {
+  "nightShift": {
+    "folder": "所属分组",
+    "authDetails": "配置认证",
+    "authPassword": "手动输入或使用共享凭据",
+    "authKey": "私钥文件或托管密钥",
+    "authAgent": "OpenSSH 配置与代理",
+    "authPrompt": "按服务器提示输入动态口令",
+    "authGuest": "无需账号",
+    "defaultBinding": "默认",
+    "moreFiles": "显示更多文件",
+    "allHosts": "全部",
+    "current": "当前",
+    "openAction": "操作",
+    "recentFirst": "按最近使用时间排序",
+    "workspaceOpenHint": "选中工作区后按 Enter 打开",
+    "nextSample": "下次采集 {{seconds}} 秒",
+    "tasks": "{{done}} / {{total}} 已完成",
+    "jsonPath": "JSON 字段路径",
+    "mappingHelp": "字段映射说明"
+  },
   "workbench": {
     "filesOnly": "仅文件已连接",
     "allColumns": "显示所有列",

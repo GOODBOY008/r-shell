@@ -51,11 +51,13 @@ export function CloudSyncTargetFields({ target, changeTarget, enabled, secret, s
       <Field id="cloud-sync-url" label={t('cloudSync.webdavUrl')} type="url" required={enabled}
         pattern="https://.+" value={target.url} onValue={url => changeTarget({ ...target, url })}
         hint={t('cloudSync.urlHint')} error={t('cloudSync.errors.SYNC_URL')} />
+      <div className="cloud-identity">
       <Field id="cloud-sync-username" label={t('cloudSync.username')} value={target.username}
         autoComplete="section-webdav username" onValue={username => changeTarget({ ...target, username })} />
       <Field id="cloud-sync-password" label={t('cloudSync.serverPassword')} type="password"
         autoComplete="section-webdav current-password" value={secret} onValue={setSecret}
         hint={savedSecret ? t('cloudSync.keepPassword') : undefined} placeholder={savedSecret ? MASK : undefined} />
+      </div>
     </>;
   }
   return <>

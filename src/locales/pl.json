@@ -1,4 +1,24 @@
 {
+  "nightShift": {
+    "folder": "Grupa",
+    "authDetails": "Szczegóły uwierzytelniania",
+    "authPassword": "Wpisz ręcznie lub użyj zapisanych danych",
+    "authKey": "Plik klucza lub klucz zarządzany",
+    "authAgent": "Konfiguracja i agent OpenSSH",
+    "authPrompt": "Monity serwera i kody jednorazowe",
+    "authGuest": "Bez konta",
+    "defaultBinding": "Domyślny",
+    "moreFiles": "Pokaż więcej plików",
+    "allHosts": "Wszystkie",
+    "current": "Bieżące",
+    "openAction": "Akcja",
+    "recentFirst": "Ostatnio używane najpierw",
+    "workspaceOpenHint": "Wybierz obszar i naciśnij Enter, aby go otworzyć.",
+    "nextSample": "Następny pomiar za {{seconds}} s",
+    "tasks": "Ukończono {{done}} / {{total}}",
+    "jsonPath": "Ścieżka JSON",
+    "mappingHelp": "Pomoc w mapowaniu pól"
+  },
   "workbench": {
     "filesOnly": "Tylko połączenie plików",
     "allColumns": "Pokaż wszystkie kolumny",

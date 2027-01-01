@@ -30,6 +30,26 @@ beforeEach(async () => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('S3 settings', () => {
+  it('links the status panel save button to the active provider form and saves without starting sync', async () => {
+    const begin = vi.fn();
+    render(<CloudSyncSection query="" onSync={begin} />);
+    fireEvent.click(screen.getByRole('radio', { name: /S3/ }));
+    expect(screen.getByLabelText('Storage provider')).toHaveProperty('value', 's3');
+    change('Bucket', 'my-bucket');
+    change('Access key ID', 'local-test');
+    const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save sync settings' });
+    expect(save.form).toBe(screen.getByRole('form'));
+    fireEvent.click(save);
+    expect(save.form?.checkValidity()).toBe(false);
+    expect(ipc.mock.calls.some(([cmd]) => cmd === 'config_sync_configure')).toBe(false);
+    change('HTTPS endpoint', 'https://objects.example');
+    change('Secret access key', crypto.randomUUID());
+    expect(save.form?.checkValidity()).toBe(true);
+    fireEvent.click(save);
+    await waitFor(() => expect(status.options.target.kind).toBe('s3'));
+    expect(begin).not.toHaveBeenCalled();
+  });
+
   it('tests the draft without saving, then saves that same target before starting its first sync', async () => {
     const begin = vi.fn();
     render(<CloudSyncSection query="" onSync={begin} />);

@@ -53,7 +53,7 @@ export function KeyboardSection({ overrides, onOverrideChange, onResetAll, query
   );
   if (query.trim() && rows.length === 0 && !search && scope === 'all' && !modifiedOnly) return null;
 
-  return <Card className="gap-4 rounded-lg shadow-none">
+  return <Card className="keyboard-preferences gap-4 rounded-lg shadow-none">
     <CardHeader className="px-4 pt-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <CardTitle className="flex items-center gap-2"><Keyboard className="size-4" />{t('settings.keyboard.title')}</CardTitle>
@@ -61,18 +61,21 @@ export function KeyboardSection({ overrides, onOverrideChange, onResetAll, query
           <RotateCcw className="size-3.5" />{tt('settings.shortcuts.resetAll')}
         </Button>
       </div>
-      <CardDescription>{tt('settings.shortcuts.routingDescription')}</CardDescription>
+      <CardDescription className="sr-only">{tt('settings.shortcuts.routingDescription')}</CardDescription>
     </CardHeader>
     <CardContent className="space-y-4 px-4 last:pb-4">
-      <div className="grid gap-2 text-xs sm:grid-cols-3">
+      <details className="keyboard-guide">
+        <summary>{tt('settings.shortcuts.routingDescription')}</summary>
+        <div className="grid gap-2 text-xs sm:grid-cols-3">
         {([
           ['foreground', Keyboard], ['shell', Terminal], ['desktop', Monitor],
         ] as const).map(([name, Icon]) => <div key={name} className="rounded-md border bg-muted/20 p-3">
           <div className="mb-1 flex items-center gap-1.5 font-medium"><Icon className="size-3.5" />{tt(`settings.shortcuts.rules.${name}Title`)}</div>
           <p className="leading-relaxed text-muted-foreground">{tt(`settings.shortcuts.rules.${name}`)}</p>
         </div>)}
-      </div>
-      <div className="flex flex-wrap items-center gap-2">
+        </div>
+      </details>
+      <div className="keyboard-filters flex flex-wrap items-center gap-2">
         <div className="relative min-w-40 flex-1"><Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
           <Input className="pl-8" aria-label={tt('settings.shortcuts.search')} placeholder={tt('settings.shortcuts.search')} value={search} onChange={event => setSearch(event.target.value)} />
         </div>
@@ -119,6 +122,7 @@ export function KeyboardSection({ overrides, onOverrideChange, onResetAll, query
                     {terminalKey && terminalKey !== bindings[def.id] && <p className="mt-1 text-xs text-muted-foreground">{tt('settings.shortcuts.terminalAlternative', { chord: formatKeyboardShortcut(terminalKey, isMac) })}</p>}
                   </TableCell>
                   <TableCell className="align-top py-3"><div className="flex items-center justify-end gap-1">
+                    {!custom && <span className="shortcut-default">{t('nightShift.defaultBinding')}</span>}
                     {custom && <Badge variant="secondary" className="text-[10px]">{disabled ? tt('settings.shortcuts.disabled') : t('settings.shortcuts.customBadge')}</Badge>}
                     <Button variant="ghost" size="icon" className="size-7" disabled={disabled} aria-label={tt('settings.shortcuts.disableBinding', { action: tt(def.labelKey) })} title={tt('settings.shortcuts.disableBinding', { action: tt(def.labelKey) })} onClick={() => onOverrideChange(def.id, '')}><Ban className="size-3.5" /></Button>
                     <Button variant="ghost" size="icon" className="size-7" disabled={!custom} aria-label={t('settings.shortcuts.resetBinding', { action: tt(def.labelKey) })} title={t('settings.shortcuts.resetBinding', { action: tt(def.labelKey) })} onClick={() => onOverrideChange(def.id, null)}><RotateCcw className="size-3.5" /></Button>

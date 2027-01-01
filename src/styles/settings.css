@@ -117,3 +117,134 @@
   .app-themes .theme-choice { grid-template-columns: 70px minmax(0,1fr); align-items: center; }
   .theme-miniatures { height: 44px; }
 }
+
+/* Navigation stays in place during search, and only the changing panes scroll. */
+[data-slot=dialog-content].settings-window { border-radius: 6px; box-shadow: none; }
+.settings-window [data-slot=dialog-header] { min-height: 46px; }
+.settings-window > button.absolute { top: 7px; right: 10px; }
+.settings-current { font: 11px/18px var(--font-mono); color: var(--primary); border: 1px solid var(--border); border-radius: 3px; padding: 1px 6px; }
+.settings-navigation {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: 186px;
+  min-height: 0;
+  border-inline-end: 1px solid var(--border);
+  background: var(--sidebar);
+}
+.settings-search { margin: 10px 10px 0; }
+.settings-search input { border-radius: 4px; font-size: 12px; background: var(--canvas); height: 30px; }
+.settings-navigation nav { width: 100%; min-height: 0; flex-shrink: 1; border: 0; }
+.settings-navigation nav button { font-size: 12px; gap: 7px; border-radius: 3px; }
+.settings-navigation nav button[aria-current] { background: var(--muted); color: var(--foreground); }
+.settings-navigation nav button[aria-current] svg { color: var(--primary); }
+.settings-navigation nav button svg { width: 14px; }
+.settings-window .settings-content :is([data-slot=label],[data-slot=input],[data-slot=select-trigger]) { font-size: 12px; }
+.settings-window .settings-content :is([data-slot=input],[data-slot=select-trigger]) { min-height: 30px; border-radius: 4px; }
+.settings-content [data-slot=card-content] p.text-sm { font-size: 12px; line-height: 17px; }
+.settings-window > div:last-of-type [data-slot=button] { height: auto; min-height: 30px; white-space: normal; padding: 5px 12px; font-size: 12px; border-radius: 4px; }
+
+.settings-spec { padding: 8px 10px; background: var(--canvas); border: 1px solid var(--border); border-radius: 4px; font: 11px/18px var(--font-mono); }
+.editor-preview-content { height: 320px; min-height: 0; }
+.editor-preferences .settings-fields {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0,1fr);
+}
+.editor-preferences .settings-fields > div { display: grid; grid-template-columns: minmax(90px, .75fr) minmax(0, 1.25fr); gap: 12px; align-items: center; }
+.editor-preferences .settings-fields [data-slot=label] { margin: 0; }
+.editor-preferences [data-slot=card-content] > div:not([data-slot=separator]) {
+  border: 1px solid var(--border);
+  background: var(--sidebar);
+  border-radius: 4px;
+  padding: 10px 12px;
+  margin-block: 0;
+}
+.editor-preferences [data-slot=card-content] > div:not([data-slot=separator]) + div:not([data-slot=separator]) { border-top: 0; }
+.editor-preferences [data-slot=separator] { margin-block: 14px; }
+.editor-size { display: flex; gap: 5px; align-items: center; }
+.editor-size > [data-slot=slider] { flex: 1; margin-inline-end: 5px; }
+.editor-size button { display: grid; place-items: center; width: 25px; height: 25px; background: var(--canvas); border: 1px solid var(--border); border-radius: 3px; }
+.editor-size button:hover { color: var(--primary); }
+.editor-size button:disabled { opacity: .5; }
+.editor-size button svg { width: 13px; height: 13px; }
+.editor-size output { font: 12px var(--font-mono); }
+@container choice-strip (min-width: 195px) {
+  .editor-preferences .choice-strip[data-compact-control] > .choice-options { display: flex; }
+  .editor-preferences .choice-options label { font-size: 11px; padding-inline: 5px; }
+  .editor-preferences .choice-strip > .choice-compact { display: none; }
+}
+@container settings-body (min-width: 755px) {
+  .settings-body[data-section=editor] .settings-layout.with-preview { grid-template-columns: minmax(0, 1fr) minmax(300px, 42%); }
+  .settings-body[data-section=editor] .settings-preview { display: flex; flex-direction: column; gap: 10px; }
+  .settings-body[data-section=editor] .settings-preview > * { margin: 0; }
+  .settings-body[data-section=editor] .appearance-sample { display: flex; flex-direction: column; flex: 1; min-height: 190px; }
+  .editor-preview-content { flex: 1; height: auto; }
+}
+@container settings-body (max-width: 445px) {
+  .editor-preferences .settings-fields > div { grid-template-columns: minmax(0,1fr); gap: 6px; }
+}
+@container settings (max-width: 640px) {
+  .settings-navigation { width: 100%; }
+  .settings-current { display: none; }
+  .settings-search { margin-top: 6px; }
+  .settings-navigation nav { display: flex; padding-block: 4px; }
+  .settings-navigation nav button { margin-block: 0; white-space: nowrap; }
+}
+@media (min-width: 640px) and (max-width: 673px) {
+  .settings-window > div:has(.settings-navigation) { flex-direction: column; }
+}
+.keyboard-guide { font-size: 12px; color: var(--muted-foreground); }
+.keyboard-guide summary { cursor: pointer; }
+.keyboard-guide[open] summary { margin-bottom: 8px; }
+.keyboard-guide summary:hover { color: var(--primary); }
+.keyboard-filters { position: sticky; top: -16px; z-index: 5; background: var(--background); padding-block: 5px; }
+.keyboard-filters :is(input,select,[data-slot=button]) { height: 30px; border-radius: 4px; font-size: 12px; background: var(--canvas); }
+.keyboard-filters > div svg { top: 7px; }
+.keyboard-filters [aria-pressed=true] { color: var(--primary); border: 1px solid var(--primary); }
+.keyboard-preferences [role=alert] { padding: 8px 12px; max-height: 130px; overflow: auto; font-size: 12px; }
+.keyboard-preferences [data-slot=table-container] { border: 1px solid var(--border); border-radius: 4px; background: var(--canvas); }
+.keyboard-preferences [data-slot=table-head] { height: 32px; background: var(--sidebar); font-size: 12px; }
+.keyboard-preferences [data-command] td input { height: 26px; font-size: 11px; }
+.keyboard-preferences [data-command] td:first-child { color: var(--foreground); }
+.keyboard-preferences [data-command]:has([data-conflict]) td input { color: var(--destructive); }
+.shortcut-default { color: var(--muted-foreground); font-size: 11px; }
+@container settings-body (max-width: 670px) {
+  .keyboard-preferences [data-slot=table-head]:last-child { min-width: 72px; }
+  .keyboard-preferences [data-command] td:first-child { min-width: 105px; }
+  .keyboard-preferences [data-command] td:nth-child(3) { min-width: 120px; }
+  .shortcut-default { display: none; }
+}
+
+.cloud-settings > .cloud-status { border-radius: 4px; }
+.cloud-settings .cloud-status > button { width: 100%; min-height: 31px; height: auto; white-space: normal; font-size: 12px; }
+.cloud-settings h2 { font-size: 14px; line-height: 18px; }
+.cloud-settings :is(p,label) { font-size: 12px; line-height: 17px; }
+.cloud-settings form fieldset:not(.choice-strip) { background: var(--sidebar); padding: 12px; border: 1px solid var(--border); border-radius: 4px; }
+.cloud-settings form fieldset > div:not(:last-child) { margin-bottom: 10px; }
+.cloud-settings .cloud-options { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.cloud-options > div:last-child { flex: 1; min-width: min(235px,100%); max-width: 300px; }
+.cloud-options .choice-strip { margin: 0; }
+.cloud-settings .cloud-options [data-slot=label][for=cloud-sync-provider] { font-size: 11px; color: var(--muted-foreground); }
+.cloud-settings .cloud-options .choice-strip > .choice-compact { display: none; }
+.cloud-settings .cloud-options .choice-strip > .choice-options { display: flex; margin: 0; }
+.cloud-settings .cloud-options .choice-options label { padding: 4px 6px; }
+.cloud-settings .cloud-identity, .cloud-inclusions { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit,minmax(min(100%,190px),1fr)); }
+.cloud-settings .cloud-inclusions { padding-block: 10px; border-block: 1px solid var(--border); align-items: start; }
+.cloud-settings form [data-slot=input] { height: 30px; font-family: var(--font-mono); }
+.cloud-settings form [data-slot=button] { min-height: 30px; height: auto; font-size: 12px; white-space: normal; }
+
+.cloud-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.cloud-actions [data-slot=button] {
+  flex: auto;
+  min-height: 30px;
+  height: auto;
+  font-size: 12px;
+  white-space: normal;
+  padding: 5px 9px;
+}
+.cloud-status [role=status]:empty { display: none; }
+@container settings-body (min-width: 800px) {
+  .cloud-status { max-height: min(66vh, 640px); overflow-y: auto; }
+  .cloud-status .sync-changes { max-height: 26vh; }
+}
