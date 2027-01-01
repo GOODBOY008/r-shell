@@ -282,6 +282,50 @@ describe('PtyTerminal renderer lifecycle (issue #87)', () => {
     expect(terminal.dispose).not.toHaveBeenCalled();
   });
 
+  it('repaints an idle split after the settings overlay closes without taking focus or replacing the shell', async () => {
+    const props = { connectionId: 'split', connectionName: 'Split' };
+    const appearance = loadAppearanceSettings();
+    const view = render(<PtyTerminal {...props} appearance={appearance} />);
+    await flushFrames(3);
+    const terminal = mocks.terminals[0];
+    terminal.focus.mockClear();
+    const next = { ...appearance, theme: 'tokyo-night' };
+    view.rerender(<PtyTerminal {...props} isActive={false} appearance={next} />);
+    await flushFrames(4);
+    view.rerender(<PtyTerminal {...props} isActive={false} appearance={next} themeKey={1} />);
+    // WebKit can discard paints under a fading dialog. No output or resize
+    // should be necessary once the dialog is gone.
+    await flushFrames(13);
+    terminal.refresh.mockClear();
+    await flushFrames(20);
+    expect(terminal.refresh).toHaveBeenCalledTimes(1);
+    expect(terminal.refresh).toHaveBeenCalledWith(0, terminal.rows - 1);
+    expect(terminal.focus).not.toHaveBeenCalled();
+    expect(terminal.reset).not.toHaveBeenCalled();
+    expect(mocks.terminals).toHaveLength(1);
+    expect(mocks.webSockets).toHaveLength(1);
+    expect(mocks.webglInstances).toHaveLength(1);
+    expect(mocks.webglInstances[0].dispose).not.toHaveBeenCalled();
+  });
+
+  it('skips an outstanding appearance repaint when the tab becomes hidden or closes', async () => {
+    const props = { connectionId: 'background', connectionName: 'Background' };
+    const view = render(<PtyTerminal {...props} />);
+    await flushFrames(3);
+    const terminal = mocks.terminals[0];
+    view.rerender(<PtyTerminal {...props} themeKey={1} />);
+    terminal.refresh.mockClear();
+    containerSize = 0;
+    await flushFrames(30);
+    expect(terminal.refresh).not.toHaveBeenCalled();
+    containerSize = 800;
+    view.rerender(<PtyTerminal {...props} themeKey={2} />);
+    terminal.refresh.mockClear();
+    view.unmount();
+    await flushFrames(30);
+    expect(terminal.refresh).not.toHaveBeenCalled();
+  });
+
   it('does not create a WebGL context for a terminal that mounts inactive', async () => {
     render(
       <PtyTerminal

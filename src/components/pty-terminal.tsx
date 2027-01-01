@@ -155,6 +155,8 @@ function claimSshDeadEscalation(connectionId: string): boolean {
  * switching free while long-hidden panes still let go of the GPU.
  */
 const HIDDEN_WEBGL_RELEASE_MS = 60_000;
+// Allow the 200 ms dialog animations and any in-flight layout to finish.
+const RENDER_SETTLE_MS = 300;
 // The backend parks a local PTY for five minutes after a bridge disconnect.
 const LOCAL_ATTACH_GRACE_MS = 5 * 60_000;
 const LOCAL_INITIAL_RETRY_MS = 250;
@@ -1509,7 +1511,7 @@ export function PtyTerminal({
               // second fit reports identical rows and columns.
               if (term.rows > 0) term.refresh(0, term.rows - 1);
             }
-          }, 300);
+          }, RENDER_SETTLE_MS);
         }
       }, 150);
     };
@@ -1673,12 +1675,20 @@ export function PtyTerminal({
     term.options.cursorBlink = opts.cursorBlink;
     term.options.scrollback = opts.scrollback;
     if (changed && !wallpaper && isActiveStateRef.current) webglControlsRef.current?.ensure();
-    const pane = containerRef.current;
-    if (pane && pane.offsetWidth > 0 && pane.offsetHeight > 0 && term.rows > 0) {
-      term.refresh(0, term.rows - 1);
-    }
     // Refit so any font-size change propagates as a PTY resize.
     fitRef.current?.fit();
+    const repaint = () => {
+      const pane = containerRef.current;
+      if (xtermRef.current !== term || !pane?.offsetWidth || !pane.offsetHeight || term.rows <= 0) return;
+      term.refresh(0, term.rows - 1);
+    };
+    repaint();
+    // WebKit can retain the old WebGL frame underneath the settings dialog.
+    // An idle split may never receive another focus or output event. Repaint
+    // the existing renderer once visible without focusing or resizing the PTY.
+    if (!webglAddonRef.current) return;
+    const timer = window.setTimeout(repaint, RENDER_SETTLE_MS);
+    return () => window.clearTimeout(timer);
   }, [themeKey, appearance]);
 
   // X11 failure UX (spec §4.5): when the Rust dispatcher cannot reach the local
