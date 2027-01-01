@@ -234,7 +234,7 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     fireEvent.click(await screen.findByRole('menuitem', { name: label }));
   }
 
-  it('saves a named workspace and preserves its layout and chosen icon across a rename', async () => {
+  it('saves a restored workspace with the live layout and chosen icon', async () => {
     ConnectionStorageManager.initialize();
     seedLayout();
     render(<App />);
@@ -242,22 +242,32 @@ describe('"Reconnect Sessions on Startup" setting', () => {
     openSidebar();
     expect(screen.getByText('Save your tabs and split layout to reopen them together.')).toBeTruthy();
     const sidebar = within(screen.getByRole('tabpanel', { name: 'Workspaces' }));
-    const dialog = () => within(screen.getByRole('dialog'));
     fireEvent.click(sidebar.getByRole('button', { name: 'Save current workspace' }));
-    fireEvent.change(dialog().getByLabelText('Workspace name'), { target: { value: '  Build  ' } });
-    fireEvent.click(dialog().getByLabelText('Workspace icon', { selector: 'button' }));
-    const terminal = screen.getByLabelText('Terminal', { selector: 'input[type="radio"]' });
+    const dialog = within(screen.getByRole('dialog'));
+    fireEvent.change(dialog.getByLabelText('Workspace name'), { target: { value: '  Build  ' } });
+    fireEvent.click(dialog.getByLabelText('Workspace icon', { selector: 'button' }));
+    const picker = within(screen.getByRole('radiogroup', { name: 'Workspace icon' }));
+    const terminal = picker.getByLabelText('Terminal', { selector: 'input[type="radio"]' });
     fireEvent.click(terminal);
     fireEvent.keyDown(terminal, { key: 'Escape' });
-    fireEvent.click(dialog().getByRole('button', { name: 'Save' }));
-    expect(readWorkspaces()).toMatchObject([{ name: 'Build', icon: 'terminal' }]);
-    expect(screen.getByText('Click a workspace to open it alongside your current tabs.')).toBeTruthy();
-
-    await workspaceAction('Build', 'Rename');
-    fireEvent.change(dialog().getByLabelText('Workspace name'), { target: { value: 'Release' } });
-    fireEvent.click(dialog().getByRole('button', { name: 'Save' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save' }));
     const layout = captureWorkspace(makeSavedLayout(), { connections: ConnectionStorageManager.getConnections(), boards: [] });
-    expect(readWorkspaces()[0]).toMatchObject({ name: 'Release', icon: 'terminal', layout });
+    expect(readWorkspaces()).toMatchObject([{ name: 'Build', icon: 'terminal', layout }]);
+    expect(sidebar.getByText('Click a workspace to open it alongside your current tabs.')).toBeTruthy();
+  });
+
+  it('renames a saved workspace without recapturing its layout or icon from the empty session', async () => {
+    const layout = captureWorkspace(makeSavedLayout(), { connections: ConnectionStorageManager.getConnections(), boards: [] })!;
+    const original = { id: 'ws', name: 'Build', icon: 'terminal', layout };
+    saveWorkspaces([original]);
+    render(<App />);
+    openSidebar();
+    await workspaceAction('Build', 'Rename');
+    const dialog = within(screen.getByRole('dialog'));
+    fireEvent.change(dialog.getByLabelText('Workspace name'), { target: { value: 'Release' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Save' }));
+    expect(readWorkspaces()).toEqual([{ ...original, name: 'Release' }]);
+    expect(sshConnectCalls()).toHaveLength(0);
   });
 
   it('reopens a stored workspace with fresh runtime IDs and keeps running tabs when deleting the snapshot', async () => {
