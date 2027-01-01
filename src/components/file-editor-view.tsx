@@ -104,7 +104,7 @@ export function FileEditorView({
   onBackToFiles,
   backTarget = 'terminal',
 }: FileEditorViewProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const shortcutBindings = useShortcutBindings();
   const [content, setContent] = useState("");
   const [savedContent, setSavedContent] = useState("");
@@ -579,6 +579,7 @@ export function FileEditorView({
             }}
           >
             <Copy />
+            <span className="editor-action-label">{t("fileEditorView.copyPath")}</span>
           </button>
         </div>
       </div>
@@ -603,7 +604,7 @@ export function FileEditorView({
                 ? t("fileEditorView.unsaved")
                 : lastSavedAt
                   ? t("fileEditorView.savedAt", {
-                      time: lastSavedAt.toLocaleTimeString(),
+                      time: lastSavedAt.toLocaleTimeString(i18n.resolvedLanguage),
                     })
                   : t("fileEditorView.saved")}
           </span>
@@ -612,7 +613,7 @@ export function FileEditorView({
           <Button
             variant="ghost"
             size="sm"
-            className="h-7 w-7 p-0"
+            className="file-editor-reload h-7 w-7 p-0"
             onClick={requestReload}
             disabled={!isConnected || loading || saving}
             title={t("fileEditorView.reload")}
@@ -621,6 +622,7 @@ export function FileEditorView({
             <RefreshCw
               className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
             />
+            <span className="editor-action-label">{t("fileEditorView.reload")}</span>
           </Button>
         )}
         {showSaveButton && (
@@ -636,6 +638,7 @@ export function FileEditorView({
               <Save className="h-3.5 w-3.5" />
             )}
             {t("fileEditorView.save")}
+            {shortcutBindings.saveFile && <kbd aria-hidden="true">{formatKeyboardShortcut(shortcutBindings.saveFile)}</kbd>}
           </Button>
         )}
         {showSaveButton && (guardWindowClose || onClose) && (

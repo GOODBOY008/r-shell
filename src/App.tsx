@@ -30,6 +30,7 @@ import { StatusBar } from './components/status-bar';
 import { ConnectionDialog, ConnectionConfig } from './components/connection-dialog';
 import { HostKeyChangedDialog } from './components/host-key-changed-dialog';
 import { SettingsModal } from './components/settings-modal';
+import { EditorDirectory } from './components/editor-directory';
 import { IntegratedFileBrowser } from './components/integrated-file-browser';
 import { QuickCommandsPanel } from './components/quick-commands-panel';
 import { WelcomeScreen } from './components/welcome-screen';
@@ -217,7 +218,7 @@ function AppContent() {
 
   // Terminal group state from context
   const { state, dispatch, activeGroup, activeTab, activeConnection } = useTerminalGroups();
-  const [leftSidebarTab, setLeftSidebarTab] = useState(activeTab?.tabType === 'dashboard' ? 'dashboards' : 'connections');
+  const [normalSection, setNormalSection] = useState(activeTab?.tabType === 'dashboard' ? 'dashboards' : 'connections');
   const editorTabs = useEditorTabs()!;
   const { confirmCloseTabs, focusTab } = editorTabs;
   const workingDirectorySequenceRef = useRef(0);
@@ -295,13 +296,6 @@ function AppContent() {
     slot.appendChild(monitorHost);
     return () => monitorHost.remove();
   }, [monitorHost]);
-  const handleMonitorColumnsChange = useCallback((columns: MonitorColumns) => {
-    const panel = rightSidebarRef.current;
-    // Grid breakpoints measure the content box inside p-2 on both sides.
-    // Include both paddings and allow a pixel for panel-size rounding.
-    const width = columns * 260 + (columns - 1) * 16 + 17;
-    if (columns > 1 && panel && panel.getSize().inPixels < width) panel.resize(`${width}px`);
-  }, []);
   const [externalLogPath, setExternalLogPath] = useState<string | undefined>();
   const [externalLogPathKey, setExternalLogPathKey] = useState(0);
 
@@ -346,18 +340,34 @@ function AppContent() {
     applyPreset,
   } = useLayout();
 
+  // Collect all tabs across all groups for compatibility with existing features
+  const allTabs = useMemo(() => {
+    return Object.values(state.groups).flatMap(g => g.tabs);
+  }, [state.groups]);
+
+  // Forwarding runs belong to terminal sessions. An editor can also point
+  // at a duplicate session, whose saved connection ID differs from its tab ID.
+  const ownerTab = allTabs.find(tab => tab.id === activeConnection?.connectionId);
+  const activeSshTab = ownerTab && isSshTerminalTab(ownerTab) ? ownerTab : undefined;
+
   // Standalone transfers use the full width by default. Opening the tree
   // here must not overwrite the user's terminal layout or move a split.
   const isFileBrowserTab = activeTab?.tabType === 'file-browser';
   const standaloneFiles = isFileBrowserTab && state.gridLayout.type === 'leaf' && activeTab.connectionStatus !== 'pending';
+  const editorMode = activeTab?.tabType === 'editor' && !!activeTab.editorFilePath
+    && !!activeTab.editorConnectionId && !activeSshTab?.terminalOnly && state.gridLayout.type === 'leaf';
+  const [editorSection, setEditorSection] = useState('editor-files');
+  const [editorNavigation, setEditorNavigation] = useState(true);
+  const leftSidebarTab = editorMode ? editorSection : normalSection;
   const [fileNavigation, setFileNavigation] = useState(false);
-  const layout = standaloneFiles
-    ? { ...savedLayout, leftSidebarVisible: fileNavigation && !savedLayout.zenMode }
+  const layout = standaloneFiles || editorMode
+    ? { ...savedLayout, leftSidebarVisible: (editorMode ? editorNavigation : fileNavigation) && !savedLayout.zenMode }
     : savedLayout;
   const toggleLeftSidebar = useCallback(() => {
-    if (standaloneFiles) setFileNavigation(visible => !visible);
+    if (editorMode) setEditorNavigation(visible => !visible);
+    else if (standaloneFiles) setFileNavigation(visible => !visible);
     else toggleSavedNavigation();
-  }, [standaloneFiles, toggleSavedNavigation]);
+  }, [standaloneFiles, editorMode, toggleSavedNavigation]);
 
   const leftSidebarSize = layout.leftSidebarVisible
     ? Math.min(35, Math.max(layout.leftSidebarSize, leftSidebarMinSize))
@@ -367,6 +377,18 @@ function AppContent() {
   const workspaceFraction = (100 - leftSidebarSize) / 100;
   const mainMinSize = 30 / workspaceFraction;
   const rightSizeInGroup = Math.min(100 - mainMinSize, Math.max(layout.rightSidebarSize, rightSidebarMinSize) / workspaceFraction);
+
+  const handleMonitorColumnsChange = useCallback((columns: MonitorColumns) => {
+    const panel = rightSidebarRef.current;
+    // The column controls express an explicit layout choice even though
+    // this resize is imperative. Save the clamped width after the panel fits.
+    const width = columns * 260 + (columns - 1) * 16 + 17;
+    if (columns < 2 || !panel || panel.getSize().inPixels >= width) return;
+    panel.resize(`${width}px`);
+    requestAnimationFrame(() => {
+      if (rightSidebarRef.current === panel) setRightSidebarSize(panel.getSize().asPercentage * workspaceFraction);
+    });
+  }, [setRightSidebarSize, workspaceFraction]);
 
   // On the first exit from Zen the inner group can briefly span the
   // entire window. Restore the saved share after navigation takes its
@@ -384,9 +406,9 @@ function AppContent() {
     });
   }, [layout.zenMode, layout.leftSidebarVisible, layout.rightSidebarVisible, layout.rightSidebarSize]);
 
-  // For drag-driven changes react-resizable-panels v4 defers `onLayout` until
-  // the pointer is released (it also fires on mount and on constraint changes,
-  // both without user interaction). Writing panel sizes on every move instead
+  // Persist only completed pointer/keyboard drags for the sidebars. Mounting
+  // at a narrow width must not replace preferences with temporary minimums.
+  // Writing panel sizes on every move instead
   // (v3's `onResize`) fed a changed `defaultSize` back into the group mid-drag,
   // which made v4 re-derive the layout from constraints and froze the
   // separator after the first pixel of travel.
@@ -417,6 +439,7 @@ function AppContent() {
     const preset = applyPreset(name);
     if (preset.zenMode) return;
     if (standaloneFiles) setFileNavigation(preset.leftSidebarVisible);
+    if (editorMode) setEditorNavigation(preset.leftSidebarVisible);
     // defaultSize only seeds newly mounted panels. Apply the same preset to
     // dividers that survived the change, without remounting their sessions.
     requestAnimationFrame(() => {
@@ -444,20 +467,12 @@ function AppContent() {
     if (next['file-browser'] !== undefined) setBottomPanelSize(next['file-browser']);
   }, [setBottomPanelSize]);
 
-  // Collect all tabs across all groups for compatibility with existing features
-  const allTabs = useMemo(() => {
-    return Object.values(state.groups).flatMap(g => g.tabs);
-  }, [state.groups]);
-
   useEffect(() => {
     const liveIds = new Set(allTabs.map(tab => tab.id));
     for (const session of detachedSessions) liveIds.add(session.connectionId);
     pruneFileSessions(liveIds);
   }, [allTabs, detachedSessions]);
 
-  // Forwarding runs belong to terminal sessions. An editor can also point
-  // at a duplicate session, whose saved connection ID differs from its tab ID.
-  const activeSshTab = allTabs.find(tab => tab.id === activeConnection?.connectionId && isSshTerminalTab(tab));
   const connectionNames = useMemo(() => {
     const owners = allTabs.filter(isSshTerminalTab);
     return Object.fromEntries([
@@ -2350,15 +2365,25 @@ function AppContent() {
     if (!holdManualRoute(id, source)) lazyRestoreTabIdsRef.current.add(id);
   };
   const showSection = (value: string) => {
-    setLeftSidebarTab(value);
+    if (editorMode) setEditorSection(value);
+    else setNormalSection(value);
     if (!layout.leftSidebarVisible) toggleLeftSidebar();
   };
 
+  const port = activeSshTab?.sshPort ?? ownerTab?.fileEndpoint?.port;
+  const currentHost = activeConnection?.host;
+  const endpoint = currentHost && port
+    ? `${currentHost.includes(':') && !currentHost.startsWith('[') ? `[${currentHost}]` : currentHost}:${port}`
+    : currentHost;
+  const identity = endpoint && (activeConnection?.username ? `${activeConnection.username}@${endpoint}` : endpoint);
   // Derive active connection info for StatusBar (compatible format)
   const statusBarConnection = activeConnection ? {
     name: activeConnection.name,
-    protocol: activeTab?.fileEndpoint?.ftps ? 'FTPS' : activeConnection.protocol || 'SSH',
-    host: activeConnection.host,
+    protocol: ownerTab?.fileEndpoint?.ftps ? 'FTPS' : activeConnection.protocol || 'SSH',
+    host: identity,
+    inputTarget: activeSshTab && activeSshTab.id === activeTab?.id && activeSshTab.connectionStatus === 'connected'
+      ? connectionNames[activeSshTab.id] ?? activeSshTab.name : undefined,
+    runtimeId: activeSshTab?.id,
     status: sessionStatusForDisplay(activeTab, activeConnection),
   } : undefined;
 
@@ -2369,8 +2394,8 @@ function AppContent() {
   // File-browser tabs don't need right sidebar (system monitor) or bottom panel (integrated file browser)
   // Desktop tabs (RDP/VNC) also don't need right sidebar or bottom panel
   const isDesktopTab = activeTab?.tabType === 'desktop';
-  // Keep the file list available while editing so users can open the next file.
-  const hideExtraPanels = activeSshTab?.connectionStatus === 'pending' || activeSshTab?.terminalOnly || activeTab?.tabType === 'local-terminal' || isFileBrowserTab || isDesktopTab || activeTab?.tabType === 'dashboard'
+  // The editor has a separate directory cursor and restores the shell layout on return.
+  const hideExtraPanels = editorMode || activeSshTab?.connectionStatus === 'pending' || activeSshTab?.terminalOnly || activeTab?.tabType === 'local-terminal' || isFileBrowserTab || isDesktopTab || activeTab?.tabType === 'dashboard'
     || isStreamProtocol(activeConnection?.protocol) || activeConnection?.protocol === 'SFTP' || activeConnection?.protocol === 'FTP';
   const showFilePanel = layout.bottomPanelVisible && !hideExtraPanels && !!activeConnection;
   const showRightSidebar = layout.rightSidebarVisible && hasAnyTabs && !hideExtraPanels;
@@ -2443,6 +2468,7 @@ function AppContent() {
                   { value: 'connections', label: t('dashboard.connections'), Icon: Server },
                   { value: 'dashboards', label: t('dashboard.title'), Icon: LayoutDashboard },
                   { value: 'workspaces', label: t('namedWorkspaces.title'), Icon: Layers },
+                  ...(editorMode ? [{ value: 'editor-files', label: t('fileBrowser.fileList'), Icon: Folders }] : []),
                 ].map(({ value, label, Icon }) => (
                   <TabsTrigger key={value} value={value} title={label} aria-label={label}
                     onMouseDown={event => {
@@ -2465,6 +2491,10 @@ function AppContent() {
                   </TabsTrigger>
                 ))}
               </TabsList>
+              {!hideExtraPanels && activeSshTab && <button type="button" aria-pressed={showFilePanel}
+                aria-label={t('app.fileBrowser')} title={t('app.fileBrowser')} onClick={toggleBottomPanel}>
+                <Folders size={17} aria-hidden />
+              </button>}
               {standaloneFiles && <button type="button" aria-pressed={!layout.leftSidebarVisible}
                 aria-label={t('fileBrowser.workspace.fullWidth')} title={t('fileBrowser.workspace.fullWidth')} onClick={toggleLeftSidebar}>
                 <Folders size={17} aria-hidden />
@@ -2477,7 +2507,7 @@ function AppContent() {
         )}
         {/* The outer divider belongs to navigation. Changing terminal tabs only
             changes the inner group's panels, so the navigation width stays put. */}
-        <ResizablePanelGroup id="workspace-layout" direction="horizontal" onLayout={handleNavigationLayout}>
+        <ResizablePanelGroup id="workspace-layout" direction="horizontal" userResizeOnly onLayout={handleNavigationLayout}>
           {/* Left Sidebar - Connection Manager */}
           {layout.leftSidebarVisible && (
             <>
@@ -2508,6 +2538,16 @@ function AppContent() {
                   onCloseDetachedSession={handleCloseDetachedSession}
                 />
                   </TabsContent>
+                  {editorMode && activeConnection && activeTab.editorFilePath && (
+                    <TabsContent value="editor-files" className="flex-1 min-h-0 mt-0">
+                      <EditorDirectory key={activeTab.id} connectionId={activeConnection.connectionId} protocol={activeConnection.protocol}
+                        host={connectionNames[activeConnection.connectionId] ?? activeConnection.name}
+                        filePath={activeTab.editorFilePath} connected={activeConnection.status === 'connected'}
+                        dirtyPaths={new Set(allTabs.flatMap(tab => tab.editorConnectionId === activeConnection.connectionId &&
+                          tab.editorFilePath && editorTabs.dirtyTabIds.has(tab.id) ? [tab.editorFilePath] : []))}
+                        onOpen={handleOpenInEditor} />
+                    </TabsContent>
+                  )}
                   <TabsContent value="workspaces" className="flex-1 min-h-0 mt-0">
                     <NamedWorkspacesSidebar onPending={rememberWorkspaceTarget} />
                   </TabsContent>
@@ -2520,7 +2560,7 @@ function AppContent() {
           )}
 
           <ResizablePanel id="workspace" defaultSize={100 - leftSidebarSize}>
-            <ResizablePanelGroup id="terminal-layout" direction="horizontal" onLayout={handleToolsLayout}>
+            <ResizablePanelGroup id="terminal-layout" direction="horizontal" userResizeOnly onLayout={handleToolsLayout}>
               {/* Main Content - Grid Renderer replaces ConnectionTabs + single terminal */}
               <ResizablePanel
                 id="main-content"
@@ -2551,6 +2591,7 @@ function AppContent() {
                             onNewLocalTerminal: openLocalTerminal,
                             onReconnectTab: handleReconnect,
                             closeTabShortcut: shortcutBindings.closeSession,
+                            workingDirectories: terminalWorkingDirectories,
                             onWorkingDirectoryChange: handleWorkingDirectoryChange,
                             onCloseTab: handleCloseTab,
                             onShellExit: handleShellExit,
@@ -2622,9 +2663,9 @@ function AppContent() {
                         <Server className="size-4 shrink-0 text-info" aria-hidden />
                         <div className="min-w-0">
                           <strong className="block truncate">{connectionNames[activeConnection.connectionId] ?? activeConnection.name}</strong>
-                          <bdi className="block truncate font-mono text-muted-foreground">{activeConnection.username && activeConnection.username + '@'}{activeConnection.host}</bdi>
+                          <bdi className="block truncate font-mono text-muted-foreground" title={identity}>{identity}</bdi>
                         </div>
-                        <span className="ms-auto text-info">{activeConnection.protocol}</span>
+                        <span className="ms-auto shrink-0 text-info">{activeConnection.protocol}</span>
                       </header>}
                       <TabsList className="flex w-auto shrink-0 justify-start overflow-x-auto mx-2 mt-2">
                         <TabsTrigger value="monitor" className="text-xs px-2">{t('app.monitor')}</TabsTrigger>

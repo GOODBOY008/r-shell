@@ -923,9 +923,18 @@ export function ConnectionManager({
               : <Folder className="size-4 shrink-0 text-muted-foreground" />
             : <ConnectionProtocolIcon connection={node} />}
           <span className="min-w-0 flex-1">
-            <span className={cn('block truncate', isCurrent ? 'font-semibold' : 'font-medium')} style={connectionNameStyle}>{label}</span>
+            <span className="resource-name">
+              <span className={cn('block truncate', isCurrent ? 'font-semibold' : 'font-medium')} style={connectionNameStyle}>{label}</span>
+              {node.type === 'folder' && !!node.children?.length && <small>{node.children.length}</small>}
+              {isCurrent && <small>{t('nightShift.current')}</small>}
+            </span>
             {showConnectionHost && node.type === 'connection' && address && (
-              <span className="block truncate font-mono text-muted-foreground" dir="ltr" style={connectionHostStyle}>{address}</span>
+              <span className="resource-host" dir="ltr">
+                <span className="block truncate font-mono text-muted-foreground" style={connectionHostStyle}>
+                  {!isWeb && node.username && <span>{node.username}@</span>}{address}
+                </span>
+                {node.protocol && <small>{connectionProtocolLabel(node)}</small>}
+              </span>
             )}
           </span>
         </button>
@@ -1183,15 +1192,21 @@ export function ConnectionManager({
           )}
         </div>
         <div className="resource-filters">
+          <button type="button" aria-pressed={!favoritesOnly && !tag && !searchQuery}
+            title={t('nightShift.allHosts')} onClick={() => { setSearchQuery(''); setFavoritesOnly(false); setTag(''); }}>
+            <span>{t('nightShift.allHosts')}</span>
+          </button>
           <button type="button" aria-pressed={favoritesOnly} onClick={() => setFavoritesOnly(!favoritesOnly)}
             title={t('workbench.favorites')} aria-label={t('workbench.favorites')}>
             <Star size={13} fill={favoritesOnly ? 'currentColor' : 'none'} /><span>{t('workbench.favorites')}</span>
           </button>
-          <select value={tag} onChange={event => setTag(event.target.value)} aria-label={t('workbench.tags')}>
-            <option value="">{t('workbench.tags')}</option>
-            {tag && !tags.includes(tag) && <option value={tag}>{tag}</option>}
-            {tags.map(value => <option key={value} value={value}>{value}</option>)}
-          </select>
+          <div className="resource-tag">
+            <select value={tag} title={tag || t('workbench.tags')} onChange={event => setTag(event.target.value)} aria-label={t('workbench.tags')}>
+              <option value="">{t('workbench.tags')}</option>
+              {tag && !tags.includes(tag) && <option value={tag}>{tag}</option>}
+              {tags.map(value => <option key={value} value={value}>{value}</option>)}
+            </select>
+          </div>
         </div>
         {detachedSessions.length > 0 && (
           <div className="border-b border-border px-3 py-2">

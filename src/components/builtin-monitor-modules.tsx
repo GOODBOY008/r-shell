@@ -1,3 +1,4 @@
+import { publishSessionLatency } from '@/lib/session-latency';
 import React, { Activity, useState, useEffect, useRef, useReducer } from 'react';
 import { useTranslation, Trans } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
@@ -431,16 +432,17 @@ export function BuiltinMonitorModules({ connectionId, active, visible, enabled, 
 
   useEffect(() => {
     if (!connectionId || !latencyActive) return;
-    const record = (point: MonitorHistoryPoint) => setLatencyHistory(previous => appendHistoryPoint(previous, point, LATENCY_POLL_MS));
-    return pollHistory(LATENCY_POLL_MS, 'Latency', async cancelled => {
-      const result = await invoke<{ success: boolean; latency_ms?: number }>('get_network_latency', {
-        connectionId,
-        target: '8.8.8.8',
-      });
+    const record = (point: MonitorHistoryPoint) => {
+      setLatencyHistory(previous => appendHistoryPoint(previous, point, LATENCY_POLL_MS));
+      publishSessionLatency(connectionId, point.latency);
+    };
+    const stop = pollHistory(LATENCY_POLL_MS, 'Latency', async cancelled => {
+      const result = await invoke<{ success: boolean; latency_ms?: number }>('get_network_latency', { connectionId });
       if (cancelled()) return;
       const latency = result.latency_ms;
       record({ timestamp: Date.now(), latency: result.success && latency !== undefined && Number.isFinite(latency) && latency >= 0 ? latency : null });
     }, () => record({ timestamp: Date.now() }));
+    return () => { stop(); publishSessionLatency(connectionId); };
   }, [connectionId, latencyActive]);
 
   const numberFormat = new Intl.NumberFormat(i18n.resolvedLanguage || i18n.language, { maximumFractionDigits: 1 });

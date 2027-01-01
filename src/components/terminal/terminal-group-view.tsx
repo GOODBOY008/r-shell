@@ -14,7 +14,7 @@ interface TerminalGroupViewProps {
 export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
   const { t } = useTranslation();
   const { state, dispatch } = useTerminalGroups();
-  const { onDuplicateTab, onNewTab, onNewLocalTerminal, onReconnectTab, onCloseTab, onCloseAllTabs, onCloseTabs, closeTabShortcut, onDetachTab } = useTerminalCallbacks();
+  const { workingDirectories, onDuplicateTab, onNewTab, onNewLocalTerminal, onReconnectTab, onCloseTab, onCloseAllTabs, onCloseTabs, closeTabShortcut, onDetachTab } = useTerminalCallbacks();
   const group = state.groups[groupId];
   const isActive = state.activeGroupId === groupId;
 
@@ -43,6 +43,8 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
   const isLastGroup = Object.keys(state.groups).length === 1;
   const selected = group.tabs.find(tab => tab.id === group.activeTabId);
   const showWelcome = group.tabs.length === 0 && isLastGroup;
+  const ssh = selected?.protocol === 'SSH' && selected.connectionStatus === 'connected' && (!selected.tabType || selected.tabType === 'terminal');
+  const currentDirectory = ssh && selected ? workingDirectories?.[selected.id]?.path : undefined;
 
   // Keep the terminal's dimensions stable when focus moves between groups.
   // The active-group marker is an overlay instead of a border so it neither
@@ -78,13 +80,15 @@ export function TerminalGroupView({ groupId }: TerminalGroupViewProps) {
         closeTabShortcut={closeTabShortcut}
         onDetachTab={onDetachTab}
       />
-      {!isLastGroup && selected && (!selected.tabType || selected.tabType === 'terminal' || selected.tabType === 'local-terminal') && (
-        <div className="pane-identity">
-          <bdi className="truncate font-mono" dir="ltr">
-            {selected.username ? selected.username + '@' : ''}{selected.host || selected.name}
-            {selected.protocol && ' · ' + selected.protocol}
+      {selected && (ssh || (!isLastGroup && (!selected.tabType || selected.tabType === 'terminal' || selected.tabType === 'local-terminal'))) && (
+        <div className="pane-identity" data-focused={isActive} data-connected={selected.connectionStatus === 'connected'}>
+          <strong className="truncate" title={selected.name}>{selected.name}</strong>
+          <bdi className="truncate" dir="ltr" title={currentDirectory}>
+            {selected.username ? selected.username + '@' : ''}{selected.host}
+            {currentDirectory && `:${currentDirectory}`}
           </bdi>
-          {isActive && <span>{t('workbench.input')}</span>}
+          {isActive && <span className="pane-input">{t('workbench.input')}</span>}
+          {ssh && <span className="pane-status">{t(`statusBar.${selected.connectionStatus}`)}</span>}
         </div>
       )}
       <div className="flex-1 relative overflow-hidden">

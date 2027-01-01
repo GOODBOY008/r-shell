@@ -152,7 +152,10 @@ export function NamedWorkspacesSidebar({ onPending, overview = false }: {
     const boards = new Map(catalog.boards.map(row => [row.id, row.name]));
     return (
       <section className="workspace-presets">
-        <h2>{t('namedWorkspaces.title')} {items && <span className="text-muted-foreground">({items.length})</span>}</h2>
+        <div className="flex items-baseline justify-between gap-2">
+          <h2>{t('namedWorkspaces.title')} {items && <span className="text-muted-foreground">({items.length})</span>}</h2>
+          {!!items?.length && <span className="workspace-order text-xs text-muted-foreground">{t('nightShift.workspaceOpenHint')}</span>}
+        </div>
         {!items?.length ? <p className="text-xs text-muted-foreground">{t(items ? 'namedWorkspaces.emptyHint' : 'namedWorkspaces.readError')}</p> :
           <div className="workspace-grid">
             {items.map(item => {

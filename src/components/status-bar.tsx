@@ -5,12 +5,15 @@ import { useTransferQueue } from '@/lib/transfer-queue-service';
 import { getActiveTransferCount } from '@/lib/transfer-queue-reducer';
 import { Badge } from './ui/badge';
 import { Separator } from './ui/separator';
+import { useSessionLatency } from '@/lib/session-latency';
 import { NotificationCenter } from './notification-center';
 
 interface StatusBarProps {
   dashboard?: { id: string; name: string };
   activeConnection?: {
     name: string;
+    inputTarget?: string;
+    runtimeId?: string;
     protocol: string;
     host?: string;
     status: 'connected' | 'connecting' | 'disconnected' | 'pending' | 'files-only';
@@ -31,7 +34,8 @@ function FileQueueStatus() {
 }
 
 export function StatusBar({ activeConnection, dashboard }: StatusBarProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const latency = useSessionLatency(activeConnection?.status === 'connected' ? activeConnection.runtimeId : undefined);
   return (
     <div className="relative z-10 bg-sidebar border-t border-border workbench-status px-3 h-6 flex shrink-0 items-center justify-between gap-3 text-[11px]">
       <div className="flex min-w-0 items-center gap-3">
@@ -77,14 +81,18 @@ export function StatusBar({ activeConnection, dashboard }: StatusBarProps) {
                 <span className="hidden min-w-0 truncate font-mono text-muted-foreground sm:inline">{activeConnection.host}</span>
               </>
             )}
+            {activeConnection.inputTarget && <span className="status-target truncate">{t('workbench.input')} · {activeConnection.inputTarget}</span>}
           </>
         )}
       </div>
-      
+
       <div className="flex shrink-0 items-center gap-3">
+        {latency !== undefined && <span className="status-latency">
+          {t('systemMonitor.latency')} {latency.toLocaleString(i18n.resolvedLanguage, { maximumFractionDigits: 1 })} ms
+        </span>}
         <div className="text-muted-foreground">
           {activeConnection && ['SFTP', 'FTP', 'FTPS'].includes(activeConnection.protocol)
-            ? <FileQueueStatus /> : t('statusBar.ready')}
+            ? <FileQueueStatus /> : activeConnection?.inputTarget ? <span className="font-mono">UTF-8</span> : t('statusBar.ready')}
         </div>
         <NotificationCenter />
       </div>

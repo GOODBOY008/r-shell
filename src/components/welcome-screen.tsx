@@ -55,6 +55,9 @@ export function WelcomeScreen({ workspaces, onBrowseConnections, onNewConnection
       <div className="workspace-bar">
         <FolderTree size={15} aria-hidden />
         <h1>{t('welcome.workspace')}</h1>
+        <button type="button" aria-label={t('welcome.newConnection')} title={t('welcome.newConnection')} onClick={onNewConnection}>
+          <Plus size={14} />
+        </button>
         <span className="ms-auto font-mono text-muted-foreground">v{appVersion}</span>
       </div>
       <div className="workspace-home-inner">
@@ -81,6 +84,7 @@ export function WelcomeScreen({ workspaces, onBrowseConnections, onNewConnection
               <History className="size-4 text-muted-foreground" aria-hidden="true" />
               {t('welcome.recentConnections')} <span className="text-muted-foreground">({recentConnections.length})</span>
             </h2>
+            {recentConnections.length > 1 && <span className="workspace-order ms-auto text-xs text-muted-foreground">{t('nightShift.recentFirst')}</span>}
             <button className="text-xs text-muted-foreground hover:text-primary" onClick={openConnectionManager}>
               {t('welcome.browseConnections')} <kbd>{shortcut(shortcuts.toggleLeftSidebar)}</kbd>
             </button>
@@ -95,7 +99,7 @@ export function WelcomeScreen({ workspaces, onBrowseConnections, onNewConnection
                   <span>{t('connectionDetails.username')}@{t('connectionDetails.host')}</span>
                 </span>
                 <span>{t('connectionDetails.lastConnected')}</span>
-                <span />
+                <span className="text-end">{t('nightShift.openAction')}</span>
               </div>
             )}
             {recentConnections.length > 0 ? recentConnections.map((connection) => (
@@ -121,7 +125,10 @@ export function WelcomeScreen({ workspaces, onBrowseConnections, onNewConnection
                   </span>
                 </span>
                 <span className="workspace-recent-time shrink-0 text-[11px] text-muted-foreground">{formatLastConnected(connection.lastConnected)}</span>
-                <ArrowUpRight className="size-4 shrink-0 text-muted-foreground transition-colors group-hover:text-primary" aria-hidden="true" />
+                <span className="workspace-connect">
+                  <span>{t(connection.protocol === 'WEB' ? 'fileBrowser.contextMenu.open' : 'connectionManager.connect')}</span>
+                  <ArrowUpRight className="size-4 shrink-0" aria-hidden />
+                </span>
               </button>
             )) : (
               <div className="flex min-h-56 flex-col items-center justify-center px-6 py-8 text-center">
@@ -139,6 +146,10 @@ export function WelcomeScreen({ workspaces, onBrowseConnections, onNewConnection
           {recentConnections.length > 0 && <p className="mt-3 text-xs leading-relaxed text-muted-foreground">{t('welcome.resumeHint')}</p>}
         </section>
       </div>
+      <footer className="workspace-shortcuts">
+        {(['newSession', 'toggleBottomPanel', 'toggleRightSidebar', 'nextTab'] as const).map(id => shortcuts[id] &&
+          <span key={id}><kbd>{shortcut(shortcuts[id])}</kbd>{t(`settings.shortcuts.command.${id}`)}</span>)}
+      </footer>
     </main>
   );
 }

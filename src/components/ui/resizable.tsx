@@ -75,6 +75,8 @@ type PanelGroupProps = React.ComponentProps<typeof Group> & {
    */
   panelIds?: string[];
   onLayout?: (layout: Layout) => void;
+  /** Ignore transient mount/constraint sizes when saving a user's divider position. */
+  userResizeOnly?: boolean;
 };
 
 function ResizablePanelGroup({
@@ -82,6 +84,7 @@ function ResizablePanelGroup({
   autoSaveId,
   panelIds,
   onLayout,
+  userResizeOnly,
   className,
   ...props
 }: PanelGroupProps) {
@@ -98,7 +101,7 @@ function ResizablePanelGroup({
       defaultLayout={autoSaveId ? defaultLayout : undefined}
       onLayoutChanged={(layout, meta) => {
         if (autoSaveId) onLayoutChanged(layout, meta);
-        onLayout?.(layout);
+        if (!userResizeOnly || meta.isUserInteraction) onLayout?.(layout);
       }}
       className={className}
       {...props}

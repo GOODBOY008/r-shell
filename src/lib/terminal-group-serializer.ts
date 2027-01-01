@@ -19,7 +19,7 @@ export function serialize(state: TerminalGroupState): string {
   // can persist runtime activity. Do not mutate live tabs when removing the field.
   const groups = Object.fromEntries(Object.entries(state.groups).map(([id, group]) => [id, {
     ...group,
-    tabs: group.tabs.map(({ hasUnreadOutput: _hasUnreadOutput, fileEndpoint: _fileEndpoint, ...tab }) => tab),
+    tabs: group.tabs.map(({ hasUnreadOutput: _hasUnreadOutput, fileEndpoint: _fileEndpoint, sshPort: _sshPort, ...tab }) => tab),
   }]));
   const envelope: SerializedState = { version: STATE_VERSION, data: { ...state, groups } };
   return JSON.stringify(envelope);

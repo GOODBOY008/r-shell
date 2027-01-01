@@ -236,6 +236,8 @@ describe('main layout reports panel sizes through onLayout, not onResize', () =>
       expect(panels.has(id), `expected panel ${id} to render`).toBe(true);
     }
 
+    expect(latestGroup('workspace-layout')?.userResizeOnly).toBe(true);
+    expect(latestGroup('terminal-layout')?.userResizeOnly).toBe(true);
     expect(panels.get('left-sidebar')?.groupResizeBehavior).toBe('preserve-pixel-size');
     expect(panels.get('right-sidebar')?.groupResizeBehavior).toBe('preserve-pixel-size');
 

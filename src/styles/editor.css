@@ -613,7 +613,7 @@
   .editor-toolbar { padding-inline: 4px; gap: 2px; }
   .editor-divider { margin-inline: 1px; }
 }
-@container file-editor (min-width: 1000px) {
+@container file-editor (min-width: 880px) {
   .file-editor-back span { display: block; max-width: 116px; }
 }
 @container file-editor (max-width: 680px) {
@@ -624,4 +624,13 @@
 @container file-editor (max-width: 360px) {
   .file-editor-header .file-editor-save { padding-inline: 6px; }
   .file-editor-header .file-editor-save svg { display: none; }
+}
+
+.editor-action-label, .file-editor-save kbd { display: none; }
+.file-editor-path button { display: inline-flex; align-items: center; gap: 4px; padding-inline: 4px; }
+@container file-editor (min-width: 1080px) {
+  .editor-action-label, .file-editor-save kbd { display: inline; }
+  .file-editor-path button { font-family: var(--font-sans); }
+  .file-editor-actions .file-editor-reload { width: auto; padding-inline: 6px; font-size: 12px; }
+  .file-editor-save kbd { font: 11px var(--font-mono); }
 }

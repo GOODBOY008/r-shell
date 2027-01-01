@@ -27,6 +27,7 @@ export interface TerminalTab {
   terminalOnly?: boolean;
   /** Captured on a successful transfer login, never read back from an edited profile. */
   fileEndpoint?: { port: number; ftps: boolean };
+  sshPort?: number;
   /** Display mode used by this desktop session, including unsaved connections. */
   rdpResolution?: string;
   rdpScalingMode?: DesktopScalingMode;
@@ -88,7 +89,7 @@ export type TerminalGroupAction =
   | { type: 'ACKNOWLEDGE_TAB_OUTPUT'; tabId: string }
   | { type: 'UPDATE_TAB_STATUS'; tabId: string; status: TerminalTab['connectionStatus']; fileEndpoint?: TerminalTab['fileEndpoint']; terminalOnly?: boolean; rdpResolution?: string; rdpScalingMode?: DesktopScalingMode }
   | { type: 'UPDATE_TAB_NAME'; tabId: string; name: string }
-  | { type: 'UPDATE_TAB_CONNECTION'; tabId: string; connection: Pick<TerminalTab, 'name' | 'host' | 'username' | 'protocol' | 'tabType' | 'terminalOnly' | 'workspacePending'> }
+  | { type: 'UPDATE_TAB_CONNECTION'; tabId: string; connection: Pick<TerminalTab, 'name' | 'host' | 'sshPort' | 'username' | 'protocol' | 'tabType' | 'terminalOnly' | 'workspacePending'> }
   | { type: 'RECONNECT_TAB'; tabId: string; terminalOnly?: boolean }
   | { type: 'UPDATE_GRID_SIZES'; path: number[]; sizes: number[] }
   | { type: 'OPEN_WORKSPACE'; layout: WorkspaceLayout<TerminalTab> }
